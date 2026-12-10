@@ -1,0 +1,139 @@
+// Rendered review of the GTD Obsidian view and the page status lines, with synthetic readInStep results in the contract's shape.
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { holdWords, jobWords } from '../domain/hold-words.ts';
+
+const minute = 60_000;
+const page64 = (panel, id) => `/plugins/gtd/${panel}/${Buffer.from(JSON.stringify(['one', id])).toString('base64url')}`;
+const panels = { project: 'projects', area: 'areas', person: 'people' };
+const intervals = { listings: minute, projection: minute, people_follow: minute, people_versions: 5 * minute, standards: 5 * minute,
+  todo_audit: minute, conversations: minute, imports: minute, plugin_requests: minute, reactivation: minute, history: 60 * minute };
+const unrecorded = ['plugin_requests', 'reactivation', 'history'];
+
+/** The view GTD returns in each state the review covers. */
+export function inStepView(state, now = Date.now()) {
+  const jobs = Object.entries(intervals).map(([job, intervalMs]) => {
+    const late = state === 'holds' && job === 'listings', done = job === 'imports';
+    const finishedAt = done ? now - 60 * minute : late ? now - 2 * minute : now - 20_000;
+    return { job, intervalMs, startedAt: finishedAt - 400, finishedAt, covered: unrecorded.includes(job) ? null : 12, ms: 400,
+      result: late ? 'unavailable' : unrecorded.includes(job) ? 'not_recorded' : 'complete',
+      okAt: late ? now - 9 * minute : finishedAt, overdue: late };
+  });
+  const hold = (owner, id, name, part, reason) => ({ owner, id, name, part, reason, words: holdWords(owner, part, reason),
+    href: page64(panels[owner], id) });
+  const empty = { holds: [], gone: [], unfollowed: [], writing: { count: 0, waiting: 0 }, notListed: [], overdue: [] };
+  const view = { checkedAt: now - 20_000, agree: true, attention: 0, ...empty, jobs, auditRotation: { owners: 12, perMinute: 16, minutes: 1 } };
+  if (state === 'agree') return view;
+  if (state === 'holds') {
+    const holds = [
+      hold('area', 'area-learning', 'Learning', 'standard', 'standard_invalid'),
+      hold('area', 'area-learning', 'Learning', 'todo', 'section_unreadable'),
+      hold('project', 'project-woodworking', 'Learn woodworking', 'relationships', 'relationships_edited'),
+      hold('project', 'project-woodworking', 'Learn woodworking', 'conversations', 'conversations_edited'),
+      hold('project', 'project-trim', 'Order the trim', 'note', 'destination_occupied'),
+      hold('person', 'person-avery', 'Avery Chen', 'person', 'duplicate_note'),
+    ];
+    const gone = [{ owner: 'project', id: 'project-shed', name: 'Paint the shed', words: holdWords('project', 'note', 'note_missing'),
+      href: page64('projects', 'project-shed') }];
+    const unfollowed = [{ folder: 'projects', path: 'Projects/Stray idea.md', name: 'Stray idea' },
+      { folder: 'areas', path: 'Areas/Garden.md', name: 'Garden' }, { folder: 'people', path: 'People/Sam Unlisted.md', name: 'Sam Unlisted' }];
+    const overdue = jobs.filter(job => job.overdue).map(job => ({ job: job.job, okAt: job.okAt, words: jobWords[job.job] }));
+    return { ...view, agree: false, attention: holds.length + gone.length + unfollowed.length + 1 + overdue.length, holds, gone, unfollowed,
+      writing: { count: 2, waiting: 1 }, overdue };
+  }
+  // A long list: many holds with long names, as after a vault-wide edit.
+  const holds = Array.from({ length: 60 }, (_, index) => hold('project', `project-${index}`,
+    `Compare custom window treatments for the living room and both upstairs bedrooms, option ${index + 1}`,
+    index % 2 ? 'relationships' : 'todo', index % 3 ? 'relationships_edited' : 'conflict'));
+  return { ...view, agree: false, attention: holds.length, holds };
+}
+
+/** Navigate to the view by its tab, then check each state by keyboard, by accessible name and at the page width. */
+export async function renderedInStep({ page, base, width, artifacts, nav, state, projectPath }) {
+  const capture = name => page.screenshot({ path: join(artifacts, `in-step-${name}-${width}.png`), fullPage: true });
+  const tabs = page.getByRole('navigation', { name: 'GTD views' });
+  // The name a screen reader reads for the Obsidian tab, with the count in words.
+  const named = async words => {
+    const link = tabs.getByRole('link', { name: new RegExp(`^Obsidian\\s?, ${words}$`) });
+    await link.waitFor();
+    names.push((await link.ariaSnapshot()).split("\n")[0]);
+  };
+  const names = [];
+  const fits = async () => assert.equal(await nav.evaluate(el => el.scrollWidth > el.clientWidth), false);
+  const refresh = nav.getByRole('button', { name: 'Refresh', exact: true });
+
+  state.value = 'agree';
+  await page.goto(base + '/plugins/gtd/areas');
+  const tab = tabs.getByRole('link', { name: 'Obsidian', exact: true });
+  await tab.waitFor();
+  for (let i = 0; i < 40 && !(await tab.evaluate(el => el.matches(':focus'))); i++) await page.keyboard.press('Tab');
+  assert.equal(await tab.evaluate(el => el.matches(':focus-visible')), true, 'The Obsidian tab is reached by Tab');
+  assert.notEqual(await tab.evaluate(el => getComputedStyle(el).outlineStyle), 'none');
+  await page.keyboard.press('Enter');
+  await page.waitForURL('**/plugins/gtd/obsidian');
+  const heading = nav.getByRole('heading', { name: 'Obsidian', level: 1 });
+  await heading.waitFor();
+  assert.equal(await heading.evaluate(el => document.activeElement === el), true, 'Focus moves to the view heading');
+  await nav.getByRole('status').filter({ hasText: /^GTD and Obsidian agree\. Checked / }).waitFor();
+  assert.equal(await tabs.getByRole('link', { name: 'Obsidian', exact: true }).getAttribute('aria-current'), 'page');
+  // The scheduled checks open by keyboard and say in words how each run ended, including those GTD does not record.
+  const summary = nav.getByText('Scheduled checks', { exact: true });
+  await summary.focus();
+  await page.keyboard.press('Enter');
+  await nav.getByText(/^Saving requests from other plugins: ran; GTD does not record how it ended, /).waitFor();
+  await nav.getByText(/^Listing the Contexts and Areas folders: finished, /).waitFor();
+  await fits();
+  await capture('agree');
+
+  state.value = 'holds';
+  await refresh.click();
+  await nav.getByRole('heading', { name: 'Not shown in Obsidian (6)' }).waitFor();
+  // The tab's count is read as words, not as a bare number.
+  await named('12 to check');
+  const status = nav.locator('[role="status"]').first();
+  await status.getByText(/^GTD has not finished listing the Contexts and Areas folders since /).waitFor();
+  await status.getByText('GTD is writing 2 changes to Obsidian. 1 has waited more than a few minutes.').waitFor();
+  for (const words of [holdWords('area', 'standard', 'standard_invalid'), holdWords('person', 'person', 'duplicate_note'),
+    holdWords('project', 'note', 'note_missing')]) await nav.getByText(words, { exact: true }).first().waitFor();
+  await nav.getByRole('heading', { name: 'Notes missing (1)' }).waitFor();
+  await nav.getByRole('heading', { name: 'Notes GTD does not follow (3)' }).waitFor();
+  assert.equal(await nav.getByText('Projects folder', { exact: true }).count(), 1);
+  // Each held entry links to its page, reached by Tab and opened by Enter.
+  const avery = nav.getByRole('link', { name: 'Avery Chen', exact: true });
+  for (let i = 0; i < 60 && !(await avery.evaluate(el => el.matches(':focus'))); i++) await page.keyboard.press('Tab');
+  assert.equal(await avery.evaluate(el => el.matches(':focus-visible')), true, 'A held entry is reached by Tab');
+  assert.equal(await avery.getAttribute('href'), page64('people', 'person-avery'));
+  assert.equal(await nav.locator('code').count(), 0, 'No category code is shown');
+  await fits();
+  await capture('holds');
+
+  state.value = 'long';
+  await refresh.click();
+  await nav.getByRole('heading', { name: 'Not shown in Obsidian (60)' }).waitFor();
+  await named('60 to check');
+  await fits();
+  await capture('long');
+
+  state.value = 'error';
+  await refresh.click();
+  const alert = nav.getByRole('alert');
+  await alert.getByText("Could not read GTD's records, so whether GTD and Obsidian agree is unknown.").waitFor();
+  await named('state unknown');
+  assert.equal(await tabs.locator('.gtd-tab-count [aria-hidden="true"]').textContent(), '?');
+  await fits();
+  await capture('error');
+  state.value = 'agree';
+  await alert.getByRole('button', { name: 'Retry' }).click();
+  await nav.getByRole('status').filter({ hasText: /^GTD and Obsidian agree\./ }).waitFor();
+
+  // The Project page's held sections say so in the same words.
+  state.value = 'page';
+  await page.goto(base + projectPath);
+  await nav.getByText(holdWords('project', 'todo', 'section_unreadable'), { exact: true }).waitFor();
+  await nav.getByText(holdWords('project', 'relationships', 'relationships_edited'), { exact: true }).waitFor();
+  await fits();
+  await capture('project-page');
+  state.value = 'agree';
+  console.log(`in-step ${width}: tab text as read: ${JSON.stringify(names)}`);
+  console.log(`in-step ${width}: tab by keyboard, heading focus, agree with job outcomes, a hold of each kind with links, a long list, error with Retry, page status lines`);
+}

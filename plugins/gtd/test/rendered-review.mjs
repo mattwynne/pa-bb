@@ -1,4 +1,5 @@
 import { installFlowFixture, renderedFlow } from './rendered-flow.mjs';
+import { inStepView, renderedInStep } from './rendered-in-step.mjs';
 // Actual disposable BB host + built GTD app; all account/thread writes are synthetic.
 // Set BB_REVIEW_APP_ROOT to the installed bb-app package, BB_REVIEW_CHROME to Chrome.
 import { chromium } from 'playwright';
@@ -172,7 +173,7 @@ try {
   await setPreference('sidebar.sortDirection', 'ascending');
   console.log(`Evidence: ${artifacts}`);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  const modes = [...(flowPreview ? ['flow-history'] : []), 'browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'people-directory', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-status', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project'];
+  const modes = [...(flowPreview ? ['flow-history'] : []), 'browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'people-directory', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-status', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project', 'in-step'];
   const selectedModes = process.env.BB_REVIEW_MODE?.split(',');
   const reviewedModes = native ? ['native-refresh'] : selectedModes ? modes.filter(mode => selectedModes.includes(mode)) : modes;
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
@@ -250,6 +251,8 @@ try {
     const composerAreaRef = { source: 'one', id: composerArea.id };
     const homeArea = mode === 'project-actions' ? { id: 'Areas/🏡 Home.md', title: '🏡 Home' } : { id: 'Areas/Home.md', title: 'Home' };
     let assignedAreas = ['Areas/Learning.md'], projectStatus = 'active', projectId = `Projects/${title}.md`;
+    // The Obsidian view's state; every page's tab reads it, and only the in-step mode changes it.
+    const inStep = { value: 'agree' };
     const standardSaves = [];
     let standardText = 'Practice weekly.', standardHash = 'a'.repeat(64);
     const standardReads = [];
@@ -350,6 +353,9 @@ try {
     };
     await page.route('**/api/v1/plugins/gtd/rpc/**', async route => {
       const method = new URL(route.request().url()).pathname.split('/').at(-1), input = route.request().postDataJSON();
+      if (method === 'readInStep') return inStep.value === 'error'
+        ? route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } })
+        : route.fulfill({ json: { ok: true, result: inStepView(['holds', 'long'].includes(inStep.value) ? inStep.value : 'agree') } });
       if (method === 'readThreadLinks') return route.fulfill({ json: { ok: true,
         result: Object.fromEntries(input.threadIds.map(id => [id, threadLink(id)])) } });
       if (native) return route.continue();
@@ -529,6 +535,7 @@ try {
           if (actionState === 'ready') result = { version: actionVersion, actions: areaActions };
         }
         result ??= { version: actionVersion, actions: [] };
+        if (inStep.value === 'page' && input.kind === 'project') result = { ...result, notUpdated: { id: input.id, reason: 'section_unreadable' } };
       }
       if (method === 'readRelationships') {
         assert.notEqual(input.id, 'Areas/Folder/');
@@ -539,7 +546,8 @@ try {
           notePath: relationshipPerson === jo ? 'People/Jo Example.md' : 'People/Avery Chen.md', role }] : [];
         result = mode === 'people-relationships' && input.id === projectId && watchRevision ?
           { state: 'waiting', waiting: { stage: 'people', reason: 'people', categories: ['table_unreadable'] } }
-          : { state: 'ready', peopleFolder: 'People', relationships };
+          : { state: 'ready', peopleFolder: 'People', relationships,
+            ...(inStep.value === 'page' && input.kind === 'project' && { notUpdated: { id: input.id, reason: 'relationships_edited' } }) };
       }
       if (method === 'changeNoteAction') {
         if (input.change.text === 'Synthetic lost reply') {
@@ -1048,7 +1056,7 @@ try {
     }
     if (mode === 'people-directory') {
       const tabs = nav.getByRole('navigation', { name: 'GTD views' });
-      assert.deepEqual(await tabs.getByRole('link').allTextContents(), ['Areas', 'Actions', 'People', 'History']);
+      assert.deepEqual(await tabs.getByRole('link').allTextContents(), ['Areas', 'Actions', 'People', 'History', 'Obsidian']);
       await link('People').press('Enter');
       await heading('People').waitFor();
       assert.equal(await link('People').getAttribute('aria-current'), 'page');
@@ -2488,7 +2496,9 @@ try {
       await details.focus();
       await page.keyboard.press('Enter');
       await nav.getByText('Projects/Broken.md', { exact: true }).waitFor();
-    } else if (mode === 'empty') await nav.getByText('No Areas yet.').waitFor();
+    } else if (mode === 'in-step') await renderedInStep({ page, base, width, artifacts, nav, state: inStep,
+      projectPath: `/plugins/gtd/projects/${Buffer.from(JSON.stringify([ref.source, projectId])).toString('base64url')}` });
+    else if (mode === 'empty') await nav.getByText('No Areas yet.').waitFor();
     else if (mode === 'error') await nav.getByRole('alert').waitFor();
     else if (mode === 'loading') await nav.getByText('Loading GTD…').waitFor();
     else {
