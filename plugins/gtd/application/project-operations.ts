@@ -1,0 +1,149 @@
+import type { ChildArea, AreaCommands } from './areas.ts';
+import type { ProjectCommands, ProjectOutcome, ProjectState, ProjectStore } from './projects.ts';
+
+type Ref = { source: string; id: string };
+type Blocked = { state: 'blocked'; message: string };
+/** What archiving a Done Project's linked threads did: threads BB archived, and threads left open for the caller or a running turn. */
+export type ThreadsArchived = { archived: number; callerLeftOpen: boolean; leftRunning: number };
+export type ProjectChange = { name: string } | { status: 'active' | 'deferred' | 'someday' | 'done' } | { areaPaths: string[] };
+
+/** What the Project operations need from GTD: its catalog and commands, write admission, the import, and BB's threads. */
+export type ProjectPorts = {
+  catalog: { store: Pick<ProjectStore, 'transaction' | 'get' | 'request'>; scope(): { source: string } | undefined;
+    resolve(ref: Ref): { project: ProjectState } | undefined; aliases(id: string): string[]; aliasOwner(path: string): unknown;
+    alias(path: string, id: string): void; setBody(id: string, body: string): void };
+  projects: ProjectCommands; areaCommands: AreaCommands;
+  area(ref: Ref): { area: { id: string } } | undefined; areasReady(): boolean;
+  /** Which child Area each nested note GTD has listed but does not yet know would become, from the configured Areas folder. */
+  childAreas(): Promise<(path: string) => ChildArea | undefined>;
+  /** The Project title a note path names, when it is a valid Markdown note name. */
+  noteTitle(path: string): string | undefined;
+  writes: { withWrite<T>(run: () => Promise<T>): Promise<T>; admit(signal: AbortSignal): void; lifetime: AbortSignal };
+  blocked(): Blocked; waiting(): string; invalidate(): void; newId(): string;
+  emoji: { leading(title: string): unknown; choose(title: string, signal: AbortSignal): Promise<string | undefined> };
+  /** Archive the unarchived threads linked to any of these IDs, leaving open what would reach the `keep` thread or a running turn. */
+  archiveThreads(source: string, ids: string[], signal: AbortSignal, keep?: string): Promise<ThreadsArchived>;
+  warn(line: string): void; diagnose(stage: 'project_create', error: unknown, signal: AbortSignal): void;
+};
+
+/** Each user operation on a Project, for every front door that offers it. */
+export function projectOperations(ports: ProjectPorts) {
+  const { catalog, projects, areaCommands, writes } = ports;
+  /** Prefix a catalog Project's title with one emoji the helper chooses. */
+  async function prefixEmoji(id: string, signal: AbortSignal) {
+    const project = catalog.store.get(id);
+    if (!project) return { state: 'blocked' as const, id, message: 'Exact project not found. List GTD projects for its current ID.' };
+    if (ports.emoji.leading(project.title)) return { state: 'skipped' as const, id };
+    try {
+      const emoji = await ports.emoji.choose(project.title, AbortSignal.any([signal, writes.lifetime]));
+      if (!emoji) return { state: 'unavailable' as const, id, message: 'The helper did not return a single emoji.' };
+      const outcome = projects.rename({ requestId: ports.newId(), id, title: `${emoji} ${project.title}` });
+      return outcome.state === 'applied' ? { state: 'renamed' as const, id }
+        : { state: 'blocked' as const, id, message: 'The prefixed title is invalid or already in use.' };
+    } catch {
+      ports.warn(`GTD project_emoji model ${signal.aborted ? 'cancelled' : 'unavailable'}`);
+      return { state: 'unavailable' as const, id, message: 'The Haiku helper is unavailable.' };
+    }
+  }
+  /** Create a Project in GTD's catalog, optionally with the body for its first note and the path its caller asked for. */
+  async function createInCatalog(input: { requestId: string; title: string; areaIds: string[]; body?: string; path?: string }, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const outcome = catalog.store.transaction(() => {
+      // A path that already refers to another Project is in use, unless this is a retry of the same request.
+      if (input.path && catalog.aliasOwner(input.path) && !catalog.store.request(input.requestId)) return { state: 'exists' } as const;
+      const result = projects.create(input);
+      if (result.state !== 'applied' && result.state !== 'unchanged') return result;
+      if (result.state === 'applied' && input.body !== undefined) catalog.setBody(result.project.id, input.body);
+      // The requested path stays a reference to the new Project, as Inbox Zero's proposed path does.
+      if (input.path) catalog.alias(input.path, result.project.id);
+      return result;
+    });
+    if (outcome.state === 'exists') return { state: 'exists' } as const;
+    if (outcome.state !== 'applied' && outcome.state !== 'unchanged') return { state: 'blocked' } as const;
+    if (outcome.state === 'applied') await prefixEmoji(outcome.project.id, signal);
+    return { state: 'created' as const, id: outcome.project.id };
+  }
+  const creating = (signal: AbortSignal, create: () => Promise<{ state: 'created'; id: string } | { state: 'exists' | 'blocked' }>) =>
+    writes.withWrite(async () => {
+      try { return await create(); }
+      catch (error) {
+        ports.diagnose('project_create', error, signal);
+        return { state: 'blocked' } as const;
+      }
+    });
+  /** Apply one change to a catalog Project. Deferral has its own operation. */
+  async function apply(ref: Ref & { requestId?: string }, change: ProjectChange): Promise<ProjectOutcome> {
+    const record = catalog.resolve(ref);
+    if (!record) return { state: 'not_found' };
+    const id = record.project.id, requestId = ref.requestId ?? ports.newId();
+    if ('name' in change) return projects.rename({ requestId, id, title: change.name });
+    if ('status' in change) return change.status === 'deferred' ? { state: 'invalid' } : projects.setStatus({ requestId, id, status: change.status });
+    if (!ports.areasReady()) return { state: 'invalid' };
+    const childArea = await ports.childAreas();
+    // Each reference is an Area ID or a path GTD knows. A nested note GTD does not yet know becomes a child Area.
+    const areaIds: string[] = [], children: ChildArea[] = [];
+    for (const path of change.areaPaths) {
+      const known = ports.area({ source: ref.source, id: path });
+      if (known) { areaIds.push(known.area.id); continue; }
+      const child = childArea(path);
+      if (!child) return { state: 'invalid' };
+      children.push(child);
+    }
+    return areaCommands.fileProject({ requestId, projectId: id, areaIds, children });
+  }
+  return {
+    prefixEmoji,
+    /** Prefix the title of the Project a reference names, as the tool and the CLI do. */
+    prefix: (ref: Ref, signal: AbortSignal) => writes.withWrite(async () => {
+      try {
+        if (!catalog.scope()) return { state: 'blocked' as const, id: ref.id, message: ports.waiting() };
+        return await prefixEmoji(catalog.resolve(ref)?.project.id ?? ref.id, signal);
+      } finally { ports.invalidate(); }
+    }),
+    /** Create an active Project, in one Area or none. */
+    create: (input: { source: string; areaId?: string; name: string; operationId: string }, signal: AbortSignal) => creating(signal, async () => {
+      const local = catalog.scope();
+      if (!local || input.source !== local.source) return { state: 'blocked' } as const;
+      const area = input.areaId ? ports.area({ source: input.source, id: input.areaId }) : undefined;
+      if (input.areaId && (!ports.areasReady() || !area)) return { state: 'blocked' } as const;
+      return createInCatalog({ requestId: input.operationId, title: input.name, areaIds: area ? [area.area.id] : [] }, signal);
+    }),
+    /** Create a Project from the note its caller proposes: the note's name, body and path. */
+    createFromNote: (input: Ref & { text: string; operationId: string }, signal: AbortSignal) => creating(signal, async () => {
+      const title = ports.noteTitle(input.id);
+      if (input.source !== catalog.scope()?.source || title === undefined) return { state: 'blocked' } as const;
+      return createInCatalog({ requestId: input.operationId, title, areaIds: [], body: input.text, path: input.id }, signal);
+    }),
+    /**
+     * Rename, file or change the status of a Project. When it is Done, archive its linked threads; `archive.keep` names the
+     * calling thread, which is never archived, and a caller that names one leaves running turns alone.
+     */
+    async change(ref: Ref & { requestId?: string }, change: ProjectChange, signal: AbortSignal, archive?: { keep?: string }) {
+      writes.admit(signal);
+      if (!catalog.scope()) return ports.blocked();
+      return writes.withWrite(async (): Promise<ProjectOutcome & { threads?: ThreadsArchived | 'unconfirmed' }> => {
+        signal.throwIfAborted();
+        const outcome = await apply(ref, change);
+        if (!archive || !('status' in change) || change.status !== 'done' || !('project' in outcome)) return outcome;
+        const { id } = outcome.project;
+        try { return { ...outcome, threads: await ports.archiveThreads(ref.source, [id, ...catalog.aliases(id)], signal, archive.keep) }; }
+        catch {
+          ports.warn('GTD project_done thread_archive_unconfirmed');
+          return { ...outcome, threads: 'unconfirmed' };
+        }
+      });
+    },
+    /** Defer a Project to a local calendar date. Without a source, the catalog's. */
+    async defer(input: { source?: string; id: string; requestId?: string; deferUntil: string }, signal: AbortSignal) {
+      writes.admit(signal);
+      return writes.withWrite(async () => {
+        const scope = catalog.scope();
+        if (!scope) return ports.blocked();
+        const record = catalog.resolve({ source: input.source ?? scope.source, id: input.id });
+        if (!record) return { state: 'not_found' } as const;
+        return projects.defer({ requestId: input.requestId ?? ports.newId(), id: record.project.id, date: input.deferUntil });
+      });
+    },
+  };
+}
+export type ProjectOperations = ReturnType<typeof projectOperations>;

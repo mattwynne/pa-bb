@@ -36,6 +36,8 @@ export function writeAdmission() {
   return {
     withWrite, withOwnershipTransition, lifetime: lifetime.signal,
     closing: () => closing,
+    /** Refuse a call made while GTD is closing or after its caller gave up. */
+    admit(signal: AbortSignal) { if (closing || signal.aborted) throw new GtdError('cancelled'); },
     /** Refuse new writes. */
     stop() { closing = true; },
     /** Refuse new writes and abort what GTD's lifetime started. */

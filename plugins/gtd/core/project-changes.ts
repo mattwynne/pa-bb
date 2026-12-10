@@ -2,9 +2,11 @@ import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { relativeFolder } from '../adapters/obsidian.ts';
 import type { ListingCopies } from '../application/listings.ts';
+import type { ChildArea } from '../application/areas.ts';
+import { posix } from 'node:path';
 import { readThreadReferences } from './thread-references.ts';
 import { areaIdsSchema, deferDate, statuses } from './model.ts';
-import { projectTitle, reference } from '../contract.ts';
+import { projectName, projectTitle, reference } from '../contract.ts';
 
 export const changeNames = ['gtd_browse_area_targets', 'gtd_defer_project', 'gtd_change_project'] as const;
 export const deferToolInput = z.object({
@@ -72,11 +74,12 @@ export function areaTargets(settings: () => Promise<Config>, copies: Pick<Listin
   };
 }
 
-/** Archive every BB thread linked to a Project under its ID or an earlier path. */
-export async function archiveConversations(bb: BbPluginApi, source: string, id: string, signal: AbortSignal, aliases: string[] = []) {
-  const ids = new Set([id, ...aliases]);
+/** Archive every unarchived BB thread linked to a Project under any of its IDs, its own or an earlier path. */
+export async function archiveConversations(bb: BbPluginApi, source: string, projectIds: string[], signal: AbortSignal) {
+  const ids = new Set(projectIds);
   const { refs, warnings } = await readThreadReferences(bb.sdk, source, signal, false);
   if (warnings.length) throw new Error('Incomplete thread listing.');
+  let archived = 0;
   for (const ref of refs) {
     if (ref.archived || !ids.has(ref.id)) continue;
     signal.throwIfAborted();
@@ -84,6 +87,7 @@ export async function archiveConversations(bb: BbPluginApi, source: string, id: 
     const linked = reference.safeParse(metadata.project).data;
     if (linked?.source !== source || !ids.has(linked.id)) continue;
     const result = await bb.sdk.threads.archive({ threadId: ref.threadId, signal });
+    archived += result.archivedThreadIds.length;
     if (!result.archivedThreadIds.includes(ref.threadId) &&
         !(await bb.sdk.threads.get({ threadId: ref.threadId, signal })).archivedAt)
       throw new Error('Thread archive unconfirmed.');
@@ -91,4 +95,20 @@ export async function archiveConversations(bb: BbPluginApi, source: string, id: 
   const result = await readThreadReferences(bb.sdk, source, signal, false);
   if (result.warnings.length || result.refs.some(ref => ids.has(ref.id) && !ref.archived))
     throw new Error('Thread archive incomplete.');
+  return { archived, callerLeftOpen: false, leftRunning: 0 };
+}
+
+/** Which child Area a nested note in a known top-level Area becomes: one gtd_browse_area_targets offers from GTD's copy of the Areas folder. */
+export function childAreas(listed: (path: string) => boolean, areas: { id: string; parentId?: string; notePath?: string }[]) {
+  return (path: string): ChildArea | undefined => {
+    if (!path.endsWith('.md') || path !== posix.normalize(path)) return;
+    const parent = areas.find(area => !area.parentId && path.startsWith(area.notePath!.replace(/\/$|\.md$/u, '') + '/'));
+    if (!parent || !listed(path)) return;
+    return { parentId: parent.id, title: posix.basename(path, '.md'), path };
+  };
+}
+/** The Project title a proposed note path names, when it is a valid Markdown note name. */
+export function noteTitle(path: string) {
+  const name = posix.basename(path, '.md');
+  return path.endsWith('.md') && projectName.safeParse(name).success ? name : undefined;
 }
