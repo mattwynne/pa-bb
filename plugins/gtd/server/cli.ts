@@ -40,8 +40,8 @@ export function formatAreas(page: AreaPage): string {
   return out.join('\n') + '\n';
 }
 export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPrefix, prefixActive, browseAreaTargets }: ProjectSurface,
-  { actionPorts, mutationQueue }: ActionSurface, { actionBrowseCommands, catalogOps }: InventorySurface) {
-  const { writes, diagnose, production } = gtd;
+  { actionPorts, mutationQueue }: ActionSurface, { actionBrowseCommands, catalogOps, syncOwners }: InventorySurface) {
+  const { diagnose, production } = gtd;
   const ownershipSelection = {
     project: { type: 'string', description: 'Exact Project note path' },
     area: { type: 'string', description: 'Exact Area landing note path' },
@@ -68,8 +68,7 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
         const path = project ?? area;
         if (project && area || !path && source || path && offset)
           throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
-        const signal = AbortSignal.any([context.signal ?? writes.lifetime, writes.lifetime, AbortSignal.timeout(90_000)]);
-        const result = await writes.withWrite(() => production.sync(path, source, offset ?? 0, signal, area ? 'area' : 'project'));
+        const result = await syncOwners({ path, source, offset, kind: area ? 'area' : 'project' }, context.signal);
         return { exitCode: result.state === 'held' || result.state === 'multiple' && result.owners.some(row => row.state === 'held') ? 2 : 0,
           stdout: JSON.stringify(result) };
       } }),
