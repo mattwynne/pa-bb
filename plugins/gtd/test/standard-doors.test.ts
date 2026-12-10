@@ -35,7 +35,8 @@ test('reading a Standard: the text and its version, an Area with no Standard yet
   t.after(() => d.dispose());
   const { home, work, garden } = await ids(d);
   const home1 = await read(d, { source, id: home });
-  assert.match(home1.rpc.answer.hash, hex);
+  const homeHash: string = home1.rpc.answer.hash;
+  assert.match(homeHash, hex);
   assert.deepEqual(home1, same({ text: 'Keep it tidy.', hash: home1.rpc.answer.hash }));
   // By the note's path, as the panel's links may name it.
   assert.deepEqual(await read(d, { source, id: 'Areas/Home.md' }), home1);
@@ -54,7 +55,7 @@ test('reading a Standard: the text and its version, an Area with no Standard yet
   d.logs();
   const child = (await d.tool('gtd_list_areas', {})).areas.find((area: { title: string }) => area.title === 'Child').id;
   assert.deepEqual(await read(d, { source, id: child }), same({ waiting: { stage: 'standards', reason: 'not_read', categories: [] } }));
-  assert.deepEqual(await save(d, { source, id: child, text: 'Grow.', expectedHash: home1.rpc.answer.hash, operationId: randomUUID() })
+  assert.deepEqual(await save(d, { source, id: child, text: 'Grow.', expectedHash: homeHash, operationId: randomUUID() })
     .then(({ rpc, tool }) => ({ rpc: { ...rpc, answer: { ...rpc.answer, operationId: 'op' } }, tool: { ...tool, answer: { ...tool.answer, operationId: 'op' } } })),
   same({ operationId: 'op', outcome: 'not_saved', reason: 'import_waiting' }));
 });
