@@ -18,8 +18,23 @@ type Refused = Exclude<ConversationOutcome['state'], 'applied' | 'unchanged'>;
 type ChangeResult = { state: 'snoozed' | 'unsnoozed' | 'unchanged' }
   | { state: 'blocked'; reason: 'not_listed' | 'archived' | 'unread' | 'mail_unavailable' | 'full' | 'date_due' | 'conflict' | 'import_waiting' };
 
+type AreaMailRow = { id: string; state: 'unread' | 'incomplete' | 'clear' };
+/** What the Area mail read needs: the configured source, GTD's inventory and Areas, and GTD's lifetime. */
+export type AreaMailPorts<P extends { id: string; status: string }, A> = {
+  /** The configured source, by a key that changes when its settings do. */
+  selection(): Promise<{ key: string }>;
+  /** GTD's Projects and Areas, as the inventory lists them. */
+  inventory(signal: AbortSignal): Promise<{ projects: { source: { id: string }; complete: boolean; projects: P[] };
+    areas: { complete: boolean; areas: A[] } | null }>;
+  /** The ID GTD has for an Area reference, and the Areas a Project belongs to. */
+  area(ref: Reference): string | undefined; areasOf(areas: A[], project: P): { id: string }[];
+  /** Whether GTD is shutting down, and the signal that ends every scan when it stops. */
+  closing(): boolean; lifetime: AbortSignal;
+};
 /** What the Mail operations need: GTD's saved conversations and catalog, the mail-status lookup and the clock. */
-export type CorrespondencePorts = {
+export type CorrespondencePorts<P extends { id: string; status: string } = { id: string; status: string }, A = unknown> = {
+  /** The Area mail read's ports, built after these operations and bound once they are. */
+  areas(): AreaMailPorts<P, A>;
   conversations: ProjectConversations;
   /** The Project's ID in GTD's catalog. */
   project(input: Reference): string | undefined;
@@ -79,8 +94,29 @@ export async function lookupCorrespondence<T extends { url: string }>(links: T[]
   return rows;
 }
 
+export const areaNoteBudget = 12;
+export const areaMailBudget = 16;
+/** Each Project's mail state from its active conversations, within the budgets of Projects and lookups. */
+export async function lookupAreaCorrespondence(projects: { id: string; links: Link[] | undefined }[],
+  lookup: (url: string) => Promise<MailStatus>, signal: AbortSignal): Promise<AreaMailRow[]> {
+  const notes = projects.slice(0, areaNoteBudget);
+  const selected = new Map<string, Link>();
+  for (const link of notes.flatMap(note => note.links ?? [])) {
+    if (selected.size >= areaMailBudget) break;
+    if (mailProvider(link.url) !== null) selected.set(link.url, link);
+  }
+  const status = new Map((await lookupCorrespondence([...selected.values()], lookup, signal))
+    .map(row => [row.url, row.mail]));
+  return notes.map(({ id, links }) => {
+    const results = links?.map(link => status.get(link.url));
+    if (results?.some(mail => mail?.status === 'ok' && mail.unread > 0)) return { id, state: 'unread' };
+    if (!results || results.some(mail => mail?.status !== 'ok')) return { id, state: 'incomplete' };
+    return { id, state: 'clear' };
+  });
+}
+
 /** Each user operation on a Project's saved conversations, for every front door that offers it. */
-export function correspondenceOperations(ports: CorrespondencePorts) {
+export function correspondenceOperations<P extends { id: string; status: string }, A>(ports: CorrespondencePorts<P, A>) {
   const app = ports.conversations;
   /** The Project's conversations: `null` until the import, `undefined` for an unknown Project. */
   const view = (input: Reference) => app.view(ports.project(input) ?? '');
@@ -183,6 +219,47 @@ export function correspondenceOperations(ports: CorrespondencePorts) {
       return { status: 'unavailable' };
     }
   }
+  // The Area mail scans running, by source, Area and status.
+  const areaScans = new Map<string, Promise<AreaMailRow[]>>();
+  /** The mail state of each Project in an Area, or with none, with this status, from its active conversations. */
+  async function scanAreaMail(input: { source: string; areaId: string | null; status: string }, selection: { key: string },
+    signal: AbortSignal) {
+    const area = ports.areas();
+    const { projects, areas } = await area.inventory(signal);
+    // The Area is named by its ID or by a path it has had.
+    const areaId = input.areaId === null ? null : area.area({ source: input.source, id: input.areaId });
+    if (input.source !== projects.source.id || !areas || areaId === undefined) throw new GtdError('invalid_source');
+    if (!projects.complete || !areas.complete) return [];
+    const matches = projects.projects.filter(project => {
+      if (input.status !== 'all' && project.status !== input.status) return false;
+      const assigned = area.areasOf(areas.areas, project);
+      return areaId === null ? assigned.length === 0 : assigned.some(({ id }) => id === areaId);
+    });
+    // Each Project's active conversations, from GTD.
+    const result = await lookupAreaCorrespondence(matches.map(({ id }) => {
+      const current = app.view(id);
+      return { id, links: current ? correspondenceOf(current).active.links : undefined };
+    }), ports.mail, signal);
+    if (area.closing() || signal.aborted) throw new GtdError('cancelled');
+    if ((await area.selection()).key !== selection.key) throw new GtdError('source_unavailable');
+    return result;
+  }
+  /** An Area's mail state. The same read already running is shared; at most three run, each for at most 25 seconds. */
+  async function areaMailStatus(input: { source: string; areaId: string | null; status: string }, callerSignal: AbortSignal) {
+    callerSignal.throwIfAborted();
+    const area = ports.areas();
+    const selection = await area.selection();
+    if (area.closing()) throw new GtdError('cancelled');
+    callerSignal.throwIfAborted();
+    const key = JSON.stringify([selection.key, input.source, input.areaId, input.status]);
+    const running = areaScans.get(key);
+    if (running) return running;
+    if (areaScans.size >= 3) return [];
+    const signal = AbortSignal.any([area.lifetime, AbortSignal.timeout(25_000)]);
+    const scan = scanAreaMail(input, selection, signal).finally(() => areaScans.delete(key));
+    areaScans.set(key, scan);
+    return scan;
+  }
   /** Save a conversation its provider confirms. A repeated operation ID answers its first outcome. */
   const add = async (input: Reference & { url: string; title: string; status?: 'active' | 'archived'; expectedHash?: string;
     operationId: string }, signal: AbortSignal) => {
@@ -209,6 +286,6 @@ export function correspondenceOperations(ports: CorrespondencePorts) {
       nextAction: 'Check the link and the connected mailbox before adding it.' };
     return result(app.add({ ...request(input, input.url), title: input.title, state: input.status ?? 'active' }));
   };
-  return { view, read, open, archive, change, refresh, add, inspectReview, findArchived, verifyArchived };
+  return { view, read, open, archive, change, refresh, add, inspectReview, findArchived, verifyArchived, areaMailStatus };
 }
 export type CorrespondenceOperations = ReturnType<typeof correspondenceOperations>;

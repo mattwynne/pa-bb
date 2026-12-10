@@ -250,7 +250,7 @@ export class GtdWorld extends World {
     this.conversations = projectConversations(conversations, value => createHash('sha256').update(value).digest('hex'));
     this.mail = correspondenceOperations({ conversations: this.conversations, project: ref => ref.id,
       mail: async url => this.mailbox.get(url) ?? { status: 'ok', unread: 0, sender: null, latestAt: null },
-      waiting: () => { throw new Error('The memory world has no import.'); },
+      waiting: () => { throw new Error('The memory world has no import.'); }, areas: () => { throw new Error('The memory world has no Areas.'); },
       archive: { search: async () => ({ status: 'unconfigured' }), resolve: async () => ({ status: 'unavailable' }) }, warn: () => {},
       conversationId, clock: () => this.now });
   }

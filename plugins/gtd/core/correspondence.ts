@@ -2,7 +2,8 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { z } from 'zod';
 import { bullet } from '../domain/conversation-note.ts';
 import { mailProvider } from '../domain/mail-links.ts';
-import { lookupCorrespondence } from '../application/correspondence-operations.ts';
+import { areaNoteBudget } from '../application/correspondence-operations.ts';
+export { areaMailBudget, areaNoteBudget, lookupAreaCorrespondence } from '../application/correspondence-operations.ts';
 export { correspondenceDate, mailProvider } from '../domain/mail-links.ts';
 
 export const correspondenceLink = z.object({ title: z.string().min(1).max(1024), url: z.string().min(1).max(2048) }).strict();
@@ -73,31 +74,7 @@ export function uniqueConversations<T extends { url: string }>(links: T[], mail:
   });
 }
 
-export const areaNoteBudget = 12;
-export const areaMailBudget = 16;
 export const areaMailStatus = z.array(z.object({
   id: z.string().min(1).max(1024),
   state: z.enum(['unread', 'incomplete', 'clear']),
 }).strict()).max(areaNoteBudget);
-
-/** Each Project's mail state from its active conversations, within the budgets of Projects and lookups. */
-export async function lookupAreaCorrespondence(
-  projects: { id: string; links: z.infer<typeof correspondenceLink>[] | undefined }[],
-  lookup: (url: string) => Promise<MailStatus>,
-  signal: AbortSignal,
-): Promise<z.infer<typeof areaMailStatus>> {
-  const notes = projects.slice(0, areaNoteBudget);
-  const selected = new Map<string, z.infer<typeof correspondenceLink>>();
-  for (const link of notes.flatMap(note => note.links ?? [])) {
-    if (selected.size >= areaMailBudget) break;
-    if (mailProvider(link.url) !== null) selected.set(link.url, link);
-  }
-  const status = new Map((await lookupCorrespondence([...selected.values()], lookup, signal))
-    .map(row => [row.url, row.mail]));
-  return notes.map(({ id, links }) => {
-    const results = links?.map(link => status.get(link.url));
-    if (results?.some(mail => mail?.status === 'ok' && mail.unread > 0)) return { id, state: 'unread' };
-    if (!results || results.some(mail => mail?.status !== 'ok')) return { id, state: 'incomplete' };
-    return { id, state: 'clear' };
-  });
-}

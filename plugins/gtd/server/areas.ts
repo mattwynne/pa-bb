@@ -1,10 +1,8 @@
 import { type ActionTarget } from '../core/actions.ts';
 import { projectAreas } from '../core/area-presentation.ts';
-import { lookupAreaCorrespondence } from '../core/correspondence.ts';
-import { correspondenceOf } from '../application/correspondence-operations.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { actionTarget, areaStandardInput, rpcContract, reference, relationshipUpdate } from '../contract.ts';
+import { actionTarget, areaStandardInput, reference, relationshipUpdate } from '../contract.ts';
 import { GtdError, safeError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import type { PeopleSurface } from './people.ts';
@@ -12,8 +10,8 @@ import type { InventorySurface } from './inventory.ts';
 import type { MailSurface } from './correspondence.ts';
 import { answerTool, plainText, type Handlers } from './answers.ts';
 
-export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { readDirectory }: PeopleSurface, { browseInventory }: InventorySurface, { lookupMail }: MailSurface) {
-  const { writes, diagnose, ready, localProject, localArea, peopleFolder, people, standards, conversations, inStepView, configured, imports } = gtd;
+export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { readDirectory }: PeopleSurface, { browseInventory }: InventorySurface, { areaMail, areaMailStatus }: MailSurface) {
+  const { writes, diagnose, ready, localProject, localArea, peopleFolder, people, standards, inStepView, configured, imports } = gtd;
   /** An Area's Standard, from GTD. Until the Standards are imported, why it waits. */
   const readStandard = (input: z.infer<typeof reference>) => {
     if (!ready.standards()) return { waiting: imports.standardWaiting() };
@@ -94,45 +92,11 @@ export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { readDirectory }: P
     description: 'Apply user-authorized role changes to one GTD Area or project, all together or none. An explicit Area update request covers clear changes under the relationship review skill. Name each person by Person ID or the exact path of a note directly in the People folder. Set adds or updates a role; remove drops it. A People note GTD has not seen needs Obsidian. Use a fresh request UUID; repeating it returns the first outcome. Saved in GTD when applied; Obsidian is updated afterwards.' },
     (input, context) => updateRelationships(input, context.signal), plainText('The relationships tool is shutting down. Repeat the request with the same request ID.'));
   const areaMailLifetime = new AbortController();
-  const areaMailScans = new Map<string, Promise<z.output<typeof rpcContract.readAreaMailStatus.output>>>();
   guarded.onDispose(() => areaMailLifetime.abort());
-  type AreaMailInput = z.input<typeof rpcContract.readAreaMailStatus.input>;
-  const scanAreaMail = async (input: AreaMailInput, selection: Awaited<ReturnType<typeof configured>>, signal: AbortSignal) => {
-    const { projects, areas } = await browseInventory(true, signal);
-    // The Area is named by its ID or by a path it has had.
-    const areaId = input.areaId === null ? null : localArea({ source: input.source, id: input.areaId })?.area.id;
-    if (input.source !== projects.source.id || !areas || areaId === undefined) throw new GtdError('invalid_source');
-    if (!projects.complete || !areas.complete) return [];
-    const matches = projects.projects.filter(project => {
-      if (input.status !== 'all' && project.status !== input.status) return false;
-      const assigned = projectAreas(areas.areas, project);
-      return areaId === null ? assigned.length === 0 : assigned.some(area => area.id === areaId);
-    });
-    // Each Project's active conversations, from GTD.
-    const result = await lookupAreaCorrespondence(matches.map(({ id }) => {
-      const view = conversations.view(id);
-      return { id, links: view ? correspondenceOf(view).active.links : undefined };
-    }), lookupMail, signal);
-    if (writes.closing() || signal.aborted) throw new GtdError('cancelled');
-    if ((await configured('projectsFolder', true)).key !== selection.key) throw new GtdError('source_unavailable');
-    return result;
-  };
-  const readAreaMailStatus = async (input: AreaMailInput, callerSignal: AbortSignal) => {
-    callerSignal.throwIfAborted();
-    const selection = await configured('projectsFolder', true);
-    if (writes.closing()) throw new GtdError('cancelled');
-    callerSignal.throwIfAborted();
-    const key = JSON.stringify([selection.key, input.source, input.areaId, input.status]);
-    const running = areaMailScans.get(key);
-    if (running) return running;
-    if (areaMailScans.size >= 3) return [];
-    const signal = AbortSignal.any([areaMailLifetime.signal, AbortSignal.timeout(25_000)]);
-    const scan = scanAreaMail(input, selection, signal).finally(() => areaMailScans.delete(key));
-    areaMailScans.set(key, scan);
-    return scan;
-  };
+  areaMail.bind({ selection: () => configured('projectsFolder', true), inventory: signal => browseInventory(true, signal),
+    area: ref => localArea(ref)?.area.id, areasOf: projectAreas, closing: writes.closing, lifetime: areaMailLifetime.signal });
   return {rpc: {
-      readAreaMailStatus: (input, context) => readAreaMailStatus(input, context.experimental_signal),
+      readAreaMailStatus: (input, context) => areaMailStatus(input, context.experimental_signal),
       readRelationships: (input, context) => readRelationships(input, context.experimental_signal),
       readAreaStandard: input => readStandard(input),
       saveAreaStandard: input => saveStandard(input),
