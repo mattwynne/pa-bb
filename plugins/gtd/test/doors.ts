@@ -21,6 +21,8 @@ export class ThreadHost {
   /** Spawning throws. */
   failSpawn = false;
   archiveCalls: string[] = [];
+  /** Archiving a thread already archived answers it again, as BB may. */
+  repeatArchived = false;
   spawned: { title: string; pluginMetadata: Record<string, unknown> }[] = [];
   add(...threads: Thread[]) { for (const thread of threads) this.threads.set(thread.id, thread); }
   /** The thread and every thread under it that BB archives with it: children, lifecycle dependents and hidden forks. */
@@ -62,7 +64,7 @@ export class ThreadHost {
         async archive({ threadId }: { threadId: string }) {
           host.archiveCalls.push(threadId);
           if (host.failArchive) throw new Error('PRIVATE_ARCHIVE_SENTINEL');
-          const archivedThreadIds = host.tree(threadId).filter(id => !host.threads.get(id)!.archived);
+          const archivedThreadIds = host.tree(threadId).filter(id => host.repeatArchived || !host.threads.get(id)!.archived);
           for (const id of archivedThreadIds) host.threads.get(id)!.archived = true;
           return { ok: true, archivedThreadIds };
         },

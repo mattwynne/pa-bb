@@ -114,6 +114,28 @@ test('an agent\'s Done leaves open the calling thread, what its archive would re
   }
 });
 
+test('a replayed Done archives nothing once the Project is no longer Done', async t => {
+  const { d, fence } = await linked();
+  t.after(() => d.dispose());
+  const requestId = '0190c9a8-1b2c-7d3e-8f40-123456789abf';
+  assert.equal((await agent(d, { ...fence, status: 'done', requestId })).answer.threadsArchived, 0);
+  await d.tool('gtd_change_project', { ...fence, status: 'active' });
+  d.threads.add({ id: 'thr_by_id', project: fence });
+  // The replay answers the stored outcome; the Project is active, so no thread is archived.
+  assert.deepEqual(await agent(d, { ...fence, status: 'done', requestId }),
+    { answer: { state: 'applied', project: project(fence.id) }, logs: [], archived: [], asked: [] });
+  assert.equal((await d.tool('gtd_list_projects', { status: 'all' })).projects.find((p: { id: string }) => p.id === fence.id).status, 'active');
+});
+
+test('a linked thread under another linked thread is counted once', async t => {
+  const { d, fence } = await linked();
+  t.after(() => d.dispose());
+  d.threads.add({ id: 'thr_parent', project: fence }, { id: 'thr_child', parentThreadId: 'thr_parent', project: fence });
+  d.threads.repeatArchived = true;
+  assert.deepEqual(await agent(d, { ...fence, status: 'done' }), { answer: agentDone(fence.id, { threadsArchived: 2, threadsLeftRunning: 0,
+    callerThreadLeftOpen: false }), logs: [], archived: ['thr_child', 'thr_parent'], asked: ['thr_parent', 'thr_child'] });
+});
+
 test('an agent\'s change that does not make the Project Done archives nothing', async t => {
   const { d, fence, gate } = await linked();
   d.threads.add({ id: 'thr_by_id', project: fence }, { id: 'thr_gate', project: gate });

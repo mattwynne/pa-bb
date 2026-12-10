@@ -56,8 +56,10 @@ export function threadLinkOperations(ports: ThreadLinkPorts) {
     /** Each thread's link, by the ID GTD has for its Project or Area now. A link GTD cannot read shows as it is. */
     async read(threadIds: string[], signal: AbortSignal) {
       const links: Record<string, { project?: unknown; area?: unknown }> = Object.fromEntries(threadIds.map(id => [id, {}]));
+      const read = await ports.metadata(threadIds, signal);
+      // Whether GTD has imported its Projects and Areas, as of when the links arrived.
       const findProject = ports.projects(), findArea = ports.areas();
-      for (const { threadId, metadata: { project, area } } of await ports.metadata(threadIds, signal)) {
+      for (const { threadId, metadata: { project, area } } of read) {
         const projectRef = ports.reference(project), areaRef = ports.reference(area);
         // A Project link shows only a Project GTD has; an Area link made by path shows the Area that path leads to, or stays as it is.
         const projectId = projectRef && findProject?.(projectRef), areaId = areaRef && findArea?.(areaRef);

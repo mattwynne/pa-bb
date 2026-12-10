@@ -52,6 +52,16 @@ test('readThreadLinks shows each thread\'s link by the ID GTD has now', async t 
   assert.deepEqual(Object.values(many), Array.from({ length: 250 }, () => ({ project: fence })));
 });
 
+test('before the import, readThreadLinks shows each link as it is', async t => {
+  const d = await doors(i => { i.notes.set('Areas/Home.md', '## TODO\n\n'); i.project('Projects/Paint the fence.md'); }, {}, false);
+  t.after(() => d.dispose());
+  d.threads.add({ id: 'thr_by_path', project: { source, id: 'Projects/Paint the fence.md' } }, { id: 'thr_gone', project: { source, id: 'project-gone' } },
+    { id: 'thr_area', area: { source, id: 'Areas/Home.md' } });
+  assert.deepEqual(await answer(d, d.rpc('readThreadLinks', { threadIds: ['thr_by_path', 'thr_gone', 'thr_area'] })), { answer: {
+    thr_by_path: { project: { source, id: 'Projects/Paint the fence.md' } }, thr_gone: { project: { source, id: 'project-gone' } },
+    thr_area: { area: { source, id: 'Areas/Home.md' } } }, logs: [] });
+});
+
 test('associate and gtd_link_thread link a thread, unlink it, and refuse what they cannot confirm', async t => {
   const { d, fence, old } = await linked();
   t.after(() => d.dispose());
@@ -93,6 +103,12 @@ test('a suggestion is read and decided the same way through either door', async 
   assert.deepEqual(await readTool({ threadId: 'thr_s' }), suggested);
   d.suggest('thr_gone', { kind: 'project', source, id: 'project-gone' });
   assert.deepEqual(await read('thr_gone'), { answer: null, logs: ['warn GTD thread_suggestion target_unavailable'] });
+  assert.deepEqual(await readTool({ threadId: 'thr_gone' }), { answer: null, logs: ['warn GTD thread_suggestion target_unavailable'] });
+  // A stored suggestion GTD cannot read.
+  d.suggest('thr_bad', { kind: 'nope' as 'area', source, id: 'x' });
+  assert.deepEqual(await readTool({ threadId: 'thr_bad' }), { answer: { isError: true, answer: 'Could not check the GTD suggestion. Refresh the thread and try again.' }, logs: [] });
+  // The panel's method answers BB's error, which names only the field that failed.
+  assert.match((await read('thr_bad')).answer.thrown, /"path": \[\n\s+"kind"/);
 
   const decide = (threadId: string, target: object, decision: string) =>
     answer(d, d.rpc('decideThreadSuggestion', { threadId, target, decision }));

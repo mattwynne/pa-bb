@@ -263,7 +263,7 @@ test('before the import every door says what it waits for', async t => {
     ['warn GTD browse_inventory outcome=failed scope=projects elapsed_ms=0 correlation_id=* reason=import_waiting']);
 });
 
-test('while the first import runs, the panel and the tool are both refused at once', async t => {
+test('while the first import runs, the panel and the tools are refused at once', async t => {
   const installation = new Installation();
   t.after(() => installation.host.harness.lifecycle.dispose());
   const id = installation.project('Projects/Held.md');
@@ -282,8 +282,17 @@ test('while the first import runs, the panel and the tool are both refused at on
   const tool = behavior.callAgentTool('gtd_change_project', { source, id, status: 'done' }, { threadId: 'thr_caller' })
     .then(result => JSON.parse(typeof result === 'string' ? result : (result.content[0] as { text: string }).text));
   assert.deepEqual(await settled(tool), blockedUntilImport('running'));
+  // Creating is refused at once from every door, as the panel's form without an Area ID was. Deliberate change (slice 11) for the
+  // tools and the panel's form with an Area ID, which waited for the import and then created the Project.
+  const operationId = '0190c9a8-1b2c-7d3e-8f40-1234567890ab';
+  assert.deepEqual(await settled(behavior.callRpc('createProject', { source, name: 'Q', operationId })), { state: 'blocked' });
+  assert.deepEqual(await settled(behavior.callRpc('createProject', { source, id: 'Areas/Home.md', name: 'Q', operationId })), { state: 'blocked' });
+  const create = behavior.callAgentTool('gtd_create_project', { source, name: 'Q', operationId }, { threadId: 'thr_caller' })
+    .then(result => JSON.parse(typeof result === 'string' ? result : (result.content[0] as { text: string }).text));
+  assert.deepEqual(await settled(create), { state: 'blocked', operationId });
   release();
   installation.gate = undefined;
   await installation.projected();
-  assert.equal((await installation.tool('gtd_list_projects', { status: 'all' })).projects[0].status, 'active');
+  const after = (await installation.tool('gtd_list_projects', { status: 'all' })).projects;
+  assert.deepEqual(after.map((p: { status: string }) => p.status), ['active']);
 });

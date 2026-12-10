@@ -74,7 +74,6 @@ export function areaTargets(settings: () => Promise<Config>, copies: Pick<Listin
   };
 }
 
-/** Archive every unarchived BB thread linked to a Project under any of its IDs, its own or an earlier path. */
 /**
  * Archive the unarchived threads linked to any of these Project IDs; BB archives each with everything under it. Given a `keep`
  * thread, leave open each linked thread whose archive would reach it or a turn that is running, queued, starting or stopping.
@@ -92,7 +91,7 @@ export async function archiveConversations(bb: BbPluginApi, source: string, proj
     if (reached.some(t => t.id === keep)) left.set(ref.threadId, 'caller');
     else if (reached.some(t => !['idle', 'error'].includes(t.status))) left.set(ref.threadId, 'running');
   }
-  let archived = 0;
+  const archived = new Set<string>();
   for (const ref of refs) {
     if (ref.archived || !ids.has(ref.id) || left.has(ref.threadId)) continue;
     signal.throwIfAborted();
@@ -100,7 +99,7 @@ export async function archiveConversations(bb: BbPluginApi, source: string, proj
     const linked = reference.safeParse(metadata.project).data;
     if (linked?.source !== source || !ids.has(linked.id)) continue;
     const result = await bb.sdk.threads.archive({ threadId: ref.threadId, signal });
-    archived += result.archivedThreadIds.length;
+    for (const id of result.archivedThreadIds) archived.add(id);
     if (!result.archivedThreadIds.includes(ref.threadId) &&
         !(await bb.sdk.threads.get({ threadId: ref.threadId, signal })).archivedAt)
       throw new Error('Thread archive unconfirmed.');
@@ -109,7 +108,7 @@ export async function archiveConversations(bb: BbPluginApi, source: string, proj
   if (result.warnings.length || result.refs.some(ref => ids.has(ref.id) && !ref.archived && !left.has(ref.threadId)))
     throw new Error('Thread archive incomplete.');
   const reasons = [...left.values()];
-  return { archived, callerLeftOpen: reasons.includes('caller'), leftRunning: reasons.filter(r => r === 'running').length };
+  return { archived: archived.size, callerLeftOpen: reasons.includes('caller'), leftRunning: reasons.filter(r => r === 'running').length };
 }
 
 /** Which child Area a nested note in a known top-level Area becomes: one gtd_browse_area_targets offers from GTD's copy of the Areas folder. */

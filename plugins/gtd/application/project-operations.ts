@@ -101,7 +101,9 @@ export function projectOperations(ports: ProjectPorts) {
       } finally { ports.invalidate(); }
     }),
     /** Create an active Project, in one Area or none. */
-    create: (input: { source: string; areaId?: string; name: string; operationId: string }, signal: AbortSignal) => creating(signal, async () => {
+    create: (input: { source: string; areaId?: string; name: string; operationId: string }, signal: AbortSignal) =>
+      // Before the import there is nowhere to create it: refuse at once rather than wait for write admission.
+      !catalog.scope() ? Promise.resolve({ state: 'blocked' } as const) : creating(signal, async () => {
       const local = catalog.scope();
       if (!local || input.source !== local.source) return { state: 'blocked' } as const;
       const area = input.areaId ? ports.area({ source: input.source, id: input.areaId }) : undefined;
@@ -126,6 +128,8 @@ export function projectOperations(ports: ProjectPorts) {
         const outcome = await apply(ref, change);
         if (!archive || !('status' in change) || change.status !== 'done' || !('project' in outcome)) return outcome;
         const { id } = outcome.project;
+        // A replayed request answers what it did then: archive only a Project that is Done now.
+        if (catalog.store.get(id)?.status !== 'done') return outcome;
         try { return { ...outcome, threads: await ports.archiveThreads(ref.source, [id, ...catalog.aliases(id)], signal, archive.keep) }; }
         catch {
           ports.warn('GTD project_done thread_archive_unconfirmed');
