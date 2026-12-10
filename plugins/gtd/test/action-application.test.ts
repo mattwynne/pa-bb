@@ -80,7 +80,7 @@ for (const [name, store] of Object.entries(stores)) {
     assert.equal(f.queries.open(project, ['Home']).length, 0);
   });
 
-  test(name + ' keeps the ID for one position-preserving rename and defers compound changes', t => {
+  test(name + ' keeps the ID for one position-preserving rename', t => {
     const f = fixture(store(t));
     const baseline = f.seed(todo('Buy paint'), todo('Lay tarp'));
     f.execute({ kind: 'edit', actionId: baseline[0].id, patch: { status: 'done', contexts: ['Home'] } });
@@ -88,37 +88,44 @@ for (const [name, store] of Object.entries(stores)) {
     assert.ok(rename.status === 'committed' && rename.baseline);
     assert.deepEqual(f.list()[0], { id: baseline[0].id, title: 'Buy a roller', contexts: ['Home'],
       status: 'done', version: 3, present: true });
-    for (const actions of [
-      [todo('Buy brushes'), todo('Lay tarp'), todo('Wash the brushes')],
-      [todo('Lay tarp'), todo('Buy brushes')],
-      [todo('Buy brushes', 'done'), todo('Lay tarp')],
-      [todo('Buy brushes'), todo('Lay tarp', 'done')],
-    ]) {
-      const result = f.execute({ kind: 'reconcile', baseline: rename.baseline, actions });
-      assert.ok(result.status === 'unresolved' && result.removedIds[0] === baseline[0].id);
-      assert.equal(f.list()[0].title, 'Buy a roller');
-      assert.equal(f.list().length, 2);
-    }
-    assert.equal(f.list()[1].status, 'todo');
   });
 
-  test(name + ' holds an ambiguous snapshot and cannot replay its completion after BB reopens', t => {
+  test(name + ' takes in lines it cannot match one for one: unchanged old actions go as deleted lines do, new lines are new', t => {
     const f = fixture(store(t));
-    const baseline = f.seed(todo('Roller'), todo('Tarp'));
-    const tarp = baseline[1].id;
-    f.execute({ kind: 'edit', actionId: tarp, patch: { status: 'done' } });
-    const observe = (requestId: string) => f.execute({
-      kind: 'reconcile', baseline, actions: [todo('Brushes'), todo('Tarp', 'done')],
-    }, requestId);
-    const held = observe('ambiguous');
-    assert.ok(held.status === 'unresolved');
-    assert.equal(f.execute({ kind: 'edit', actionId: tarp, patch: { status: 'todo' } }).status, 'committed');
-    const reopened = f.list();
-    const rescanned = observe('rescan');
-    assert.ok(rescanned.status === 'unresolved' && rescanned.sequence > held.sequence);
-    assert.deepEqual(observe('ambiguous'), held);
-    assert.deepEqual(f.list(), reopened);
-    assert.equal(f.list()[1].status, 'todo');
+    const baseline = f.seed(todo('A'), todo('B'), todo('C'), todo('D'));
+    const result = f.execute({ kind: 'reconcile', baseline, actions: [todo('X'), todo('B'), todo('D'), todo('Y', 'done')] });
+    assert.ok(result.status === 'committed' && result.baseline);
+    assert.deepEqual(f.list().map(({ title, status }) => [title, status]), [['X', 'todo'], ['B', 'todo'], ['D', 'todo'], ['Y', 'done']]);
+    assert.deepEqual(result.baseline.map(({ id }) => id), f.list().map(({ id }) => id));
+    assert.equal(f.list()[1].id, baseline[1].id);
+    assert.ok(!f.list().some(({ id }) => id === baseline[0].id || id === baseline[2].id));
+  });
+
+  test(name + ' keeps an old action GTD changed since the note showed it, until a later note deletes its line', t => {
+    const f = fixture(store(t));
+    const baseline = f.seed(todo('A'), todo('B'), todo('C'));
+    f.execute({ kind: 'edit', actionId: baseline[0].id, patch: { status: 'in_progress' } });
+    const taken = f.execute({ kind: 'reconcile', baseline, actions: [todo('X'), todo('B'), todo('Y')] });
+    assert.ok(taken.status === 'committed' && taken.baseline);
+    assert.deepEqual(f.list().map(({ title }) => title), ['A', 'X', 'B', 'Y']);
+    assert.deepEqual(taken.baseline.map(({ title }) => title), ['X', 'B', 'Y']);
+    // GTD writes A back; the note then shows it, and later the owner deletes its line.
+    const written = f.execute({ kind: 'reconcile', baseline: taken.baseline, actions: [todo('A', 'in_progress'), todo('X'), todo('B'), todo('Y')] });
+    assert.ok(written.status === 'unchanged' && written.baseline);
+    assert.equal(written.baseline[0].id, baseline[0].id);
+    const deleted = f.execute({ kind: 'reconcile', baseline: written.baseline, actions: [todo('X'), todo('B'), todo('Y')] });
+    assert.ok(deleted.status === 'committed' && deleted.baseline);
+    assert.equal(f.execute({ kind: 'reconcile', baseline: deleted.baseline, actions: [todo('X'), todo('B'), todo('Y')] }).status, 'unchanged');
+    assert.deepEqual(f.list().map(({ title }) => title), ['X', 'B', 'Y']);
+  });
+
+  test(name + ' never binds a new line to an action GTD deleted before the note showed it', t => {
+    const f = fixture(store(t));
+    const baseline = f.seed(todo('A'), todo('B'));
+    f.execute({ kind: 'delete', actionId: baseline[0].id });
+    assert.equal(f.execute({ kind: 'reconcile', baseline, actions: [todo('X'), todo('B')] }).status, 'committed');
+    assert.deepEqual(f.list().map(({ title }) => title), ['X', 'B']);
+    assert.notEqual(f.list()[0].id, baseline[0].id);
   });
 
   test(name + ' reuses the unbound live addition and accepts a completion from the same scan', t => {

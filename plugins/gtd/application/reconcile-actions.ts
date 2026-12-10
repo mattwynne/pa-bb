@@ -1,32 +1,23 @@
 import { sameOrder, sameValues, type Action, type ActionValues, type BoundAction } from '../domain/action.ts';
-import type { ActionRefusal } from './action-store.ts';
 
 export function reconcileActions(
   rows: Map<string, Action>, order: string[], incoming: readonly ActionValues[],
   baseline: readonly BoundAction[], allocate: () => string,
-): { status: 'accepted'; baseline: readonly BoundAction[] } | ActionRefusal {
+): { status: 'accepted'; baseline: readonly BoundAction[] } {
   const beforeByTitle = new Map(baseline.map(action => [action.title, action]));
   const incomingTitles = new Set(incoming.map(action => action.title));
   const removed = baseline.filter(action => !incomingTitles.has(action.title));
   const added = incoming.filter(action => !beforeByTitle.has(action.title));
-  const rename = removed.length === 1 && added.length === 1 && incoming.length === baseline.length
+  const rename = removed.length === 1 && added.length === 1 && incoming.length === baseline.length && rows.get(removed[0].id)!.present
     && incoming.every((action, index) => sameValues(action === added[0] ? { ...action, title: removed[0].title } : action, baseline[index]));
-  if (rename) {
-    beforeByTitle.set(added[0].title, removed[0]);
-  } else {
-    // A held list has no new baseline. Applying even its matched edits would
-    // let the same snapshot replay them after a later direct change.
-    if (removed.length && added.length) return {
-      status: 'unresolved', reason: 'ambiguous_rename',
-      removedIds: removed.map(({ id }) => id), addedTitles: added.map(({ title }) => title),
-    };
-    for (const { id } of removed) {
-      const row = rows.get(id)!;
-      rows.set(id, { ...row, present: false });
-    }
-  }
+  // Where GTD cannot tell which old action became which new line, it does not guess: an old action GTD has changed since the
+  // note showed it is kept, to be written back, and any other is deleted as its line was. The new lines are new actions.
+  const kept = new Set(added.length && !rename ? removed.filter(action => rows.get(action.id)!.present && !sameValues(rows.get(action.id)!, action))
+    .map(({ id }) => id) : []);
+  if (rename) beforeByTitle.set(added[0].title, removed[0]);
+  else for (const { id } of removed) if (!kept.has(id)) rows.set(id, { ...rows.get(id)!, present: false });
 
-  const boundIds = new Set(baseline.map(({ id }) => id));
+  const boundIds = new Set(baseline.filter(({ id }) => !kept.has(id)).map(({ id }) => id));
   const unboundByTitle = new Map<string, Action>();
   for (const row of rows.values()) {
     // Live titles are unique. A baseline binding takes precedence even when

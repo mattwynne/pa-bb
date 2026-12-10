@@ -7,7 +7,6 @@ export type ActionState = {
 };
 export type ActionDetails = { actionId?: string; baseline?: readonly BoundAction[] };
 export type ActionRefusal =
-  | { status: 'unresolved'; reason: 'ambiguous_rename'; removedIds: readonly string[]; addedTitles: readonly string[] }
   | { status: 'rejected'; reason: 'invalid_values' | 'invalid_baseline' | 'missing_action' | 'version_changed' }
   | { status: 'rejected'; reason: 'duplicate_title'; title: string };
 export type ActionDecision = ({ status: 'committed' | 'unchanged' } & ActionDetails) | ActionRefusal;
