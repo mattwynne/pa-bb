@@ -56,6 +56,7 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1', extra
   let uncertainLink = false;
   let linkWrites = 0;
   let beforeLinkCheck = async () => {};
+  let beforeLinkWrite = async (_: { set?: Record<string, unknown>; remove?: string[] }) => {};
   const requests = [request(1, 'I want to renew our studio lease.'), request(2, 'Help me plan the studio lease renewal.')];
   const replyEvents: Event[] = [];
   let replyReads = 0;
@@ -93,6 +94,7 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1', extra
       } },
       updatePluginMetadata: async ({ set, remove }: { set?: Record<string, unknown>; remove?: string[] }) => {
         linkWrites++;
+        await beforeLinkWrite({ set, remove });
         if (uncertainLink) throw new Error('PRIVATE-ASSOCIATION-FAILURE');
         metadata = { ...metadata, ...set };
         for (const key of remove ?? []) delete metadata[key];
@@ -135,6 +137,8 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1', extra
     linkWrites: () => linkWrites,
     /** Runs as an automatic link checks the thread's BB project, just before it writes the link. */
     beforeLinkCheck: (callback: () => Promise<void>) => { beforeLinkCheck = callback; },
+    /** Runs as each link write reaches BB, before BB stores it. */
+    beforeLinkWrite: (callback: typeof beforeLinkWrite) => { beforeLinkWrite = callback; },
     action: async (target = ref, operation: 'add' | 'edit' | 'delete' = 'add') => {
       const tool = `gtd_${operation}_action`;
       const { version } = await harness.behavior.callRpc('readNoteActions', target) as { version: string };
@@ -228,6 +232,53 @@ test('Elena notes followed by confirmed native action saves link the exact proje
     assert.equal(f.classifications.length, 0);
     diagnostics(f, []);
   } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('an explicit link change made while an automatic link is being written waits for it, then stays', async () => {
+  let began!: () => void, finish!: () => void;
+  const started = new Promise<void>(resolve => { began = resolve; });
+  const wait = new Promise<void>(resolve => { finish = resolve; });
+  const f = await fixture(async () => assert.fail('classifier called for a confirmed link'));
+  try {
+    const second = await startCoaching(f);
+    const add = await f.action(coachingTarget);
+    const edit = await f.action(coachingTarget, 'edit');
+    f.replyEvents.push(...turn(second, [add, edit, assistant('Saved the requested actions.')]));
+    const writes: unknown[] = [];
+    f.beforeLinkWrite(async change => { writes.push(change); if (writes.length === 1) { began(); await wait; } });
+    const linking = (async () => { await f.idle(); await f.idle(); })();
+    await started;
+    const manual = f.harness.behavior.callRpc('associate', { threadId, project: { source: 'vault', id: project.id } });
+    await setImmediate();
+    // The explicit change waits for the automatic write already under way.
+    assert.equal(writes.length, 1);
+    finish(); await Promise.all([linking, manual]);
+    assert.deepEqual(writes, [{ set: { project: { source: 'vault', id: coaching.id } }, remove: ['area'] },
+      { set: { project: { source: 'vault', id: project.id } }, remove: ['area'] }]);
+    assert.deepEqual(f.metadata(), { project: { source: 'vault', id: project.id } });
+  } finally { finish(); await f.harness.lifecycle.dispose(); }
+});
+
+test('an automatic link that would follow an explicit change still being written is dropped', async () => {
+  let began!: () => void, finish!: () => void;
+  const started = new Promise<void>(resolve => { began = resolve; });
+  const wait = new Promise<void>(resolve => { finish = resolve; });
+  const f = await fixture(async () => assert.fail('classifier called for a confirmed link'));
+  try {
+    const second = await startCoaching(f);
+    const add = await f.action(coachingTarget);
+    const edit = await f.action(coachingTarget, 'edit');
+    f.replyEvents.push(...turn(second, [add, edit, assistant('Saved the requested actions.')]));
+    const writes: unknown[] = [];
+    f.beforeLinkWrite(async change => { writes.push(change); if (writes.length === 1) { began(); await wait; } });
+    const manual = f.harness.behavior.callRpc('associate', { threadId, project: { source: 'vault', id: project.id } });
+    await started;
+    const linking = (async () => { await f.idle(); await f.idle(); })();
+    await setImmediate();
+    finish(); await Promise.all([linking, manual]);
+    assert.deepEqual(writes, [{ set: { project: { source: 'vault', id: project.id } }, remove: ['area'] }]);
+    assert.deepEqual(f.metadata(), { project: { source: 'vault', id: project.id } });
+  } finally { finish(); await f.harness.lifecycle.dispose(); }
 });
 
 test('insufficient action evidence retains the suggestion and requires an explicit acceptance', async () => {
