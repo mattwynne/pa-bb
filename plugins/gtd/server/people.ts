@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { noteOperationId } from '../core/operation-id.ts';
 import { isPersonNotePath } from '../core/relationships.ts';
-import { enclosingArea } from '../core/area-presentation.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { ObsidianBackend, relativeFolder, vaultRpc } from '../adapters/obsidian.ts';
@@ -13,10 +12,10 @@ import { PersonLookup } from '../core/person-lookup.ts';
 import { researchPersonBio } from '../core/person-bio.ts';
 import { publicReferences, safeCitation } from '../core/person-profile.ts';
 import { bioAffiliation } from '../domain/people.ts';
-import { reference } from '../contract.ts';
 import { panelHref, recordDestination } from '../app-routes.ts';
 import { peopleOperations } from '../application/people-operations.ts';
 import { obsidianNoteLink } from '../adapters/person-notes.ts';
+import { areaRoleOwners } from '../adapters/people-catalog.ts';
 import { GtdError, safeError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import { answerTool, toolText, type Handlers } from './answers.ts';
@@ -25,7 +24,10 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   const { settings, choices, writes, catalog, areaCatalog, peopleCatalog, ready, localProject, localArea, peopleFolder, people, profiles, configured, backendFor, imports, dependencies } = gtd;
   const lookup = new PersonLookup(dependencies?.avatarFetch ?? fetch, (stage, category) => guarded.log.warn(`GTD avatar_${stage} ${category}`),
     Date.now, dependencies?.publicRead);
-  const operations = peopleOperations({ ready, waiting: imports.waitingState, people, profiles, scope: () => catalog.scope(),
+  const operations = peopleOperations({ ready, waiting: imports.waitingState, importWaiting: imports.importWaiting, people, profiles,
+    scope: () => catalog.scope(), peopleFolder,
+    areaOwners: areaRoleOwners({ areasReady: ready.areas, area: localArea, areas: () => areaCatalog.listed(), projects: () => catalog.store.list() }),
+    involvedIn: owners => peopleCatalog.involvedIn(owners),
     settings: () => settings.get(),
     links: { person: (source, id) => panelHref(recordDestination('people', source, id)),
       note: (path, selection) => obsidianNoteLink(choices.vaults, selection, path) },
@@ -60,40 +62,6 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     const personId = findPerson(ref.id)?.id;
     return personId ? profiles.saved(personId, path, change,
       () => new ObsidianBackend(guarded.sdk, scopeFor(config)).readProfile(path, AbortSignal.timeout(15_000))) : Promise.resolve();
-  };
-  /** The Projects and Areas whose roles count as an Area's: the Area and every Project filed in it or its child Areas. */
-  const areaOwners = (ref: z.infer<typeof reference>) => {
-    const area = localArea(ref);
-    if (!ready.areas() || !area) throw new GtdError('invalid_source');
-    const areas = areaCatalog.listed();
-    return [area.area.id, ...catalog.store.list().filter(project => project.areaIds.some(id => enclosingArea(areas, id)?.id === area.area.id))
-      .map(project => project.id)];
-  };
-  /** Every Person GTD has, from their copies, including a person whose note has gone. */
-  const listPeople = ({ offset, area }: z.infer<typeof peopleListInput>) => {
-    if (!ready.profiles()) return { waiting: imports.waitingState() };
-    const filter = area && peopleCatalog.involvedIn(areaOwners(area));
-    const listed = profiles.directory().filter(({ person }) => !filter || filter.has(person.id)).map(({ person, problem, profile }) =>
-      ({ id: person.id, notePath: person.path, name: profile?.name ?? person.name,
-        ...(profile?.organization ? { organization: profile.organization } : {}),
-        ...(problem === 'note_missing' ? { noteMissing: true as const } : {}) }));
-    listed.sort((a, b) => a.name.localeCompare(b.name) || a.notePath.localeCompare(b.notePath));
-    return { source: catalog.scope()!.source, people: listed.slice(offset, offset + 50),
-      nextOffset: offset + 50 < listed.length ? offset + 50 : null };
-  };
-  // Resolve People links from action text to People whose note is there now. Unmatched links stay unresolved.
-  const resolvePeople = ({ links }: z.infer<typeof peopleResolveInput>) => {
-    if (!ready.profiles()) throw imports.importWaiting();
-    const prefix = peopleFolder().slice(0, peopleFolder().lastIndexOf('/') + 1);
-    const source = catalog.scope()!.source;
-    const resolved = [...new Set(links)].flatMap(link => {
-      // As Obsidian lists it: the exact path of the person's note now.
-      const found = people.find(prefix + link + '.md');
-      const view = found?.path === prefix + link + '.md' && profiles.view(found.id, false);
-      if (!view || view.problem === 'note_missing') return [];
-      return [{ link, id: found.id, name: view.profile?.name ?? found.name, href: panelHref(recordDestination('people', source, found.id)) }];
-    });
-    return { source, people: resolved };
   };
   /** The People folder now, for a role change that names a note GTD has not seen. */
   const readDirectory = async (signal: AbortSignal) => {
@@ -242,7 +210,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   answerTool(guarded, {
     name: 'gtd_list_people', parameters: peopleListInput,
     description: 'List every Person GTD has, from its copy of their profiles, each with its Person ID and note path. Complete with Obsidian offline; includes a person whose note has gone, marked noteMissing. To filter, supply an exact Area source and ID from gtd_list_areas. Matches include people with roles in the Area or its assigned projects. Pass nextOffset as offset with the same filter to continue. Until GTD has copied the profiles, says the copy is waiting and why.' },
-    (input) => listPeople(input), toolText('Could not load People.'));
+    (input) => operations.list(input), toolText('Could not load People.'));
   answerTool(guarded, {
     name: 'gtd_list_person_relationships', parameters: personReference,
     description: 'List every Area and project where a person has a role, by exact source and Person ID or People note path. Read-only and complete.' },
@@ -268,8 +236,8 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   return { readDirectory, rpc: {
       readPerson: (input, context) => operations.read(input, context.experimental_signal),
       readPersonPortrait: async input => operations.portrait(input),
-      listPeople: async input => listPeople(input),
-      resolvePeople: async input => resolvePeople(input),
+      listPeople: async input => operations.list(input),
+      resolvePeople: async input => operations.resolve(input),
       listPersonRelationships: (input, context) => listPersonRelationships(input, context.experimental_signal),
       draftPersonBio(input, context) { return draftPersonBio(input, context.experimental_signal); },
       savePersonBio(input, context) { return savePersonBio(input, context.experimental_signal); },

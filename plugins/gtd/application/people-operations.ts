@@ -11,11 +11,15 @@ export type PersonConfig = { vaultId?: string; gravatarEnabled?: boolean; braveI
 /** What the People operations need: GTD's People and their copies, the import, the settings and the page links. */
 export type PeoplePorts = {
   ready: { people(): boolean; profiles(): boolean };
-  /** Which part of the one-time import waits, and why. */
-  waiting(): Waiting;
+  /** Which part of the one-time import waits, and why, as an answer and as an error. */
+  waiting(): Waiting; importWaiting(): Error;
   people: PeopleCommands; profiles: PeopleProfiles;
-  /** The source GTD's catalog reads. */
-  scope(): { source: string } | undefined;
+  /** The source GTD's catalog reads, and its People folder. */
+  scope(): { source: string } | undefined; peopleFolder(): string;
+  /** The Projects and Areas whose roles count as an Area's, or none for an Area GTD does not have. */
+  areaOwners(area: Ref): string[] | undefined;
+  /** The People with a role on any of these Projects or Areas. */
+  involvedIn(ownerIds: string[]): Set<string>;
   settings(): Promise<PersonConfig>;
   links: {
     /** The person's page in the panel. */
@@ -71,6 +75,34 @@ export function peopleOperations(ports: PeoplePorts) {
     const photo = person(ref, true).profile?.photo;
     return photo ? { mime: photo.mime, base64: photo.base64 } : null;
   };
-  return { findPerson, read, portrait };
+  /** Every Person GTD has, from their copies, including a person whose note has gone; 50 at a time. */
+  const list = ({ offset, area }: { offset: number; area?: Ref }) => {
+    if (!ready.profiles()) return { waiting: ports.waiting() };
+    const owners = area && ports.areaOwners(area);
+    if (area && !owners) throw new GtdError('invalid_source');
+    const filter = owners && ports.involvedIn(owners);
+    const listed = profiles.directory().filter(({ person }) => !filter || filter.has(person.id)).map(({ person, problem, profile }) =>
+      ({ id: person.id, notePath: person.path, name: profile?.name ?? person.name,
+        ...(profile?.organization ? { organization: profile.organization } : {}),
+        ...(problem === 'note_missing' ? { noteMissing: true as const } : {}) }));
+    listed.sort((a, b) => a.name.localeCompare(b.name) || a.notePath.localeCompare(b.notePath));
+    return { source: ports.scope()!.source, people: listed.slice(offset, offset + 50),
+      nextOffset: offset + 50 < listed.length ? offset + 50 : null };
+  };
+  /** People links from action text, resolved to People whose note is there now. Unmatched links stay unresolved. */
+  const resolve = ({ links }: { links: string[] }) => {
+    if (!ready.profiles()) throw ports.importWaiting();
+    const prefix = ports.peopleFolder().slice(0, ports.peopleFolder().lastIndexOf('/') + 1);
+    const source = ports.scope()!.source;
+    const resolved = [...new Set(links)].flatMap(link => {
+      // As Obsidian lists it: the exact path of the person's note now.
+      const found = people.find(prefix + link + '.md');
+      const view = found?.path === prefix + link + '.md' && profiles.view(found.id, false);
+      if (!view || view.problem === 'note_missing') return [];
+      return [{ link, id: found.id, name: view.profile?.name ?? found.name, href: ports.links.person(source, found.id) }];
+    });
+    return { source, people: resolved };
+  };
+  return { findPerson, read, portrait, list, resolve };
 }
 export type PeopleOperations = ReturnType<typeof peopleOperations>;
