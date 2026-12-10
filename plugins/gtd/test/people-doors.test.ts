@@ -971,3 +971,67 @@ test('the bio research GTD runs: what its hidden thread is given, and each call\
   assert.doesNotMatch(prompt, /example\.test|session=synthetic|127\.0\.0\.1|Example Guild/);
   assert.deepEqual(d.threads.archived().length, 1);
 });
+
+// Answers the independent review found unpinned. Added after the move; each also passes on the code before it.
+
+test('the bio tool when GTD begins to shut down while the owner reviews the draft', held, async t => {
+  const { d, out, id } = await people(t);
+  const A = { source, id: id(avery) };
+  const harness = d.installation.host.harness;
+  out.research = async () => ({ outcome: 'draft', text: 'A synthetic draft.', sources: [{ title: 'Board', url: 'https://example.org/profile/avery' }] });
+  out.clear();
+  const call = answer(d, toolParts(d, 'gtd_draft_person_bio', A));
+  let pending;
+  for (let tries = 0; tries < 200 && !(pending = harness.inspection.pendingInteractions[0]); tries++) await setImmediate();
+  assert.ok(pending, 'Expected the review form');
+  // The host closes the open form as GTD stops: the review saves nothing, says so, and writes no line.
+  const disposing = d.dispose();
+  assert.deepEqual(await call, quiet({ parts: [{ outcome: 'not_saved' }] }));
+  assert.deepEqual(harness.inspection.pendingInteractions, []);
+  assert.deepEqual(out.made().map(([method]) => method), ['readPerson']);
+  await disposing;
+});
+
+test('a role change whose People listing was made under settings that have since changed', async t => {
+  const { d, out, fence } = await people(t);
+  const P = { kind: 'project', source, id: fence };
+  d.installation.notes.set('People/Lee Example.md', '');
+  out.listings = true;
+  out.hold('vaultInventory');
+  const changing = answer(d, d.tool('gtd_update_relationships', { ...P, requestId: randomUUID(),
+    changes: [{ person: 'People/Lee Example.md', operation: 'set', role: 'Helper' }] }));
+  for (let tries = 0; tries < 200 && !out.calls.some(call => call.method === 'vaultInventory'); tries++) await setImmediate();
+  await d.installation.host.harness.behavior.setSettings({ automaticReactivation: true });
+  out.release();
+  // Refused as unavailable, with a line; GTD does not take in the listing, so the new note has no Person.
+  assert.deepEqual(await changing, logged({ outcome: 'not_saved', reason: 'unavailable' }, 'warn GTD relationships_write source_unavailable'));
+  out.listings = false;
+  const listed = (await d.rpc('listPeople', {})).people as { notePath: string }[];
+  assert.equal(listed.some(row => row.notePath === 'People/Lee Example.md'), false);
+});
+
+test('GTD keeps the 64 newest bio drafts; an older one is refused as expired', held, async t => {
+  const { d, out, id } = await people(t);
+  const A = { source, id: id(avery) };
+  out.research = async () => ({ outcome: 'draft', text: 'A synthetic draft.', sources: [{ title: 'Board', url: 'https://example.org/profile/avery' }] });
+  const drafts: string[] = [];
+  for (let n = 0; n < 65; n++) drafts.push((await d.rpc('draftPersonBio', A)).draftId);
+  const save = (draftId: string) => d.rpc('savePersonBio', { ...A, draftId, text: 'A synthetic bio.', operationId: randomUUID() });
+  const oldest = await save(drafts[0]!);
+  assert.deepEqual(oldest, { operationId: oldest.operationId, outcome: 'not_saved', reason: 'expired' });
+  assert.equal((await save(drafts[1]!)).outcome, 'saved_locally_pending_sync');
+});
+
+test('both role doors say when the Relationships table is not updated in Obsidian', async t => {
+  const { d, id, fence } = await people(t);
+  const P = { kind: 'project', source, id: fence };
+  d.installation.notes.set('Projects/Fence.md', d.installation.notes.get('Projects/Fence.md')!.replace('| Builder |', '| Builder (edited in Obsidian) |'));
+  assert.equal((await d.tool('gtd_update_relationships', { ...P, requestId: randomUUID(), changes: [{ person: id(sam), operation: 'set', role: 'Painter' }] })).outcome, 'applied');
+  // The projection holds the table it finds edited; wait for the hold.
+  for (let tries = 0; tries < 400 && !(await d.rpc('readRelationships', P)).notUpdated; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+  d.logs();
+  const rows = [{ person: id(jo), name: 'Jo Example', notePath: jo, role: 'Builder' }, { person: id(sam), name: 'Sam Example', notePath: sam, role: 'Painter' }];
+  const expected = { state: 'ready', peopleFolder: 'People', relationships: rows, notUpdated: { id: fence, reason: 'relationships_edited' } };
+  assert.deepEqual(await answer(d, d.rpc('readRelationships', P)), quiet(expected));
+  assert.deepEqual(await answer(d, d.tool('gtd_list_relationships', P)), quiet(expected));
+});
