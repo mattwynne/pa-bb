@@ -147,6 +147,15 @@ export function correspondenceOperations(ports: CorrespondencePorts) {
     if (!found?.row) return { state: found === null ? 'not_read' : 'not_listed' };
     return app.archive(request(input, found.row.url));
   }
+  /** What a review's request came to: the link saved, or GTD's record of the request, from GTD's conversations alone. */
+  function inspectReview({ url, operationId, ...input }: Reference & { url: string; operationId?: string }) {
+    const current = view(input);
+    if (!current) return 'unavailable' as const;
+    if (current.conversations.some(row => row.url === url)) return 'linked' as const;
+    const outcome = operationId && app.outcome('conversation:' + operationId);
+    return !outcome ? 'receipt_missing' as const
+      : outcome.state === 'applied' || outcome.state === 'unchanged' ? 'saved_link_missing' as const : 'not_saved' as const;
+  }
   /** Save a conversation its provider confirms. A repeated operation ID answers its first outcome. */
   const add = async (input: Reference & { url: string; title: string; status?: 'active' | 'archived'; expectedHash?: string;
     operationId: string }, signal: AbortSignal) => {
@@ -173,6 +182,6 @@ export function correspondenceOperations(ports: CorrespondencePorts) {
       nextAction: 'Check the link and the connected mailbox before adding it.' };
     return result(app.add({ ...request(input, input.url), title: input.title, state: input.status ?? 'active' }));
   };
-  return { view, read, open, archive, change, refresh, add };
+  return { view, read, open, archive, change, refresh, add, inspectReview };
 }
 export type CorrespondenceOperations = ReturnType<typeof correspondenceOperations>;

@@ -54,16 +54,11 @@ export function correspondenceSurface(guarded: BbPluginApi, gtd: Gtd) {
         }
       },
       addCorrespondence: (input, context) => mailActions.add(input, context.experimental_signal),
-      inspectReviewCorrespondence({ url, operationId, ...input }, context) {
+      inspectReviewCorrespondence(input, context) {
         const caller = context.experimental_caller;
         if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
           throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Use Inbox Zero Review for this receipt check.' });
-        // GTD's conversations and the outcome it recorded for the request.
-        const current = mailActions.view(input);
-        if (!current) return 'unavailable';
-        if (current.conversations.some(row => row.url === url)) return 'linked';
-        const outcome = operationId && conversations.outcome('conversation:' + operationId);
-        return !outcome ? 'receipt_missing' : outcome.state === 'applied' || outcome.state === 'unchanged' ? 'saved_link_missing' : 'not_saved';
+        return mailActions.inspectReview(input);
       },
       readCorrespondence(input) {
         const current = mailActions.read(input);
