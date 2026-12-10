@@ -110,7 +110,7 @@ export const areaActionInput = reference.extend({
   ]),
 });
 const actionChangeResult = z.discriminatedUnion('outcome', [
-  z.object({ outcome: z.enum(['saved_locally_pending_sync', 'saved_in_gtd', 'unchanged', 'uncertain']) }).strict(),
+  z.object({ outcome: z.enum(['saved_in_gtd', 'unchanged']) }).strict(),
   z.object({ outcome: z.literal('not_saved'), reason: z.enum(['changed', 'invalid_section', 'missing_action', 'unavailable']).optional() }).strict(),
 ]);
 const noteActionInput = areaActionInput.extend({
@@ -121,7 +121,7 @@ const noteActionInput = areaActionInput.extend({
   ]),
 });
 const noteActionResult = actionChangeResult.or(
-  z.object({ outcome: z.enum(['saved_locally_pending_sync', 'saved_in_gtd']), completionVersion: noteHash, previousStatus: openActionStatus.optional() }).strict(),
+  z.object({ outcome: z.literal('saved_in_gtd'), completionVersion: noteHash, previousStatus: openActionStatus.optional() }).strict(),
 );
 /** Why Obsidian's note does not show what GTD holds, in the shape catalog status lists it. */
 export const notUpdated = z.object({ id: z.string(), reason: z.string().max(64) }).strict();
