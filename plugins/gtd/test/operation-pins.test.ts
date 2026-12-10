@@ -1,5 +1,6 @@
-// Answers of the Action and plugin-request operations that no front door can reach on GTD's own lists today:
-// requests and undo windows recorded while Obsidian owned a list, the undo cap, and the import's ownership evidence.
+// Answers of the Action and plugin-request operations that are hard to reach through a front door: a thread start whose
+// in-progress write fails, a conversion GTD had already made, the undo cap, an undo whose restore is not confirmed, a
+// change naming an addition from another generation of the list, and the import's ownership evidence.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { actionOperations, type ActionChangeInput, type ActionPorts } from '../application/action-operations.ts';
