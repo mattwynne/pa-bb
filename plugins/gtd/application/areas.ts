@@ -302,3 +302,36 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
 /** The note's Standard section cannot be read exactly: two Standard headings, one not at level two, or unreadable frontmatter. */
 export class StandardUnreadable extends Error { constructor() { super('standard_unreadable'); } }
 export type AreaStandards = ReturnType<typeof areaStandards>;
+
+/** What reading and saving a Standard needs: whether the Standards are imported, why not, the Area a reference names. */
+export type StandardPorts<Waiting> = {
+  standards: Pick<AreaStandards, 'view' | 'save'>; ready(): boolean; waiting(): Waiting;
+  area(ref: { source: string; id: string }): { area: { id: string } } | undefined;
+};
+
+/** Reading and saving an Area's Standard, as the panel and the agent tools do. */
+export function standardOperations<Waiting>({ standards, ready, waiting, area }: StandardPorts<Waiting>) {
+  return {
+    /** An Area's Standard, from GTD. Until the Standards are imported, why it waits. */
+    read(input: { source: string; id: string }) {
+      if (!ready()) return { waiting: waiting() };
+      const view = standards.view(area(input)?.area.id ?? '');
+      if (view === undefined) throw new Error('This Area has no Standard. Add an Area note in Obsidian to set one.');
+      // An Area added after the import shows its Standard once GTD has read its note, on the next pass.
+      if (view === null) return { waiting: { stage: 'standards' as const, reason: 'not_read', categories: [] } };
+      return { text: view.text, hash: view.version, ...(view.notUpdated && { notUpdated: view.notUpdated }) };
+    },
+    /** Save a Standard in GTD. Repeating an operation ID returns its first outcome. */
+    save(input: { source: string; id: string; text: string; expectedHash: string; operationId: string }) {
+      const { operationId } = input;
+      if (!ready()) return { operationId, outcome: 'not_saved' as const, reason: 'import_waiting' as const };
+      const outcome = standards.save({ requestId: 'standard:' + operationId, id: area(input)?.area.id ?? '', text: input.text,
+        expectedVersion: input.expectedHash });
+      if (outcome.state === 'applied' || outcome.state === 'unchanged') return { operationId, outcome: 'saved_in_gtd' as const };
+      if (outcome.state === 'changed' || outcome.state === 'invalid_section') return { operationId, outcome: 'not_saved' as const, reason: outcome.state };
+      if (outcome.state === 'not_read') return { operationId, outcome: 'not_saved' as const, reason: 'import_waiting' as const };
+      if (outcome.state === 'not_found' || outcome.state === 'invalid') return { operationId, outcome: 'not_saved' as const, reason: 'no_standard' as const };
+      return { operationId, outcome: 'not_saved' as const };
+    },
+  };
+}
