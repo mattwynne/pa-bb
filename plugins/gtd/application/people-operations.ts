@@ -1,10 +1,12 @@
-import { GtdError } from '../domain/errors.ts';
+import { GtdError, safeError } from '../domain/errors.ts';
 import { bioAffiliation } from '../domain/people.ts';
 import type { PeopleCommands, PeopleProfiles } from './people.ts';
 
 type Ref = { source: string; id: string };
 /** Which part of the one-time import GTD waits for, as the People doors answer it. */
 type Waiting = { stage: 'projects' | 'areas' | 'people' | 'profiles' | 'standards' | 'correspondence'; reason: string; categories: string[] };
+/** A People note in a vault: the vault, its folder in the vault, and the note's path. */
+export type NoteTarget = { vaultId: string; root: string; path: string };
 /** The GTD settings a People command reads. */
 export type PersonConfig = { vaultId?: string; gravatarEnabled?: boolean; braveImageKey?: string };
 
@@ -21,6 +23,12 @@ export type PeoplePorts = {
   /** The People with a role on any of these Projects or Areas. */
   involvedIn(ownerIds: string[]): Set<string>;
   settings(): Promise<PersonConfig>;
+  /** The Person whose note is, or was, at this path. */
+  noteOwner(path: string): string | undefined;
+  /** The note a command reads or writes in the configured vault, or none for another source or any other path. */
+  noteTarget(vaultSelection: string | undefined, source: string, note: string): NoteTarget | undefined;
+  /** The Project or Area a role is on, by kind and title. */
+  roleOwner(source: string, ownerId: string): { kind: 'project' | 'area'; id: string; title: string } | undefined;
   links: {
     /** The person's page in the panel. */
     person(source: string, id: string): string;
@@ -38,6 +46,16 @@ export function peopleOperations(ports: PeoplePorts) {
   const { ready, people, profiles } = ports;
   /** A Person by ID or by any path their note has had, or a People note GTD has not seen yet. */
   const findPerson = (id: string) => ready.people() ? people.find(id) : undefined;
+  /** The note a command reads or writes. A person whose note has gone, or another person's note replaced, has none. */
+  const target = (ref: Ref, config: PersonConfig) => {
+    const found = findPerson(ref.id);
+    const note = found?.path ?? ref.id;
+    if (found && (ports.noteOwner(note) !== found.id || profiles.view(found.id, false)?.problem === 'note_missing'))
+      throw new GtdError('invalid_source', 'note_missing');
+    const located = ports.noteTarget(config.vaultId, ref.source, note);
+    if (!located) throw new GtdError('invalid_source');
+    return located;
+  };
   /** A person GTD has, as GTD shows them. */
   const person = (ref: Ref, photo: boolean) => {
     const found = ref.source === ports.scope()?.source ? findPerson(ref.id) : undefined;
@@ -103,6 +121,24 @@ export function peopleOperations(ports: PeoplePorts) {
     });
     return { source, people: resolved };
   };
-  return { findPerson, read, portrait, list, resolve };
+  /** Every Area and Project a person has a role on. A person whose note has gone keeps their roles; a People note GTD has not seen has none. */
+  const involvement = async (ref: Ref, signal: AbortSignal) => {
+    try {
+      if (!ready.people()) throw ports.importWaiting();
+      const found = ref.source === ports.scope()?.source ? findPerson(ref.id) : undefined;
+      if (!found) target(ref, await ports.settings());
+      const relationships = (found ? people.involvedIn(found.id) : []).flatMap(({ ownerId, role }) => {
+        const owner = ports.roleOwner(ref.source, ownerId);
+        return owner ? [{ kind: owner.kind, id: owner.id, title: owner.title, role }] : [];
+      });
+      relationships.sort((a, b) => a.kind.localeCompare(b.kind) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+      return { relationships };
+    } catch (error) {
+      const { code } = safeError(error, signal);
+      if (code !== 'cancelled') ports.warn(`GTD person_relationships ${code}`);
+      throw new Error('Could not load related Areas and projects. Check the Obsidian vault and try again.');
+    }
+  };
+  return { findPerson, target, read, portrait, list, resolve, involvement };
 }
 export type PeopleOperations = ReturnType<typeof peopleOperations>;

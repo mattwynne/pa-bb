@@ -2,6 +2,16 @@ import { enclosingArea } from '../core/area-presentation.ts';
 import type { Area } from '../core/model.ts';
 
 type Ref = { source: string; id: string };
+type Owner = { id: string; title: string };
+/** The Project, or else the Area, a role is on, with its kind and title; none when GTD has neither. */
+export function roleOwnerTitle({ project, area }: { project(ref: Ref): { project: Owner } | undefined; area(id: string): { area: Owner } | undefined }) {
+  return (source: string, ownerId: string) => {
+    const found = project({ source, id: ownerId })?.project;
+    const other = found ? undefined : area(ownerId)?.area;
+    const owner = found ?? other;
+    return owner ? { kind: found ? 'project' as const : 'area' as const, id: owner.id, title: owner.title } : undefined;
+  };
+}
 /**
  * The Projects and Areas whose roles count as an Area's: the Area and every Project filed in it or its child Areas.
  * None for an Area GTD does not have, or before the Areas are imported.

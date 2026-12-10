@@ -2,10 +2,9 @@ import { photoMime } from '../application/people.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { noteOperationId } from '../core/operation-id.ts';
-import { isPersonNotePath } from '../core/relationships.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { ObsidianBackend, relativeFolder, vaultRpc } from '../adapters/obsidian.ts';
+import { ObsidianBackend, vaultRpc } from '../adapters/obsidian.ts';
 import { scopeFor, type Config } from '../adapters/settings.ts';
 import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, peopleListInput, peopleResolveInput, personReference } from '../person-contract.ts';
 import { PersonLookup } from '../core/person-lookup.ts';
@@ -14,9 +13,9 @@ import { publicReferences, safeCitation } from '../core/person-profile.ts';
 import { bioAffiliation } from '../domain/people.ts';
 import { panelHref, recordDestination } from '../app-routes.ts';
 import { peopleOperations } from '../application/people-operations.ts';
-import { obsidianNoteLink } from '../adapters/person-notes.ts';
-import { areaRoleOwners } from '../adapters/people-catalog.ts';
-import { GtdError, safeError } from '../core/model.ts';
+import { obsidianNoteLink, personNoteTarget } from '../adapters/person-notes.ts';
+import { areaRoleOwners, roleOwnerTitle } from '../adapters/people-catalog.ts';
+import { GtdError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import { answerTool, toolText, type Handlers } from './answers.ts';
 
@@ -28,23 +27,13 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     scope: () => catalog.scope(), peopleFolder,
     areaOwners: areaRoleOwners({ areasReady: ready.areas, area: localArea, areas: () => areaCatalog.listed(), projects: () => catalog.store.list() }),
     involvedIn: owners => peopleCatalog.involvedIn(owners),
-    settings: () => settings.get(),
+    settings: () => settings.get(), noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
+    roleOwner: roleOwnerTitle({ project: localProject, area: id => areaCatalog.resolve(id) }),
     links: { person: (source, id) => panelHref(recordDestination('people', source, id)),
       note: (path, selection) => obsidianNoteLink(choices.vaults, selection, path) },
     warn: line => guarded.log.warn(line) });
   const { findPerson } = operations;
-  /** The note a command reads or writes. A person whose note has gone, or another person's note replaced, has none. */
-  const personTarget = ({ source, id }: z.infer<typeof personReference>, config: Config) => {
-    const [vaultId, ...path] = (config.vaultId ?? '').split('/');
-    const root = path.join('/');
-    const person = findPerson(id);
-    const note = person?.path ?? id;
-    if (person && (peopleCatalog.store.byPath(note)?.id !== person.id || profiles.view(person.id, false)?.problem === 'note_missing'))
-      throw new GtdError('invalid_source', 'note_missing');
-    if (source !== vaultId || !relativeFolder.safeParse(note).success ||
-        !isPersonNotePath(note, posix.join(root, 'People'))) throw new GtdError('invalid_source');
-    return { vaultId, root, path: note };
-  };
+  const personTarget = operations.target;
   const personSettings = (config: Config) => createHash('sha256').update(JSON.stringify([
     config.vaultId, config.gravatarEnabled, config.braveImageKey,
   ])).digest('hex');
@@ -70,26 +59,6 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
     if (directory.complete) people.reconcile(directory.notes);
     return { complete: directory.complete, notes: new Set(directory.notes.map(note => note.path)) };
-  };
-  const listPersonRelationships = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
-    try {
-      if (!ready.people()) throw imports.importWaiting();
-      // A person whose note has gone keeps their roles; a People note GTD has not seen has none.
-      const person = ref.source === catalog.scope()?.source ? findPerson(ref.id) : undefined;
-      if (!person) personTarget(ref, await settings.get());
-      const relationships = (person ? people.involvedIn(person.id) : []).flatMap(({ ownerId, role }) => {
-        const project = localProject({ source: ref.source, id: ownerId })?.project;
-        const area = project ? undefined : areaCatalog.resolve(ownerId)?.area;
-        const owner = project ?? area;
-        return owner ? [{ kind: project ? 'project' as const : 'area' as const, id: owner.id, title: owner.title, role }] : [];
-      });
-      relationships.sort((a, b) => a.kind.localeCompare(b.kind) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
-      return { relationships };
-    } catch (error) {
-      const { code } = safeError(error, signal);
-      if (code !== 'cancelled') guarded.log.warn(`GTD person_relationships ${code}`);
-      throw new Error('Could not load related Areas and projects. Check the Obsidian vault and try again.');
-    }
   };
   const lookupPersonAvatar = async (input: z.infer<typeof avatarLookup>, signal: AbortSignal) => {
     try {
@@ -214,7 +183,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   answerTool(guarded, {
     name: 'gtd_list_person_relationships', parameters: personReference,
     description: 'List every Area and project where a person has a role, by exact source and Person ID or People note path. Read-only and complete.' },
-    (input, context) => listPersonRelationships(input, context.signal), toolText('Could not load related Areas and projects.'));
+    (input, context) => operations.involvement(input, context.signal), toolText('Could not load related Areas and projects.'));
   guarded.agents.registerTool({
     name: 'gtd_lookup_person_avatar', description: 'On request, look up photos for an exact People note. Review source pages and thumbnails with the user and obtain their explicit choice before saving. Candidates expire.',
     parameters: avatarLookup, async execute(input, context) {
@@ -238,7 +207,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
       readPersonPortrait: async input => operations.portrait(input),
       listPeople: async input => operations.list(input),
       resolvePeople: async input => operations.resolve(input),
-      listPersonRelationships: (input, context) => listPersonRelationships(input, context.experimental_signal),
+      listPersonRelationships: (input, context) => operations.involvement(input, context.experimental_signal),
       draftPersonBio(input, context) { return draftPersonBio(input, context.experimental_signal); },
       savePersonBio(input, context) { return savePersonBio(input, context.experimental_signal); },
       lookupPersonAvatar(input, context) { return lookupPersonAvatar(input, context.experimental_signal); },
