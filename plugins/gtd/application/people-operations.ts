@@ -305,6 +305,6 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       return { outcome: 'review_unavailable' as const };
     } finally { bioDrafts.delete(draft.draftId); }
   };
-  return { findPerson, target, readNote, recopy, read, portrait, list, resolve, involvement, findPhotos, savePhoto, draftBio, saveBio, reviewBio };
+  return { read, portrait, list, resolve, involvement, findPhotos, savePhoto, draftBio, saveBio, reviewBio };
 }
 export type PeopleOperations = ReturnType<typeof peopleOperations>;

@@ -1,15 +1,10 @@
-import { photoMime } from '../application/people.ts';
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { noteOperationId } from '../core/operation-id.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
-import { z } from 'zod';
-import { ObsidianBackend, vaultRpc } from '../adapters/obsidian.ts';
-import { scopeFor, type Config } from '../adapters/settings.ts';
-import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, peopleListInput, peopleResolveInput, personReference } from '../person-contract.ts';
+import { avatarLookup, avatarSave, bioText, peopleListInput, personReference } from '../person-contract.ts';
 import { PersonLookup } from '../core/person-lookup.ts';
 import { researchPersonBio } from '../core/person-bio.ts';
-import { publicReferences, safeCitation } from '../core/person-profile.ts';
 import { panelHref, recordDestination } from '../app-routes.ts';
 import { peopleOperations } from '../application/people-operations.ts';
 import { obsidianNoteLink, personNoteTarget, personNotes } from '../adapters/person-notes.ts';
@@ -35,10 +30,6 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     links: { person: (source, id) => panelHref(recordDestination('people', source, id)),
       note: (path, selection) => obsidianNoteLink(choices.vaults, selection, path) },
     warn: line => guarded.log.warn(line) });
-  const { findPerson } = operations;
-  const personTarget = operations.target;
-  const readPersonNote = operations.readNote;
-  const recopy = operations.recopy;
   /** The People folder now, for a role change that names a note GTD has not seen. */
   const readDirectory = async (signal: AbortSignal) => {
     const selection = await configured('projectsFolder');
