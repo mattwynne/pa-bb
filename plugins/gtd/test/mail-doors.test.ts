@@ -16,6 +16,8 @@ const hash = /^[0-9a-f]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Noon in Vancouver on 10 December 2026: today is 2026-12-10. */
 const noon = Date.parse('2026-12-10T19:00:00Z');
+/** The installations' clock: noon, unless a test moves it. */
+let now = noon;
 const fm = (slug: string) => `https://app.fastmail.com/mail/Inbox/T-${slug}?u=1234abcd`;
 const gm = (slug: string) => `https://mail.google.com/mail/u/0/#inbox/${slug}`;
 const web = 'https://example.com/thread/1';
@@ -68,7 +70,7 @@ async function mailDoors(t: TestContext, imported = true) {
     i.project('Projects/Gate.md', '## TODO\n\n');
     i.project('Projects/Full.md', fullNote, { area: 'Areas/Home.md' });
     i.project('Projects/Shed.md', shedNote);
-  }, { rpc: mail.rpc as never, clock: () => noon }, imported);
+  }, { rpc: mail.rpc as never, clock: () => now }, imported);
   t.after(() => d.dispose());
   for (const [url, status] of [[quote, ok()], [invoice, ok(2)], [booking, ok(1)], [survey, ok()], [old, ok()]] as const) mail.status.set(url, status);
   if (!imported) return { d, mail, fence: 'project-fence', gate: 'project-gate', fullId: 'project-full', shed: 'project-shed', home: 'area-home' };
@@ -559,7 +561,7 @@ async function lookupDoors(t: TestContext) {
     i.project('Projects/Porch.md', `## TODO\n\n## Active conversations\n\n- [Quote](<${quote}>)\n`, { area: 'Areas/Home.md' });
     i.project('Projects/Someday/Attic.md', `## TODO\n\n## Active conversations\n\n- [Invoice](<${invoice}>)\n`, { area: 'Areas/Home.md' });
     i.project('Projects/Barn.md', '## TODO\n\n## Active conversations\n\n' + barn.map((url, n) => `- [Barn ${n}](<${url}>)\n`).join(''));
-  }, { rpc: mail.rpc as never, clock: () => noon });
+  }, { rpc: mail.rpc as never, clock: () => now });
   t.after(() => d.dispose());
   for (const url of [quote, ...barn]) mail.status.set(url, ok());
   mail.status.set(invoice, ok(2));
@@ -792,4 +794,73 @@ test('after shutdown begins, each Mail door answers as it does today, and no mai
     gtd_archive_correspondence: { state: 'archived' },
   });
   assert.deepEqual(made, [['msgvault', 'searchArchivedMail', 'paint'], ['msgvault', 'resolveArchivedConversation', 7]]);
+});
+
+// Pins the review asked for. Each passes on the code before the move.
+test('an add repeated with a stale version, a snooze whose date passes while its provider answers, and a refresh that a change overtakes', held, async t => {
+  const { d, fence, mail } = await mailDoors(t);
+  const P = { source, id: fence };
+  // A repeated operation ID answers its first outcome before the version is checked.
+  const receipt = fm('receipt');
+  mail.status.set(receipt, ok());
+  const operationId = randomUUID();
+  const { version } = await d.tool('gtd_list_correspondence', P);
+  const first = await d.rpc('addCorrespondence', { ...P, url: receipt, title: 'Receipt', expectedHash: version, operationId });
+  assert.deepEqual(first, { state: 'added', operationId, status: 'active', conversationId: id(receipt) });
+  assert.deepEqual(await d.plugin('addCorrespondence', { ...P, url: receipt, title: 'Receipt', expectedHash: version, operationId }), first);
+  // The return date is checked again once the provider answers: midnight passed while it was asked.
+  mail.calls.length = 0;
+  mail.hold();
+  const snooze = d.rpc('changeCorrespondenceSnooze', { ...P, url: quote, operationId: randomUUID(),
+    change: { kind: 'snooze', returnDate: '2026-12-11' } });
+  await calls(mail, 1);
+  now = noon + 24 * 60 * 60_000;
+  t.after(() => { now = noon; });
+  mail.release();
+  assert.deepEqual(await answer(d, snooze), quiet({ state: 'blocked', reason: 'date_due' }));
+  now = noon;
+  // Booking has unread mail, but is returned to Active by hand while the refresh waits: the refresh does not report it.
+  mail.calls.length = 0;
+  mail.hold();
+  const refresh = d.rpc('refreshCorrespondence', P);
+  await calls(mail, 4);
+  assert.deepEqual(await d.tool('gtd_unsnooze_correspondence', { ...P, conversationId: id(booking), operationId: randomUUID() }), { state: 'unsnoozed' });
+  mail.release();
+  const refreshed = await answer(d, refresh);
+  // The unsnooze's own projection line may land meanwhile.
+  assert.deepEqual([refreshed.answer.returned, refreshed.answer.correspondence.snoozed, refreshed.logs.filter(text => !text.includes('GTD projection'))],
+    [[], { links: [fenceLists.snoozed.links[0]] }, []]);
+  assert.equal(refreshed.answer.correspondence.active.links.at(-1).title, 'Booking');
+});
+
+test('an Area mail read answers cancelled when shutdown begins or its 25 seconds pass while it waits for mail', held, async t => {
+  const { d, mail, home } = await lookupDoors(t);
+  const limits: AbortController[] = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    if (ms !== 25_000) return timeout(ms);
+    const limit = new AbortController();
+    limits.push(limit);
+    return limit.signal;
+  });
+  const read = (input: object = {}) => answer(d, d.rpc('readAreaMailStatus', { source, areaId: home, status: 'all', ...input }));
+  // The 25 seconds pass while the provider is asked.
+  mail.hold();
+  const slow = read();
+  await calls(mail, 2);
+  limits[0]!.abort();
+  mail.release();
+  assert.deepEqual(await slow, quiet({ thrown: 'GTD cancelled.' }));
+  // Shutdown begins while the provider is asked.
+  mail.calls.length = 0;
+  mail.hold();
+  const closing = read({ status: 'active' });
+  await calls(mail, 1);
+  const disposing = d.dispose();
+  await setImmediate();
+  mail.release();
+  assert.deepEqual((await closing).answer, { thrown: 'GTD cancelled.' });
+  await disposing;
+  assert.equal(limits.length, 2);
+  assert.equal(limits[1]!.signal.aborted, false);
 });
