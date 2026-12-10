@@ -2,9 +2,9 @@ import { cliCommand, PluginCliError, type BbPluginApi, type PluginAgentToolConte
 import { z } from 'zod';
 import { actionInputs, actionMarkers, actionToolNames, type ActionChange, type ActionTarget, type listActions } from './actions.ts';
 import { contextFilters, contextName, matchesActionContexts, splitActionContexts } from './contexts.ts';
-import { actionStatus, openActionStatus, type rpcContract, type sectionSaveResult } from '../contract.ts';
+import { actionStatus, openActionStatus, type rpcContract } from '../contract.ts';
 
-type WriteResult = z.infer<typeof sectionSaveResult> | {
+type WriteResult = {
   outcome: 'unchanged' | 'not_saved' | 'saved_in_gtd';
   operationId?: string;
   reason?: 'missing_action' | 'nested_actions' | 'invalid_section' | 'changed' | 'unavailable';
@@ -148,8 +148,7 @@ export function registerActionTools(bb: BbPluginApi, ports: Ports, observe: (con
       result = await ports.change(change, context.signal, operationId);
       return result;
     } finally {
-      finish?.(operation !== 'delete' && (result?.outcome === 'saved_locally_pending_sync' || result?.outcome === 'saved_in_gtd') ? result.operationId : undefined,
-        !result || result.outcome === 'uncertain');
+      finish?.(operation !== 'delete' && result?.outcome === 'saved_in_gtd' ? result.operationId : undefined, !result);
     }
   };
   const correlation = { operationId: z.uuidv7().optional().describe('Fresh UUIDv7 for this attempt. Retain it before calling so a lost tool reply can be investigated.') };

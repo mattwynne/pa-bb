@@ -13,7 +13,6 @@ type Restore = Target & { operation: 'add'; text: string; contexts: string[] };
 /** What a change to a list GTD keeps came to; any other answer is the reason it was not saved. */
 type ListState = 'local' | 'applied' | 'unchanged' | 'pending' | 'needs_attention' | 'unavailable' | 'changed' | 'missing_action'
   | 'nested_actions' | 'invalid_section';
-type NotSaved = Exclude<ListState, 'local' | 'applied' | 'unchanged' | 'pending' | 'needs_attention'>;
 
 /** What the Action operations need: GTD's Action lists and catalog, BB's threads and helpers, and write admission. */
 export type ActionPorts<C extends ActionChangeInput> = {
@@ -77,11 +76,11 @@ export function actionOperations<C extends ActionChangeInput>(ports: ActionPorts
       if (offerUndo && (previousStatus === 'todo' || previousStatus === 'in_progress') && input.operation === 'edit' &&
           (input.status === 'done' || input.complete === true)) undo = { previousStatus, completionVersion };
     });
-    if (state === 'local') return { outcome: 'saved_in_gtd', operationId, reason: undefined, ...undo } as const;
-    if (state === 'applied') return { outcome: 'saved_locally_pending_sync', operationId, reason: undefined } as const;
+    // `applied` is a change saved through Obsidian while it owned the list, repeated; GTD's import took that list in.
+    if (state === 'local' || state === 'applied') return { outcome: 'saved_in_gtd', operationId, reason: undefined, ...undo } as const;
     if (state === 'unchanged') return { outcome: 'unchanged', operationId, reason: undefined } as const;
-    if (state === 'pending' || state === 'needs_attention') return { outcome: 'uncertain', operationId, reason: undefined } as const;
-    return { outcome: 'not_saved', operationId, reason: state as NotSaved } as const;
+    // No change is recorded pending or needing attention, and none can be any more.
+    return { outcome: 'not_saved', operationId, reason: state === 'pending' || state === 'needs_attention' ? 'unavailable' : state } as const;
   });
   /** A list as the panel shows it: with why Obsidian does not show it, when it does not. */
   async function readNote(input: Target, signal: AbortSignal) {

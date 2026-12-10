@@ -66,7 +66,7 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
         const { reason } = result;
         return reason ? { outcome, reason: reason === 'nested_actions' ? 'unavailable' : reason } : { outcome };
       }
-      if ((outcome === 'saved_locally_pending_sync' || outcome === 'saved_in_gtd') && 'completionVersion' in result && result.completionVersion)
+      if (outcome === 'saved_in_gtd' && 'completionVersion' in result && result.completionVersion)
         return { outcome, completionVersion: result.completionVersion,
           ...(result.previousStatus === 'in_progress' ? { previousStatus: result.previousStatus } : {}) };
       return { outcome };

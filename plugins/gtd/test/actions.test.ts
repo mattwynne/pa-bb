@@ -233,19 +233,16 @@ test('an agent repeating an Action save with the same operation ID gets its firs
   assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /sentinel-private/);
 });
 
-test('a Project Action saved in GTD is confirmed thread-link evidence, as an Obsidian save is', async t => {
+test('a Project Action saved in GTD is confirmed thread-link evidence', async t => {
   const { harness, bb } = createFakePluginHost({ pluginId: 'gtd' });
   t.after(() => harness.lifecycle.dispose());
   const target = { kind: 'project' as const, source: 'vault', id: 'project-00000000-0000-4000-8000-000000000001' };
   const receipts: (string | undefined)[] = [];
-  let outcome: 'saved_in_gtd' | 'saved_locally_pending_sync' = 'saved_in_gtd';
   registerActionTools(bb, {
     list: async () => assert.fail('not listed'),
-    change: async () => ({ outcome, operationId: `${outcome}-receipt` }) as never,
+    change: async () => ({ outcome: 'saved_in_gtd', operationId: 'saved_in_gtd-receipt' }),
   }, () => receipt => { receipts.push(receipt); });
-  for (outcome of ['saved_in_gtd', 'saved_locally_pending_sync'] as const) {
-    const result = await harness.behavior.callAgentTool('gtd_add_action', { ...target, text: 'Draft the follow-up' }, { threadId: 'thr_000test123' });
-    assert.ok(typeof result !== 'string' && !result.isError);
-  }
-  assert.deepEqual(receipts, ['saved_in_gtd-receipt', 'saved_locally_pending_sync-receipt']);
+  const result = await harness.behavior.callAgentTool('gtd_add_action', { ...target, text: 'Draft the follow-up' }, { threadId: 'thr_000test123' });
+  assert.ok(typeof result !== 'string' && !result.isError);
+  assert.deepEqual(receipts, ['saved_in_gtd-receipt']);
 });

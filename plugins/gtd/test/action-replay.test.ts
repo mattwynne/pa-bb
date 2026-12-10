@@ -41,3 +41,22 @@ test('after a lost reply, the same operation ID with the same input answers the 
     assert.deepEqual(await listed(d, A), after, tool);
   }
 });
+
+test('a change recorded as applied while Obsidian owned the list answers saved in GTD when repeated, and writes nothing', async t => {
+  const { d, A } = await home(t);
+  const db = d.installation.host.bb.storage.database();
+  for (const [tool, change, otherChange] of changes) {
+    const list = await listed(d, A), input = change(list), other = otherChange(list);
+    const operationId = noteOperationId();
+    assert.equal((await d.tool(tool, { ...A, ...input, operationId })).outcome, 'saved_in_gtd', tool);
+    // No door can record `applied` any more: a change GTD commits is recorded `local` or `unchanged`. `applied` was
+    // the state of a change saved through Obsidian while it owned the list, and GTD's import took that list in.
+    // The owner's store still holds such records, so one is made here from a change GTD committed.
+    assert.equal(db.prepare("UPDATE gtd_production_requests SET state = 'applied' WHERE id = ?").run('direct:' + operationId).changes, 1);
+    const commits = actionCommits(d.installation), after = await listed(d, A);
+    assert.deepEqual(await d.tool(tool, { ...A, ...input, operationId }), { outcome: 'saved_in_gtd', operationId }, tool);
+    assert.deepEqual(await d.tool(tool, { ...A, ...other, operationId }), { outcome: 'not_saved', operationId, reason: 'changed' }, tool);
+    assert.equal(actionCommits(d.installation), commits, tool);
+    assert.deepEqual(await listed(d, A), after, tool);
+  }
+});
