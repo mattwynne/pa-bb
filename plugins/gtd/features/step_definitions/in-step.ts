@@ -101,14 +101,14 @@ Then('the Project page says its actions and Relationships table are not updated 
   const fx = await fixture(this.installation!);
   const actions: any = await this.installation!.rpcCall('readNoteActions', { kind: 'project', source: fx.source, id: fx.project });
   const roles: any = await this.installation!.rpcCall('readRelationships', { kind: 'project', source: fx.source, id: fx.project });
-  assert.deepEqual([actions.notUpdated, roles.notUpdated], [{ id: fx.project, reason: 'section' }, { id: fx.project, reason: 'relationships_edited' }]);
+  assert.deepEqual([actions.notUpdated, roles.notUpdated], [{ id: fx.project, reason: 'heading_missing' }, { id: fx.project, reason: 'relationships_edited' }]);
 });
 
 Given('someone renames the TODO heading of the Project note in Obsidian', function (this: InStepWorld) {
   edit(this, project, note => note.replace('## TODO\n', '## Tasks\n'));
 });
 Given('the view lists the TODO hold', async function (this: InStepWorld) {
-  assert.deepEqual((await view(this)).holds.map(({ part, reason }: any) => ({ part, reason })), [{ part: 'todo', reason: 'section' }]);
+  assert.deepEqual((await view(this)).holds.map(({ part, reason }: any) => ({ part, reason })), [{ part: 'todo', reason: 'heading_missing' }]);
 });
 When('someone restores the TODO heading of the Project note in Obsidian', function (this: InStepWorld) {
   edit(this, project, note => note.replace('## Tasks\n', '## TODO\n'));

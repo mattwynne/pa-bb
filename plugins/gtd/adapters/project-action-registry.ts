@@ -13,7 +13,8 @@ export const sameIdentity = (binding: Binding, properties: Record<string, unknow
 export type Attempt = { requestId?: string; operationId: string; expectedHash: string; text: string; actions: BoundAction[] };
 type OwnedMove = { planId: string; destination: string; expectedHash: string; folderOperation?: string };
 export type HoldReason = 'active_owner_exists' | 'binding' | 'scope' | 'inventory' | 'legacy_pending' | 'pending'
-  | 'revision_changed' | 'section' | 'conflict' | 'observation' | 'receipt' | 'unavailable';
+  | 'revision_changed' | 'section' | 'conflict' | 'observation' | 'receipt' | 'unavailable'
+  | 'heading_missing' | 'first_task' | 'duplicate_action' | 'gtd_fault';
 export type Registry = Binding & { generation: string; active: boolean;
   localOnly?: true;
   baseline: { hash: string; text: string; actions: BoundAction[]; newline?: TodoNewline; missing?: true };

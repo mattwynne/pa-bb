@@ -5,7 +5,7 @@ import { actionTextCharacters, actionTextLimit, duplicateTitle, sameOrder, sameV
 export type TodoNewline = '\n' | '\r\n';
 type TodoBase = { text: string; actions: readonly BoundAction[]; newline?: TodoNewline };
 export class TodoSectionError extends Error {
-  constructor(readonly reason: 'section' | 'nested_actions' = 'section') { super(reason); }
+  constructor(readonly reason: 'section' | 'nested_actions' | 'gtd_fault' = 'section') { super(reason); }
 }
 
 const blankEdges = /^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g;
@@ -39,12 +39,12 @@ export function renderTodo(base: TodoBase, target: readonly BoundAction[]) {
   const verify = () => {
     const rows = observeTodo(text, newline);
     if (rows.length !== bound.length || rows.some(({ value }, index) => !sameValues(value, bound[index])))
-      throw new TodoSectionError();
+      throw new TodoSectionError('gtd_fault');
     return rows;
   };
   let rows = verify();
   if (!sameOrder(bound.filter(row => byId.has(row.id)).map(row => row.id), boundTarget.map(row => row.id)))
-    throw new TodoSectionError();
+    throw new TodoSectionError('gtd_fault');
 
   for (let index = bound.length - 1; index >= 0; index--) {
     const before = bound[index];

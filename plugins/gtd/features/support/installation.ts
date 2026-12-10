@@ -47,6 +47,8 @@ export class Installation {
   }
   notes = new Map<string, string>();
   folders = ['Projects', 'Projects/Active', 'Projects/Deferred', 'Projects/Someday', 'Projects/Done', 'Areas'];
+  /** Threads GTD started, by ID, with their title and linked Project. */
+  spawned = new Map<string, { title: string; project?: string }>();
   /** Thread ID → linked Project reference, as BB stores it in thread metadata. */
   links = new Map<string, string>();
   writes: string[] = [];
@@ -85,6 +87,12 @@ export class Installation {
             .map(([threadId, id]) => ({ threadId, metadata: { project: { source: 'vault', id } } })) };
         },
         async getPluginMetadata({ threadId }: { threadId: string }) { return { project: { source: 'vault', id: vault.links.get(threadId)! } }; },
+        // A thread started from GTD, recorded with its title and the Project it links.
+        async spawn({ title, pluginMetadata }: { title: string; pluginMetadata: { project?: { id: string } } }) {
+          const id = 'thread-' + randomUUID();
+          vault.spawned.set(id, { title, project: pluginMetadata.project?.id });
+          return { id };
+        },
       },
       plugins: { callRpc: async (call: Call) => {
         if (call.pluginId === 'obsidian') vault.vaultCalls.push(call.method);

@@ -24,7 +24,7 @@ Feature: GTD shows whether it and Obsidian agree
       | area    | standard      | standard_edited       |
       | project | conversations | conversations_edited  |
       | project | relationships | relationships_edited  |
-      | project | todo          | section               |
+      | project | todo          | heading_missing       |
     And no words in the view name a category code
     And the Project page says its actions and Relationships table are not updated in Obsidian
     And the Obsidian tab counts 4

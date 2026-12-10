@@ -80,7 +80,7 @@ function touches(ownerPath: string, path: string) {
 }
 function reason(error: unknown): HoldReason {
   if (error instanceof Hold) return error.reason;
-  if (error instanceof TodoSectionError) return 'section';
+  if (error instanceof TodoSectionError) return error.reason === 'gtd_fault' ? 'gtd_fault' : 'section';
   const refusal = moveRpcError(error);
   if (refusal?.code === 'conflict' || refusal?.code === 'handler_error' &&
       refusal.message === 'Inspect and resolve the note conflict before retrying.') return 'conflict';
@@ -228,7 +228,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       { vaultId: binding.source, path: binding.path, heading: 'TODO' }, signal));
     // The provider reads the first open item for a section. Area browsing
     // applies its existing rule for which items count as Next Actions.
-    if ((openActions(note.section, 'project').find(row => row.next)?.text ?? null) !== text) throw new Hold('section');
+    if ((openActions(note.section, 'project').find(row => row.next)?.text ?? null) !== text) throw new Hold('first_task');
   }
   async function inventory(selected: Selected, signal: AbortSignal, kind: OwnerKind = 'project', fields = ['id']) {
     const projectRoot = posix.join(selected.root, selected.projectsFolder);
@@ -310,7 +310,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     (row.attempt || pending(row.generation) || hasActionProjection(current(row), row.baseline.actions))).map(row => row.generation);
   const completionVersion = (row: Registry) => digest([row.generation, view(row).text]);
   async function observe(row: Registry, note: Awaited<ReturnType<typeof snapshot>>, signal: AbortSignal) {
-    if (note.sectionMissing && !row.baseline.missing) throw new Hold('section');
+    if (note.sectionMissing && !row.baseline.missing) throw new Hold('heading_missing');
     const section = { text: note.section, newline: note.sectionNewline, missing: note.sectionMissing };
     const rows = observeTodo(note.section, note.sectionNewline);
     if (note.hash === row.baseline.hash) {
@@ -319,7 +319,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       // An older saved attempt may have retained the draft before provider
       // newline normalisation. Refill the bytes for the same verified revision.
       if (normalizedTodo(row.baseline.text, note.sectionNewline ?? todoNewline(note.section)) !== note.section)
-        throw new Hold('observation');
+        throw new Hold('gtd_fault');
       const updated = { ...row, baseline: { ...row.baseline, ...section } };
       put(updated);
       return updated;
@@ -339,26 +339,25 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const target = effect?.values === null ? baseline.actions.find(action => action.id === effect.actionId) : undefined;
       if (request && target) {
         const observed = rows.find(({ value }) => value.title === target.title);
-        // A missing title with a new title could be a rename. A pending
-        // deletion must never follow an inferred binding to different text.
-        if (!observed) {
-          const titles = new Set(baseline.actions.map(action => action.title));
-          if (rows.some(({ value }) => !titles.has(value.title))) throw new Hold('observation');
-        }
+        // A missing title with a new title could be a rename. A pending deletion never follows an inferred binding to
+        // different text: it needs attention, and the reconcile cannot bind the deleted action to a new line.
+        if (!observed && rows.some(({ value }) => !baseline.actions.some(action => action.title === value.title)))
+          settle(request.id, 'needs_attention');
         const before = observed && observeTodo(baseline.text, baseline.newline).find(({ value }) => value.title === target.title);
-        if (observed && !before) throw new Hold('observation');
+        if (observed && !before) throw new Hold('gtd_fault');
         if (observed && before && actionItemSource(baseline.text, before.span) !== actionItemSource(section.text, observed.span)) {
           // Restore the original action before reconciling the edited item.
           const restored = actions.commands.execute({ kind: 'edit', restore: true, patch: {},
             owner: owner(row), actionId: target.id, requestId: `production:${row.generation}:restore:${request.id}` });
-          if (!('actionId' in restored)) throw new Hold('observation');
+          if (!('actionId' in restored)) throw new Hold('gtd_fault');
           settle(request.id, 'needs_attention');
           restoredDelete = true;
         }
       }
       const result = actions.commands.execute({ kind: 'reconcile', requestId: `production:${row.generation}:observe:${observation}`,
         owner: owner(row), baseline: row.baseline.actions, actions: rows.map(row => row.value) });
-      if (!('baseline' in result) || !result.baseline) throw new Hold('observation');
+      if (!('baseline' in result) || !result.baseline)
+        throw new Hold(result.status === 'rejected' && result.reason === 'duplicate_title' ? 'duplicate_action' : 'gtd_fault');
       const updated = { ...row, observation, baseline: { hash: note.hash, actions: [...result.baseline], ...section } };
       put(updated);
       return updated;

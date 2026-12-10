@@ -36,3 +36,15 @@ test('every category with words is one GTD can record', () => {
   const all = produced();
   assert.deepEqual([...named].filter(name => !all.has(name)), []);
 });
+test('every TODO hold says that GTD tries again, what the owner does, or that the fault is GTD\'s', () => {
+  const clears = ['unavailable', 'inventory', 'legacy_pending', 'receipt', 'observation'];
+  const waits = ['section', 'heading_missing', 'first_task', 'duplicate_action', 'conflict', 'scope', 'binding'];
+  const declared = [...read('adapters/project-action-registry.ts').match(/HoldReason = ([^;]+);/)![1]!.matchAll(/'([a-z_]+)'/g)].map(([, name]) => name!);
+  const recorded = produced();
+  assert.deepEqual(declared.filter(reason => recorded.has(reason) && ![...clears, ...waits, 'gtd_fault'].includes(reason)), []);
+  for (const owner of ['project', 'area'] as const) {
+    for (const reason of clears) assert.match(holdWords(owner, 'todo', reason), /GTD (?:tries|checks) again [^.]+\.$/, reason);
+    for (const reason of waits) assert.match(holdWords(owner, 'todo', reason), /^(?!.*(?:shortly|tries again)).* until .+\.$/, reason);
+    assert.match(holdWords(owner, 'todo', 'gtd_fault'), /GTD's to fix\. GTD is showing the actions as it last read them\.$/);
+  }
+});
