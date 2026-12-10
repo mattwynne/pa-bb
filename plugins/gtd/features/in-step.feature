@@ -84,6 +84,14 @@ Feature: GTD shows whether it and Obsidian agree
     When GTD's scheduled checks have run
     Then the view says GTD and Obsidian agree, with the time of the last check
 
+  Scenario: A check Obsidian refuses does not count as checked
+    Given the view's last check time is noted
+    And Obsidian refuses every call
+    When 4 minutes pass with GTD's scheduled checks running
+    Then the view does not say GTD and Obsidian agree
+    And the view names the folder listings and people checks as overdue
+    And the view's last check time has not moved
+
   Scenario: Catalog status reports each job's last run and the TODO audit's rotation
     Then catalog status reports for each scheduled job its last start and finish, coverage, duration and result
     And catalog status reports that the TODO audit reads 2 owner notes, 16 a minute, every 1 minute

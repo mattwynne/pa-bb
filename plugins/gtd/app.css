@@ -518,6 +518,9 @@
 .gtd-in-step-rows p { margin: 0; }
 .gtd-in-step-words { color: var(--muted-foreground); margin: 2px 0 6px; }
 .gtd-in-step-rows a { text-decoration: underline; text-underline-offset: 2px; }
+.gtd-in-step-jobs { margin-block-start: 18px; color: var(--muted-foreground); }
+.gtd-in-step-jobs summary { cursor: pointer; width: fit-content; }
+.gtd-in-step-jobs ul { margin: 6px 0 0; padding-inline-start: 18px; }
 .gtd-tab-count { display: inline-block; margin-inline-start: 6px; min-width: 18px; padding: 0 5px; border-radius: 9px; box-sizing: border-box;
   background: var(--primary); color: var(--primary-foreground); font-size: 11px; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; }
 .gtd-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

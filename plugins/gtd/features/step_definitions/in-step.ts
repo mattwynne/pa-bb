@@ -5,7 +5,7 @@ import type { GtdWorld } from '../support/world.ts';
 import type { Installation } from '../support/installation.ts';
 import { fixture, offlineInstallation, offlineNotes } from '../support/offline.ts';
 
-type InStepWorld = GtdWorld & { installation?: Installation; now: number; logged?: number };
+type InStepWorld = GtdWorld & { installation?: Installation; now: number; logged?: number; checkedAt?: number };
 const view = (world: InStepWorld) => world.installation!.rpcCall('readInStep', {}) as Promise<any>;
 const minute = 60_000;
 const minuteJobs = ['listings', 'projection', 'people_follow', 'todo_audit', 'conversations', 'plugin_requests', 'reactivation'];
@@ -150,7 +150,7 @@ Then('the view does not say GTD and Obsidian agree', async function (this: InSte
 Then('the view names each minute\'s check as not finished since its last run', async function (this: InStepWorld) {
   const read = await view(this);
   assert.deepEqual(read.overdue.map((row: any) => row.job).sort(), [...minuteJobs].sort());
-  for (const row of read.overdue) assert.ok(typeof row.finishedAt === 'number' && row.words.length > 10, JSON.stringify(row));
+  for (const row of read.overdue) assert.ok(typeof row.okAt === 'number' && row.words.length > 10, JSON.stringify(row));
 });
 
 Then('catalog status reports for each scheduled job its last start and finish, coverage, duration and result', async function (this: InStepWorld) {
@@ -179,4 +179,16 @@ Then("catalog status still reports each job's last run", async function (this: I
 });
 Then('that pass logged nothing', function (this: InStepWorld) {
   assert.deepEqual(this.installation!.host.harness.inspection.logEntries.slice(this.logged), []);
+});
+
+Given("the view's last check time is noted", async function (this: InStepWorld) {
+  this.checkedAt = (await view(this)).checkedAt;
+  assert.equal(typeof this.checkedAt, 'number');
+});
+Then('the view names the folder listings and people checks as overdue', async function (this: InStepWorld) {
+  const overdue = (await view(this)).overdue.map((row: any) => row.job);
+  for (const job of ['listings', 'people_follow']) assert.ok(overdue.includes(job), JSON.stringify(overdue));
+});
+Then("the view's last check time has not moved", async function (this: InStepWorld) {
+  assert.equal((await view(this)).checkedAt, this.checkedAt);
 });

@@ -76,7 +76,8 @@ export class Installation {
   }
   private start() {
     const vault = this;
-    return createFakePluginHost({ pluginId: 'gtd', settings: { vaultId: 'vault', ...this.options.settings }, sdk: {
+    return createFakePluginHost({ pluginId: 'gtd', agentSkillIds: ['gtd-projects', 'gtd-review-relationships', 'gtd-review-waiting-for'],
+      settings: { vaultId: 'vault', ...this.options.settings }, sdk: {
       threads: {
         async list({ offset, archived }: { offset?: number; archived?: boolean } = {}) { return offset || archived ? [] : [...vault.links.keys()].map(id => ({ id }) as never); },
         async experimental_listPluginMetadata({ threadIds }: { threadIds?: string[] } = {}) {

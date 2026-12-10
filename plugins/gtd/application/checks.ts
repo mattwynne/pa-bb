@@ -5,11 +5,15 @@ export const jobIntervals = {
 } as const;
 export type Job = keyof typeof jobIntervals;
 /** One run as GTD records it: times, how many notes or entities it covered, and a result category. Never names or content. */
-export type JobRun = { job: Job; startedAt: number; finishedAt: number | null; covered: number | null; ms: number | null; result: string | null };
+export type JobRun = { job: Job; startedAt: number; finishedAt: number | null; covered: number | null; ms: number | null; result: string | null;
+  /** When a run last finished with a result GTD can stand on; a run Obsidian refused or left incomplete does not count. */
+  okAt: number | null };
 export interface CheckStore { put(run: JobRun): void; all(): JobRun[]; owners(): number }
-/** What a run reports: how many it covered, or that and its result. */
+/** What a run reports: how many it covered, or that and its result category, or nothing. */
 export type Outcome = number | { covered: number; result: string } | void;
 
+/** Results after which what the job copies or compares is current. A job that does not record its result counts as run. */
+const ok = new Set(['complete', 'held', 'unread', 'not_recorded']);
 /** The jobs that run once GTD's first imports have finished. */
 const afterImports: Job[] = ['projection', 'people_follow', 'people_versions', 'standards', 'todo_audit', 'conversations'];
 
@@ -18,25 +22,24 @@ export const auditPage = 16;
 
 /**
  * When each scheduled job last started and finished, kept where a restart does not lose it. A job is overdue when it
- * has not finished within three of its intervals while GTD runs. A quiet run logs nothing;
- * this record is how it is seen.
+ * has not finished with a result GTD can stand on within three of its intervals while GTD runs. A quiet run logs nothing; this record is how it is seen.
  */
 export function checks(store: CheckStore, clock: () => number) {
   const startedAt = clock();
   return {
+    /** Run one job's work and record it. A run that reports nothing is recorded as run, with its outcome not recorded. */
     async run<T extends Outcome>(job: Job, work: () => Promise<T> | T): Promise<T> {
       const at = clock(), last = store.all().find(run => run.job === job);
-      store.put({ job, startedAt: at, finishedAt: last?.finishedAt ?? null, covered: last?.covered ?? null, ms: last?.ms ?? null,
-        result: last?.result ?? null });
+      store.put({ finishedAt: null, covered: null, ms: null, result: null, okAt: null, ...last, job, startedAt: at });
       let outcome: Outcome = undefined, result = 'failed';
       try {
         outcome = await work();
-        result = typeof outcome === 'object' ? outcome.result : 'complete';
+        result = typeof outcome === 'object' ? outcome.result : outcome === undefined ? 'not_recorded' : 'complete';
         return outcome as T;
       } finally {
         const finished = clock();
-        store.put({ job, startedAt: at, finishedAt: finished, ms: finished - at, result,
-          covered: typeof outcome === 'number' ? outcome : typeof outcome === 'object' ? outcome.covered : null });
+        store.put({ job, startedAt: at, finishedAt: finished, ms: finished - at, result, okAt: ok.has(result) ? finished : last?.okAt ?? null,
+          covered: typeof outcome === 'number' ? outcome : outcome?.covered ?? null });
       }
     },
     /**
@@ -49,8 +52,8 @@ export function checks(store: CheckStore, clock: () => number) {
       const jobs = (Object.keys(jobIntervals) as Job[]).map(job => {
         const run = runs.get(job), interval = jobIntervals[job];
         return { job, intervalMs: interval, startedAt: run?.startedAt ?? null, finishedAt: run?.finishedAt ?? null,
-          covered: run?.covered ?? null, ms: run?.ms ?? null, result: run?.result ?? null,
-          overdue: !done.has(job) && now - Math.max(run?.finishedAt ?? 0, startedAt) > 3 * interval };
+          covered: run?.covered ?? null, ms: run?.ms ?? null, result: run?.result ?? null, okAt: run?.okAt ?? null,
+          overdue: !done.has(job) && now - Math.max(run?.okAt ?? 0, startedAt) > 3 * interval };
       });
       const owners = store.owners();
       return { checkedAt: now, jobs, auditRotation: { owners, perMinute: auditPage, minutes: Math.ceil(owners / auditPage) } };

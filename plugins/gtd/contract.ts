@@ -193,9 +193,9 @@ export const inStepView = z.object({
   unfollowed: z.array(z.object({ folder: z.enum(['projects', 'areas', 'people']), path: z.string(), name: z.string() }).strict()),
   writing: z.object({ count: z.number().int().nonnegative(), waiting: z.number().int().nonnegative() }).strict(),
   notListed: z.array(z.enum(['projects', 'areas', 'people'])),
-  overdue: z.array(z.object({ job: z.string(), finishedAt: time.nullable(), words: z.string() }).strict()),
+  overdue: z.array(z.object({ job: z.string(), okAt: time.nullable(), words: z.string() }).strict()),
   jobs: z.array(z.object({ job: z.string(), intervalMs: time, startedAt: time.nullable(), finishedAt: time.nullable(),
-    covered: z.number().int().nullable(), ms: time.nullable(), result: z.string().nullable(), overdue: z.boolean() }).strict()),
+    covered: z.number().int().nullable(), ms: time.nullable(), result: z.string().nullable(), okAt: time.nullable(), overdue: z.boolean() }).strict()),
   auditRotation: z.object({ owners: z.number().int().nonnegative(), perMinute: z.number().int().positive(), minutes: z.number().int().nonnegative() }).strict(),
 }).strict();
 

@@ -10,6 +10,7 @@ Feature: GTD works with Obsidian offline
   Scenario: Everything GTD registers is in the offline table
     Then every RPC method, agent tool, mention provider and CLI command GTD registers is in the offline table
     And every entry in the offline table is registered
+    And every agent tool GTD registers is offered to agents
 
   Scenario: A tool missing from the offline table is caught
     When GTD registers a tool the offline table does not name
@@ -25,6 +26,7 @@ Feature: GTD works with Obsidian offline
     When each change GTD owns runs in the same order on both installations
     Then the installation with Obsidian refusing made no call to Obsidian while each change ran
     And each change has the same outcome on both installations
+    And GTD applied each queued request with Obsidian refusing, without calling it
 
   Scenario: What needs another source never calls Obsidian unless that source is Obsidian
     Given Obsidian refuses every call

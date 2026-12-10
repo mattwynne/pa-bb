@@ -29,15 +29,16 @@ export function useInStep(enabled = true, revision = 0) {
   return view;
 }
 
-export function GtdTabs({ active, attention }: { active: 'areas' | 'actions' | 'people' | 'history' | 'obsidian'; attention?: number }) {
-  const read = useInStep(attention === undefined);
-  // Nothing when all agree or the view cannot be read.
-  const count = attention ?? (typeof read === 'object' ? read.attention : 0);
+/** The view tabs. The Obsidian tab counts what needs a look, nothing when all agree, and `?` when the view cannot be read. */
+export function GtdTabs({ active, inStep }: { active: 'areas' | 'actions' | 'people' | 'history' | 'obsidian';
+  inStep?: z.output<typeof inStepView> | 'error' | null }) {
+  const read = useInStep(inStep === undefined), view = inStep === undefined ? read : inStep;
+  const marker = view === 'error' ? ['?', ', state unknown'] : view?.attention ? [view.attention, `, ${view.attention} to check`] : undefined;
   return <nav className="gtd-view-tabs" aria-label="GTD views">
     {views.map(([destination, label]) => <PanelLink key={label} destination={destination}
       aria-current={active === destination.panel ? 'page' : undefined}>{label}
-      {destination === inStepIndex && count > 0 && <span className="gtd-tab-count">
-        <span aria-hidden="true">{count}</span><span className="gtd-visually-hidden">, {count} to check</span>
+      {destination === inStepIndex && marker && <span className="gtd-tab-count">
+        <span aria-hidden="true">{marker[0]}</span><span className="gtd-visually-hidden">{marker[1]}</span>
       </span>}</PanelLink>)}
   </nav>;
 }

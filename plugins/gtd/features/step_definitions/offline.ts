@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { After, Given, Then, When } from '@cucumber/cucumber';
+import { makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
 import type { GtdWorld } from '../support/world.ts';
 import type { Installation } from '../support/installation.ts';
 import { classification, cliClassification, cliGroup, fixture, offlineInstallation, offlineNotes, registered, registeredCli, run }
   from '../support/offline.ts';
 
 type OfflineWorld = GtdWorld & { installation?: Installation; twin?: Installation; notes?: Map<string, string>;
-  results?: { key: string; online?: unknown; offline: unknown; calls: string[] }[]; extra?: string; relationships?: unknown };
+  results?: { key: string; online?: unknown; offline: unknown; calls: string[]; requestId?: string }[]; extra?: string; relationships?: unknown };
 const keys = (group: string) => Object.entries(classification).filter(([, entry]) =>
   (entry.group === 'source' ? `source:${entry.source}` : entry.group) === group).map(([key]) => key);
 const otherSources = () => Object.entries(classification).filter(([, entry]) => entry.group === 'source' && entry.source !== 'obsidian')
@@ -42,6 +43,11 @@ Then('every entry in the offline table is registered', function (this: OfflineWo
   assert.deepEqual([...Object.keys(classification).filter(key => !names.has(key)),
     ...Object.keys(cliClassification).filter(name => !cli.has(name))], []);
 });
+Then('every agent tool GTD registers is offered to agents', async function (this: OfflineWorld) {
+  const { behavior, inspection } = this.installation!.host.harness;
+  const offered = new Set((await behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext())).tools.map(tool => tool.name));
+  assert.deepEqual(inspection.registrations.agentTools.map(tool => tool.name).filter(name => !offered.has(name)), []);
+});
 When('GTD registers a tool the offline table does not name', function (this: OfflineWorld) {
   this.extra = 'gtd_unclassified_probe';
   this.installation!.host.bb.agents.registerTool({ name: this.extra, description: 'Probe.', parameters: {} as never,
@@ -53,6 +59,12 @@ Then('the offline table check names that tool as unclassified', function (this: 
 
 When('each entry that shows is read with Obsidian connected and again with Obsidian refusing every call', async function (this: OfflineWorld) {
   const installation = this.installation!, fx = await fixture(installation);
+  // The request reads name a request GTD has queued, so they read a real one.
+  const request = classification['rpc:addAction']!.input(fx) as { requestId: string };
+  installation.offline = true;
+  await run(installation, 'rpc:addAction', request);
+  await installation.host.harness.behavior.runSchedule('deliver-mutations');
+  fx.earlier.request = request.requestId;
   this.results = [];
   for (const key of keys('shows')) {
     const input = classification[key]!.input(fx);
@@ -69,7 +81,8 @@ Then('the reads with Obsidian refusing made no call to Obsidian', function (this
 });
 Then('each read with Obsidian refusing equals the read with Obsidian connected', function (this: OfflineWorld) {
   for (const row of this.results!) assert.equal(comparable(row.offline), comparable(row.online), row.key);
-  assert.deepEqual(this.results!.filter(row => 'error' in (row.offline as object)).map(row => row.key), []);
+  assert.deepEqual(this.results!.filter(row => 'error' in (row.offline as object) || comparable(row.offline).includes('not_found'))
+    .map(row => row.key), []);
 });
 
 When('each change GTD owns runs in the same order on both installations', async function (this: OfflineWorld) {
@@ -77,18 +90,21 @@ When('each change GTD owns runs in the same order on both installations', async 
   this.results = [];
   for (const key of keys('changes')) {
     const outcomes: unknown[] = [];
-    let calls: string[] = [];
+    let calls: string[] = [], requestId: string | undefined;
     for (const [index, installation] of both.entries()) {
       const fx = await fixture(installation, earlier[index]);
       installation.vaultCalls = [];
-      const outcome = await run(installation, key, classification[key]!.input(fx));
-      if (index === 1) calls = [...installation.vaultCalls];
+      const input = classification[key]!.input(fx) as { requestId?: string };
+      const outcome = await run(installation, key, input);
+      // A queued request is delivered before the next change, so each is applied to the GTD it was made against.
+      if ((outcome as { ok?: unknown }).ok === 'accepted') await installation.host.harness.behavior.runSchedule('deliver-mutations');
+      if (index === 1) { calls = [...installation.vaultCalls]; requestId = (outcome as { ok?: unknown }).ok === 'accepted' ? input.requestId : undefined; }
       outcomes.push(outcome);
       // Later entries name what an earlier change returned, such as its undo token.
       const value = (outcome as { ok?: any }).ok;
       earlier[index]![key] = value?.content ? JSON.parse(value.content[0].text) : value;
     }
-    this.results.push({ key, online: outcomes[0], offline: outcomes[1], calls });
+    this.results.push({ key, online: outcomes[0], offline: outcomes[1], calls, requestId });
   }
 });
 Then('the installation with Obsidian refusing made no call to Obsidian while each change ran', function (this: OfflineWorld) {
@@ -96,6 +112,15 @@ Then('the installation with Obsidian refusing made no call to Obsidian while eac
 });
 Then('each change has the same outcome on both installations', function (this: OfflineWorld) {
   for (const row of this.results!) assert.equal(comparable(row.offline), comparable(row.online), row.key);
+  assert.deepEqual(this.results!.filter(row => 'error' in (row.offline as object) || /"isError":true/.test(comparable(row.offline)))
+    .map(row => row.key), []);
+});
+Then('GTD applied each queued request with Obsidian refusing, without calling it', async function (this: OfflineWorld) {
+  const twin = this.twin!, queued = this.results!.flatMap(({ key, requestId }) => requestId ? [{ key, requestId }] : []);
+  assert.ok(queued.length > 0);
+  const outcomes = await Promise.all(queued.map(async row => `${row.key}: ${await twin.host.harness.behavior.callRpc('mutationOutcome',
+    { requestId: row.requestId }, { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } })}`));
+  assert.deepEqual(outcomes, queued.map(row => `${row.key}: applied`));
 });
 
 When('each entry that needs a source other than Obsidian runs', async function (this: OfflineWorld) {
