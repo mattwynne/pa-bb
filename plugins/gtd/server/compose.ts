@@ -116,11 +116,11 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const tools = new Map<string, AgentTool>();
   const view: BbPluginApi = Object.create(guarded, { agents: { value: Object.create(guarded.agents, {
     registerTool: { value: (tool: AgentTool) => tools.set(tool.name, tool) } }) } });
-  const schedule = jobSchedule(view, jobs);
-  const sync = obsidianSync({ log: bb.log, projectionSdk, run: schedule.run, writes, sources, ready, catalog, areaCatalog, peopleCatalog,
+  const sync = obsidianSync({ log: bb.log, projectionSdk, run: jobs.run, writes, sources, ready, catalog, areaCatalog, peopleCatalog,
     conversationCatalog, production, standards, conversations, profiles, listings, inStepView });
   const imports = oneTimeImports({ log: bb.log, db, projectionSdk, settings, writes, sources, ready, sync, peopleFolder, catalog, areaCatalog,
     peopleCatalog, conversationCatalog, production, profiles, standards, conversations });
+  const schedule = jobSchedule(view, jobs, { writes, imports, ready, sync, production });
   const flowScope = ({ backend, vaultId, projectsFolder, areasFolder }: Config) =>
     createHash('sha256').update(JSON.stringify([backend, vaultId, projectsFolder, areasFolder])).digest('hex');
   registerFlow(schedule.recorded, async () => {
