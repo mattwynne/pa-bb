@@ -28,7 +28,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     scope: () => catalog.scope(), peopleFolder,
     areaOwners: areaRoleOwners({ areasReady: ready.areas, area: localArea, areas: () => areaCatalog.listed(), projects: () => catalog.store.list() }),
     involvedIn: owners => peopleCatalog.involvedIn(owners),
-    settings: () => settings.get(), photoSettings: photoSettingsKey, notes, photos: lookup, noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
+    settings: () => settings.get(), photoSettings: photoSettingsKey, notes, photos: lookup, writes, noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
     roleOwner: roleOwnerTitle({ project: localProject, area: id => areaCatalog.resolve(id) }),
     links: { person: (source, id) => panelHref(recordDestination('people', source, id)),
       note: (path, selection) => obsidianNoteLink(choices.vaults, selection, path) },
@@ -36,12 +36,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   const { findPerson } = operations;
   const personTarget = operations.target;
   const readPersonNote = operations.readNote;
-  /** After a save, or a save refused because the note changed, copy the note as it is now. */
-  const recopy = (ref: z.infer<typeof personReference>, path: string, config: Config, change: Parameters<typeof profiles.saved>[2] = {}) => {
-    const personId = findPerson(ref.id)?.id;
-    return personId ? profiles.saved(personId, path, change,
-      () => new ObsidianBackend(guarded.sdk, scopeFor(config)).readProfile(path, AbortSignal.timeout(15_000))) : Promise.resolve();
-  };
+  const recopy = operations.recopy;
   /** The People folder now, for a role change that names a note GTD has not seen. */
   const readDirectory = async (signal: AbortSignal) => {
     const selection = await configured('projectsFolder');
@@ -50,35 +45,6 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     if (directory.complete) people.reconcile(directory.notes);
     return { complete: directory.complete, notes: new Set(directory.notes.map(note => note.path)) };
   };
-  const savePersonAvatar = (input: z.infer<typeof avatarSave>, signal: AbortSignal) => writes.withWrite(async () => {
-    const { operationId, attachmentOperationId, expectedHash } = input;
-    const ids = { operationId, attachmentOperationId };
-    let dispatched = false;
-    try {
-      const config = await settings.get();
-      const target = personTarget(input, config);
-      const selection = input.selection.kind === 'image' ? input.selection : await lookup.selected(input.selection.candidateId,
-        { source: input.source, id: input.id, version: expectedHash, settings: photoSettingsKey(config) }, signal);
-      if (!selection) return { ...ids, outcome: 'not_saved' as const, reason: 'expired' as const };
-      if ('state' in selection && selection.state === 'unavailable') return { ...ids, outcome: 'not_saved' as const, reason: 'unavailable' as const };
-      if (signal.aborted || photoSettingsKey(await settings.get()) !== photoSettingsKey(config))
-        return { ...ids, outcome: 'not_saved' as const, reason: 'changed' as const };
-      dispatched = true;
-      const result = avatarSaved.parse(await vaultRpc(guarded.sdk, 'savePersonAvatar', { ...target, ...ids, expectedHash,
-        base64: selection.base64, ...(selection.source ? { source: selection.source } : {}) }, signal));
-      if (result.operationId !== operationId || result.attachmentOperationId !== attachmentOperationId) throw new Error('receipt');
-      // The page shows the saved photo at once; the copy then takes the note as the save left it.
-      const mime = photoMime(Buffer.from(selection.base64, 'base64'));
-      if (result.outcome === 'saved_locally_pending_sync') await recopy(input, target.path, config, mime && result.attachmentPath
-        ? { photo: { mime, base64: selection.base64, path: result.attachmentPath, source: selection.source ?? null }, photoUnavailable: false } : {});
-      else if (result.reason === 'changed') await recopy(input, target.path, config);
-      return result;
-    } catch {
-      guarded.log.warn(`GTD avatar_save ${dispatched ? 'uncertain' : 'unavailable'}`);
-      return dispatched ? { ...ids, outcome: 'uncertain' as const }
-        : { ...ids, outcome: 'not_saved' as const, reason: 'unavailable' as const };
-    }
-  });
   const research = dependencies?.researchBio ?? researchPersonBio(guarded, dependencies?.publicRead);
   const bioDrafts = new Map<string, { source: string; id: string; version: string; vault: string; expires: number }>();
   const draftPersonBio = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
@@ -176,7 +142,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   guarded.agents.registerTool({
     name: 'gtd_save_person_avatar', description: 'Save only the explicitly chosen candidate or supplied PNG, JPEG, GIF or WebP image (base64, up to 1 MiB). Use the reviewed note version and two fresh UUIDs. If unconfirmed, inspect both Obsidian receipts before repeating.',
     parameters: avatarSave, async execute(input, context) {
-      try { return { content: [toolText(await savePersonAvatar(input, context.signal))] }; }
+      try { return { content: [toolText(await operations.savePhoto(input, context.signal))] }; }
       catch { return { isError: true, content: [toolText('GTD is shutting down. Check the People note before trying again.')] }; }
     },
   });
@@ -189,7 +155,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
       draftPersonBio(input, context) { return draftPersonBio(input, context.experimental_signal); },
       savePersonBio(input, context) { return savePersonBio(input, context.experimental_signal); },
       lookupPersonAvatar: (input, context) => operations.findPhotos(input, context.experimental_signal),
-      savePersonAvatar(input, context) { return savePersonAvatar(input, context.experimental_signal); },
+      savePersonAvatar: (input, context) => operations.savePhoto(input, context.experimental_signal),
   } satisfies Partial<Handlers> };
 }
 export type PeopleSurface = ReturnType<typeof personSurface>;

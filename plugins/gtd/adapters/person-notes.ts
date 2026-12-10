@@ -2,7 +2,8 @@ import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { obsidianNoteHref } from '../app-routes.ts';
 import { isPersonNotePath } from '../core/relationships.ts';
-import { ObsidianBackend, relativeFolder } from './obsidian.ts';
+import { avatarSaved } from '../person-contract.ts';
+import { ObsidianBackend, relativeFolder, vaultRpc } from './obsidian.ts';
 import { scopeFor, type Config } from './settings.ts';
 
 /** People notes in Obsidian, in the vault the settings name, as commands read them. */
@@ -11,6 +12,11 @@ export function personNotes(sdk: BbPluginApi['sdk']) {
   return {
     /** The note's profile, with the email and links a command may search with. */
     read: (config: Config, path: string, signal: AbortSignal) => backend(config).readPerson(path, signal, true),
+    /** The note's profile now, as GTD copies it. */
+    profile: (config: Config, path: string, signal: AbortSignal) => backend(config).readProfile(path, signal),
+    /** Obsidian's receipt for a photo save, checked against the contract; throws when it cannot be read. */
+    saveAvatar: async (input: { vaultId: string; root: string; path: string; operationId: string; attachmentOperationId: string; expectedHash: string;
+      base64: string; source?: string }, signal: AbortSignal) => avatarSaved.parse(await vaultRpc(sdk, 'savePersonAvatar', input, signal)),
   };
 }
 

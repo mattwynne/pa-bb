@@ -1,6 +1,6 @@
 import { GtdError, safeError } from '../domain/errors.ts';
 import { bioAffiliation } from '../domain/people.ts';
-import type { PeopleCommands, PeopleProfiles, PhotoMime, Profile } from './people.ts';
+import { photoMime, type PeopleCommands, type PeopleProfiles, type PhotoMime, type Profile } from './people.ts';
 
 type Ref = { source: string; id: string };
 /** Which part of the one-time import GTD waits for, as the People doors answer it. */
@@ -20,6 +20,13 @@ type PhotoCandidate = { id: string; provider: 'profile' | 'gravatar' | 'brave'; 
 export type PhotoResults = { version: string; candidates: PhotoCandidate[]; providers: { profiles?: 'no_links' | 'no_match' | 'ready' | 'unavailable';
   contacts: 'unsupported'; gravatar: 'disabled' | 'no_email' | 'no_match' | 'ready' | 'unavailable'; brave: 'unconfigured' | 'no_match' | 'ready' | 'unavailable' } };
 
+/** Obsidian's receipt for a photo save. */
+type PhotoSaved = { operationId: string; attachmentOperationId: string; attachmentPath?: string; outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain';
+  reason?: 'changed' | 'invalid_section' | 'invalid_image' | 'attachment_conflict' | 'busy' | 'expired' | 'unavailable' };
+/** A photo save: the image the owner chose, a candidate or one they supplied, for the note version they reviewed. */
+type PhotoSave = Ref & { expectedHash: string; operationId: string; attachmentOperationId: string;
+  selection: { kind: 'candidate'; candidateId: string } | { kind: 'image'; base64: string; source?: string } };
+
 /** What the People operations need: GTD's People and their copies, the import, the settings, the page links and the People notes. */
 export type PeoplePorts<C extends PersonConfig = PersonConfig> = {
   ready: { people(): boolean; profiles(): boolean };
@@ -36,10 +43,16 @@ export type PeoplePorts<C extends PersonConfig = PersonConfig> = {
   /** The key of the settings a photo candidate is offered under. */
   photoSettings(config: C): string;
   /** People notes in the configured vault. */
-  notes: { read(config: C, path: string, signal: AbortSignal): Promise<PersonNote> };
+  notes: { read(config: C, path: string, signal: AbortSignal): Promise<PersonNote>;
+    profile(config: C, path: string, signal: AbortSignal): Promise<Profile & { version: string }>;
+    saveAvatar(input: NoteTarget & { operationId: string; attachmentOperationId: string; expectedHash: string; base64: string; source?: string },
+      signal: AbortSignal): Promise<PhotoSaved> };
   /** Photo candidates from the person's linked profiles, Gravatar and the image search, each within its own time. */
   photos: { search(scope: PhotoScope, input: { name: string; organization?: string; email?: string; references?: string[] },
-    config: { gravatarEnabled: boolean; braveImageKey?: string }, signal: AbortSignal): Promise<PhotoResults> };
+    config: { gravatarEnabled: boolean; braveImageKey?: string }, signal: AbortSignal): Promise<PhotoResults>;
+    /** A candidate offered for this scope, with its image; none once it has expired or was offered for another scope. */
+    selected(id: string, scope: PhotoScope, signal: AbortSignal): Promise<{ state: 'ready'; base64: string; source?: string } | { state: 'unavailable' } | null> };
+  writes: { withWrite<T>(run: () => Promise<T>): Promise<T> };
   /** The Person whose note is, or was, at this path. */
   noteOwner(path: string): string | undefined;
   /** The note a command reads or writes in the configured vault, or none for another source or any other path. */
@@ -81,6 +94,12 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
     if (personId) profiles.seen(personId, located.path, read.profile);
     const photoContext = bioAffiliation(read.profile.bio ?? undefined) ?? read.profile.organization ?? undefined;
     return { ...read, photoContext };
+  };
+  /** After a save, or a save refused because the note changed, copy the note as it is now. */
+  const recopy = (ref: Ref, path: string, config: C, change: Partial<Profile> = {}) => {
+    const personId = findPerson(ref.id)?.id;
+    return personId ? profiles.saved(personId, path, change,
+      () => ports.notes.profile(config, path, AbortSignal.timeout(15_000))) : Promise.resolve();
   };
   /** A person GTD has, as GTD shows them. */
   const person = (ref: Ref, photo: boolean) => {
@@ -178,6 +197,36 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       throw new Error('Could not start a photo search for this People note.');
     }
   };
-  return { findPerson, target, readNote, read, portrait, list, resolve, involvement, findPhotos };
+  /** Save the photo the owner chose into their note, then copy the note. Uncertain once Obsidian was asked and did not confirm. */
+  const savePhoto = (input: PhotoSave, signal: AbortSignal) => ports.writes.withWrite(async () => {
+    const { operationId, attachmentOperationId, expectedHash } = input;
+    const ids = { operationId, attachmentOperationId };
+    let dispatched = false;
+    try {
+      const config = await ports.settings();
+      const located = target(input, config);
+      const selection = input.selection.kind === 'image' ? input.selection : await ports.photos.selected(input.selection.candidateId,
+        { source: input.source, id: input.id, version: expectedHash, settings: ports.photoSettings(config) }, signal);
+      if (!selection) return { ...ids, outcome: 'not_saved' as const, reason: 'expired' as const };
+      if ('state' in selection && selection.state === 'unavailable') return { ...ids, outcome: 'not_saved' as const, reason: 'unavailable' as const };
+      if (signal.aborted || ports.photoSettings(await ports.settings()) !== ports.photoSettings(config))
+        return { ...ids, outcome: 'not_saved' as const, reason: 'changed' as const };
+      dispatched = true;
+      const result = await ports.notes.saveAvatar({ ...located, ...ids, expectedHash,
+        base64: selection.base64, ...(selection.source ? { source: selection.source } : {}) }, signal);
+      if (result.operationId !== operationId || result.attachmentOperationId !== attachmentOperationId) throw new Error('receipt');
+      // The page shows the saved photo at once; the copy then takes the note as the save left it.
+      const mime = photoMime(Buffer.from(selection.base64, 'base64'));
+      if (result.outcome === 'saved_locally_pending_sync') await recopy(input, located.path, config, mime && result.attachmentPath
+        ? { photo: { mime, base64: selection.base64, path: result.attachmentPath, source: selection.source ?? null }, photoUnavailable: false } : {});
+      else if (result.reason === 'changed') await recopy(input, located.path, config);
+      return result;
+    } catch {
+      ports.warn(`GTD avatar_save ${dispatched ? 'uncertain' : 'unavailable'}`);
+      return dispatched ? { ...ids, outcome: 'uncertain' as const }
+        : { ...ids, outcome: 'not_saved' as const, reason: 'unavailable' as const };
+    }
+  });
+  return { findPerson, target, readNote, recopy, read, portrait, list, resolve, involvement, findPhotos, savePhoto };
 }
 export type PeopleOperations = ReturnType<typeof peopleOperations>;
