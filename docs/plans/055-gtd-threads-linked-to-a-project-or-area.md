@@ -1,6 +1,6 @@
 # 055 — GTD keeps its own record of which BB thread belongs to which Project or Area
 
-**Status** · 17a implemented; verification, review and go-live in progress. 17b (the pages) follows. Follows [053](053-gtd-cli-and-last-handlers-one-operation.md). Decision: [ADR 0015](../adrs/0015-gtd-owns-its-conversation-links.md).
+**Status** · 17a delivered and running on local-path BB. 17b (the pages) follows, after the Area slice. Follows [053](053-gtd-cli-and-last-handlers-one-operation.md). Decision: [ADR 0015](../adrs/0015-gtd-owns-its-conversation-links.md).
 
 A Project's or Area's conversations are of two kinds: email correspondence and BB threads. GTD already kept its own record of the email. It now keeps its own record of the threads too: which BB thread belongs to which Project or Area, with a display copy of each thread (title, archived, created, last refreshed). GTD follows BB by events, with a bounded scheduled refresh by ID as the backstop. Reads never ask BB.
 
@@ -91,7 +91,11 @@ Unit tests 299, specs 238 and 73 scenarios, UI tests 35, typecheck clean.
 - **Registrations.** Captured in a fake host, the agent tools, RPC methods, CLI and its help, schedules, services, mention providers, settings and the offline classification are the same as the build before. The only difference is five thread event handlers, for `thread.created`, `thread.idle`, `thread.archived`, `thread.deleted` and `thread.unarchived`.
 - **Rendered review.** The review script, run in a disposable BB with synthetic data, renders and checks every page at desktop and phone widths and by keyboard. The first 17a build passed the full run, with the same 211 evidence files as the build before. The full run on the final build did not complete: two other workers' browser runs on the same host used up its memory, and four attempts each stopped at a different step, none involving threads. Between them they passed every page check up to the Project actions list at phone width. Nothing between the two builds touches a page, panel, style or contract file. The orchestrating thread accepted go-live on that difference and on a comparison of the owner's real pages before and after the reload, which had to match exactly. A full run on the final build follows when the host is free.
 - **Inbox Zero.** Its typecheck, tests (158, 152 passing, 6 skipped) and iCloud sync rehearsal (12, 9 passing, 3 skipped) give the same counts against the build before and this one. The rehearsal ran in a disposable job with a short temporary folder, because the sync socket path is too long under the job's own folder.
-- **Live.** To be added after the reload: the import's log line and the status counts on the owner's data.
+- **Live.** 17a went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data. Before it, GTD's database was backed up and the vault folders checksummed. On the owner's data the import logged 69 links on 69 threads with 5 unknown targets and none kept; status counts 49 Project links (32 on archived threads), 20 Area links (17 archived) and no copy failures. The first scheduled pass refreshed all 69 threads by ID in 12 ms, changing none. Every minute job ran after the reload, none was overdue, and no warning appeared.
+- **The owner's pages, before and after the reload.** 316 of 322 pages were identical. Six differed, each for a reason outside the build, checked by the orchestrating thread before it confirmed go-live:
+  - Four Projects: the same actions, but a "held: unavailable" marker had gone. GTD had set those holds during the host's memory stall before the reload, when Obsidian's scan timed out; the reload cleared them, and no hold code is in this slice.
+  - One person: the note was edited through Obsidian by another thread 23 seconds before the reload, the only vault file changed since the backup. GTD only copied it.
+  - One Project: one action moved from to-do to done, by the owner during the reload. The change was written to its note nine minutes later, after which GTD and Obsidian agreed.
 
 ## Review
 
