@@ -173,7 +173,7 @@ try {
   await setPreference('sidebar.sortDirection', 'ascending');
   console.log(`Evidence: ${artifacts}`);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  const modes = [...(flowPreview ? ['flow-history'] : []), 'browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'people-directory', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-status', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'area-mail', 'composer-project', 'in-step'];
+  const modes = [...(flowPreview ? ['flow-history'] : []), 'browser-flow', 'normal', 'empty', 'error', 'loading', 'missing', 'malformed', 'area-boundary', 'relationships', 'people-relationships', 'people-directory', ...(peoplePreview ? ['person-avatar'] : []), 'project-actions', 'project-status', 'project-done-return', 'create-project', 'area-standard', 'area-actions', 'area-relationship-review', 'action-contexts', 'section-filters', 'auto-refresh', 'project-actions-list', 'correspondence', 'archived-window', 'area-mail', 'composer-project', 'in-step'];
   const selectedModes = process.env.BB_REVIEW_MODE?.split(',');
   const reviewedModes = native ? ['native-refresh'] : selectedModes ? modes.filter(mode => selectedModes.includes(mode)) : modes;
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
@@ -247,6 +247,18 @@ try {
     // Days as GTD counts them, in Vancouver (UTC-7 all year), so the dates are right at any hour.
     const snoozeDate = offset => new Date(Date.now() - 7 * 3600000 + offset * 86400000).toISOString().slice(0, 10);
     let workshopArchived = false;
+    // The Archived list GTD keeps whole, newest first, and an Active list that is full with its snoozed one.
+    let windowArchived = 3, windowActiveFull = false;
+    const fullWords = 'Nothing changed: Active is full. A project keeps at most 40 active and snoozed conversations together; archive one to make room.';
+    const windowCorrespondence = () => ({
+      active: { links: Array.from({ length: windowActiveFull ? 39 : 1 }, (_, n) => ({ title: `Active conversation ${n + 1}`,
+        url: `https://mail.google.com/mail/u/0/#inbox/active${n + 1}` })) },
+      archived: { links: Array.from({ length: windowArchived }, (_, n) => ({
+        title: `Archived conversation ${windowArchived - n} about the workshop schedule and the supplies order`,
+        url: `https://mail.google.com/mail/u/0/#all/archived${windowArchived - n}` })) },
+      snoozed: { links: windowActiveFull ? [{ title: 'Snoozed conversation', url: 'https://mail.google.com/mail/u/0/#inbox/snoozed',
+        returnDate: snoozeDate(30) }] : [] },
+    });
     let unread = 2, areaUnread = true;
     const composerArea = { id: 'Areas/Practice/Café #50%.md', title: 'Café #50%' };
     const composerAreaRef = { source: 'one', id: composerArea.id };
@@ -602,14 +614,18 @@ try {
           result = { status: archiveOutcome };
         }
       }
-      if (method === 'addCorrespondence') {
+      if (mode === 'archived-window' && ['readCorrespondence', 'refreshCorrespondence', 'addCorrespondence'].includes(method)) {
+        const correspondence = windowCorrespondence(), ok = { status: 'ok', unread: 0, sender: 'Test Sender', latestAt: '2026-11-25T12:00:00.000Z' };
+        result = method === 'readCorrespondence' ? correspondence : method === 'addCorrespondence' ? { code: 'invalid_section', nextAction: fullWords }
+          : { correspondence, mail: correspondence.active.links.map(({ url }) => ({ url, mail: ok })), returned: [], snoozedMailIncomplete: false };
+      } else if (method === 'addCorrespondence') {
         assert.deepEqual({ source: input.source, id: input.id, url: input.url, title: input.title },
           { source: 'one', id: projectId, url: archiveUrl, title: archiveTitle });
         assert.match(input.operationId, /^[0-9a-f-]{36}$/);
         attached.push({ url: input.url, title: input.title });
         result = { state: 'added', status: 'active', conversationId: 'a'.repeat(64), operationId: input.operationId };
       }
-      if (method === 'readCorrespondence' || method === 'refreshCorrespondence') {
+      else if (method === 'readCorrespondence' || method === 'refreshCorrespondence') {
         if (method === 'readCorrespondence') {
           correspondenceReads++;
           await heldCorrespondence;
@@ -2052,6 +2068,60 @@ try {
       assert.equal(actionCreations.length, 2);
       assert.deepEqual(actionCreations.map(({ requestId, ...input }) => input),
         Array(2).fill({ ...ref, kind: 'project', version: actionVersion, line: 1 }));
+    } else if (mode === 'archived-window') {
+      await openLearning();
+      await link(title).click();
+      const correspondence = nav.getByRole('region', { name: 'Correspondence' });
+      const archived = () => correspondence.getByRole('link', { name: /^Archived conversation / });
+      const newest = (count, shown) => Array.from({ length: shown }, (_, n) =>
+        `Archived conversation ${count - n} about the workshop schedule and the supplies order`);
+      for (const count of [3, 41, 200]) {
+        windowArchived = count;
+        await page.reload();
+        await correspondence.getByRole('link', { name: 'Active conversation 1' }).waitFor();
+        // The filter is reached and changed with the keyboard.
+        const menu = correspondence.getByRole('group', { name: 'Conversation status' });
+        await correspondence.getByLabel('Filter by conversation status', { exact: true }).focus();
+        await page.keyboard.press('Enter');
+        await page.keyboard.press('Tab');
+        await page.keyboard.press('ArrowDown');
+        assert.ok(await menu.getByRole('radio', { name: 'Archived', exact: true }).isChecked());
+        await page.keyboard.press('Escape');
+        await menu.waitFor({ state: 'hidden' });
+        await archived().first().waitFor();
+        assert.deepEqual(await archived().allTextContents(), newest(count, Math.min(count, 40)));
+        const older = correspondence.getByRole('button', { name: /^Show older conversations/ });
+        for (let shown = 40; shown < count; shown += 40) {
+          await archived().last().focus();
+          await page.keyboard.press('Tab');
+          assert.ok(await older.evaluate(node => node === document.activeElement && node.matches(':focus-visible')));
+          assert.equal(await older.textContent(), `Show older conversations (${count - shown} more)`);
+          if (shown === 40) await page.screenshot({ path: join(artifacts, `archived-window-${count}-${width}.png`) });
+          await page.keyboard.press('Enter');
+          // Focus moves to the first conversation the button showed.
+          assert.equal(await page.evaluate(() => document.activeElement?.textContent), newest(count, shown + 1).at(-1));
+          assert.equal(await archived().count(), Math.min(count, shown + 40));
+        }
+        assert.equal(await older.count(), 0);
+        assert.deepEqual(await archived().allTextContents(), newest(count, count));
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+        await writeFile(join(artifacts, `archived-window-${count}-${width}.aria.txt`), await correspondence.ariaSnapshot());
+        await page.screenshot({ path: join(artifacts, `archived-window-${count}-all-${width}.png`), fullPage: count < 200 });
+      }
+      // Active is full: attaching another is refused in words that say so.
+      windowActiveFull = true;
+      windowArchived = 41;
+      await page.reload();
+      await correspondence.getByRole('link', { name: 'Active conversation 39' }).waitFor();
+      await correspondence.getByText('Find and attach', { exact: true }).press('Enter');
+      const search = correspondence.getByRole('searchbox', { name: 'Search archived mail' });
+      await search.fill(archiveTitle);
+      await search.press('Enter');
+      await correspondence.getByRole('button', { name: 'Verify ' + archiveTitle + ' in reader@example.test' }).press('Enter');
+      await correspondence.getByRole('button', { name: 'Attach verified conversation' }).press('Enter');
+      await correspondence.getByText(fullWords, { exact: true }).waitFor();
+      assert.equal(await correspondence.getByRole('status').filter({ hasText: fullWords }).count(), 1);
+      await page.screenshot({ path: join(artifacts, `archived-window-active-full-${width}.png`) });
     } else if (mode === 'correspondence') {
       await openLearning();
       const areaUrl = page.url();

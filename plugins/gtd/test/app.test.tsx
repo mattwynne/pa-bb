@@ -524,6 +524,7 @@ test('a long Archived list shows its newest 40 first and reveals older ones 40 a
   fireEvent.click(slot.getByRole('button', { name: 'Show older conversations (10 more)' }));
   expect(rows()).toEqual(archived.map(row => row.title));
   expect(slot.queryByRole('button', { name: /Show older/ })).toBeNull();
+  expect(document.activeElement?.textContent).toBe('Old 10');
   expect(lookups).toBe(0);
   slot.lifecycle.unmount();
 });

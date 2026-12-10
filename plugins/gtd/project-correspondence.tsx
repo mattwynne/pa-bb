@@ -86,6 +86,9 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
   const filterGroup = useId();
   const [filter, setFilter] = useState<ConversationFilter>('active');
   const [older, setOlder] = useState(pageSize);
+  // After "Show older", focus moves to the first conversation it showed, so the keyboard keeps its place.
+  const rows = useRef<HTMLDivElement>(null), revealed = useRef<number>(undefined);
+  useEffect(() => { rows.current?.querySelectorAll('li')[revealed.current ?? -1]?.querySelector('a')?.focus(); }, [older]);
   const [conversations, setConversations] = useState<z.infer<typeof projectCorrespondence>>();
   const [mail, setMail] = useState<Map<string, MailStatus>>(new Map());
   const [readError, setReadError] = useState(false);
@@ -209,11 +212,11 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
     {!conversations && !readError && !waiting && <p role="status">Loading correspondence…</p>}
     {conversations && selected && <>
       {selected.links.length
-        ? <ConversationRows key={filter} links={filter === 'archived' ? selected.links.slice(0, older) : selected.links} mail={filter === 'active' ? mail : undefined}
-          busy={busy} saving={saving} onChange={filter === 'active' ? change : undefined} />
+        ? <div ref={rows}><ConversationRows key={filter} links={filter === 'archived' ? selected.links.slice(0, older) : selected.links}
+          mail={filter === 'active' ? mail : undefined} busy={busy} saving={saving} onChange={filter === 'active' ? change : undefined} /></div>
         : <p className="gtd-empty" role="status">No {filter} conversations.</p>}
       {filter === 'archived' && selected.links.length > older && <button className="gtd-load-more" type="button"
-        onClick={() => setOlder(shown => shown + pageSize)}>Show older conversations ({selected.links.length - older} more)</button>}
+        onClick={() => { revealed.current = older; setOlder(older + pageSize); }}>Show older conversations ({selected.links.length - older} more)</button>}
       {!!conversations.snoozed.links.length && <details className="gtd-correspondence-snoozed">
         <summary>Snoozed conversations ({conversations.snoozed.links.length})</summary>
         {snoozedMailIncomplete && <p role="status">Unread status is unavailable for some snoozed conversations. Their return dates still apply.</p>}
