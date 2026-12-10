@@ -16,12 +16,10 @@ import { reference } from '../contract.ts';
 import { obsidianNoteHref, panelHref, recordDestination } from '../app-routes.ts';
 import { GtdError, safeError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
-import { toolText, type Handlers } from './answers.ts';
+import { answerTool, toolText, type Handlers } from './answers.ts';
 
 export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   const { settings, choices, writes, catalog, areaCatalog, peopleCatalog, ready, localProject, localArea, peopleFolder, people, profiles, configured, backendFor, imports, dependencies } = gtd;
-  const personToolNames = ['gtd_read_person', 'gtd_lookup_person_avatar', 'gtd_save_person_avatar', 'gtd_draft_person_bio',
-    'gtd_list_people', 'gtd_list_person_relationships'] as const;
   const lookup = new PersonLookup(dependencies?.avatarFetch ?? fetch, (stage, category) => guarded.log.warn(`GTD avatar_${stage} ${category}`),
     Date.now, dependencies?.publicRead);
   /** A Person by ID or by any path their note has had, or a People note GTD has not seen yet. */
@@ -242,7 +240,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     }
   });
   guarded.agents.registerTool({
-    name: personToolNames[3], parameters: personReference,
+    name: 'gtd_draft_person_bio', parameters: personReference,
     description: 'On request, draft a short public bio for one exact GTD People note. Opens an editable review form with source links. Saves only after the user selects Save bio. Inspect the Obsidian receipt before retrying an unconfirmed save.',
     async execute(input, context) {
       const draft = await draftPersonBio(input, context.signal);
@@ -261,7 +259,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     },
   });
   guarded.agents.registerTool({
-    name: personToolNames[0], description: 'Open a person by exact source and Person ID (or People note path) from the People directory or GTD relationships. Shows GTD\'s copy of their profile, with Obsidian offline: the page link, the Obsidian link when their note is there, the photo if any, and the version of the note it was copied from. Until GTD has copied the profiles, says the copy is waiting and why.',
+    name: 'gtd_read_person', description: 'Open a person by exact source and Person ID (or People note path) from the People directory or GTD relationships. Shows GTD\'s copy of their profile, with Obsidian offline: the page link, the Obsidian link when their note is there, the photo if any, and the version of the note it was copied from. Until GTD has copied the profiles, says the copy is waiting and why.',
     parameters: personReference, async execute(input, context) {
       try {
         const page = await readPerson(input, context.signal);
@@ -272,24 +270,16 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
       } catch { return { isError: true, content: [toolText('Could not open this person.')] }; }
     },
   });
+  answerTool(guarded, {
+    name: 'gtd_list_people', parameters: peopleListInput,
+    description: 'List every Person GTD has, from its copy of their profiles, each with its Person ID and note path. Complete with Obsidian offline; includes a person whose note has gone, marked noteMissing. To filter, supply an exact Area source and ID from gtd_list_areas. Matches include people with roles in the Area or its assigned projects. Pass nextOffset as offset with the same filter to continue. Until GTD has copied the profiles, says the copy is waiting and why.' },
+    (input) => listPeople(input), toolText('Could not load People.'));
+  answerTool(guarded, {
+    name: 'gtd_list_person_relationships', parameters: personReference,
+    description: 'List every Area and project where a person has a role, by exact source and Person ID or People note path. Read-only and complete.' },
+    (input, context) => listPersonRelationships(input, context.signal), toolText('Could not load related Areas and projects.'));
   guarded.agents.registerTool({
-    name: personToolNames[4], parameters: peopleListInput,
-    description: 'List every Person GTD has, from its copy of their profiles, each with its Person ID and note path. Complete with Obsidian offline; includes a person whose note has gone, marked noteMissing. To filter, supply an exact Area source and ID from gtd_list_areas. Matches include people with roles in the Area or its assigned projects. Pass nextOffset as offset with the same filter to continue. Until GTD has copied the profiles, says the copy is waiting and why.',
-    async execute(input) {
-      try { return { content: [toolText(listPeople(input))] }; }
-      catch { return { isError: true, content: [toolText('Could not load People.')] }; }
-    },
-  });
-  guarded.agents.registerTool({
-    name: personToolNames[5], parameters: personReference,
-    description: 'List every Area and project where a person has a role, by exact source and Person ID or People note path. Read-only and complete.',
-    async execute(input, context) {
-      try { return { content: [toolText(await listPersonRelationships(input, context.signal))] }; }
-      catch { return { isError: true, content: [toolText('Could not load related Areas and projects.')] }; }
-    },
-  });
-  guarded.agents.registerTool({
-    name: personToolNames[1], description: 'On request, look up photos for an exact People note. Review source pages and thumbnails with the user and obtain their explicit choice before saving. Candidates expire.',
+    name: 'gtd_lookup_person_avatar', description: 'On request, look up photos for an exact People note. Review source pages and thumbnails with the user and obtain their explicit choice before saving. Candidates expire.',
     parameters: avatarLookup, async execute(input, context) {
       try {
         const { candidates, providers, version } = await lookupPersonAvatar(input, context.signal);
@@ -300,7 +290,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     },
   });
   guarded.agents.registerTool({
-    name: personToolNames[2], description: 'Save only the explicitly chosen candidate or supplied PNG, JPEG, GIF or WebP image (base64, up to 1 MiB). Use the reviewed note version and two fresh UUIDs. If unconfirmed, inspect both Obsidian receipts before repeating.',
+    name: 'gtd_save_person_avatar', description: 'Save only the explicitly chosen candidate or supplied PNG, JPEG, GIF or WebP image (base64, up to 1 MiB). Use the reviewed note version and two fresh UUIDs. If unconfirmed, inspect both Obsidian receipts before repeating.',
     parameters: avatarSave, async execute(input, context) {
       try { return { content: [toolText(await savePersonAvatar(input, context.signal))] }; }
       catch { return { isError: true, content: [toolText('GTD is shutting down. Check the People note before trying again.')] }; }

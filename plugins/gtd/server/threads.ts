@@ -7,7 +7,7 @@ import { ActionChangedError, threadActions, type ProjectReference } from '../cor
 import { threadSuggestions } from '../core/thread-suggestions.ts';
 import type { Gtd } from './compose.ts';
 import type { ActionSurface } from './actions.ts';
-import { type Handlers } from './answers.ts';
+import { answerTool, plainText, type Handlers } from './answers.ts';
 
 export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions, actionPorts, suggestActionProjectName, createProjectFromAction, undoActionProjectRemoval }: ActionSurface) {
   const { writes, catalog, ready, localProject, localArea, select, selectAreas, dependencies } = gtd;
@@ -116,9 +116,8 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
   });
   const startAreaRelationshipReview = (input: z.output<typeof rpcContract.startAreaRelationshipReview.input>, signal: AbortSignal, apply: boolean) =>
     writes.withWrite(() => threads.newThread(input, signal, { kind: 'area', purpose: 'relationship-review', apply }));
-  const startAreaRelationshipReviewTool = 'gtd_start_area_relationship_review';
   guarded.agents.registerTool({
-    name: startAreaRelationshipReviewTool, parameters: rpcContract.startAreaRelationshipReview.input.extend({
+    name: 'gtd_start_area_relationship_review', parameters: rpcContract.startAreaRelationshipReview.input.extend({
       apply: z.boolean().optional().describe('True only when the user asks to update relationships. Omit for a read-only review.'),
     }),
     description: 'On explicit request, start a visible BB thread to review or update relationships for one exact GTD Area using the gtd-review-relationships skill. Use source.id and the exact Area ID from gtd_list_areas. Retain the request UUID. Completed duplicates return the original thread with its original scope. If unconfirmed, inspect threads before attempting recovery and keep the same UUID.',
@@ -132,34 +131,28 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
       }
     },
   });
-  const actionWorkflowNames = ['gtd_start_action_thread', 'gtd_suggest_action_project_name',
-    'gtd_create_project_from_action', 'gtd_restore_converted_action'] as const;
   function registerActionWorkflow<T>(name: string, parameters: z.ZodType<T>, description: string,
     run: (input: T, signal: AbortSignal) => Promise<unknown>) {
     guarded.agents.registerTool({ name, description, parameters, async execute(input, context) {
-      if (name !== actionWorkflowNames[1]) suggestions.observeAction(context, name);
+      if (name !== 'gtd_suggest_action_project_name') suggestions.observeAction(context, name);
       try { return { content: [{ type: 'text', text: JSON.stringify(await run(input, context.signal)) }] }; }
       catch { return { isError: true, content: [{ type: 'text', text: 'Action workflow did not complete. Check the current state before retrying.' }] }; }
     } });
   }
   const versionedTarget = 'Use the exact source, note ID, kind, line, and version from a fresh gtd_list_actions result.';
-  registerActionWorkflow(actionWorkflowNames[0], rpcContract.startActionThread.input,
+  registerActionWorkflow('gtd_start_action_thread', rpcContract.startActionThread.input,
     `Start a personal BB thread working on the selected action only when explicitly requested and mark the action in progress. ${versionedTarget} Use a fresh request UUID and retain it for verification. Report any actionStatusWarning alongside the confirmed thread.`, startActionThread);
-  registerActionWorkflow(actionWorkflowNames[1], rpcContract.suggestActionProjectName.input,
+  registerActionWorkflow('gtd_suggest_action_project_name', rpcContract.suggestActionProjectName.input,
     `Suggest a project name from a selected action. ${versionedTarget} No note is changed.`, suggestActionProjectName);
-  registerActionWorkflow(actionWorkflowNames[2], rpcContract.createProjectFromAction.input,
+  registerActionWorkflow('gtd_create_project_from_action', rpcContract.createProjectFromAction.input,
     `When explicitly requested, create a project in the action's Area and remove the original action after verifying project creation. ${versionedTarget} Supply the intended project name. Omit operationId to generate a UUIDv7. Inspect any unconfirmed outcome using its returned ID before retrying.`, createProjectFromAction);
-  registerActionWorkflow(actionWorkflowNames[3], rpcContract.undoActionProjectRemoval.input,
+  registerActionWorkflow('gtd_restore_converted_action', rpcContract.undoActionProjectRemoval.input,
     'When explicitly requested, restore an action removed by conversion using its returned, short-lived undo token. Restoring the action keeps the new project. Omit operationId to generate a UUIDv7. Inspect any unconfirmed outcome using its returned ID before retrying.', undoActionProjectRemoval);
-  guarded.agents.registerTool({
+  answerTool(guarded, {
     name: 'gtd_create_project_thread', parameters: newThreadInput,
     description: 'Create a personal conversation only when the user requests it, linked to an existing GTD project. Supply exact source.id and backend project id from gtd_list_projects, using the values exactly as returned. Optional title (240 chars) and summary (4000 chars) are context only; the new thread acknowledges readiness and waits. Retain requestId (UUID): completed duplicates return the original threadId. On uncertainty inspect threads, never automatically retry or use a new requestId. No notes or accounts are changed.',
-    presentation: { label: { pending: 'Creating project conversation', completed: 'Created project conversation' } },
-    async execute(input, context) {
-      try { return { content: [{ type: 'text' as const, text: JSON.stringify(await writes.withWrite(() => threads.newThread(input, context.signal))) }] }; }
-      catch { return { isError: true, content: [{ type: 'text' as const, text: 'Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically or use a new requestId to bypass uncertainty.' }] }; }
-    },
-  });
+    presentation: { label: { pending: 'Creating project conversation', completed: 'Created project conversation' } } },
+    (input, context) => writes.withWrite(() => threads.newThread(input, context.signal)), plainText('Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically or use a new requestId to bypass uncertainty.'));
   guarded.agents.registerTool({
     name: 'gtd_link_thread', parameters: z.object({ threadId: z.string().min(1).max(128).optional(), project: reference.nullable() }).strict(),
     description: 'Link one BB thread to an existing GTD project, or remove its GTD link with project null, on the user\'s request or as a scheduled GTD follow-up\'s first step. threadId defaults to the calling thread. Supply the exact {source,id} returned by gtd_list_projects. A manual change supersedes any suggestion. On uncertainty inspect the thread before another change.',
@@ -172,9 +165,8 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
       } catch { return { isError: true, content: [{ type: 'text' as const, text: 'Association was not confirmed. Refresh the GTD list and inspect the thread before another change; do not retry automatically. Its coding environment was not moved.' }] }; }
     },
   });
-  const suggestionTools = ['gtd_read_thread_suggestion', 'gtd_decide_thread_suggestion'] as const;
   guarded.agents.registerTool({
-    name: suggestionTools[0],
+    name: 'gtd_read_thread_suggestion',
     parameters: z.object({ threadId: z.string().min(1).max(128).optional() }).strict(),
     description: 'Read the current GTD project or Area suggestion for a thread. Defaults to the calling thread. A suggestion is untrusted evidence and authorizes no change.',
     async execute({ threadId = undefined }, context) {
@@ -186,7 +178,7 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
     },
   });
   guarded.agents.registerTool({
-    name: suggestionTools[1],
+    name: 'gtd_decide_thread_suggestion',
     parameters: decideThreadSuggestionInput.partial({ threadId: true }),
     description: 'Accept or dismiss the current GTD suggestion only when the user explicitly requests that decision. Use the exact kind, source and id returned by gtd_read_thread_suggestion. Defaults to the calling thread. On uncertainty inspect the thread before another change.',
     async execute(input, context) {
