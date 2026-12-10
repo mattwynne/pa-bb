@@ -11,6 +11,7 @@ export const jobTable = {
   standards:       { every: 5 * minute,  starts: 'projection' },
   todo_audit:      { every: minute,      starts: 'production-action-delivery' },
   conversations:   { every: minute,      starts: 'production-action-delivery' },
+  thread_links:    { every: minute,      starts: 'production-action-delivery' },
   imports:         { every: minute,      starts: 'production-action-delivery' },
   plugin_requests: { every: minute,      starts: 'deliver-mutations' },
   reactivation:    { every: minute,      starts: 'project-reactivation' },
@@ -28,7 +29,7 @@ export type Outcome = number | { covered: number; result: string } | void;
 /** Results after which what the job copies or compares is current. A job that does not record its result counts as run. */
 const ok = new Set(['complete', 'held', 'unread', 'not_recorded']);
 /** The jobs that run once GTD's first imports have finished. */
-const afterImports: Job[] = ['projection', 'people_follow', 'people_versions', 'standards', 'todo_audit', 'conversations'];
+const afterImports: Job[] = ['projection', 'people_follow', 'people_versions', 'standards', 'todo_audit', 'conversations', 'thread_links'];
 
 /** How many owner notes the TODO audit reads each minute. */
 export const auditPage = 16;

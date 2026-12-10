@@ -21,7 +21,13 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
     },
     blocked: imports.blockedUntilImport, waiting: () => imports.importWaiting().message, invalidate, newId: randomUUID,
     emoji: { leading: leadingEmoji, choose: async (title, signal) => parseProjectEmoji(await (dependencies?.chooseEmoji ?? chooseProjectEmoji)(title, signal)) },
-    archiveThreads: (project, signal, keep) => archiveConversations(guarded, readSignal => gtd.linked({ ...project, kind: 'project' }, readSignal), signal, keep),
+    archiveThreads: (project, signal, keep) => {
+      const linked = () => gtd.linked({ ...project, kind: 'project' });
+      return archiveConversations(guarded, { linked, lock: gtd.threadLock, stillLinked: threadId => {
+        const { references } = linked();
+        return gtd.threadLinks.links([threadId]).some(link => link.kind === 'project' && link.source === project.source && references.includes(link.id));
+      } }, signal, keep);
+    },
     warn: line => guarded.log.warn(line), diagnose: (stage, error, signal) => diagnose(stage, safeError(error, signal).code),
     list: (input, signal, owner) => list(input, signal, owner) };
   const operations = projectOperations(ports), areaOps = areaOperations(ports);

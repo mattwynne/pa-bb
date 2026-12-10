@@ -14,6 +14,9 @@ export type Thread = {
   project?: Ref | Record<string, unknown>; area?: Ref | Record<string, unknown>;
   /** The request GTD started the thread for, as it records it in the thread's metadata. */
   creationRequest?: string;
+  title?: string; createdAt?: number; archivedAt?: number;
+  /** The plugin that started the thread, as BB records it. */
+  originPluginId?: string;
 };
 
 /** A synthetic BB thread host: it lists, links, archives (with everything under a thread, as BB does) and spawns threads. */
@@ -51,24 +54,36 @@ export class ThreadHost {
     return [id, ...under.flatMap(t => this.tree(t.id))];
   }
   archived() { return [...this.threads.values()].filter(t => t.archived).map(t => t.id).sort(); }
+  /** BB's archive clock, for the order it lists archived threads in. */
+  clock = 0;
+  /** A thread as BB answers it. */
+  dto(t: Thread) {
+    return { id: t.id, title: t.title ?? null, titleFallback: t.title ? null : `Thread ${t.id}`, createdAt: t.createdAt ?? 1,
+      status: t.status ?? 'idle', parentThreadId: t.parentThreadId ?? null, lifecycleOwnerThreadId: t.lifecycleOwnerThreadId ?? null,
+      sourceThreadId: t.sourceThreadId ?? null, visibility: t.visibility ?? 'visible', archivedAt: t.archived ? t.archivedAt ?? 1 : null,
+      originPluginId: t.originPluginId ?? null };
+  }
   sdk() {
     const host = this;
     const metadata = (t: Thread) => ({ ...(t.project && { project: t.project }), ...(t.area && { area: t.area }) });
     return {
       projects: { list: async () => [{ id: 'personal', kind: 'personal' }] },
       threads: {
-        async list({ archived = false, offset = 0, ...rest }: { archived?: boolean; offset?: number; includeHidden?: boolean; limit?: number; signal?: AbortSignal } = {}) {
-          host.calls.push(`list archived=${archived} offset=${offset} includeHidden=${rest.includeHidden} limit=${rest.limit}`);
-          const page = [...host.threads.values()].filter(t => !t.deleted && !!t.archived === archived).slice(offset, offset + 100);
-          return (host.onList ? host.onList(page, { archived, offset }) : page).map(t => ({
-            id: t.id, status: t.status ?? 'idle', parentThreadId: t.parentThreadId ?? null, lifecycleOwnerThreadId: t.lifecycleOwnerThreadId ?? null,
-            sourceThreadId: t.sourceThreadId ?? null, visibility: t.visibility ?? 'visible', archivedAt: t.archived ? 1 : null }));
+        async list({ archived, offset = 0, threadIds, originPluginId, ...rest }: { archived?: boolean; offset?: number; includeHidden?: boolean;
+          limit?: number; threadIds?: readonly string[]; originPluginId?: string; signal?: AbortSignal } = {}) {
+          host.calls.push(`list ${threadIds ? `threadIds=${threadIds.join(',')} ` : ''}${originPluginId ? `originPluginId=${originPluginId} ` : ''}` +
+            `archived=${archived} offset=${offset} includeHidden=${rest.includeHidden} limit=${rest.limit}`);
+          const page = [...host.threads.values()].filter(t => !t.deleted && (archived === undefined || !!t.archived === archived)
+            && (!threadIds || threadIds.includes(t.id)) && (!originPluginId || t.originPluginId === originPluginId))
+            .sort((a, b) => archived ? (b.archivedAt ?? 0) - (a.archivedAt ?? 0) : 0).slice(offset, offset + (rest.limit ?? 100));
+          return (host.onList ? host.onList(page, { archived: !!archived, offset }) : page).map(t => host.dto(t));
         },
         async experimental_listPluginMetadata({ threadIds }: { threadIds: string[] }) {
           host.calls.push(`listPluginMetadata ${threadIds.join(',')}`);
           return { threads: threadIds.flatMap(id => {
             const t = host.threads.get(id);
-            return t && (t.project || t.area) ? [{ threadId: id, metadata: metadata(t) }] : [];
+            const all = t && { ...metadata(t), ...(t.creationRequest && { creationRequest: t.creationRequest }) };
+            return all && Object.keys(all).length ? [{ threadId: id, metadata: all }] : [];
           }) };
         },
         async getPluginMetadata({ threadId }: { threadId: string }) {
@@ -92,24 +107,22 @@ export class ThreadHost {
           if (host.failArchive) throw new Error('PRIVATE_ARCHIVE_SENTINEL');
           if (host.threads.get(threadId)?.deleted) throw new Error('PRIVATE_NOT_FOUND_SENTINEL');
           const archivedThreadIds = host.tree(threadId).filter(id => host.repeatArchived || !host.threads.get(id)!.archived);
-          for (const id of archivedThreadIds) host.threads.get(id)!.archived = true;
+          for (const id of archivedThreadIds) Object.assign(host.threads.get(id)!, { archived: true, archivedAt: ++host.clock });
           return { ok: true, archivedThreadIds };
         },
         async get({ threadId }: { threadId: string }) {
           host.calls.push(`get ${threadId}`);
           const t = host.threads.get(threadId);
-          return { id: threadId, archivedAt: t?.archived ? 1 : null, deletedAt: null, visibility: t?.visibility ?? 'visible',
-            parentThreadId: t?.parentThreadId ?? null, lifecycleOwnerThreadId: t?.lifecycleOwnerThreadId ?? null,
-            sourceThreadId: t?.sourceThreadId ?? null, originKind: null, originPluginId: null };
+          return { ...host.dto(t ?? { id: threadId }), deletedAt: t?.deleted ? 1 : null, originKind: null };
         },
         async spawn(input: { title: string; pluginMetadata: Record<string, unknown>; prompt: string }) {
           if (host.failSpawn) throw new Error('PRIVATE_SPAWN_SENTINEL');
           await host.onSpawn?.();
           host.spawned.push({ title: input.title, pluginMetadata: input.pluginMetadata, prompt: input.prompt });
           const id = 'thread-' + randomUUID();
-          host.add({ id, ...input.pluginMetadata as Partial<Thread> });
+          host.add({ id, title: input.title, createdAt: Date.now(), originPluginId: 'gtd', ...input.pluginMetadata as Partial<Thread> });
           if (host.loseReply) throw new Error('PRIVATE_REPLY_SENTINEL');
-          return { id };
+          return host.dto(host.threads.get(id)!);
         },
         events: { list: async () => [] },
         async wait() { return { matched: host.helperOutput !== undefined }; },
@@ -151,6 +164,21 @@ export class Doors {
   suggest(threadId: string, target: { kind: 'project' | 'area' } & Ref) {
     this.installation.host.bb.storage.database().prepare('INSERT OR REPLACE INTO thread_suggestions (thread_id, attempted, target) VALUES (?, 2, ?)')
       .run(threadId, JSON.stringify(target));
+  }
+  /**
+   * GTD imports the links BB holds again, as an installation does once: for tests that place links in BB's metadata, as the
+   * previous build wrote them. Runs the scheduled pass that retries the import.
+   */
+  async importLinks() {
+    this.installation.host.bb.storage.database().prepare('DELETE FROM gtd_thread_link_catalog').run();
+    await this.installation.host.harness.behavior.runSchedule('production-action-delivery');
+    this.threads.calls = [];
+    this.logs();
+  }
+  /** GTD's record of a thread's links, as GTD's database holds it. */
+  recorded(threadId: string) {
+    return this.installation.host.bb.storage.database().prepare(
+      'SELECT kind, source, gtd_id AS id, title, archived FROM gtd_thread_links WHERE thread_id = ? ORDER BY kind').all(threadId);
   }
   /** The log lines written since the last call. */
   logs() {

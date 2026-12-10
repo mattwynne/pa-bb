@@ -96,8 +96,9 @@ test('panel completion archives the linked thread and can finish after an archiv
   } } });
   t.after(() => installation.host.harness.lifecycle.dispose());
   const id = installation.project('Projects/Example.md');
-  await installation.imported();
+  // BB's metadata held the link before GTD imported it.
   installation.links.set(threadId, id);
+  await installation.imported();
 
   let result = await installation.host.harness.behavior.callRpc('changeProject', { source, id, change: { kind: 'done' } }) as { state: string; movedToDone?: true };
   assert.equal(result.state, 'partial');

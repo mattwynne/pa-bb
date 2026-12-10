@@ -15,12 +15,14 @@ import { GtdError, safeError } from '../core/model.ts';
 import { parseRelationships, relationshipsHeading } from '../core/relationships.ts';
 import type { ObsidianSync } from './sync.ts';
 import type { Writes } from './writes.ts';
+import type { ThreadLinkRecord, ThreadLinkStore } from '../application/thread-links.ts';
 
 type Stores = { catalog: ReturnType<typeof sqliteProjectStore>; areaCatalog: ReturnType<typeof sqliteAreaStore>;
-  peopleCatalog: ReturnType<typeof sqlitePeopleStore>; conversationCatalog: ReturnType<typeof sqliteConversationStore> };
+  peopleCatalog: ReturnType<typeof sqlitePeopleStore>; conversationCatalog: ReturnType<typeof sqliteConversationStore>;
+  threadLinks: Pick<ThreadLinkStore, 'imported'> };
 
 /** Which of GTD's own datasets it serves yet: each waits for its one-time import, and for those before it. */
-export function readiness({ catalog, areaCatalog, peopleCatalog, conversationCatalog }: Stores) {
+export function readiness({ catalog, areaCatalog, peopleCatalog, conversationCatalog, threadLinks }: Stores) {
   const areas = () => !!catalog.scope() && areaCatalog.imported();
   const people = () => areas() && peopleCatalog.imported();
   return {
@@ -28,27 +30,28 @@ export function readiness({ catalog, areaCatalog, peopleCatalog, conversationCat
     profiles: () => people() && peopleCatalog.filled(),
     standards: () => areas() && areaCatalog.standardsImported(),
     conversations: () => !!catalog.scope() && conversationCatalog.imported(),
-    /** Which of GTD's six first imports have finished. */
+    /** Which of GTD's seven first imports have finished. */
     imports: () => [!!catalog.scope(), conversationCatalog.imported(), areaCatalog.imported(), areaCatalog.standardsImported(),
-      peopleCatalog.imported(), peopleCatalog.filled()].filter(Boolean).length,
+      peopleCatalog.imported(), peopleCatalog.filled(), threadLinks.imported()].filter(Boolean).length,
   };
 }
 export type Readiness = ReturnType<typeof readiness>;
 
 type ImportState<Done extends string = 'imported'> = { state: 'not_started' | 'running' | 'waiting' | Done; reason?: string;
   problems?: { title: string; reason: string }[] };
-export type ImportSources = Stores & {
+export type ImportSources = Omit<Stores, 'threadLinks'> & { threadRecord: ThreadLinkRecord;
   log: BbPluginApi['log']; db: ReturnType<BbPluginApi['storage']['database']>; projectionSdk: BbPluginApi['sdk']; settings: Settings;
   writes: Writes; sources: SourceSelection; ready: Readiness; sync: ObsidianSync; peopleFolder: () => string;
   production: ReturnType<typeof projectActionOwnership>; profiles: PeopleProfiles; standards: AreaStandards; conversations: ProjectConversations;
 };
 
 /**
- * GTD's six one-time imports from Obsidian: Projects, their conversations, Areas, their Standards, People and roles,
- * and People's profiles. Until each finishes, what depends on it waits, saying why. None writes to the vault.
+ * GTD's seven one-time imports: from Obsidian, Projects, their conversations, Areas, their Standards, People and roles, and
+ * People's profiles; from BB, the thread links its metadata held. Until each finishes, what depends on it waits, saying why.
+ * None writes to the vault or to BB.
  */
 export function oneTimeImports({ log, db, projectionSdk, settings, writes, sources, ready, sync, peopleFolder, catalog, areaCatalog,
-  peopleCatalog, conversationCatalog, production, profiles, standards, conversations }: ImportSources) {
+  peopleCatalog, conversationCatalog, production, profiles, standards, conversations, threadRecord }: ImportSources) {
   const { configured, invalidate } = sources;
   // GTD's own Project catalog. Until the first start imports it, GTD serves no Projects and changes nothing in the vault.
   let catalogImport: ImportState & { areasNotRead?: number; historyAliases?: { aliased: number; skipped: number } } = { state: 'not_started' };
@@ -241,6 +244,14 @@ export function oneTimeImports({ log, db, projectionSdk, settings, writes, sourc
     }
     conversationImport = waited('conversation_import', 'notes', result);
   }
+  /**
+   * Once the Projects and Areas are imported, GTD imports the thread links BB held, once, alone: link changes wait for it.
+   * It writes nothing to BB.
+   */
+  async function importThreadLinks(signal: AbortSignal) {
+    if (!ready.areas() || ready.imports() === 7 || threadRecord.importState().state === 'running') return;
+    await writes.withOwnershipTransition(() => threadRecord.importLinks(signal), () => undefined);
+  }
   const importBoth = async (signal: AbortSignal) => {
     await importCatalog(signal);
     await importConversations(signal);
@@ -249,6 +260,7 @@ export function oneTimeImports({ log, db, projectionSdk, settings, writes, sourc
     await sync.refreshListings(signal);
     await importPeopleCatalog(signal);
     await fillProfiles(signal);
+    await importThreadLinks(signal);
   };
   const retrySignal = () => AbortSignal.any([writes.lifetime, AbortSignal.timeout(180_000)]);
   return {
@@ -261,12 +273,13 @@ export function oneTimeImports({ log, db, projectionSdk, settings, writes, sourc
       return { state: 'blocked' as const, message: `${waiting.message} ${waiting.hint}` };
     },
     /** Each import's state, for `catalog status`. */
-    states: () => ({ catalogImport, areaImport, peopleImport, profileFill, standardImport, conversationImport }),
+    states: () => ({ catalogImport, areaImport, peopleImport, profileFill, standardImport, conversationImport, threadLinkImport: threadRecord.importState() }),
     /** The first start: every import in order. One that fails leaves its stage waiting as unavailable. */
     start: (signal: AbortSignal) => importBoth(signal)
       .catch(() => {
         const stage = !catalog.scope() ? 'import' : !conversationCatalog.imported() ? 'conversation_import' : !areaCatalog.imported() ? 'area_import' : !areaCatalog.standardsImported() ? 'standard_import'
-          : !peopleCatalog.imported() ? 'people_import' : 'profile_fill';
+          : !peopleCatalog.imported() ? 'people_import' : !peopleCatalog.filled() ? 'profile_fill' : 'thread_link_import';
+        if (stage === 'thread_link_import') return void log.warn('GTD catalog stage=thread_link_import outcome=waiting reason=unavailable');
         if (stage === 'import') catalogImport = { state: 'waiting', reason: 'unavailable' };
         else if (stage === 'conversation_import') conversationImport = { state: 'waiting', reason: 'unavailable' };
         else if (stage === 'area_import') areaImport = { state: 'waiting', reason: 'unavailable' };
@@ -276,7 +289,7 @@ export function oneTimeImports({ log, db, projectionSdk, settings, writes, sourc
         log.warn(`GTD catalog stage=${stage} outcome=waiting reason=unavailable`);
       })
       .finally(() => { if (catalog.scope()) sync.wakeProjection(); }),
-    /** Each minute until all six have finished: try again each import that waits for something other than the owner. */
+    /** Each minute until all seven have finished: try again each import that waits for something other than the owner. */
     async retry() {
       // Obsidian can start after GTD. Until the import succeeds, try again, except while Projects need attention.
       if (!catalog.scope() && catalogImport.state === 'waiting' && catalogImport.reason !== 'projects')
@@ -302,7 +315,9 @@ export function oneTimeImports({ log, db, projectionSdk, settings, writes, sourc
       // A profile copy that waits is tried again each pass: a note that could not be read may read now.
       if (ready.people() && !peopleCatalog.filled() && profileFill.state !== 'running')
         await fillProfiles(retrySignal());
-      return { covered: ready.imports(), result: ready.imports() < 6 ? 'waiting' : 'complete' };
+      // The thread links wait only for BB's listing: tried again each pass.
+      await importThreadLinks(retrySignal()).catch(() => undefined);
+      return { covered: ready.imports(), result: ready.imports() < 7 ? 'waiting' : 'complete' };
     },
   };
 }

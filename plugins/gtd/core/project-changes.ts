@@ -4,7 +4,8 @@ import { relativeFolder } from '../adapters/obsidian.ts';
 import type { ListingCopies } from '../application/listings.ts';
 import type { ChildArea } from '../application/areas.ts';
 import { posix } from 'node:path';
-import type { LinkedThreads } from '../application/thread-links.ts';
+import type { PerThread } from '../application/thread-links.ts';
+import { threadsById } from './thread-references.ts';
 import { areaIdsSchema, deferDate, statuses } from './model.ts';
 import { projectName, projectTitle, reference } from '../contract.ts';
 
@@ -74,41 +75,66 @@ export function areaTargets(settings: () => Promise<Config>, copies: Pick<Listin
   };
 }
 
-/** A Project's linked threads, as `linkedThreads` reads them, with the open threads the scan listed. */
-type Linked = Awaited<ReturnType<LinkedThreads<Awaited<ReturnType<BbPluginApi['sdk']['threads']['list']>>[number]>>>;
+/** What Done's archive reads: the threads GTD records for the Project, whether one is still linked to it, and the per-thread lock. */
+export type ArchivePorts = {
+  linked(): { references: string[]; threads: { threadId: string }[] };
+  /** Whether GTD's record still links the thread to the Project. */
+  stillLinked(threadId: string): boolean;
+  lock: PerThread;
+};
+/** BB's open threads, hidden ones included, for what archiving a linked thread would reach. */
+async function openThreads(bb: BbPluginApi, signal: AbortSignal) {
+  const open: Awaited<ReturnType<typeof bb.sdk.threads.list>> = [];
+  for (let offset = 0; ; ) {
+    signal.throwIfAborted();
+    if (offset >= 20000) throw new Error('Incomplete thread listing.');
+    const page = await bb.sdk.threads.list({ archived: false, includeHidden: true, offset, limit: 100, signal });
+    if (!page.length) return open;
+    if (page.some(t => open.some(seen => seen.id === t.id))) throw new Error('Incomplete thread listing.');
+    open.push(...page);
+    offset += page.length;
+  }
+}
 /**
- * Archive the unarchived threads `read` finds linked to a Project; BB archives each with everything under it. Given a `keep`
- * thread, leave open each linked thread whose archive would reach it or a turn that is running, queued, starting or stopping.
+ * Archive the unarchived threads GTD's record links to a Project; BB archives each with everything under it. Each archive
+ * first checks, under the thread's lock, that the record still links it and that BB still has it open. Given a `keep`
+ * thread, leave open each linked thread whose archive would reach it or a turn that is pending, starting, running or stopping.
  */
-export async function archiveConversations(bb: BbPluginApi, read: (signal: AbortSignal) => Promise<Linked>, signal: AbortSignal, keep?: string) {
-  const { source, references, threads, warnings, open } = await read(signal);
-  const ids = new Set(references);
-  if (warnings.length) throw new Error('Incomplete thread listing.');
-  const under = (id: string): typeof open => [open.find(t => t.id === id)!, ...open.filter(t => t.parentThreadId === id
-    || t.lifecycleOwnerThreadId === id || t.visibility === 'hidden' && t.sourceThreadId === id).flatMap(t => under(t.id))];
+export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts, signal: AbortSignal, keep?: string) {
+  const ids = [...new Set(ports.linked().threads.map(ref => ref.threadId))];
+  const current = await threadsById(bb.sdk, ids, signal);
   const left = new Map<string, 'caller' | 'running'>();
-  for (const ref of keep === undefined ? [] : threads) {
-    if (ref.archived) continue;
-    const reached = under(ref.threadId);
-    if (reached.some(t => t.id === keep)) left.set(ref.threadId, 'caller');
-    else if (reached.some(t => !['idle', 'error'].includes(t.status))) left.set(ref.threadId, 'running');
+  if (keep !== undefined) {
+    // What archiving a thread reaches is read from BB's open threads, as BB archives them: no BB call lists a thread's
+    // hidden lifecycle dependents by ID.
+    const open = await openThreads(bb, signal);
+    const under = (id: string): typeof open => [open.find(t => t.id === id)!, ...open.filter(t => t.parentThreadId === id
+      || t.lifecycleOwnerThreadId === id || t.visibility === 'hidden' && t.sourceThreadId === id).flatMap(t => under(t.id))];
+    for (const id of ids) {
+      if (!open.some(t => t.id === id)) continue;
+      const reached = under(id);
+      if (reached.some(t => t.id === keep)) left.set(id, 'caller');
+      else if (reached.some(t => !['idle', 'error'].includes(t.status))) left.set(id, 'running');
+    }
   }
   const archived = new Set<string>();
-  for (const ref of threads) {
-    if (ref.archived || left.has(ref.threadId)) continue;
+  for (const threadId of ids) {
+    if (!current.get(threadId) || current.get(threadId)!.archivedAt != null || left.has(threadId)) continue;
     signal.throwIfAborted();
-    const metadata = await bb.sdk.threads.getPluginMetadata({ threadId: ref.threadId });
-    const linked = reference.safeParse(metadata.project).data;
-    if (linked?.source !== source || !ids.has(linked.id)) continue;
-    const result = await bb.sdk.threads.archive({ threadId: ref.threadId, signal });
-    for (const id of result.archivedThreadIds) archived.add(id);
-    if (!result.archivedThreadIds.includes(ref.threadId) &&
-        !(await bb.sdk.threads.get({ threadId: ref.threadId, signal })).archivedAt)
-      throw new Error('Thread archive unconfirmed.');
+    await ports.lock(threadId, async () => {
+      if (!ports.stillLinked(threadId)) return;
+      const now = (await threadsById(bb.sdk, [threadId], signal)).get(threadId);
+      if (!now || now.archivedAt != null) return;
+      const result = await bb.sdk.threads.archive({ threadId, signal });
+      for (const id of result.archivedThreadIds) archived.add(id);
+      if (!result.archivedThreadIds.includes(threadId) &&
+          !(await bb.sdk.threads.get({ threadId, signal })).archivedAt)
+        throw new Error('Thread archive unconfirmed.');
+    });
   }
-  // The check reads the links again, against the references it archived by.
-  const result = await read(signal);
-  if (result.warnings.length || result.threads.some(ref => ids.has(ref.id) && !ref.archived && !left.has(ref.threadId)))
+  // The check reads the record again, and BB's state of each thread it still links by ID.
+  const remaining = [...new Set(ports.linked().threads.map(ref => ref.threadId))].filter(id => !left.has(id));
+  if ([...(await threadsById(bb.sdk, remaining, signal)).values()].some(thread => thread.archivedAt == null))
     throw new Error('Thread archive incomplete.');
   const reasons = [...left.values()];
   return { archived: archived.size, callerLeftOpen: reasons.includes('caller'), leftRunning: reasons.filter(r => r === 'running').length };

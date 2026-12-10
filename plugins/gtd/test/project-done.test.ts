@@ -38,6 +38,7 @@ test('the panel\'s Done archives every thread linked to the Project, and what BB
     { id: 'thr_other_source', project: { source: 'other', id: fence.id } },
     { id: 'thr_archived', project: fence, archived: true },
   );
+  await d.importLinks();
   d.threads.failArchive = true;
   // The Project is Done before any thread is archived; an archive that fails leaves it Done.
   assert.deepEqual(await markDone(), { answer: partial, logs: [unconfirmed], archived: ['thr_archived'], asked: ['thr_by_id'] });
@@ -47,9 +48,12 @@ test('the panel\'s Done archives every thread linked to the Project, and what BB
   assert.deepEqual(await markDone(), { answer: done, logs: [],
     archived: ['thr_archived', 'thr_by_id', 'thr_by_path', 'thr_child', 'thr_fork'], asked: ['thr_by_id', 'thr_by_path'] });
   d.threads.add({ id: 'thr_later', project: fence });
+  await d.importLinks();
   assert.deepEqual((await markDone()).asked, ['thr_later']);
-  // A link GTD cannot read makes the listing incomplete: nothing is archived and the Project stays Done.
+  // Until GTD has imported the links BB held (here a link it cannot read keeps the import waiting), nothing is archived and
+  // the Project stays Done.
   d.threads.add({ id: 'thr_unreadable', project: { nonsense: true } }, { id: 'thr_last', project: fence });
+  await d.importLinks();
   assert.deepEqual(await markDone(), { answer: partial, logs: [unconfirmed],
     archived: ['thr_archived', 'thr_by_id', 'thr_by_path', 'thr_child', 'thr_fork', 'thr_later'], asked: [] });
 });
@@ -75,6 +79,7 @@ test('an agent\'s Done archives the threads linked to the Project and counts wha
     { id: 'thr_gate', project: gate },
     { id: 'thr_other_source', project: { source: 'other', id: fence.id } },
   );
+  await d.importLinks();
   d.threads.failArchive = true;
   assert.deepEqual(await agent(d, { ...fence, status: 'done' }),
     { answer: { state: 'applied', project: project(fence.id), threadArchive: 'unconfirmed' }, logs: [unconfirmed], archived: [], asked: ['thr_by_id'] });
@@ -108,6 +113,7 @@ test('an agent\'s Done leaves open the calling thread, what its archive would re
     const { d, fence, gate } = await linked();
     try {
       d.threads.add(...threads.map(({ project: to, ...thread }: any) => to ? { ...thread, project: to === 'gate' ? gate : fence } : thread));
+      await d.importLinks();
       assert.deepEqual(await agent(d, { ...fence, status: 'done' }), { answer: agentDone(fence.id, { threadsArchived, threadsLeftRunning, callerThreadLeftOpen }),
         logs: [], archived, asked: archived.filter(id => (threads as any[]).find(t => t.id === id)?.project) }, name);
     } finally { await d.dispose(); }
@@ -121,6 +127,7 @@ test('a replayed Done archives nothing once the Project is no longer Done', asyn
   assert.equal((await agent(d, { ...fence, status: 'done', requestId })).answer.threadsArchived, 0);
   await d.tool('gtd_change_project', { ...fence, status: 'active' });
   d.threads.add({ id: 'thr_by_id', project: fence });
+  await d.importLinks();
   // The replay answers the stored outcome; the Project is active, so no thread is archived.
   assert.deepEqual(await agent(d, { ...fence, status: 'done', requestId }),
     { answer: { state: 'applied', project: project(fence.id) }, logs: [], archived: [], asked: [] });
@@ -131,9 +138,11 @@ test('a linked thread under another linked thread is counted once', async t => {
   const { d, fence } = await linked();
   t.after(() => d.dispose());
   d.threads.add({ id: 'thr_parent', project: fence }, { id: 'thr_child', parentThreadId: 'thr_parent', project: fence });
+  await d.importLinks();
   d.threads.repeatArchived = true;
+  // Done takes the threads in GTD's record order, newest first, then by ID, as BB lists open threads newest first.
   assert.deepEqual(await agent(d, { ...fence, status: 'done' }), { answer: agentDone(fence.id, { threadsArchived: 2, threadsLeftRunning: 0,
-    callerThreadLeftOpen: false }), logs: [], archived: ['thr_child', 'thr_parent'], asked: ['thr_parent', 'thr_child'] });
+    callerThreadLeftOpen: false }), logs: [], archived: ['thr_child', 'thr_parent'], asked: ['thr_child', 'thr_parent'] });
 });
 
 test('an agent\'s change that does not make the Project Done archives nothing', async t => {

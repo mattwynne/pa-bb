@@ -75,7 +75,8 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1', extra
         if (eligibilityFailure) throw new Error('PRIVATE-ELIGIBILITY-FAILURE');
         return thread;
       },
-      list: async () => [],
+      // By ID BB answers the one thread, archived or not; GTD's own walk finds no other.
+      list: async ({ threadIds }: { threadIds?: string[] } = {}) => threadIds?.includes(threadId) ? [thread] : [],
       getPluginMetadata: async () => metadata,
       experimental_listPluginMetadata: async () => ({ threads: [{ threadId, metadata }] }),
       events: { list: async ({ types, order, limit, afterSeq }: { types?: string[]; order: string; limit: string; afterSeq?: string }) => {
@@ -127,7 +128,15 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1', extra
     },
     setThread: (changes: Partial<typeof thread>) => { thread = { ...thread, ...changes }; },
     metadata: () => metadata,
-    link: (value: Record<string, unknown>) => { metadata = value; },
+    /** A link GTD recorded earlier, with its copy in BB's metadata. */
+    link: (value: Record<string, { source: string; id: string }>) => {
+      metadata = value;
+      for (const [kind, { source, id }] of Object.entries(value)) installation.host.bb.storage.database()
+        .prepare('INSERT OR REPLACE INTO gtd_thread_links VALUES (?, ?, ?, ?, ?, 0, 1, 1)').run(threadId, kind, source, id, 'Thread');
+    },
+    /** GTD's record of the thread's links. */
+    recorded: () => installation.host.bb.storage.database()
+      .prepare('SELECT kind, source, gtd_id AS id FROM gtd_thread_links WHERE thread_id = ? ORDER BY kind').all(threadId),
     /** Mark a Project done in the catalog, which linking checks. */
     done: async (id: string) => assert.equal((await installation.tool('gtd_change_project', { source: 'vault', id, status: 'done' })).state, 'applied'),
     failHistory: () => { historyFailure = true; },
@@ -364,7 +373,7 @@ test('manual links, unlinks and dismissals win during automatic revalidation', a
   }
 });
 
-test('an unconfirmed metadata update is consumed once and does not imply an association', async () => {
+test('an automatic link whose copy to BB fails is consumed once and is still GTD\'s link', async () => {
   const f = await fixture();
   try {
     const second = await startCoaching(f);
@@ -373,9 +382,14 @@ test('an unconfirmed metadata update is consumed once and does not imply an asso
     await f.idle(); await f.idle();
     assert.equal(await f.read(), null);
     assert.equal(f.linkWrites(), 1);
+    // GTD committed the link first; only BB's copy of it is missing.
     assert.deepEqual(f.metadata(), {});
+    assert.deepEqual(f.recorded(), [{ kind: 'project', source: 'vault', id: coaching.id }]);
+    assert.deepEqual(await f.harness.behavior.callRpc('readThreadLinks', { threadIds: [threadId] }),
+      { [threadId]: { project: { source: 'vault', id: coaching.id } } });
     assert.equal(f.classifications.length, 0);
-    assert.ok(f.harness.inspection.logEntries.some(entry => entry.message === 'GTD association unconfirmed'));
+    assert.ok(f.harness.inspection.logEntries.some(entry => entry.message === 'GTD thread_link_copy unconfirmed'));
+    assert.ok(!f.harness.inspection.logEntries.some(entry => entry.message === 'GTD association unconfirmed'));
     diagnostics(f, []);
   } finally { await f.harness.lifecycle.dispose(); }
 });

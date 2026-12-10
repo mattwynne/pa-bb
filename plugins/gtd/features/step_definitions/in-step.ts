@@ -8,7 +8,7 @@ import { fixture, offlineInstallation, offlineNotes } from '../support/offline.t
 type InStepWorld = GtdWorld & { installation?: Installation; now: number; logged?: number; checkedAt?: number };
 const view = (world: InStepWorld) => world.installation!.rpcCall('readInStep', {}) as Promise<any>;
 const minute = 60_000;
-const minuteJobs = ['listings', 'projection', 'people_follow', 'todo_audit', 'conversations', 'plugin_requests', 'reactivation'];
+const minuteJobs = ['listings', 'projection', 'people_follow', 'todo_audit', 'conversations', 'thread_links', 'plugin_requests', 'reactivation'];
 const edit = (world: InStepWorld, path: string, change: (note: string) => string) => {
   const notes = world.installation!.notes, before = notes.get(path)!, after = change(before);
   assert.notEqual(after, before, path);

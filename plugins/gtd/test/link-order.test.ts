@@ -7,8 +7,6 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { doors, source } from './doors.ts';
 
-const unconfirmed = 'Association was not confirmed. Refresh the thread before another change. Its coding environment was not moved.';
-
 async function linked() {
   const d = await doors(i => { i.project('Projects/Fence.md'); i.project('Projects/Gate.md'); });
   const projects = (await d.tool('gtd_list_projects', { status: 'all' })).projects as { id: string; title: string }[];
@@ -56,14 +54,15 @@ test('a link change that fails does not stop the next one on the thread', async 
   const first = d.rpc('associate', { threadId: 'thr_one', project: { source, id: fence } });
   await held.arrived;
   const second = d.tool('gtd_link_thread', { threadId: 'thr_one', project: { source, id: gate } });
+  // GTD committed the first change before writing its copy to BB, so the failed copy leaves its answer as it was.
   d.threads.failLink = true;
   held.release();
-  assert.deepEqual(await first, { thrown: unconfirmed });
+  assert.equal(await first, null);
   d.threads.failLink = false;
   assert.deepEqual(await second, { threadId: 'thr_one', project: { source, id: gate }, threadLink: '@thread:thr_one' });
   assert.deepEqual(writes, ['thr_one Fence remove=area', 'thr_one Gate remove=area']);
   assert.deepEqual(await d.rpc('readThreadLinks', { threadIds: ['thr_one'] }), { thr_one: { project: { source, id: gate } } });
-  assert.deepEqual(d.logs(), ['warn GTD association unconfirmed']);
+  assert.deepEqual(d.logs(), ['warn GTD thread_link_copy unconfirmed']);
 });
 
 test('a suggestion decision waiting behind a link change sees the suggestion that change cleared', async t => {

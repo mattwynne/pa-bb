@@ -7,7 +7,7 @@ type Projected = { project: { id: string; title: string }; path: string; areasRe
 export type CatalogPorts<Scope, Areas, Note extends Projected> = {
   ready: { imports(): number; areas(): boolean; people(): boolean; profiles(): boolean; standards(): boolean; conversations(): boolean };
   /** Each one-time import's state, and the import run as a dry run that changes nothing. */
-  imports: { states(): Record<'catalogImport' | 'areaImport' | 'peopleImport' | 'profileFill' | 'standardImport' | 'conversationImport', object>;
+  imports: { states(): Record<'catalogImport' | 'areaImport' | 'peopleImport' | 'profileFill' | 'standardImport' | 'conversationImport' | 'threadLinkImport', object>;
     dryRun(signal: AbortSignal): Promise<unknown> };
   jobs: { status(imported: boolean): unknown };
   catalog: { scope(): Scope | undefined; store: { list(): unknown[] }; pendingCount(): number; failures(): Failures; revision(): string;
@@ -17,6 +17,8 @@ export type CatalogPorts<Scope, Areas, Note extends Projected> = {
   peopleCatalog: { counts(): object; pendingCount(): number; failures(): Failures; profileCounts(): object; revision(): number };
   conversationCatalog: { counts(): object; failures(): Failures; revision(): number };
   listings: { counts(): unknown };
+  /** GTD's record of its thread links, in counts, once imported. */
+  threadLinks: { status(): unknown };
   /** Why projecting each Project would change its note, read from Obsidian; with the Areas once GTD has imported them. */
   projector(scope: Scope, areas?: Areas): { check(records: NoInfer<Note>[], signal: AbortSignal): Promise<{ id: string; reason: string }[]> };
   /** The Area a reference names in GTD's catalog, by its ID or a path it has had. */
@@ -30,18 +32,18 @@ export function catalogOperations<Scope, Areas, Note extends Projected>(ports: C
   return {
     /** Whether GTD serves each dataset from its own catalog, and what Obsidian has not yet caught up on. */
     status() {
-      const { catalogImport, conversationImport, areaImport, standardImport, peopleImport, profileFill } = imports.states();
+      const { catalogImport, conversationImport, areaImport, standardImport, peopleImport, profileFill, threadLinkImport } = imports.states();
       const imported = !!catalog.scope();
       const areas = areaCatalog.imported();
       return { ...catalogImport, state: imported ? 'imported' : (catalogImport as { state: string }).state,
-        checks: ports.jobs.status(ready.imports() === 6), ...(imported && { projects: catalog.store.list().length, awaitingObsidian: catalog.pendingCount(),
+        checks: ports.jobs.status(ready.imports() === 7), ...(imported && { projects: catalog.store.list().length, awaitingObsidian: catalog.pendingCount(),
           notUpdated: catalog.failures(), conversations: ready.conversations() ? { state: 'imported', ...conversationCatalog.counts(),
             notUpdated: conversationCatalog.failures() } : conversationImport }),
         areas: areas ? { ...areaImport, state: 'imported', areas: areaCatalog.listed().length,
           awaitingObsidian: areaCatalog.pendingCount(), notUpdated: areaCatalog.failures(),
           standards: ready.standards() ? { state: 'imported', ...areaCatalog.standardCounts(), notUpdated: areaCatalog.standardFailures() }
             : standardImport } : areaImport,
-        listings: ports.listings.counts(),
+        listings: ports.listings.counts(), threadLinkImport, threadLinks: ports.threadLinks.status(),
         people: ready.people() ? { ...peopleImport, state: 'imported', ...peopleCatalog.counts(),
           awaitingObsidian: peopleCatalog.pendingCount(), notUpdated: peopleCatalog.failures(),
           profiles: ready.profiles() ? { state: 'filled', ...peopleCatalog.profileCounts() } : profileFill } : peopleImport };

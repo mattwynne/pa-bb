@@ -1,5 +1,4 @@
 import { threadLinkOperations } from '../application/thread-links.ts';
-import { readThreadMetadata } from '../core/thread-references.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { decideThreadSuggestionInput, rpcContract, reference, newThreadInput } from '../contract.ts';
@@ -19,12 +18,13 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
     // An Area link keeps the Area's ID; an earlier path still finds it.
     const area = target.kind === 'area' && ready.areas() ? localArea(target) : undefined;
     if (area) return { id: area.area.id, title: area.area.title, stableId: area.area.id };
-  }, gtd.linked);
+  }, { find: gtd.threadRecord.findStart, record: (threadId, link, copy) => gtd.threadLinks.set(threadId, link, copy, Date.now()) });
   const links = threadLinkOperations({ threads, suggestions: () => suggestions, warn: line => guarded.log.warn(line), withWrite: writes.withWrite,
-    metadata: (threadIds, signal) => readThreadMetadata(guarded.sdk, threadIds, signal), reference: value => reference.safeParse(value).data,
+    record: gtd.threadLinks, bb: gtd.threadBb, lock: gtd.threadLock, clock: Date.now, changed: threadId => gtd.changedLinks([threadId]),
     projects: () => catalog.scope() ? ref => localProject(ref)?.project.id : undefined,
     areas: () => ready.areas() ? ref => localArea(ref)?.area.id : undefined });
-  const suggestions = threadSuggestions(guarded, select, selectAreas, links.autoLink, dependencies?.proposeThreadLink);
+  const suggestions = threadSuggestions(guarded, select, selectAreas, links.autoLink, dependencies?.proposeThreadLink,
+    threadId => gtd.threadLinks.imported() ? gtd.threadLinks.links([threadId]).length > 0 : undefined);
   /** Start a linked thread; each request starts at most one. */
   const start = (...args: Parameters<typeof threads.newThread>) => writes.withWrite(() => threads.newThread(...args));
   actions.threads.bind({ start: threads.newThread });
@@ -96,7 +96,7 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
   });
   return { suggestions, rpc: {
       associate: (input, context) => links.associate(input, context.experimental_signal),
-      readThreadLinks: ({ threadIds }, context) => links.read(threadIds, context.experimental_signal),
+      readThreadLinks: ({ threadIds }) => links.read(threadIds),
       readThreadSuggestion: (input, context) => links.readSuggestion(input.threadId, context.experimental_signal),
       decideThreadSuggestion: (input, context) => links.decideSuggestion(input, context.experimental_signal),
       newThread: (input, context) => start(input, context.experimental_signal),

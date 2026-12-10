@@ -33,39 +33,50 @@ test('readThreadLinks shows each thread\'s link by the ID GTD has now', async t 
     { id: 'thr_area_by_id', area: home },
     { id: 'thr_gone', project: { source, id: 'project-gone' } },
     { id: 'thr_other_source', project: { source: 'other', id: 'x' } },
-    { id: 'thr_unreadable', project: { nonsense: 1 } },
     { id: 'thr_unlinked' },
     { id: 'thr_area_gone', area: { source, id: 'Areas/Gone.md' } },
   );
-  const threadIds = ['thr_by_id', 'thr_by_path', 'thr_area_by_path', 'thr_area_by_id', 'thr_gone', 'thr_other_source', 'thr_unreadable',
+  // BB's metadata holds them, as the previous build wrote them; GTD imports them once, then answers from its record.
+  for (let n = 0; n < 250; n++) d.threads.add({ id: `thr_many${n}`, project: fence });
+  await d.importLinks();
+  d.logs();
+  const threadIds = ['thr_by_id', 'thr_by_path', 'thr_area_by_path', 'thr_area_by_id', 'thr_gone', 'thr_other_source',
     'thr_unlinked', 'thr_area_gone', 'thr_unknown'];
   assert.deepEqual(await answer(d, d.rpc('readThreadLinks', { threadIds })), { answer: {
     thr_by_id: { project: fence }, thr_by_path: { project: fence }, thr_area_by_path: { area: home }, thr_area_by_id: { area: home },
-    // A Project link GTD cannot resolve shows nothing; an Area link it cannot resolve, or any unreadable link, shows as it is.
-    thr_gone: {}, thr_other_source: {}, thr_unreadable: { project: { nonsense: 1 } }, thr_unlinked: {},
+    // A Project link GTD cannot resolve shows nothing; an Area link it cannot resolve shows as it is.
+    thr_gone: {}, thr_other_source: {}, thr_unlinked: {},
     thr_area_gone: { area: { source, id: 'Areas/Gone.md' } }, thr_unknown: {},
   }, logs: [] });
   assert.deepEqual(await answer(d, d.rpc('readThreadLinks', { threadIds: [] })), { answer: {}, logs: [] });
-  // BB reads metadata 200 threads at a time.
-  for (let n = 0; n < 250; n++) d.threads.add({ id: `thr_many${n}`, project: fence });
   const many = await d.rpc('readThreadLinks', { threadIds: Array.from({ length: 250 }, (_, n) => `thr_many${n}`) });
   assert.deepEqual(Object.values(many), Array.from({ length: 250 }, () => ({ project: fence })));
+  // Reading asks BB nothing.
+  assert.deepEqual(d.threads.calls, []);
 });
 
-test('before the import, readThreadLinks shows each link as it is', async t => {
-  const d = await doors(i => { i.notes.set('Areas/Home.md', '## TODO\n\n'); i.project('Projects/Paint the fence.md'); }, {}, false);
+test('until GTD has imported the links BB held, readThreadLinks refuses; a link GTD cannot read keeps the import waiting', async t => {
+  const { d, fence } = await linked();
   t.after(() => d.dispose());
-  d.threads.add({ id: 'thr_by_path', project: { source, id: 'Projects/Paint the fence.md' } }, { id: 'thr_gone', project: { source, id: 'project-gone' } },
-    { id: 'thr_area', area: { source, id: 'Areas/Home.md' } });
-  assert.deepEqual(await answer(d, d.rpc('readThreadLinks', { threadIds: ['thr_by_path', 'thr_gone', 'thr_area'] })), { answer: {
-    thr_by_path: { project: { source, id: 'Projects/Paint the fence.md' } }, thr_gone: { project: { source, id: 'project-gone' } },
-    thr_area: { area: { source, id: 'Areas/Home.md' } } }, logs: [] });
+  d.threads.add({ id: 'thr_by_path', project: { source, id: 'Projects/Paint the fence.md' } }, { id: 'thr_unreadable', project: { nonsense: 1 } });
+  d.installation.host.bb.storage.database().prepare('DELETE FROM gtd_thread_link_catalog').run();
+  const refused = { answer: { thrown: 'GTD has not recorded its thread links yet.' }, logs: [] };
+  assert.deepEqual(await answer(d, d.rpc('readThreadLinks', { threadIds: ['thr_by_path'] })), refused);
+  await d.importLinks();
+  assert.ok(d.installation.host.harness.inspection.logEntries.some(entry =>
+    entry.message === 'GTD catalog stage=thread_link_import outcome=waiting reason=invalid_thread_reference'));
+  assert.deepEqual((await d.installation.cli('catalog', 'status')).threadLinkImport, { state: 'waiting', reason: 'invalid_thread_reference' });
+  assert.deepEqual(await answer(d, d.rpc('readThreadLinks', { threadIds: ['thr_by_path'] })), refused);
+  // Once BB no longer holds it, the next pass imports.
+  delete d.threads.threads.get('thr_unreadable')!.project;
+  await d.importLinks();
+  assert.deepEqual(await answer(d, d.rpc('readThreadLinks', { threadIds: ['thr_by_path'] })), { answer: { thr_by_path: { project: fence } }, logs: [] });
 });
 
 test('associate and gtd_link_thread link a thread, unlink it, and refuse what they cannot confirm', async t => {
   const { d, fence, old } = await linked();
   t.after(() => d.dispose());
-  d.threads.add({ id: 'thr_target' });
+  d.threads.add({ id: 'thr_target' }, { id: 'thr_caller' });
   const associate = (project: unknown) => answer(d, d.rpc('associate', { threadId: 'thr_target', project }));
   const link = () => { const { id, ...rest } = d.threads.threads.get('thr_target')!; return rest; };
   assert.deepEqual(await associate(fence), { answer: null, logs: [] });
@@ -77,14 +88,24 @@ test('associate and gtd_link_thread link a thread, unlink it, and refuse what th
   assert.deepEqual(await associate(null), { answer: null, logs: [] });
   assert.deepEqual(link(), {});
   assert.deepEqual(await associate({ source, id: 'project-gone' }), { answer: { thrown: unconfirmedLink }, logs: ['warn GTD association unconfirmed'] });
+  // GTD records only a thread BB has, refusing in the same words.
+  assert.deepEqual(await answer(d, d.rpc('associate', { threadId: 'thr_nowhere', project: fence })),
+    { answer: { thrown: unconfirmedLink }, logs: ['warn GTD association unconfirmed'] });
+  assert.deepEqual(d.recorded('thr_nowhere'), []);
   const tool = (input: object, caller = 'thr_caller') => answer(d, d.tool('gtd_link_thread', input, caller));
   const refused = { answer: { isError: true, answer: 'Association was not confirmed. Refresh the GTD list and inspect the thread before another change; do not retry automatically. Its coding environment was not moved.' },
     logs: ['warn GTD association unconfirmed'] };
+  // GTD commits first and that is the answer; writing the copy to BB's metadata that fails is logged and counted.
   d.threads.failLink = true;
-  assert.deepEqual(await associate(fence), { answer: { thrown: unconfirmedLink }, logs: ['warn GTD association unconfirmed'] });
-  assert.deepEqual(await tool({ project: fence }), refused);
+  assert.deepEqual(await associate(fence), { answer: null, logs: ['warn GTD thread_link_copy unconfirmed'] });
+  assert.deepEqual(d.recorded('thr_target').map(({ kind, source, id }: any) => ({ kind, source, id })), [{ kind: 'project', ...fence }]);
+  assert.deepEqual(link(), {});
+  assert.deepEqual(await tool({ project: fence }), { answer: { threadId: 'thr_caller', project: fence, threadLink: '@thread:thr_caller' },
+    logs: ['warn GTD thread_link_copy unconfirmed'] });
+  assert.equal((await d.installation.cli('catalog', 'status')).threadLinks.copyFailures, 2);
   d.threads.failLink = false;
   assert.deepEqual(await tool({ project: fence }), { answer: { threadId: 'thr_caller', project: fence, threadLink: '@thread:thr_caller' }, logs: [] });
+  assert.equal((await d.installation.cli('catalog', 'status')).threadLinks.copyFailures, 1);
   assert.deepEqual(d.threads.threads.get('thr_caller')?.project, fence);
   assert.deepEqual(await tool({ threadId: 'thr_target', project: null }), { answer: { threadId: 'thr_target', project: null, threadLink: '@thread:thr_target' }, logs: [] });
   assert.deepEqual(await tool({ threadId: 'thr_target', project: { source, id: 'project-gone' } }), refused);
@@ -93,6 +114,7 @@ test('associate and gtd_link_thread link a thread, unlink it, and refuse what th
 test('a suggestion is read and decided the same way through either door', async t => {
   const { d, fence, home } = await linked();
   t.after(() => d.dispose());
+  d.threads.add(...['thr_s', 'thr_t', 'thr_u', 'thr_v', 'thr_gone', 'thr_bad'].map(id => ({ id })));
   const read = (threadId: string) => answer(d, d.rpc('readThreadSuggestion', { threadId }));
   const readTool = (input: object, caller = 'thr_caller') => answer(d, d.tool('gtd_read_thread_suggestion', input, caller));
   assert.deepEqual(await read('thr_s'), { answer: null, logs: [] });
@@ -127,7 +149,8 @@ test('a suggestion is read and decided the same way through either door', async 
   assert.deepEqual(await read('thr_u'), { answer: null, logs: [] });
   d.suggest('thr_v', project as never);
   assert.deepEqual(await decideTool({ target: project, decision: 'dismiss' }, 'thr_v'), { answer: 'GTD suggestion dismissed.', logs: [] });
-  assert.equal(d.threads.threads.get('thr_v'), undefined);
+  assert.deepEqual(d.threads.threads.get('thr_v'), { id: 'thr_v' });
+  assert.deepEqual(d.recorded('thr_v'), []);
 });
 
 test('a new linked thread is started once per request through either door', async t => {

@@ -38,8 +38,9 @@ import { sqliteCheckStore } from '../adapters/check-sqlite.ts';
 import { inStep } from '../application/in-step.ts';
 import { sqliteInStepStore } from '../adapters/in-step-sqlite.ts';
 import { GtdError } from '../core/model.ts';
-import { linkedThreads } from '../application/thread-links.ts';
-import { readThreadReferences } from '../core/thread-references.ts';
+import { linkedThreads, perThread, threadLinkRecord } from '../application/thread-links.ts';
+import { bbThreads, copyOf } from '../core/thread-references.ts';
+import { sqliteThreadLinkStore, sqliteThreadStarts } from '../adapters/thread-link-sqlite.ts';
 import type { BackendSelection } from '../core/model.ts';
 
 export type Dependencies = {
@@ -92,7 +93,8 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const conversationCatalog = sqliteConversationStore(db);
   // GTD's copies of the Contexts folder and of the notes under the Areas folder. Showing them never reads Obsidian.
   const listings = listingCopies(sqliteListingStore(db));
-  const ready = readiness({ catalog, areaCatalog, peopleCatalog, conversationCatalog });
+  const threadLinks = sqliteThreadLinkStore(db);
+  const ready = readiness({ catalog, areaCatalog, peopleCatalog, conversationCatalog, threadLinks });
   const projects = projectCommands(catalog.store, projectActions, projectRules, () => 'project-' + randomUUID(), wakeProjection);
   // A child Area's generation is its ID; it has no note GTD reads Actions from.
   const areaCmds = areaCommands(areaCatalog.store, catalog.store, projects,
@@ -105,7 +107,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     wakeProjection);
   // Whether GTD and Obsidian agree, from GTD's own records and copies.
   const recordPanel = { project: 'projects', area: 'areas', person: 'people' } as const;
-  const inStepView = inStep({ store: sqliteInStepStore(db), jobs, clock: reactivationClock, imported: () => ready.imports() === 6,
+  const inStepView = inStep({ store: sqliteInStepStore(db), jobs, clock: reactivationClock, imported: () => ready.imports() === 7,
     copies: () => ({ projects: listings.notes('projects'), people: listings.notes('people'), areas: listings.areas() }),
     undelivered: () => production.undelivered(),
     href: (owner, id) => panelHref(recordDestination(recordPanel[owner], catalog.scope()?.source ?? '', id)) });
@@ -114,12 +116,34 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const projectionSdk = bb.sdk;
   const guarded: BbPluginApi = Object.create(bb, { sdk: { value: production.guardedSdk } });
   const sources = sourceSelection(settings, guarded.sdk), { configured, backendFor, invalidate } = sources;
-  /** The threads linked to a Project or Area, from BB's thread scan. */
-  const linked = linkedThreads({ scan: (source, signal, areas) => readThreadReferences(guarded.sdk, source, signal, areas),
-    references: target => {
-      const id = target.kind === 'project' ? localProject(target)?.project.id : localArea(target)?.area.id;
-      return id ? [id, ...(target.kind === 'project' ? catalog.aliases(id) : areaCatalog.aliases(id))] : [];
-    } });
+  // GTD's record of which BB thread belongs to which Project or Area, with a copy of each thread for display (ADR 0015).
+  // BB owns the threads: GTD asks it to act, and follows it by events and a scheduled refresh; reads answer from the record.
+  const threadStarts = sqliteThreadStarts(db);
+  const threadLock = perThread();
+  const threadBb = bbThreads(guarded.sdk, bb.pluginId);
+  const changedLinks = (threadIds: string[]) => bb.rpc.experimental_invalidate(threadIds.map(id => `thread-link:${id}`));
+  /** The threads linked to a Project or Area, from GTD's record. */
+  const linked = linkedThreads({ record: threadLinks, references: target => {
+    const id = target.kind === 'project' ? localProject(target)?.project.id : localArea(target)?.area.id;
+    return id ? [id, ...(target.kind === 'project' ? catalog.aliases(id) : areaCatalog.aliases(id))] : [];
+  } });
+  const threadRecord = threadLinkRecord({ record: threadLinks, bb: threadBb, clock: Date.now, starts: threadStarts, changed: changedLinks,
+    log: bb.log, known: link => !!(link.kind === 'project' ? localProject(link) : ready.areas() && localArea(link)) });
+  const listening = writes.lifetime;
+  const observe = (event: 'thread.archived' | 'thread.unarchived' | 'thread.idle') => bb.events.on(event, ({ thread }) => {
+    if (listening.aborted) return;
+    try { threadRecord.observed(thread.id, copyOf(thread)); } catch { bb.log.warn('GTD thread_links event=copy outcome=failed'); }
+  });
+  observe('thread.archived'); observe('thread.unarchived'); observe('thread.idle');
+  bb.events.on('thread.deleted', ({ thread }) => {
+    if (listening.aborted) return;
+    try { threadRecord.deleted(thread.id); } catch { bb.log.warn('GTD thread_links event=deleted outcome=failed'); }
+  });
+  bb.events.on('thread.created', async ({ thread }) => {
+    if (listening.aborted || (thread as { originPluginId?: string | null }).originPluginId !== bb.pluginId) return;
+    try { await threadRecord.created(thread.id, AbortSignal.any([listening, AbortSignal.timeout(30_000)])); }
+    catch { if (!listening.aborted) bb.log.warn('GTD thread_links event=created outcome=failed'); }
+  });
   // Modules register agent tools through this view; the composition root registers them in one order.
   const tools = new Map<string, AgentTool>();
   const view: BbPluginApi = Object.create(guarded, { agents: { value: Object.create(guarded.agents, {
@@ -127,8 +151,8 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const sync = obsidianSync({ log: bb.log, projectionSdk, run: jobs.run, writes, sources, ready, catalog, areaCatalog, peopleCatalog,
     conversationCatalog, production, standards, conversations, profiles, listings, inStepView });
   const imports = oneTimeImports({ log: bb.log, db, projectionSdk, settings, writes, sources, ready, sync, peopleFolder, catalog, areaCatalog,
-    peopleCatalog, conversationCatalog, production, profiles, standards, conversations });
-  const schedule = jobSchedule(view, jobs, { writes, imports, ready, sync, production });
+    peopleCatalog, conversationCatalog, production, profiles, standards, conversations, threadRecord });
+  const schedule = jobSchedule(view, jobs, { writes, imports, ready, sync, production, threadRecord });
   const flowScope = ({ backend, vaultId, projectsFolder, areasFolder }: Config) =>
     createHash('sha256').update(JSON.stringify([backend, vaultId, projectsFolder, areasFolder])).digest('hex');
   registerFlow(schedule.recorded, async () => {
@@ -176,6 +200,6 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     projectList.stop();
     areas.stop();
   });
-  return { jobs, linked, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock };
+  return { jobs, linked, threadLinks, threadStarts, threadLock, threadBb, threadRecord, changedLinks, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock };
 }
 export type Gtd = Awaited<ReturnType<typeof compose>>;

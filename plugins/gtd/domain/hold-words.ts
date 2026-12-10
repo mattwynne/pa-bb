@@ -58,7 +58,8 @@ export const jobWords: Record<string, string> = {
   listings: 'listing the Contexts and Areas folders', projection: 'writing GTD\'s changes to Obsidian',
   people_follow: 'listing the People folder', people_versions: 'reading changed People notes',
   standards: 'reading changed Standards', todo_audit: 'reading the actions in Project and Area notes',
-  conversations: 'reading changed conversations', imports: 'the first import from Obsidian',
+  conversations: 'reading changed conversations', thread_links: 'refreshing GTD\'s copy of its linked BB threads',
+  imports: 'the first import from Obsidian',
   plugin_requests: 'saving requests from other plugins', reactivation: 'reactivating deferred projects',
   history: 'recording the hourly flow history',
 };

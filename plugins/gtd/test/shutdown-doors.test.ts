@@ -25,6 +25,7 @@ async function shutdownAnswers() {
   const accepted = { requestId: randomUUID(), target: P, text: 'Buy paint' };
   assert.equal(await d.plugin('addAction', accepted), 'accepted');
   d.threads.add({ id: 'thr_one', project: { source, id: fence } });
+  await d.importLinks();
   d.suggest('thr_one', { kind: 'area', source, id: home });
   // Hold one write open, then begin shutdown.
   let release!: () => void, reached!: () => void;

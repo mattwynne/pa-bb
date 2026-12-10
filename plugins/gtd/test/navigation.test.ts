@@ -21,7 +21,9 @@ async function setup({ todo = '', ask = async () => { throw Object.assign(new Er
         if (loseReply) throw new Error('sentinel-private-lost-reply');
         return makeThreadResponse({ id: 'created' });
       },
-      list: async ({ archived, offset }: any = {}) => !archived && !offset && metadata.created ? [makeThreadResponse({ id: 'created' })] : [],
+      // By ID BB answers every thread asked for; the thread GTD started is listed as the one plugin GTD started, created now.
+      list: async ({ archived, offset, threadIds }: any = {}) => threadIds ? threadIds.map((id: string) => makeThreadResponse({ id }))
+        : !archived && !offset && metadata.created ? [makeThreadResponse({ id: 'created', createdAt: Date.now() })] : [],
       experimental_listPluginMetadata: async ({ threadIds }: any) => ({ threads: threadIds.map((threadId: string) => ({ threadId, metadata: metadata[threadId] })) }),
       getPluginMetadata: async ({ threadId }: any) => metadata[threadId],
     },

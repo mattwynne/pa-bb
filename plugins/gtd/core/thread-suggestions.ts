@@ -28,7 +28,6 @@ const actionReceiptLimit = 32;
 const isEligible = (t: Thread) => t.visibility === 'visible' && t.parentThreadId === null &&
   t.lifecycleOwnerThreadId === null && t.sourceThreadId === null && t.originKind === null && t.originPluginId === null &&
   t.archivedAt === null && t.deletedAt === null;
-const hasLink = (metadata: Record<string, unknown>) => metadata.project !== undefined || metadata.area !== undefined;
 
 export function earlyPrompts(events: Event[]) {
   const prompts: string[] = [];
@@ -179,7 +178,9 @@ function failureCategory(stage: Stage, error: unknown, signal: AbortSignal, dead
 }
 
 export function threadSuggestions(bb: BbPluginApi, select: () => Promise<BackendSelection>, selectAreas: () => Promise<AreaBackendSelection>,
-  associate: AutoAssociate, classify: ProposeThreadLink = propose) {
+  associate: AutoAssociate, classify: ProposeThreadLink = propose,
+  /** Whether GTD's record links the thread to anything; undefined until GTD has imported the links BB held. */
+  linked: (threadId: string) => boolean | undefined = () => undefined) {
   const db = bb.storage.database();
   db.exec(`CREATE TABLE IF NOT EXISTS thread_suggestions (
     thread_id TEXT PRIMARY KEY, attempted INTEGER NOT NULL DEFAULT 1, target TEXT
@@ -210,12 +211,13 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
     try { db.prepare('UPDATE thread_suggestions SET attempted = 4 WHERE thread_id = ? AND attempted < 4').run(threadId); }
     catch { diagnose('provenance', 'unknown', threadId); }
   }
-  const unlinked = async (threadId: string, signal: AbortSignal) =>
-    !hasLink(await bb.sdk.threads.getPluginMetadata({ threadId, signal }));
 
   const observed = async (threadId: string, signal: AbortSignal) => {
     const thread = await bb.sdk.threads.get({ threadId, signal });
-    if (!isEligible(thread) || !await unlinked(threadId, signal)) {
+    // Until GTD has its record of links, it cannot tell, so it neither shows the suggestion nor drops it.
+    const link = linked(threadId);
+    if (link === undefined) return false;
+    if (!isEligible(thread) || link) {
       suppress(threadId);
       return false;
     }
@@ -252,7 +254,7 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
         if (!personal) return false;
         const current = await bb.sdk.threads.get({ threadId, signal });
         if (!isEligible(current) || current.status !== 'idle' || current.projectId !== evidence.projectId ||
-            !await unlinked(threadId, signal)) return false;
+            linked(threadId) !== false) return false;
         return eligible();
       });
     } catch (error) {
