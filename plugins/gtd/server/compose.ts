@@ -1,0 +1,173 @@
+import { projectRules } from '../core/project-rules.ts';
+import { sqliteConversationStore } from '../adapters/conversation-sqlite.ts';
+import { projectConversations } from '../application/correspondence.ts';
+import { sqliteProjectStore } from '../adapters/project-sqlite.ts';
+import { sqliteAreaStore } from '../adapters/area-sqlite.ts';
+import { sqlitePeopleStore } from '../adapters/people-sqlite.ts';
+import { peopleCommands, peopleProfiles } from '../application/people.ts';
+import { pathKey } from '../core/path-key.ts';
+import { areaCommands, areaStandards } from '../application/areas.ts';
+import { listingCopies } from '../application/listings.ts';
+import { sqliteListingStore } from '../adapters/listing-sqlite.ts';
+import { standardRules } from '../core/standard-section.ts';
+import { projectCommands } from '../application/projects.ts';
+import { writeAdmission } from '../server/writes.ts';
+import { oneTimeImports, readiness } from '../server/imports.ts';
+import { obsidianSync } from '../server/sync.ts';
+import { jobSchedule } from '../server/schedule.ts';
+import { projectActionOwnership } from '../adapters/project-action-ownership.ts';
+import { createHash, randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
+import { registerFlow } from '../core/flow.ts';
+import { type askGtdHelper } from '../core/project-emoji.ts';
+import { type ActionTarget } from '../core/actions.ts';
+import { isPersonNotePath } from '../core/relationships.ts';
+import { type BbPluginApi } from '@get-bb/plugin-sdk';
+import { z } from 'zod';
+import { gtdSettings, sourceSelection, type Config } from '../adapters/settings.ts';
+import { type ResearchBio } from '../core/person-bio.ts';
+import { type PublicRead } from '../core/person-profile.ts';
+import { Areas } from '../core/areas.ts';
+import { reference } from '../contract.ts';
+import { panelHref, recordDestination } from '../app-routes.ts';
+import { type ProposeThreadLink } from '../core/thread-suggestions.ts';
+import type { AreaBackendSelection } from '../core/model.ts';
+import { Projects } from '../core/projects.ts';
+import { checks } from '../application/checks.ts';
+import { sqliteCheckStore } from '../adapters/check-sqlite.ts';
+import { inStep } from '../application/in-step.ts';
+import { sqliteInStepStore } from '../adapters/in-step-sqlite.ts';
+import { GtdError } from '../core/model.ts';
+import type { BackendSelection } from '../core/model.ts';
+
+export type Dependencies = {
+  chooseEmoji?: (title: string, signal: AbortSignal) => Promise<string>; avatarFetch?: typeof fetch;
+  publicRead?: PublicRead; researchBio?: ResearchBio; proposeThreadLink?: ProposeThreadLink;
+  askActionThreadTitle?: typeof askGtdHelper };
+type AgentTool = Parameters<BbPluginApi['agents']['registerTool']>[0];
+/** What GTD reads from the actions module, which is built after the parts that read it and called only once they run. */
+export type Late = { readActions(target: ActionTarget, signal: AbortSignal): Promise<{ text: string; hash: string; ids?: string[] }>;
+  ownershipEvidence(target: { source: string; path: string }): { revision: string; held: boolean } };
+
+/** Builds GTD's stores, commands, adapters and schedule, in the order every module and the root rely on. */
+export async function compose(bb: BbPluginApi, dependencies: Dependencies | undefined, reactivationClock: () => number, late: Late) {
+  const db = bb.storage.database();
+  // When each scheduled job last ran, for `catalog status` and the in-step view.
+  const jobs = checks(sqliteCheckStore(db), reactivationClock);
+  const { settings, choices } = await gtdSettings(bb);
+  const writes = writeAdmission();
+  const diagnose = (stage: 'list' | 'areas' | 'sources' | 'watch' | 'actions_read' | 'actions_write' | 'actions_browse_notes' | 'contexts_read' | 'correspondence_mail' | 'project_create' | 'action_project_create' | 'action_project_remove' | 'relationships_read' | 'relationships_write', code: string) => {
+    const safe = ['unconfigured', 'source_unavailable', 'incompatible', 'invalid_configuration', 'invalid_source', 'cancelled', 'cursor_expired', 'capacity', 'partial',
+      'changed', 'invalid_section', 'not_saved', 'uncertain'].includes(code) ? code : 'unknown';
+    bb.log.warn(`GTD ${stage} ${safe}`);
+  };
+  // GTD's own stores. Until its first start imports a dataset, GTD serves none of it and changes nothing in the vault.
+  const catalog = sqliteProjectStore(db);
+  const areaCatalog = sqliteAreaStore(db);
+  const peopleCatalog = sqlitePeopleStore(db);
+  const localProject = (ref: z.infer<typeof reference>) => catalog.resolve(ref);
+  /** The Area a reference names, by its ID or by a path it has had. */
+  const localArea = (ref: z.infer<typeof reference>) => ref.source === catalog.scope()?.source ? areaCatalog.resolve(ref.id) : undefined;
+  const peopleFolder = () => posix.join(catalog.scope()?.root ?? '', 'People');
+  const peoplePaths = { isPerson: (path: string) => isPersonNotePath(path, peopleFolder()), key: pathKey };
+  // Cycle: every command below wakes the projection, and the projection (sync) is built from these commands.
+  const wakeProjection = () => sync.wakeProjection();
+  const people = peopleCommands(peopleCatalog.store, peoplePaths, () => 'person-' + randomUUID(), wakeProjection);
+  // What GTD shows about each person is its copy of their profile; showing a person never reads Obsidian.
+  const profiles = peopleProfiles(peopleCatalog.store, people);
+  // Cycle: the import waits for accepted plugin requests (legacyOwnershipEvidence), and the request queue delivers
+  // through this adapter. The queue registers its schedule after flow's, so it is built later.
+  const production = projectActionOwnership(bb, () => settings.get(), late.ownershipEvidence, writes.withWrite, catalog, areaCatalog,
+    (kind, copy) => kind === 'project' && listings.copyNotes('projects', copy));
+  const projectActions = {
+    create(id: string) {
+      const scope = catalog.scope()!;
+      production.initializeLocalActions(scope, id, catalog.generation(id)!);
+    },
+    take: (id: string, actionId: string, requestId: string, kind: 'project' | 'area' = 'project') =>
+      production.takeAction((kind === 'area' ? areaCatalog.generation(id) : catalog.generation(id))!, actionId, requestId, kind),
+  };
+  const conversationCatalog = sqliteConversationStore(db);
+  // GTD's copies of the Contexts folder and of the notes under the Areas folder. Showing them never reads Obsidian.
+  const listings = listingCopies(sqliteListingStore(db));
+  const ready = readiness({ catalog, areaCatalog, peopleCatalog, conversationCatalog });
+  const projects = projectCommands(catalog.store, projectActions, projectRules, () => 'project-' + randomUUID(), wakeProjection);
+  // A child Area's generation is its ID; it has no note GTD reads Actions from.
+  const areaCmds = areaCommands(areaCatalog.store, catalog.store, projects,
+    { create: (id, path) => production.initializeLocalActions(catalog.scope()!, id, id, 'area', path) },
+    projectRules, () => 'area-' + randomUUID(), wakeProjection);
+  // Each Area's Standard and each Project's saved email conversations are GTD's. Obsidian's notes show them once the
+  // projection has written them.
+  const standards = areaStandards(areaCatalog.store, standardRules, wakeProjection);
+  const conversations = projectConversations(conversationCatalog.store, value => createHash('sha256').update(value).digest('hex'),
+    wakeProjection);
+  // Whether GTD and Obsidian agree, from GTD's own records and copies.
+  const recordPanel = { project: 'projects', area: 'areas', person: 'people' } as const;
+  const inStepView = inStep({ store: sqliteInStepStore(db), jobs, clock: reactivationClock, imported: () => ready.imports() === 6,
+    copies: () => ({ projects: listings.notes('projects'), people: listings.notes('people'), areas: listings.areas() }),
+    undelivered: () => production.undelivered(),
+    href: (owner, id) => panelHref(recordDestination(recordPanel[owner], catalog.scope()?.source ?? '', id)) });
+  // Two views of the SDK: the projection writes owned notes under the owner's lock with the plugin's own SDK; everything
+  // else GTD registers goes through the ownership adapter's guarded SDK.
+  const projectionSdk = bb.sdk;
+  const guarded: BbPluginApi = Object.create(bb, { sdk: { value: production.guardedSdk } });
+  const sources = sourceSelection(settings, guarded.sdk), { configured, backendFor, invalidate } = sources;
+  // Modules register agent tools through this view; the composition root registers them in one order.
+  const tools = new Map<string, AgentTool>();
+  const view: BbPluginApi = Object.create(guarded, { agents: { value: Object.create(guarded.agents, {
+    registerTool: { value: (tool: AgentTool) => tools.set(tool.name, tool) } }) } });
+  const schedule = jobSchedule(view, jobs);
+  const sync = obsidianSync({ log: bb.log, projectionSdk, run: schedule.run, writes, sources, ready, catalog, areaCatalog, peopleCatalog,
+    conversationCatalog, production, standards, conversations, profiles, listings, inStepView });
+  const imports = oneTimeImports({ log: bb.log, db, projectionSdk, settings, writes, sources, ready, sync, peopleFolder, catalog, areaCatalog,
+    peopleCatalog, conversationCatalog, production, profiles, standards, conversations });
+  const flowScope = ({ backend, vaultId, projectsFolder, areasFolder }: Config) =>
+    createHash('sha256').update(JSON.stringify([backend, vaultId, projectsFolder, areasFolder])).digest('hex');
+  registerFlow(schedule.recorded, async () => {
+    try {
+      const selection = await configured('projectsFolder', true);
+      return { scope: flowScope(selection.config), backend: {
+        // Flow reads GTD's Projects and Areas. Its history keeps each Area by note path, as before GTD kept Areas.
+        async readBoth(signal) {
+          const projects = await catalog.backend.readProjects(signal);
+          const areas = await readCatalogAreas(signal);
+          const path = (id: string) => areaCatalog.pathOf(id) ?? id;
+          return {
+            projects: { ...projects, projects: projects.projects.map(project => ({ ...project, areaIds: project.areaIds?.map(path) })) },
+            areas: { ...areas, areas: areas.areas.filter(area => !area.parentId).map(area => ({ id: area.notePath!, title: area.title })) },
+          };
+        },
+        readActions: (target, signal) => late.readActions(target, signal),
+      } };
+    } catch (error) {
+      if (error instanceof GtdError && error.code === 'unconfigured') return null;
+      throw error;
+    }
+  });
+  const select = async (): Promise<BackendSelection> => {
+    if (!catalog.scope()) {
+      const { vaultId } = await settings.get();
+      throw !vaultId || vaultId === '__none__' ? new GtdError('unconfigured') : imports.importWaiting();
+    }
+    return { key: 'gtd-catalog', backend: catalog.backend };
+  };
+  const readCatalogAreas = async (signal: AbortSignal) => {
+    if (!ready.areas()) throw imports.importWaiting();
+    return { ...await catalog.areaBackend.readAreas(signal), areas: areaCatalog.listed(), complete: true, warnings: [] };
+  };
+  const selectAreas = async (): Promise<AreaBackendSelection> => {
+    await select();
+    return { key: 'gtd-catalog', backend: { checkAccess: catalog.areaBackend.checkAccess, readAreas: readCatalogAreas } };
+  };
+  const projectList = new Projects(select);
+  const areas = new Areas(selectAreas);
+  guarded.onDispose(async () => {
+    writes.close();
+    invalidate();
+    await writes.drain();
+    projectList.stop();
+    areas.stop();
+  });
+  return { db, jobs, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, peoplePaths, wakeProjection, people, profiles, production, projectActions, projects, areaCmds, standards, conversations, inStepView, projectionSdk, guarded, tools, view, sources, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock };
+}
+export type Gtd = Awaited<ReturnType<typeof compose>>;
