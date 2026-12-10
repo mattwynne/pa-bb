@@ -1,7 +1,18 @@
 import { posix } from 'node:path';
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { obsidianNoteHref } from '../app-routes.ts';
 import { isPersonNotePath } from '../core/relationships.ts';
-import { relativeFolder } from './obsidian.ts';
+import { ObsidianBackend, relativeFolder } from './obsidian.ts';
+import { scopeFor, type Config } from './settings.ts';
+
+/** People notes in Obsidian, in the vault the settings name, as commands read them. */
+export function personNotes(sdk: BbPluginApi['sdk']) {
+  const backend = (config: Config) => new ObsidianBackend(sdk, scopeFor(config));
+  return {
+    /** The note's profile, with the email and links a command may search with. */
+    read: (config: Config, path: string, signal: AbortSignal) => backend(config).readPerson(path, signal, true),
+  };
+}
 
 /**
  * The note a command reads or writes, in the configured vault: a note directly in its People folder, named by a safe

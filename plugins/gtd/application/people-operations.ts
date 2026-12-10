@@ -1,6 +1,6 @@
 import { GtdError, safeError } from '../domain/errors.ts';
 import { bioAffiliation } from '../domain/people.ts';
-import type { PeopleCommands, PeopleProfiles } from './people.ts';
+import type { PeopleCommands, PeopleProfiles, PhotoMime, Profile } from './people.ts';
 
 type Ref = { source: string; id: string };
 /** Which part of the one-time import GTD waits for, as the People doors answer it. */
@@ -10,8 +10,18 @@ export type NoteTarget = { vaultId: string; root: string; path: string };
 /** The GTD settings a People command reads. */
 export type PersonConfig = { vaultId?: string; gravatarEnabled?: boolean; braveImageKey?: string };
 
-/** What the People operations need: GTD's People and their copies, the import, the settings and the page links. */
-export type PeoplePorts = {
+/** A People note as a command reads it: its profile and version, and the email and links it may search with. */
+export type PersonNote = { profile: Profile & { version: string }; email?: string; references: string[] };
+/** The person, note version and settings a photo candidate is offered for. */
+type PhotoScope = { source: string; id: string; version: string; settings: string };
+type PhotoCandidate = { id: string; provider: 'profile' | 'gravatar' | 'brave'; label: string;
+  thumbnail: { url: string } | { mime: PhotoMime; base64: string }; source?: string };
+/** Photo candidates for a person, and how each provider answered. */
+export type PhotoResults = { version: string; candidates: PhotoCandidate[]; providers: { profiles?: 'no_links' | 'no_match' | 'ready' | 'unavailable';
+  contacts: 'unsupported'; gravatar: 'disabled' | 'no_email' | 'no_match' | 'ready' | 'unavailable'; brave: 'unconfigured' | 'no_match' | 'ready' | 'unavailable' } };
+
+/** What the People operations need: GTD's People and their copies, the import, the settings, the page links and the People notes. */
+export type PeoplePorts<C extends PersonConfig = PersonConfig> = {
   ready: { people(): boolean; profiles(): boolean };
   /** Which part of the one-time import waits, and why, as an answer and as an error. */
   waiting(): Waiting; importWaiting(): Error;
@@ -22,7 +32,14 @@ export type PeoplePorts = {
   areaOwners(area: Ref): string[] | undefined;
   /** The People with a role on any of these Projects or Areas. */
   involvedIn(ownerIds: string[]): Set<string>;
-  settings(): Promise<PersonConfig>;
+  settings(): Promise<C>;
+  /** The key of the settings a photo candidate is offered under. */
+  photoSettings(config: C): string;
+  /** People notes in the configured vault. */
+  notes: { read(config: C, path: string, signal: AbortSignal): Promise<PersonNote> };
+  /** Photo candidates from the person's linked profiles, Gravatar and the image search, each within its own time. */
+  photos: { search(scope: PhotoScope, input: { name: string; organization?: string; email?: string; references?: string[] },
+    config: { gravatarEnabled: boolean; braveImageKey?: string }, signal: AbortSignal): Promise<PhotoResults> };
   /** The Person whose note is, or was, at this path. */
   noteOwner(path: string): string | undefined;
   /** The note a command reads or writes in the configured vault, or none for another source or any other path. */
@@ -42,12 +59,12 @@ export type PeoplePorts = {
 const noVersion = '0'.repeat(64);
 
 /** Each user operation on a person, for every front door that offers it. */
-export function peopleOperations(ports: PeoplePorts) {
+export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) {
   const { ready, people, profiles } = ports;
   /** A Person by ID or by any path their note has had, or a People note GTD has not seen yet. */
   const findPerson = (id: string) => ready.people() ? people.find(id) : undefined;
   /** The note a command reads or writes. A person whose note has gone, or another person's note replaced, has none. */
-  const target = (ref: Ref, config: PersonConfig) => {
+  const target = (ref: Ref, config: C) => {
     const found = findPerson(ref.id);
     const note = found?.path ?? ref.id;
     if (found && (ports.noteOwner(note) !== found.id || profiles.view(found.id, false)?.problem === 'note_missing'))
@@ -55,6 +72,15 @@ export function peopleOperations(ports: PeoplePorts) {
     const located = ports.noteTarget(config.vaultId, ref.source, note);
     if (!located) throw new GtdError('invalid_source');
     return located;
+  };
+  /** A command reads the person's note now; a version newer than GTD's copy brings the copy up to it. */
+  const readNote = async (ref: Ref, config: C, signal: AbortSignal) => {
+    const located = target(ref, config);
+    const read = await ports.notes.read(config, located.path, signal);
+    const personId = findPerson(ref.id)?.id;
+    if (personId) profiles.seen(personId, located.path, read.profile);
+    const photoContext = bioAffiliation(read.profile.bio ?? undefined) ?? read.profile.organization ?? undefined;
+    return { ...read, photoContext };
   };
   /** A person GTD has, as GTD shows them. */
   const person = (ref: Ref, photo: boolean) => {
@@ -139,6 +165,19 @@ export function peopleOperations(ports: PeoplePorts) {
       throw new Error('Could not load related Areas and projects. Check the Obsidian vault and try again.');
     }
   };
-  return { findPerson, target, read, portrait, list, resolve, involvement };
+  /** Photo candidates for a person, from their note as it is now. `organization` overrides the affiliation sent to the image search. */
+  const findPhotos = async (input: Ref & { organization?: string }, signal: AbortSignal) => {
+    try {
+      const config = await ports.settings();
+      const { profile, photoContext, email, references } = await readNote(input, config, signal);
+      return await ports.photos.search({ source: input.source, id: input.id, version: profile.version, settings: ports.photoSettings(config) },
+        { name: profile.name, organization: input.organization ?? photoContext, email, references },
+        { gravatarEnabled: config.gravatarEnabled ?? true, braveImageKey: config.braveImageKey }, signal);
+    } catch {
+      if (!signal.aborted) ports.warn('GTD avatar_lookup unavailable');
+      throw new Error('Could not start a photo search for this People note.');
+    }
+  };
+  return { findPerson, target, readNote, read, portrait, list, resolve, involvement, findPhotos };
 }
 export type PeopleOperations = ReturnType<typeof peopleOperations>;

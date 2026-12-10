@@ -1,5 +1,5 @@
 import { photoMime } from '../application/people.ts';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { noteOperationId } from '../core/operation-id.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
@@ -10,10 +10,10 @@ import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, 
 import { PersonLookup } from '../core/person-lookup.ts';
 import { researchPersonBio } from '../core/person-bio.ts';
 import { publicReferences, safeCitation } from '../core/person-profile.ts';
-import { bioAffiliation } from '../domain/people.ts';
 import { panelHref, recordDestination } from '../app-routes.ts';
 import { peopleOperations } from '../application/people-operations.ts';
-import { obsidianNoteLink, personNoteTarget } from '../adapters/person-notes.ts';
+import { obsidianNoteLink, personNoteTarget, personNotes } from '../adapters/person-notes.ts';
+import { photoSettingsKey } from '../adapters/person-services.ts';
 import { areaRoleOwners, roleOwnerTitle } from '../adapters/people-catalog.ts';
 import { GtdError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
@@ -23,29 +23,19 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   const { settings, choices, writes, catalog, areaCatalog, peopleCatalog, ready, localProject, localArea, peopleFolder, people, profiles, configured, backendFor, imports, dependencies } = gtd;
   const lookup = new PersonLookup(dependencies?.avatarFetch ?? fetch, (stage, category) => guarded.log.warn(`GTD avatar_${stage} ${category}`),
     Date.now, dependencies?.publicRead);
+  const notes = personNotes(guarded.sdk);
   const operations = peopleOperations({ ready, waiting: imports.waitingState, importWaiting: imports.importWaiting, people, profiles,
     scope: () => catalog.scope(), peopleFolder,
     areaOwners: areaRoleOwners({ areasReady: ready.areas, area: localArea, areas: () => areaCatalog.listed(), projects: () => catalog.store.list() }),
     involvedIn: owners => peopleCatalog.involvedIn(owners),
-    settings: () => settings.get(), noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
+    settings: () => settings.get(), photoSettings: photoSettingsKey, notes, photos: lookup, noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
     roleOwner: roleOwnerTitle({ project: localProject, area: id => areaCatalog.resolve(id) }),
     links: { person: (source, id) => panelHref(recordDestination('people', source, id)),
       note: (path, selection) => obsidianNoteLink(choices.vaults, selection, path) },
     warn: line => guarded.log.warn(line) });
   const { findPerson } = operations;
   const personTarget = operations.target;
-  const personSettings = (config: Config) => createHash('sha256').update(JSON.stringify([
-    config.vaultId, config.gravatarEnabled, config.braveImageKey,
-  ])).digest('hex');
-  /** A command reads the person's note now; a version newer than GTD's copy brings the copy up to it. */
-  const readPersonNote = async (ref: z.infer<typeof personReference>, config: Config, signal: AbortSignal) => {
-    const target = personTarget(ref, config);
-    const read = await new ObsidianBackend(guarded.sdk, scopeFor(config)).readPerson(target.path, signal, true);
-    const personId = findPerson(ref.id)?.id;
-    if (personId) profiles.seen(personId, target.path, read.profile);
-    const photoContext = bioAffiliation(read.profile.bio ?? undefined) ?? read.profile.organization ?? undefined;
-    return { ...read, photoContext };
-  };
+  const readPersonNote = operations.readNote;
   /** After a save, or a save refused because the note changed, copy the note as it is now. */
   const recopy = (ref: z.infer<typeof personReference>, path: string, config: Config, change: Parameters<typeof profiles.saved>[2] = {}) => {
     const personId = findPerson(ref.id)?.id;
@@ -60,18 +50,6 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     if (directory.complete) people.reconcile(directory.notes);
     return { complete: directory.complete, notes: new Set(directory.notes.map(note => note.path)) };
   };
-  const lookupPersonAvatar = async (input: z.infer<typeof avatarLookup>, signal: AbortSignal) => {
-    try {
-      const config = await settings.get();
-      const { profile, photoContext, email, references } = await readPersonNote(input, config, signal);
-      return await lookup.search({ source: input.source, id: input.id, version: profile.version, settings: personSettings(config) },
-        { name: profile.name, organization: input.organization ?? photoContext, email, references },
-        { gravatarEnabled: config.gravatarEnabled ?? true, braveImageKey: config.braveImageKey }, signal);
-    } catch {
-      if (!signal.aborted) guarded.log.warn('GTD avatar_lookup unavailable');
-      throw new Error('Could not start a photo search for this People note.');
-    }
-  };
   const savePersonAvatar = (input: z.infer<typeof avatarSave>, signal: AbortSignal) => writes.withWrite(async () => {
     const { operationId, attachmentOperationId, expectedHash } = input;
     const ids = { operationId, attachmentOperationId };
@@ -80,10 +58,10 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
       const config = await settings.get();
       const target = personTarget(input, config);
       const selection = input.selection.kind === 'image' ? input.selection : await lookup.selected(input.selection.candidateId,
-        { source: input.source, id: input.id, version: expectedHash, settings: personSettings(config) }, signal);
+        { source: input.source, id: input.id, version: expectedHash, settings: photoSettingsKey(config) }, signal);
       if (!selection) return { ...ids, outcome: 'not_saved' as const, reason: 'expired' as const };
       if ('state' in selection && selection.state === 'unavailable') return { ...ids, outcome: 'not_saved' as const, reason: 'unavailable' as const };
-      if (signal.aborted || personSettings(await settings.get()) !== personSettings(config))
+      if (signal.aborted || photoSettingsKey(await settings.get()) !== photoSettingsKey(config))
         return { ...ids, outcome: 'not_saved' as const, reason: 'changed' as const };
       dispatched = true;
       const result = avatarSaved.parse(await vaultRpc(guarded.sdk, 'savePersonAvatar', { ...target, ...ids, expectedHash,
@@ -188,7 +166,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     name: 'gtd_lookup_person_avatar', description: 'On request, look up photos for an exact People note. Review source pages and thumbnails with the user and obtain their explicit choice before saving. Candidates expire.',
     parameters: avatarLookup, async execute(input, context) {
       try {
-        const { candidates, providers, version } = await lookupPersonAvatar(input, context.signal);
+        const { candidates, providers, version } = await operations.findPhotos(input, context.signal);
         return { content: [toolText({ version, providers, candidates: candidates.map(({ thumbnail, ...candidate }) =>
           ({ ...candidate, ...('url' in thumbnail ? { thumbnail: thumbnail.url } : {}) })) }),
           ...candidates.flatMap(({ thumbnail }) => 'base64' in thumbnail ? [{ type: 'image' as const, mimeType: thumbnail.mime, data: thumbnail.base64 }] : [])] };
@@ -210,7 +188,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
       listPersonRelationships: (input, context) => operations.involvement(input, context.experimental_signal),
       draftPersonBio(input, context) { return draftPersonBio(input, context.experimental_signal); },
       savePersonBio(input, context) { return savePersonBio(input, context.experimental_signal); },
-      lookupPersonAvatar(input, context) { return lookupPersonAvatar(input, context.experimental_signal); },
+      lookupPersonAvatar: (input, context) => operations.findPhotos(input, context.experimental_signal),
       savePersonAvatar(input, context) { return savePersonAvatar(input, context.experimental_signal); },
   } satisfies Partial<Handlers> };
 }
