@@ -1,6 +1,6 @@
 # 046 — Projects and thread links: one operation, two front doors
 
-**Status** · Implemented and reviewed; go-live pending. Follows [045](045-gtd-server-taken-apart.md).
+**Status** · Delivered and running on local-path BB. Follows [045](045-gtd-server-taken-apart.md).
 
 For every user operation on a Project or a thread's GTD link there is now one operation function. Its RPC method and its agent tool each parse, call that function and format the answer. Any difference between them is in the format step alone. One deliberate change follows from this: an agent that marks a Project Done now gets what the panel's Done gives, so the Project's linked threads are archived. The agent's Done leaves the calling thread open, and any thread whose archive would stop a running turn. The rule is set out in [ADR 0014](../adrs/0014-one-operation-every-front-door.md).
 
@@ -146,3 +146,20 @@ It found nothing in these categories: a way to archive the calling thread; an ar
 ## Rendered review
 
 The panel bundle did not change, and the rendered review stubs GTD's RPC methods in the browser. The modes that show a Project page and its Done control (`normal`, `project-status`, `project-done-return` and `create-project`) were run in a disposable BB with synthetic data, at 1280 and 390 px. The build before the slice ran twice and the build after ran three times. Every run of both builds passed every check except one run of the build after, which timed out waiting for navigation to the Areas page. Two reruns of that build passed. The 14 images that differ between builds also differ between runs of the same build, in capture timing, operation IDs and BB's own chrome. The Project and Done screens were inspected and show the same content. The `flow-person` and `mention` modes fail in the harness, as recorded in [045](045-gtd-server-taken-apart.md#rendered-review), and were not rerun.
+
+## Go-live
+
+The slice went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data.
+
+**Before the reload:**
+- A database backup and checksums of the Areas, Projects, People and Contexts folders were taken.
+- No Inbox Zero review was in progress, and GTD had written nothing for over two hours.
+- The build before and the build after were tried on fresh copies of the live database and vault through one full audit rotation. Both kept the same owners, lists and conversations, and neither changed a vault file or attempted a write. They differed in one timing figure and in one extra startup pass of the people check, which both builds' runs showed varying with timing.
+- Every Project, Area and person page, 321 in all, was captured as counts and section states.
+- The loaded build is byte for byte the build that was compared.
+
+**After the reload, reads only:**
+- All 321 pages were identical, and the in-step read was the same.
+- Every minute job ran after the reload with the same coverage, and none was overdue. The hourly history job ran at its next hour. The one-time imports job does not run once the imports are done, as before.
+- A session started after the reload received the same 46 GTD tools in the same order. The `gtd_change_project` description, with its new sentence, was the only change.
+- No vault file changed, and no new warning appeared.
