@@ -189,9 +189,12 @@ Groups: *shows* reads GTD only; *changes GTD* commits in one GTD transaction wit
 - **The bio and photo commands need Obsidian by design** until GTD copies a person's links and email. The copy holds no email today.
 - **A role for a People note GTD has not listed** needs Obsidian to confirm the note exists. With Obsidian refusing, it is refused plainly and saves nothing; the offline scenarios cover it.
 
-## Also fixed
+## What this slice changed in the product
 
-- **Conversation controls during an email refresh.** The rendered review found it. The Project page disabled every conversation control, and the Find and attach search, during each background email refresh: after a save, on returning to the tab, and every 5 minutes. A keyboard user's focus on one of them was dropped to the page, and a click was ignored. The controls are now disabled only while a change saves; GTD already handles a change made during a refresh. A refresh asked for during another runs after it, so a save is read back. Snooze dates were also checked at 6:30 pm in Vancouver, when UTC is already the next day: GTD, the panel's handler and its date field all use Vancouver's day. Scenarios and UI tests cover both.
+The brief said this slice changes no operation. No operation changed, but one behaviour of the Project page did.
+
+- **Conversation controls during an email refresh.** The rendered review found the defect. The Project page refreshes email after a save, on returning to the tab, and every 5 minutes. During each refresh it disabled every conversation control: Snooze, Change date, Unsnooze, Save and the Find and attach search. A click on one of them did nothing, and a keyboard user's focus on one was dropped to the page. The controls are now disabled only while a change saves; GTD already handles a change made during a refresh. A refresh asked for during another runs after it, so a save is always read back. A UI test fails without the fix.
+- Snooze dates were also checked at 6:30 pm in Vancouver, when UTC is already the next day. GTD, the panel's handler and its date field all use Vancouver's day; scenarios and a UI test cover it. The rendered review's own dates now follow Vancouver's day too.
 
 ## Not in this slice
 
@@ -201,7 +204,7 @@ Groups: *shows* reads GTD only; *changes GTD* commits in one GTD transaction wit
 
 ## Size
 
-Non-test GTD source (`.ts`/`.tsx`) was 13,412 lines before this slice and 13,926 after (+514), against a target of 450, including the correspondence fix above (+4). CSS adds 15.
+Non-test GTD source (`.ts`/`.tsx`) was 13,412 lines before this slice and 13,926 after (+514), against a target of 450, including the page fix above (+4). CSS adds 15.
 
 - **Added:** the in-step read and its store (+149), the view and tab, with the shared polling hook, the error state and the scheduled checks disclosure (+125), the job record and its store (+92), the hold words and job outcome words (+66), `server.ts` wiring (+39, after deleting two dead helpers), folder copies (+34), the contract (+19), page lines (+5).
 - **Removed:** the two local hold-word maps (−16), and in the ownership adapter the dead projection-path helper, net of the listing hook and the undelivered read (−3).
