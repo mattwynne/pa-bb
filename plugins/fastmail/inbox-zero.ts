@@ -338,9 +338,6 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     async archiveCycleRead(accountId: string, username: string, scan: Parameters<typeof readArchiveCycles>[2]) {
       return readArchiveCycles(await connect(accountId), username, scan, diagnose);
     },
-    async verifyLogin(accountId: string, username: string) {
-      return (await connect(accountId)).matchesLogin(username);
-    },
     async counts() {
       const client = await connect();
       const { boxes, inbox } = await client.mailboxes(true);

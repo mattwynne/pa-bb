@@ -1,12 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { experimental_PluginRpcRefusal, type BbPluginApi, type PluginAgentToolContext } from '@get-bb/plugin-sdk';
+import type { BbPluginApi, PluginAgentToolContext } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { mailtoRequest, renderMessage, verifyListIdentity, verifyOneClick } from './message.ts';
 import { browserThreads } from './browser-thread.ts';
 import { mailResultSchema, mailtoReviewId, manualGuidance, messageSchema, resultSchema, sendUnsubscribeMail, targetSchema,
   unsubscribeMessage, type Browser, type Result, type Sender, type Target } from './unsubscribe.ts';
 import { listChoiceApproval, pageReviewApproval, pageReviewRenderer, recoveryApproval, redirectApproval, type PageReview } from './page-review-contract.ts';
-import { contextualNomination, unsubscribeReviewRpc } from './review-contract.ts';
 import { hostedUnsubscribe, linkCategory } from './provider-web.ts';
 import { completeGhostUnsubscribe, completeReviewedUnsubscribe, contextualScopeAllowed, pageReview, redirectDestinationAllowed,
   redirectPending, reviewedVisitLimit, reviewTarget } from './reviewed-web.ts';
@@ -14,8 +13,7 @@ import { httpsTarget, maxHttpsTargetLength, webRequest, type WebRequest } from '
 
 type Message = NonNullable<Awaited<ReturnType<typeof renderMessage>>>;
 type ExactMessage = { key: string; message: Message };
-type EvidenceStatus = z.infer<typeof unsubscribeReviewRpc.unsubscribeReviewEvidence.output>['status'];
-type Loaded = ExactMessage | { error: Result; status: EvidenceStatus };
+type Loaded = ExactMessage | { error: Result };
 const pending: Result = { status: 'unverified', reason: 'prior_attempt_may_have_run' };
 const pendingPage: Result = { ...pending, method: 'reviewed_web', guidance: manualGuidance };
 const reviewPending: Result = { status: 'needs_user', method: 'reviewed_web', reason: 'page_review_pending' };
@@ -66,9 +64,6 @@ export default function plugin(bb: BbPluginApi, ports: {
     'CREATE TABLE IF NOT EXISTS unsubscribe_recovery_history (recovery TEXT PRIMARY KEY, target TEXT NOT NULL, previous_result TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS unsubscribe_context (target TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, link INTEGER NOT NULL)']);
   const getContext = db.prepare('SELECT fingerprint, link FROM unsubscribe_context WHERE target = ?');
-  const saveContext = db.prepare(`INSERT INTO unsubscribe_context (target, fingerprint, link) VALUES (?, ?, ?)
-    ON CONFLICT(target) DO UPDATE SET fingerprint = excluded.fingerprint, link = excluded.link
-    WHERE unsubscribe_context.fingerprint != excluded.fingerprint`);
   const get = db.prepare('SELECT result FROM unsubscribe_receipts WHERE target = ?');
   const claim = db.prepare('INSERT OR IGNORE INTO unsubscribe_receipts (target, result) VALUES (?, ?)');
   const save = db.prepare('UPDATE unsubscribe_receipts SET result = ? WHERE target = ?');
@@ -91,12 +86,12 @@ export default function plugin(bb: BbPluginApi, ports: {
   bb.rpc.register({ status: { input: z.null(), output: z.object({ browser: z.literal('bb_subthread'),
     reviewedWeb: z.literal('bounded_https_form'), reviewedMailto: z.literal(true), stoppedFormRecovery: z.literal(true),
     legacyStoppedFormRecovery: z.literal('website_approval'), reviewedWebsiteForm: z.literal('exact_target'),
-    contextualReview: z.literal(true), contextualEvidenceDiagnostics: z.literal(true), redirectReview: z.literal(true),
+    contextualReview: z.literal(true), redirectReview: z.literal(true),
     activeAttempts: z.number().int(), pendingPageReviews: z.number().int(), pendingMailtoReviews: z.number().int(),
     pendingBrowserJobs: z.number().int() }) } }, {
     status: () => ({ browser: 'bb_subthread' as const, reviewedWeb: 'bounded_https_form' as const, reviewedMailto: true as const,
       stoppedFormRecovery: true as const, legacyStoppedFormRecovery: 'website_approval' as const, reviewedWebsiteForm: 'exact_target' as const,
-      contextualReview: true as const, contextualEvidenceDiagnostics: true as const, redirectReview: true as const,
+      contextualReview: true as const, redirectReview: true as const,
       activeAttempts, pendingPageReviews: pageReviews.size,
       pendingMailtoReviews: [...mailtoReviews.values()].filter(review => review.expiresAt > Date.now()).length,
       pendingBrowserJobs: browser.activeJobs() }),
@@ -117,8 +112,9 @@ export default function plugin(bb: BbPluginApi, ports: {
   const receipt = (key: string) => readReceipt(key)?.outcome;
   const fingerprint = ({ key, message }: ExactMessage) => createHash('sha256').update(key).update(message.raw).digest('hex');
   const urlHash = (url: URL) => createHash('sha256').update(url.href).digest('hex');
-  type Nomination = z.infer<typeof contextualNomination>;
-  function nominatedLink(loaded: ExactMessage, nomination: Pick<Nomination, 'fingerprint' | 'link'>) {
+  // Previously saved Review selections can still be checked for website approval.
+  type SavedContext = { fingerprint: string; link: number };
+  function nominatedLink(loaded: ExactMessage, nomination: SavedContext) {
     if (fingerprint(loaded) !== nomination.fingerprint) return;
     const evidence = loaded.message.contextEvidence();
     const link = evidence.status === 'available' ? evidence.links.get(nomination.link) : undefined;
@@ -127,7 +123,7 @@ export default function plugin(bb: BbPluginApi, ports: {
   }
 
   function withApprovedContext(loaded: ExactMessage) {
-    const approval = getContext.get(loaded.key) as Pick<Nomination, 'fingerprint' | 'link'> | undefined;
+    const approval = getContext.get(loaded.key) as SavedContext | undefined;
     const link = approval && nominatedLink(loaded, approval);
     return { ...loaded, contextual: Boolean(link), message: link ? { ...loaded.message, web: link } : loaded.message };
   }
@@ -184,12 +180,10 @@ export default function plugin(bb: BbPluginApi, ports: {
         ? message.groupLink === url?.href : message.recipient && message.footer === url?.href)),
       broaderLink: Boolean(url && message.broaderLinks.has(url.href)), ambiguousLink: message.ambiguous,
       verifiedRecipient: Boolean(message.recipient), recovery, recoveryGuidance: recoveryGuidance[recovery],
-      ...(!url && message.contextEvidence().status === 'available' ? { contextGuidance:
-        'Inbox Zero Review can assess the links in this email. A suggested website requires approval in Review and in the website card.' } : {}),
     } };
   }
   async function load(target: Target, signal: AbortSignal, contextualRecipient = false): Promise<Loaded> {
-    let stage: EvidenceStatus = 'provider_read_unavailable';
+    let stage = 'provider_read_unavailable';
     try {
       const loaded = messageSchema.parse(await bb.sdk.plugins.callRpc({
         pluginId: providerPlugin(target), method: 'unsubscribeMessage', input: { account: target.account, emailId: target.emailId,
@@ -198,19 +192,19 @@ export default function plugin(bb: BbPluginApi, ports: {
       }));
       if (loaded.status !== 'ok') {
         failure('message_read', loaded.status);
-        return { status: loaded.status, error: { status: loaded.status === 'ineligible' ? 'unavailable' : 'needs_user', reason: loaded.status } };
+        return { error: { status: loaded.status === 'ineligible' ? 'unavailable' : 'needs_user', reason: loaded.status } };
       }
       const key = createHash('sha256').update(JSON.stringify([target.provider, loaded.mailbox.toLowerCase(), target.emailId])).digest('hex');
       stage = 'mime_parse_unavailable';
       const message = await renderMessage(loaded.mime, loaded.mailbox,
         target.provider === 'fastmail' ? loaded.contextualRecipient : undefined);
-      if (!message) return { status: 'too_large', error: { status: 'needs_user', reason: 'too_large' } };
+      if (!message) return { error: { status: 'needs_user', reason: 'too_large' } };
       signal.throwIfAborted();
       return { key, message };
     } catch {
       const status = signal.aborted ? 'cancelled' : stage;
       failure('message_read', status);
-      return { status, error: { status: 'needs_user', reason: 'message_read_unavailable' } };
+      return { error: { status: 'needs_user', reason: 'message_read_unavailable' } };
     }
   }
   const sender = (target: Target): Sender => (mail, signal) => bb.sdk.plugins.callRpc({
@@ -256,16 +250,16 @@ export default function plugin(bb: BbPluginApi, ports: {
 
   const web = ports.web ?? webRequest;
   function run(target: Target, loaded: ExactMessage, signal: AbortSignal,
-    openBrowser: (key: string) => Browser, exactMethod = false, context?: PluginAgentToolContext, evidence?: AttemptEvidence) {
+    openBrowser: (key: string) => Browser, context: PluginAgentToolContext, evidence: AttemptEvidence) {
     const { key, message } = loaded;
     return withReceipt(loaded, signal, () => unsubscribeMessage(message, {
       web: async (url, webSignal, body) => {
-        if (evidence && body?.has('List-Unsubscribe')) evidence.oneClickAttempted = true;
+        if (body?.has('List-Unsubscribe')) evidence.oneClickAttempted = true;
         return web(url, webSignal, body);
       },
-      verify: ports.verify, failure, exactMethod, reviewUnfamiliarPage: !exactMethod,
+      verify: ports.verify, failure, reviewUnfamiliarPage: true,
       browser: openBrowser(key), send: sender(target),
-      hostedWeb: context && (async (url, webSignal) => {
+      hostedWeb: async (url, webSignal) => {
         const route = hostedUnsubscribe(url);
         const broader = message.broaderLinks.has(url.href);
         const anchored = route === 'sendgrid_group' ? message.groupLink === url.href
@@ -283,7 +277,7 @@ export default function plugin(bb: BbPluginApi, ports: {
           return completeGhostUnsubscribe(url, web, failure, webSignal);
         }
         return completeReviewedUnsubscribe(url, message.listId, web, failure, webSignal, route, { recipient: message.recipient });
-      }),
+      },
     }, signal), { evidence });
   }
 
@@ -454,80 +448,6 @@ export default function plugin(bb: BbPluginApi, ports: {
     return withReceipt(loaded, signal, () => sendUnsubscribeMail(candidate.mail, sender(target), failure, signal));
   }
 
-  type Inspect = z.infer<typeof unsubscribeReviewRpc.unsubscribeReviewInspect.output>;
-  async function identify(loaded: ExactMessage, signal: AbortSignal, nomination?: Nomination): Promise<Inspect> {
-    const prior = receipt(loaded.key);
-    const meta = prior ? { receipt: prior } : {};
-    if (nomination) {
-      const link = nominatedLink(loaded, nomination);
-      return link ? { candidate: { method: 'website_review', fingerprint: createHash('sha256')
-        .update(nomination.fingerprint).update(String(nomination.link)).digest('hex') }, reason: 'verified', ...meta }
-        : { candidate: null, reason: 'method_unavailable', ...meta };
-    }
-    const { message } = loaded;
-    if (message.malformedOneClick || message.listWebAmbiguous || (!message.listWeb && !message.mail))
-      return { candidate: null, reason: 'method_unavailable', ...meta };
-    try {
-      if (!message.listId || !await verifyIdentity(message, signal))
-        return { candidate: null, reason: 'identity_unverified', ...meta };
-      if (message.oneClick) {
-        const verification = await (ports.verify ?? verifyOneClick)(message.raw, signal, undefined, message.signedHeaders);
-        if (verification !== 'verified') {
-          failure('one_click', verification);
-          return { candidate: null, reason: 'method_unavailable', ...meta };
-        }
-      }
-      signal.throwIfAborted();
-    } catch {
-      failure('list_identity', signal.aborted ? 'cancelled' : 'unavailable');
-      return { candidate: null, reason: 'identity_unverified', ...meta };
-    }
-    return { candidate: { listId: message.listId, ...(message.listName ? { listName: message.listName } : {}),
-      method: message.oneClick ? 'one_click' : message.listWeb ? 'web' : 'mailto', fingerprint: fingerprint(loaded) }, reason: 'verified', ...meta };
-  }
-  const requireInboxZero = ({ experimental_caller: caller }: { experimental_caller: { kind: string; pluginId?: string } }) => {
-    if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
-      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can request subscription review.' });
-  };
-  bb.rpc.register(unsubscribeReviewRpc, {
-    async unsubscribeReviewEvidence({ diagnosticsOnly, ...input }, context) {
-      requireInboxZero(context);
-      const loaded = await load({ provider: 'fastmail', ...input }, signalFor(context.experimental_signal), true);
-      if ('error' in loaded) return { status: loaded.status, context: null };
-      const evidence = loaded.message.contextEvidence();
-      if (evidence.status === 'identity_unavailable') failure('context_evidence', evidence.status);
-      return { status: evidence.status, context: !diagnosticsOnly && evidence.status === 'available'
-        ? { fingerprint: fingerprint(loaded), text: evidence.text, links: [...evidence.links.keys()] } : null };
-    },
-    async unsubscribeReviewInspect({ nomination, ...input }, context) {
-      requireInboxZero(context);
-      const signal = signalFor(context.experimental_signal);
-      const result = await load({ provider: 'fastmail', ...input }, signal, Boolean(nomination));
-      return 'error' in result ? { candidate: null, reason: 'message_unavailable' as const } : identify(result, signal, nomination);
-    },
-    async unsubscribeReviewApply({ fingerprint, nomination, ...input }, context) {
-      requireInboxZero(context);
-      const signal = signalFor(context.experimental_signal);
-      const target = { provider: 'fastmail' as const, ...input };
-      const loaded = await load(target, signal, Boolean(nomination));
-      if ('error' in loaded) return loaded.error;
-      const verified = await identify(loaded, signal, nomination);
-      if (verified.receipt) return verified.receipt;
-      if (verified.candidate?.fingerprint !== fingerprint) return { status: 'needs_user' as const, reason: 'review_evidence_changed' };
-      if (nomination) {
-        signal.throwIfAborted();
-        saveContext.run(loaded.key, nomination.fingerprint, nomination.link);
-        const saved = getContext.get(loaded.key) as Pick<Nomination, 'fingerprint' | 'link'> | undefined;
-        return { status: 'needs_user' as const, reason: saved?.link === nomination.link && saved.fingerprint === nomination.fingerprint
-          ? 'contextual_website_review_required' : 'review_evidence_changed' };
-      }
-      const { message } = loaded;
-      const reviewed = { ...message, web: message.listWeb, ambiguous: false, mail: message.listWeb ? undefined : message.mail };
-      return run(target, { ...loaded, message: reviewed }, signal, () => async () =>
-        ({ status: 'needs_user', method: 'browser', reason: 'manual_browser_required' }), true);
-    },
-  }, { experimental_discoverable: false });
-
   bb.agents.registerTool({
     name: 'email_unsubscribe',
     description: 'Unsubscribe from one exact Gmail or Fastmail message with BB review when needed, or inspect the saved outcome and link category without visiting the site.',
@@ -576,7 +496,7 @@ export default function plugin(bb: BbPluginApi, ports: {
         } else {
           outcome = await run(target, loaded, signal,
             key => (url, recipient, browserSignal) => browser.start(context.threadId, context.projectId, url, recipient,
-              result => save.run(JSON.stringify(result), key), browserSignal), false, context, evidence);
+              result => save.run(JSON.stringify(result), key), browserSignal), context, evidence);
           const oneClickStopped = outcome.reason === 'one_click_signature_unverified' || outcome.reason === 'one_click_headers_invalid';
           if (oneClickStopped || outcome.reason === 'unfamiliar_web_destination' || outcome.reason === 'website_form_review_required') {
             const reviewed = await reviewPage(context, target, loaded, outcome, evidence);

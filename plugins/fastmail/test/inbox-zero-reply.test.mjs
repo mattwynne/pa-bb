@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { draftedEmailId, inboxZeroReply } from '../inbox-zero-reply.ts';
+import { inboxZeroReply } from '../inbox-zero-reply.ts';
 
 const accountId = 'u10203040';
 const original = 'Moriginal';
@@ -61,8 +61,6 @@ test('reply traces coalesce exact copies and admit a verified reply-all after ar
   assert.deepEqual(result.sent.map(item => item.id), ['Mright']);
   assert.deepEqual(result.responses.map(item => item.id), ['Mresponse']);
   assert.deepEqual(result.drafts.map(item => item.id), ['Mdraft']);
-  assert.equal(await reply.exactDraft('Mdraft'), true);
-  assert.equal(await reply.exactDraft('Mright'), false);
 });
 
 test('a shared Message-ID does not coalesce conflicting recipients', async () => {
@@ -75,9 +73,4 @@ test('a shared Message-ID does not coalesce conflicting recipients', async () =>
   const selected = await reply.trace('2026-12-10T18:00:00Z', 'Mright');
   assert.deepEqual(selected.responses, []);
   assert.equal(selected.incomplete, true);
-});
-
-test('draft metadata requires a single consistent provider receipt', () => {
-  assert.equal(draftedEmailId({ content: [{ type: 'text', text: '{"id":"Mdraft"}' }], structuredContent: { id: 'Mdraft' } }), 'Mdraft');
-  assert.equal(draftedEmailId({ content: [{ type: 'text', text: '{"id":"Mother"}' }], structuredContent: { id: 'Mdraft' } }), undefined);
 });

@@ -116,16 +116,7 @@ safety but cannot establish earlier website approval, BB asks for a new
 website approval.
 The tool reports `confirmed` when the
 site acknowledges removal. If the site doesn't confirm or BB has to stop, it
-reports what happened. The selective Inbox Zero RPC retains its existing
-exact-method flow for verified list headers.
-
-For a footer-only Fastmail message, Inbox Zero's preparation agent can assess
-the full rendered text and nominate a numbered link. The evidence omits
-website addresses and link parameters. BB checks the nomination against the
-exact original and offers an unchecked row. Selecting it records the link
-choice locally. Ask BB to unsubscribe in that email's review conversation to
-see the website approval. BB checks the original again before visiting, and
-requires the website approval even when the link uses the sender's domain.
+reports what happened.
 
 ## Review an email unsubscribe request
 
@@ -138,8 +129,7 @@ that email, pass the returned `reviewedMailto.id` as `mailtoReviewId` on the
 same account and message in the same thread. The review expires after ten
 minutes or on plugin reload. BB rechecks the exact MIME and signature before
 sending and uses the same durable receipt as the original attempt. The provider
-must already support sending from that address. Inbox Zero's review keeps its
-own exact-method approval flow. [RFC 2369 §3.2](https://www.rfc-editor.org/rfc/rfc2369.html#section-3.2)
+must already support sending from that address. [RFC 2369 §3.2](https://www.rfc-editor.org/rfc/rfc2369.html#section-3.2)
 
 If BB cannot verify an email request, use the sender's subscription settings
 through a site you already trust and check the specific list there. In Fastmail,

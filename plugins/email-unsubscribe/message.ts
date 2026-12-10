@@ -61,10 +61,10 @@ export function contextualPathBlocked(url: URL) {
   } catch { return true; }
 }
 
-export const contextStatuses = ['available', 'html_missing', 'html_limit', 'recipient_unverified', 'identity_unavailable',
+const contextStatuses = ['available', 'html_missing', 'html_limit', 'recipient_unverified', 'identity_unavailable',
   'sender_unverified', 'unsubscribe_header_present', 'direct_footer_present', 'no_visible_links',
   'anchor_limit', 'link_length_limit', 'links_filtered', 'redaction_limit', 'text_limit'] as const;
-type ContextEvidence = { status: 'available'; text: string; links: Map<number, string> } |
+type ContextEvidence = { status: 'available'; links: Map<number, string> } |
   { status: Exclude<typeof contextStatuses[number], 'available'> };
 
 function contextEvidence(tree: Node, broaderLinks: Set<string>, subject: string | undefined): ContextEvidence {
@@ -115,7 +115,7 @@ function contextEvidence(tree: Node, broaderLinks: Set<string>, subject: string 
   parts.push(redact(textRun));
   const text = ((subject ? redact(subject) + '\n\n' : '') + parts.join('')).trim();
   if (text.length > 48_000) return { status: 'text_limit' };
-  return { status: 'available', text, links };
+  return { status: 'available', links };
 }
 
 function unique<T>(items: T[]): T | undefined {
@@ -161,7 +161,6 @@ export async function renderMessage(mime: string, mailbox: string, contextualRec
   const list = /^(.*?)<([A-Za-z0-9][A-Za-z0-9._-]{0,250}\.[A-Za-z0-9][A-Za-z0-9.-]{0,250})>\s*$/
     .exec(header('list-id')?.trim() ?? '');
   const listId = list?.[2].length && list[2].length <= 253 ? list[2].toLowerCase() : undefined;
-  const listName = listId && list ? clean(list[1].replace(/[^\x20-\x7e]/g, ' ')).slice(0, 180) : undefined;
   // RFC 2369 encloses each URI in angle brackets. Commas inside URIs are data.
   const headerLinks = [...(listHeader ?? '').matchAll(/<([^<>]+)>/g)].map(match => match[1]!);
   // Some senders omit brackets. Split off a new URI only when another scheme
@@ -246,7 +245,7 @@ export async function renderMessage(mime: string, mailbox: string, contextualRec
       ? unique(headerWeb) : undefined,
     reviewedMail: countHeader('list-unsubscribe') === 1 && countHeader('list-id') === 1
       ? unique(strictUris.filter(link => /^mailto:/i.test(link))) : undefined,
-    listId, listName, listWeb, listWebAmbiguous: !oneClickUrl && headerWeb.length > 1,
+    listId,
     contextEvidence: readContext,
     ambiguous: !oneClickUrl && (headerWeb.length > 1 || (!headerWeb.length && footerLinks.length > 1)) };
 }

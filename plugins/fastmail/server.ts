@@ -2,11 +2,7 @@ import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
 import { archiveContract, inboxZeroMail, inboxZeroMailContract, mailReadContract } from './inbox-zero.js';
 import { calendarPayload, inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
-import { calendarEventContract, inboxZeroCommands, inboxZeroRouting, applyInboxZeroRouting, inboxZeroEventState, applyInboxZeroEvent, inboxZeroInviteState, applyInboxZeroInvite, commandProof, inboxZeroContactAddress, applyInboxZeroContactAddress } from './inbox-zero-commands.js';
-import { randomUUID } from 'node:crypto';
-import { createConfiguredService } from './contact-groups.js';
-import { draftedEmailId, inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
-import { replyDraftContract, replyDrafts } from './reply-drafts.js';
+import { inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
 import * as sdk from '@get-bb/plugin-sdk';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { rpcContract, type ArchiveDateStatus } from './contract.js';
@@ -307,30 +303,6 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     if (verified.accountId !== input.accountId) throw new EmailUrlError('mail_mcp', 'account_mismatch');
     return { verified, ensureCurrent };
   }
-  const durableDrafts = replyDrafts(bb, connection, async (input, requestSignal) => {
-    const signal = AbortSignal.any([requestSignal, lifetime.signal, configuration.signal, AbortSignal.timeout(30_000)]);
-    const { jmapApiToken } = await settings.get();
-    return {
-      signal,
-      reply: await inboxZeroReply(jmapApiToken, jmapFetch ?? fetch, signal, input),
-      bind: async () => (await verifyMcpAnchor(jmapApiToken, input, signal)).ensureCurrent,
-    };
-  }, diagnose);
-  function draftCaller(context: ArchiveContext) {
-    const caller = context.experimental_caller;
-    if (caller.kind !== 'plugin' || !caller.pluginId) {
-      throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only BB plugins can submit or inspect draft commands.' });
-    }
-    return caller.pluginId;
-  }
-  bb.rpc.register(replyDraftContract, {
-    prepareReplyDraft: (input, context) => {
-      draftCaller(context);
-      return durableDrafts.prepare(input, context.experimental_signal ?? lifetime.signal);
-    },
-    saveReplyDraft: (input, context) => durableDrafts.save(draftCaller(context), input),
-    inspectReplyDraft: ({ requestId }, context) => durableDrafts.inspect(draftCaller(context), requestId),
-  }, { experimental_discoverable: false });
   async function calendarBinding(context: ArchiveContext, input: { accountId: string; emailId: string },
     read: (call: Parameters<typeof inboxZeroCalendarSearch>[0]) => ReturnType<typeof inboxZeroCalendarSearch>) {
     return inboxZeroAccess(context, 'inbox_zero_calendar', async (_mail, token, signal) => {
@@ -352,111 +324,6 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       return { ...result, event: events.length === 1 ? events[0] : null };
     },
   }, { experimental_discoverable: false });
-  function reviewCommand<T>(context: ArchiveContext, input: { accountId: string; emailId: string }, stage: string,
-    run: (bound: { signal: AbortSignal; mail: ReturnType<typeof inboxZeroMail>;
-      call: (name: string, args: Record<string, unknown>) => Promise<unknown>; capabilities: Set<string> }) => Promise<T>) {
-    return inboxZeroAccess(context, stage, async (mail, token, signal) => {
-      const { ensureCurrent } = await verifyMcpAnchor(token, input, signal);
-      const capabilities = new Set<string>(connection.list().map((tool: { name: string }) => tool.name));
-      const call = async (name: string, args: Record<string, unknown>) => {
-        ensureCurrent();
-        if (!capabilities.has(name)) throw new Error('Fastmail capability is unavailable.');
-        const result = await connection.callByName(name, args, signal);
-        ensureCurrent();
-        return result;
-      };
-      return run({ signal, mail, call, capabilities });
-    });
-  }
-  // Bind the calendar MCP grant to verified mail account evidence without passing mail IDs to calendar RPCs.
-  let calendarConnection: { id: string; accountId: string; revision: number; configuration: AbortSignal } | undefined;
-  function calendarCommand<T>(context: ArchiveContext, input: { connectionBinding: string }, stage: string,
-    run: (call: Parameters<typeof inboxZeroEventState>[0], capabilities: Set<string>, descriptionAvailable: boolean) => Promise<T>) {
-    return inboxZeroAccess(context, stage, async (_mail, _token, signal) => {
-      const bound = calendarConnection;
-      const ensureCurrent = () => {
-        signal.throwIfAborted();
-        if (!bound || bound.id !== input.connectionBinding || bound !== calendarConnection || bound.configuration.aborted ||
-            !connection.ready || bound.revision !== connection.revision)
-          throw new EmailUrlError(stage, 'connection_changed');
-      };
-      ensureCurrent();
-      const tools = connection.list();
-      const capabilities = new Set<string>(tools.map((tool: { name: string }) => tool.name));
-      const descriptionAvailable = tools.some((tool: { name: string; inputSchema: { properties?: Record<string, unknown> } }) =>
-        tool.name === 'create_event' && Object.hasOwn(tool.inputSchema.properties ?? {}, 'description'));
-      return run(async (name, args) => {
-        ensureCurrent();
-        if (!capabilities.has(name)) throw new Error('Fastmail calendar capability is unavailable.');
-        const result = await connection.callByName(name, args, signal);
-        ensureCurrent();
-        return result;
-      }, capabilities, descriptionAvailable);
-    });
-  }
-  bb.rpc.register(calendarEventContract, {
-    findCalendarEvents: (input, context) => calendarCommand(context, input, 'calendar_event_find', async (call, capabilities, descriptionAvailable) => {
-      const state = await inboxZeroEventState(call, input, capabilities, { calendarId: input.calendarId });
-      return { ...state, proof: commandProof(state), descriptionAvailable };
-    }),
-    readCalendarEvent: (input, context) => calendarCommand(context, input, 'calendar_event_read', async (call, capabilities) => {
-      const { events, incomplete } = await inboxZeroEventState(call, input, capabilities, input, true);
-      return { event: events.length === 1 && !incomplete ? events[0] : null, incomplete };
-    }),
-    createCalendarEvent: (input, context) => trackMailWrite(() =>
-      calendarCommand(context, input, 'calendar_event_create', (call, capabilities, descriptionAvailable) => {
-        if (input.description !== undefined && !descriptionAvailable) return Promise.resolve({ state: 'changed' } as const);
-        return applyInboxZeroEvent(call, () => inboxZeroEventState(call, input, capabilities, { calendarId: input.calendarId }),
-          input, diagnose, eventId => inboxZeroEventState(call, input, capabilities, { calendarId: input.calendarId, eventId }, true));
-      })),
-    updateCalendarEvent: (input, context) => trackMailWrite(() =>
-      calendarCommand(context, input, 'calendar_event_update', (call, capabilities) =>
-        applyInboxZeroEvent(call, () => inboxZeroEventState(call, input, capabilities, { calendarId: input.calendarId }),
-          input, diagnose, eventId => inboxZeroEventState(call, input, capabilities, { calendarId: input.calendarId, eventId })))),
-  }, { experimental_discoverable: false });
-  function routingCommand<T>(context: ArchiveContext, input: { accountId: string; emailId: string },
-    run: (call: (name: string, args: Record<string, unknown>) => Promise<unknown>, carddav: ReturnType<typeof createConfiguredService>,
-      read: () => ReturnType<typeof inboxZeroRouting>) => Promise<T>) {
-    return reviewCommand(context, input, 'inbox_zero_routing', async ({ mail, signal, call, capabilities }) => {
-      const { carddavUsername, carddavAppPassword } = await settings.get();
-      if (!carddavUsername || !await mail.verifyLogin(input.accountId, carddavUsername))
-        throw new Error('CardDAV login could not be matched to the authenticated Fastmail account.');
-      const original = await mail.original({ accountId: input.accountId, emailId: input.emailId });
-      if (!original.sender) throw new Error('The exact original sender is unavailable.');
-      const address = original.sender;
-      const carddav = createConfiguredService({ username: carddavUsername, appPassword: carddavAppPassword },
-        { signal, fetchImplementation: carddavFetch });
-      return run(call, carddav, () => inboxZeroRouting(call, carddav, address, capabilities.has('create_contact')));
-    });
-  }
-  function contactAddressCommand<T>(context: ArchiveContext, input: { accountId: string; emailId: string; contactId: string; existingAddress: string },
-    run: (call: Parameters<typeof inboxZeroContactAddress>[0], read: () => ReturnType<typeof inboxZeroContactAddress>) => Promise<T>) {
-    return reviewCommand(context, input, 'inbox_zero_contact_address', async ({ mail, call, capabilities }) => {
-      const { sender } = await mail.original({ accountId: input.accountId, emailId: input.emailId });
-      if (!sender) throw new Error('The exact original sender is unavailable.');
-      return run(call, () => inboxZeroContactAddress(call, input, sender, capabilities.has('update_contact')));
-    });
-  }
-  bb.rpc.register(inboxZeroCommands, {
-    inboxZeroContactAddressState: (input, context) => contactAddressCommand(context, input, (_call, read) => read()),
-    inboxZeroContactAddressWrite: (input, context) => trackMailWrite(() =>
-      contactAddressCommand(context, input, (call, read) => applyInboxZeroContactAddress(call, read, input, diagnose))),
-    inboxZeroRouteState: (input, context) => routingCommand(context, input, (_call, _carddav, read) => read()),
-    inboxZeroRouteWrite: (input, context) => trackMailWrite(() =>
-      routingCommand(context, input, (call, carddav, read) => applyInboxZeroRouting(call, carddav, read, input))),
-    inboxZeroEventState: (input, context) => reviewCommand(context, input, 'inbox_zero_event', async ({ call, capabilities }) => {
-      const state = await inboxZeroEventState(call, input, capabilities);
-      return { ...state, proof: commandProof(state) };
-    }),
-    inboxZeroEventWrite: (input, context) => trackMailWrite(() =>
-      reviewCommand(context, input, 'inbox_zero_event', ({ call, capabilities }) =>
-        applyInboxZeroEvent(call, () => inboxZeroEventState(call, input, capabilities), input, diagnose))),
-    inboxZeroInviteState: (input, context) => reviewCommand(context, input, 'inbox_zero_invite', ({ call, capabilities }) =>
-      inboxZeroInviteState(call, input, capabilities)),
-    inboxZeroInviteReply: (input, context) => trackMailWrite(() =>
-      reviewCommand(context, input, 'inbox_zero_invite', ({ call, capabilities }) =>
-        applyInboxZeroInvite(call, () => inboxZeroInviteState(call, input, capabilities), input))),
-  }, { experimental_discoverable: false });
   bb.rpc.register(inboxZeroReplyContract, {
     inboxZeroReplySource: (input, context) => inboxZeroAccess(context, 'inbox_zero_reply_source', async (_mail, token, signal) => {
       const { source } = await inboxZeroReply(token, jmapFetch ?? fetch, signal, input);
@@ -467,30 +334,6 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
         const reply = await inboxZeroReply(token, jmapFetch ?? fetch, signal, input);
         if (reply.source.identity !== identity) throw new EmailUrlError('inbox_zero_reply', 'identity_changed');
         return reply.trace(since, sentEmailId);
-      }),
-    inboxZeroReplyDraft: ({ body, identity, ...input }, context) =>
-      inboxZeroAccess(context, 'inbox_zero_reply_draft', async (_mail, token, signal) => {
-        let dispatched = false;
-        try {
-          const reply = await inboxZeroReply(token, jmapFetch ?? fetch, signal, input);
-          if (reply.source.identity !== identity) throw new EmailUrlError('inbox_zero_reply', 'identity_changed');
-          const { ensureCurrent } = await verifyMcpAnchor(token, input, signal);
-          const current = await reply.trace(reply.source.receivedAt);
-          if (current.drafts.length || current.sent.length || current.incomplete) {
-            return { confirmedDraftId: null, outcome: 'not_dispatched' as const };
-          }
-          ensureCurrent();
-          dispatched = true;
-          const response = await connection.callByName('draft_email', { mode: 'reply', emailId: input.emailId, body,
-            format: 'markdown', replyAll: false }, signal);
-          ensureCurrent();
-          const id = draftedEmailId(response);
-          if (id && await reply.exactDraft(id)) return { confirmedDraftId: id, outcome: 'confirmed' as const };
-        } catch (error) {
-          diagnose('inbox_zero_reply_draft', error instanceof EmailUrlError || error instanceof JmapLabelError
-            ? error.category : signal.aborted ? 'cancelled' : 'unavailable');
-        }
-        return { confirmedDraftId: null, outcome: dispatched ? 'uncertain' as const : 'not_dispatched' as const };
       }),
   }, { experimental_discoverable: false });
   bb.rpc.register(inboxZeroMailContract, {
@@ -635,18 +478,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'This caller cannot read mail evidence.' });
     return jmapAccess(context, stage, run, undefined, true);
   }
-  bb.rpc.register({ ...mailReadContract,
-    bindMailConnection: { input: mailReadContract.readEmailPermalink.input, output: z.object({ connectionBinding: z.uuid() }) },
-  }, {
-    bindMailConnection: (input, context) => mailReadAccess(context, 'mail_connection_binding', async (_mail, token, signal) => {
-      const { ensureCurrent } = await verifyMcpAnchor(token, input, signal);
-      ensureCurrent();
-      const revision = connection.revision;
-      const config = configuration.signal;
-      if (calendarConnection?.accountId !== input.accountId || calendarConnection.revision !== revision || calendarConnection.configuration !== config)
-        calendarConnection = { id: randomUUID(), accountId: input.accountId, revision, configuration: config };
-      return { connectionBinding: calendarConnection.id };
-    }),
+  bb.rpc.register(mailReadContract, {
     readEmailPermalink: (input, context) => mailReadAccess(context, 'mail_permalink', async (mail, _token, signal) => {
       try {
         const result = await mail.original(input);
@@ -813,7 +645,6 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   if (store.get().tokens) {
     try { await connection.open(); } catch { bb.log.warn('Fastmail reconnect unavailable'); }
   }
-  void durableDrafts.wake();
 }
 
 export default plugin;

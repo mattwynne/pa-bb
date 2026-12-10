@@ -389,21 +389,3 @@ test('an alias can use token-only confirmation but must never fill an address or
   assert.equal(inspectPage(tokenForm.replace('<button>', '<input type="email" name="email"><button>'),
     new URL(link), source.recipient).kind, 'browser');
 });
-
-test('an exact one-click approval does not fall back to a webpage or mailto after a refusal', async () => {
-  const source = await message('List-Unsubscribe: <https://example.com/unsub>, <mailto:remove@example.com>\r\n' +
-    'List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n');
-  let requests = 0;
-  const receipt = await unsubscribeMessage(source, {
-    ...noBrowser, failure, exactMethod: true, verify: async () => 'verified' as const,
-    web: async (_url, _signal, body) => {
-      requests++;
-      assert.equal(String(body), 'List-Unsubscribe=One-Click');
-      return { status: 405, html: '' };
-    },
-    send: async () => assert.fail('The user approved only a one-click request'),
-  }, signal);
-  assert.equal(receipt.status, 'needs_user');
-  assert.equal(receipt.reason, 'one_click_unavailable');
-  assert.equal(requests, 1);
-});

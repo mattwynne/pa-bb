@@ -60,7 +60,6 @@ type Ports = {
   browser: Browser;
   send?: Sender;
   verify?: typeof verifyOneClick;
-  exactMethod?: boolean;
   reviewUnfamiliarPage?: boolean;
   hostedWeb?(url: URL, signal: AbortSignal): Promise<Result | undefined>;
   failure(stage: string, category: string): void;
@@ -130,7 +129,6 @@ export async function unsubscribeMessage(message: NonNullable<Awaited<ReturnType
         ports.failure(method, [reason, diagnostics.responseClass, diagnostics.httpStatus].join(' ').trimEnd());
         return { status: 'unverified', method, reason, diagnostics };
       }
-      if (ports.exactMethod) return { status: 'needs_user', method, reason: 'one_click_unavailable', diagnostics: postDiagnostics(response.status) };
     }
 
     method = 'web_link';

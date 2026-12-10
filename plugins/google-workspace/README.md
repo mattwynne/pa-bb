@@ -49,8 +49,6 @@ The connector discovers schemas at runtime and registers names such as `gworkspa
 
 Drive includes file/folder discovery, creation, copying, moving, uploads/imports and sharing. Docs includes rich reading/editing, Markdown, headings, tables and formatting. Sheets includes values/formulas, formatting and structural tools. Calendar includes calendars/events and availability. Gmail includes search/read, attachments, drafts/send, labels and filters. Consult the actual discovered schemas rather than guessing parameters or claiming every Google editor feature is supported.
 
-Inbox Zero Review can reschedule or create an event in the selected connected account's Google Calendar, and answer an invitation as that account's own attendee. It reads the event with a proof hash, writes only if the event is unchanged (using Google's ETag), notifies guests when the owner reschedules a shared event or answers an invitation, and reads the result back. These calls are only available to Inbox Zero.
-
 The backend runs in upstream's stateless mode with local-file access disabled. File tools accept inline content or support an upload URL. Use `return_base64` when actual Gmail attachment bytes are needed. The default stateless response may only show a prefix.
 
 To file an original local artifact, first establish that the user separately requested the transfer and identify the connected account and destination folder. A download receipt supplies the local source, original metadata, checksum and provenance. Discover the available Drive capability and follow its own approval rules, including any required review. Stop if access is missing or the capability refuses the operation.
