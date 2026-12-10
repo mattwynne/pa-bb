@@ -12,7 +12,7 @@ import { keepingPeople, listingCopies } from './application/listings.ts';
 import { sqliteListingStore } from './adapters/listing-sqlite.ts';
 import { standardRules } from './core/standard-section.ts';
 import { inNextActions, projectCommands, type ProjectOutcome } from './application/projects.ts';
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { writeAdmission } from './server/writes.ts';
 import { projectActionOwnership } from './adapters/project-action-ownership.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
@@ -28,7 +28,8 @@ import { lookupAreaCorrespondence, lookupCorrespondence, mailProvider, mailStatu
 import { correspondenceActions, correspondenceOf, correspondenceToolNames, conversationId, registerCorrespondenceTools } from './core/correspondence-tools.ts';
 import { cliCommand, defineCli, PluginCliError, experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { ObsidianBackend, connectedVaults, relativeFolder, vaultSelectionSchema, vaultOptions, rememberedVaults, vaultRpc } from './adapters/obsidian.ts';
+import { ObsidianBackend, connectedVaults, relativeFolder, vaultRpc } from './adapters/obsidian.ts';
+import { gtdSettings, scopeFor, sourceSelection, type Config } from './adapters/settings.ts';
 import { mutations, type Command } from './core/mutations.ts';
 import { contextsFolder, splitActionContexts, withActionContexts } from './core/contexts.ts';
 import { avatarLookup, avatarSave, avatarSaved, bioResearch, bioSave, bioSaved, bioText, peopleListInput, peopleResolveInput, personReference } from './person-contract.ts';
@@ -92,26 +93,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const db = bb.storage.database();
   // When each scheduled job last ran, for `catalog status` and the in-step view.
   const jobs = checks(sqliteCheckStore(db), reactivationClock);
-  let choices: Awaited<ReturnType<typeof vaultOptions>> = { vaults: [], incomplete: true };
-  try { choices = await vaultOptions(bb.sdk); } catch { bb.log.warn('GTD sources source_unavailable'); }
-  // Keep the saved select value available during a discovery outage.
-  choices = await rememberedVaults(bb.storage.kv, choices, () => bb.log.warn('GTD sources unknown'));
-  const labels = Object.fromEntries(choices.vaults.map(v => [v.selection, choices.vaults.filter(other => other.name === v.name).length > 1 ? `${v.name} — ${v.id}/${v.root}` : v.name]));
-  const settings = bb.settings.define({
-    backend: { type: 'select', label: 'Backend', description: 'Read projects and Areas from your vault. First connect your vault in Obsidian settings.', options: ['obsidian'], experimental_optionLabels: { obsidian: 'Obsidian' }, default: 'obsidian' },
-    vaultId: { type: 'select', label: 'Vault', description: choices.incomplete ? 'Vault discovery is unavailable or incomplete. Check Obsidian, then reload GTD to refresh this list. Existing settings are kept.' : 'Choose an Obsidian vault. After connecting another source, reload GTD to refresh this list.', options: ['__none__', ...choices.vaults.map(v => v.selection)], experimental_optionLabels: { '__none__': 'Choose a vault…', ...labels }, default: '__none__', experimental_schema: z.union([z.literal('__none__'), vaultSelectionSchema]) },
-    areasFolder: { type: 'string', label: 'Areas folder', description: 'Relative to the vault, such as Areas. Immediate root notes and Area-named folders are Areas; matching note/folder pairs are one Area. Nested notes are supporting material. No status-container semantics apply.', default: 'Areas', experimental_schema: relativeFolder },
-    projectsFolder: { type: 'string', label: 'Projects folder', description: 'Relative to the vault, such as Projects. Each project needs a Markdown note directly in this folder or in Active, Deferred, Someday or Done. A folder with the same name can hold supporting files.', default: 'Projects', experimental_schema: relativeFolder },
-    automaticReactivation: { type: 'boolean', label: 'Automatically reactivate deferred projects', description: 'Move due projects and their supporting folders to Active, with their links and conversations. Checks daily after midnight Pacific and when GTD starts.', default: false },
-    gravatarEnabled: { type: 'boolean', label: 'Include Gravatar in photo search', description: 'On request, search by a SHA-256 hash of the email saved in the People note.', default: true },
-    braveImageKey: { type: 'string', label: 'Brave Image Search API key', description: 'Optional. Enables photo search by name and public organization. Use a key with Image Search access.', secret: true },
-  });
+  const { settings, choices } = await gtdSettings(bb);
+  const writes = writeAdmission(), { withWrite } = writes;
   const diagnose = (stage: 'list' | 'areas' | 'sources' | 'watch' | 'actions_read' | 'actions_write' | 'actions_browse_notes' | 'contexts_read' | 'correspondence_mail' | 'project_create' | 'action_project_create' | 'action_project_remove' | 'relationships_read' | 'relationships_write', code: string) => {
     const safe = ['unconfigured', 'source_unavailable', 'incompatible', 'invalid_configuration', 'invalid_source', 'cancelled', 'cursor_expired', 'capacity', 'partial',
       'changed', 'invalid_section', 'not_saved', 'uncertain'].includes(code) ? code : 'unknown';
     bb.log.warn(`GTD ${stage} ${safe}`);
   };
-  type Config = Awaited<ReturnType<typeof settings.get>>;
   // GTD's own Project catalog. Until the first start imports it, GTD serves no Projects and changes nothing in the vault.
   const catalog = sqliteProjectStore(db);
   let catalogImport: { state: 'not_started' | 'running' | 'waiting' | 'imported'; reason?: string; problems?: { title: string; reason: string }[];
@@ -201,30 +189,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const projectionSdk = bb.sdk;
   bb = Object.create(bb, { sdk: { value: production.guardedSdk } });
 
-  const backends = new Map<string, ObsidianBackend>();
-  let sourceSettings: string | undefined;
-  const invalidate = () => { for (const backend of backends.values()) backend.invalidate(); };
-  const configured = async (folder: 'projectsFolder' | 'areasFolder', includeAreas = false) => {
-    const config = await settings.get();
-    const key = JSON.stringify([config.backend, config.vaultId, config.projectsFolder, config.areasFolder, config.automaticReactivation]);
-    if (sourceSettings !== key) { invalidate(); backends.clear(); sourceSettings = key; }
-    if (!config.vaultId || config.vaultId === '__none__') throw new GtdError('unconfigured');
-    if (config.backend !== 'obsidian' || !vaultSelectionSchema.safeParse(config.vaultId).success || !relativeFolder.safeParse(config[folder]).success ||
-        (includeAreas && !relativeFolder.safeParse(config.areasFolder).success)) throw new GtdError('invalid_configuration');
-    return { config, key };
-  };
-  const scopeFor = (config: Config) => {
-    const [vaultId, ...path] = config.vaultId.split('/');
-    return { vaultId, root: path.join('/'), folder: config.projectsFolder, areasFolder: config.areasFolder };
-  };
-  const backendFor = ({config, key}: Awaited<ReturnType<typeof configured>>) => {
-    let backend = backends.get(key);
-    if (!backend) {
-      backend = new ObsidianBackend(bb.sdk, scopeFor(config));
-      backends.set(key, backend);
-    }
-    return backend;
-  };
+  const { configured, backendFor, invalidate } = sourceSelection(settings, bb.sdk);
   const flowScope = ({ backend, vaultId, projectsFolder, areasFolder }: Config) =>
     createHash('sha256').update(JSON.stringify([backend, vaultId, projectsFolder, areasFolder])).digest('hex');
   registerFlow(recording(bb, jobs, { 'flow-history': 'history' }), async () => {
@@ -265,40 +230,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   };
   const projectList = new Projects(select);
   const areas = new Areas(selectAreas);
-  const enteredWrites = new Set<Promise<unknown>>();
-  const writeContext = new AsyncLocalStorage<{ active: boolean }>();
-  let closing = false;
-  let transition: Promise<unknown> | undefined;
-  const namingLifetime = new AbortController();
   bb.onDispose(async () => {
-    closing = true;
-    namingLifetime.abort();
+    writes.close();
     invalidate();
-    await Promise.allSettled([...enteredWrites, ...(transition ? [transition] : [])]);
+    await writes.drain();
     projectList.stop();
     areas.stop();
   });
-  async function withWrite<T>(action: () => Promise<T>): Promise<T> {
-    if (writeContext.getStore()?.active) return action();
-    if (closing) throw new GtdError('cancelled');
-    while (transition) {
-      await transition.catch(() => {});
-      if (closing) throw new GtdError('cancelled');
-    }
-    const admission = { active: true };
-    const task = writeContext.run(admission, () => Promise.resolve().then(action));
-    enteredWrites.add(task);
-    try { return await task; }
-    finally { admission.active = false; enteredWrites.delete(task); }
-  }
-  /** The one-time imports run alone: earlier writes finish first and later ones wait. */
-  async function withOwnershipTransition<T>(action: () => Promise<T>): Promise<T | { state: 'held'; reason: string }> {
-    if (closing || transition) return { state: 'held', reason: 'transition_busy' };
-    const earlier = [...enteredWrites];
-    const task = Promise.allSettled(earlier).then(() => action());
-    transition = task;
-    try { return await task; } finally { transition = undefined; invalidate(); }
-  }
   /** Accepted plugin commands and undo windows that touch a note, which make the one-time import wait. */
   function legacyOwnershipEvidence({ source, path }: { source: string; path: string }) {
     const key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
@@ -489,7 +427,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const research = dependencies?.researchBio ?? researchPersonBio(bb, dependencies?.publicRead);
   const bioDrafts = new Map<string, { source: string; id: string; version: string; vault: string; expires: number }>();
   const draftPersonBio = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
-    const request = AbortSignal.any([signal, namingLifetime.signal]);
+    const request = AbortSignal.any([signal, writes.lifetime]);
     try {
       const config = await settings.get();
       const { profile, photoContext, references } = await readPersonNote(ref, config, request);
@@ -606,7 +544,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     if (leadingEmoji(project.title)) return { state: 'skipped' as const, id };
     try {
       const emoji = parseProjectEmoji(await (dependencies?.chooseEmoji ?? chooseProjectEmoji)(project.title,
-        AbortSignal.any([signal, namingLifetime.signal])));
+        AbortSignal.any([signal, writes.lifetime])));
       if (!emoji) return { state: 'unavailable' as const, id, message: 'The helper did not return a single emoji.' };
       const outcome = projects.rename({ requestId: randomUUID(), id, title: `${emoji} ${project.title}` });
       return outcome.state === 'applied' ? { state: 'renamed' as const, id }
@@ -777,7 +715,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const actionRemovals = new Map<string, { target: ActionTarget; text: string; expiresAt: number }>();
   const suggestActionProjectName = async (input: z.output<ActionProjectSuggestion['input']>,
     signal: AbortSignal): Promise<z.output<ActionProjectSuggestion['output']>> => {
-    const request = AbortSignal.any([signal, namingLifetime.signal]);
+    const request = AbortSignal.any([signal, writes.lifetime]);
     try {
       const { text, hash } = await readActions(input, request);
       if (hash !== input.version) return { state: 'changed' };
@@ -929,7 +867,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         originalTarget.kind !== 'project' || prerequisite.command.projectId !== originalTarget.id || prerequisite.command.area.source !== originalTarget.source))
       return 'rejected' as const;
     const local = catalog.scope();
-    if (!local || signal.aborted || closing || originalTarget.source !== local.source) return 'rejected' as const;
+    if (!local || signal.aborted || writes.closing() || originalTarget.source !== local.source) return 'rejected' as const;
     // Area Actions, and Projects filed in an Area, need the Areas imported.
     if ((originalTarget.kind === 'area' || command.kind === 'project') && !areaCatalog.imported()) return 'rejected' as const;
     if (command.kind === 'project' && !localArea(command.area)) return 'rejected' as const;
@@ -966,7 +904,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   const lookupMail = (url: string) => {
     const existing = pendingMail.get(url);
     if (existing) return existing;
-    if (closing || pendingMail.size >= 4) return Promise.resolve({ status: 'unavailable' } as const);
+    if (writes.closing() || pendingMail.size >= 4) return Promise.resolve({ status: 'unavailable' } as const);
     const fastmail = mailProvider(url) === 'fastmail';
     const lookup = bb.sdk.plugins.callRpc<MailStatus>({
       pluginId: fastmail ? 'fastmail' : 'google-workspace',
@@ -1088,12 +1026,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   let reactivation: Promise<void> | undefined;
   let localReactivationDay: string | undefined;
   const tickReactivation = (startup = false) => {
-    if (closing || reactivation) return reactivation;
+    if (writes.closing() || reactivation) return reactivation;
     reactivation = withWrite(async () => {
       const config = await settings.get();
       if (!catalog.scope()) return;
       if (!config.automaticReactivation) localReactivationDay = undefined;
-      else if (!closing) {
+      else if (!writes.closing()) {
         const day = pacificCalendar.format(reactivationClock());
         if (startup || localReactivationDay !== day) {
           projects.reactivateDue(day);
@@ -1110,13 +1048,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     if (!signal.aborted) void tickReactivation(true);
   } });
   bb.onDispose(async () => {
-    closing = true;
+    writes.stop();
     await reactivation;
   });
   function changeTool<T>(name: string, parameters: z.ZodType<T>, description: string, action: (input:T,signal:AbortSignal)=>Promise<unknown>) {
     bb.agents.registerTool({name, parameters, description, async execute(input,context){
       try {
-        if (closing || context.signal.aborted) throw new GtdError('cancelled');
+        if (writes.closing() || context.signal.aborted) throw new GtdError('cancelled');
         const reads = name === changeNames[0];
         const result = await (reads ? action(input,context.signal) : withWrite(() => action(input,context.signal)));
         return {content:[{type:'text' as const,text:JSON.stringify(result)}]};
@@ -1168,7 +1106,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     const summary = (outcome: string) =>
       `GTD browse_inventory outcome=${outcome} scope=${scope} elapsed_ms=${Math.round(performance.now() - started)} correlation_id=${correlationId}`;
     try {
-      if (closing || signal.aborted) throw new GtdError('cancelled');
+      if (writes.closing() || signal.aborted) throw new GtdError('cancelled');
       await select();
       const projects = await catalog.backend.readProjects(signal);
       projects.projects.sort(compareProjects);
@@ -1242,7 +1180,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       return { source: projects.source.id, records: projects.projects };
     }
     try {
-      if (closing || signal.aborted) throw new GtdError('cancelled');
+      if (writes.closing() || signal.aborted) throw new GtdError('cancelled');
       const snapshot = await readCatalogAreas(signal);
       return { source: snapshot.source.id, records: snapshot.areas.sort(compareAreas) };
     } catch (error) {
@@ -1339,14 +1277,14 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       const view = conversations.view(id);
       return { id, links: view ? correspondenceOf(view).active.links : undefined };
     }), lookupMail, signal);
-    if (closing || signal.aborted) throw new GtdError('cancelled');
+    if (writes.closing() || signal.aborted) throw new GtdError('cancelled');
     if ((await configured('projectsFolder', true)).key !== selection.key) throw new GtdError('source_unavailable');
     return result;
   };
   const readAreaMailStatus = async (input: AreaMailInput, callerSignal: AbortSignal) => {
     callerSignal.throwIfAborted();
     const selection = await configured('projectsFolder', true);
-    if (closing) throw new GtdError('cancelled');
+    if (writes.closing()) throw new GtdError('cancelled');
     callerSignal.throwIfAborted();
     const key = JSON.stringify([selection.key, input.source, input.areaId, input.status]);
     const running = areaMailScans.get(key);
@@ -1533,7 +1471,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     startAreaRelationshipReview: (input, context) => startAreaRelationshipReview(input, context.experimental_signal, true),
     startActionThread: (input, context) => startActionThread(input, context.experimental_signal),
     async changeProject(input, context) {
-      if (closing || context.experimental_signal.aborted) throw new GtdError('cancelled');
+      if (writes.closing() || context.experimental_signal.aborted) throw new GtdError('cancelled');
       if (!catalog.scope()) return blockedUntilImport();
       return withWrite(async () => {
         const { change } = input;
@@ -1718,12 +1656,12 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   let projecting: Promise<void> | undefined;
   let projectAgain = false;
   function wakeProjection() {
-    if (closing) return;
+    if (writes.closing()) return;
     if (projecting) { projectAgain = true; return; }
     setTimeout(() => void runProjection().catch(() => bb.log.warn('GTD projection outcome=held reason=unavailable')), 0).unref?.();
   }
-  function runProjection(signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)])): Promise<void> {
-    if (closing) return Promise.resolve();
+  function runProjection(signal = AbortSignal.any([writes.lifetime, AbortSignal.timeout(45_000)])): Promise<void> {
+    if (writes.closing()) return Promise.resolve();
     const scope = catalog.scope();
     if (!scope) return Promise.resolve();
     if (projecting) return projecting;
@@ -1912,7 +1850,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     const config = await settings.get();
     if (!config.vaultId || config.vaultId === '__none__') return void (catalogImport = { state: 'waiting', reason: 'unconfigured' });
     catalogImport = { state: 'running' };
-    const result = await withOwnershipTransition(() => checkCatalog(signal));
+    const result = await writes.withOwnershipTransition(() => checkCatalog(signal), invalidate);
     if (result.state === 'imported') {
       const { areasNotRead = 0, aliased = 0, skipped = 0 } = result as { areasNotRead?: number; aliased?: number; skipped?: number };
       catalogImport = { state: 'imported', areasNotRead, historyAliases: { aliased, skipped } };
@@ -1928,10 +1866,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   async function importAreaCatalog(signal: AbortSignal) {
     if (!catalog.scope() || areaCatalog.imported()) return;
     areaImport = { state: 'running' };
-    const result = await withOwnershipTransition(() => production.importAreas(async readSignal => {
+    const result = await writes.withOwnershipTransition(() => production.importAreas(async readSignal => {
       const { config } = await configured('areasFolder');
       return new ObsidianBackend(projectionSdk, scopeFor(config)).readAreas(readSignal);
-    }, signal));
+    }, signal), invalidate);
     if (result.state === 'imported') {
       const { aliased = 0, skipped = 0 } = result as { aliased?: number; skipped?: number };
       areaImport = { state: 'imported', aliases: { aliased, skipped } };
@@ -1966,7 +1904,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
   async function importPeopleCatalog(signal: AbortSignal) {
     if (!areasReady() || peopleCatalog.imported()) return;
     peopleImport = { state: 'running' };
-    const result = await withOwnershipTransition(async () => {
+    const result = await writes.withOwnershipTransition(async () => {
       try {
         const { config } = await configured('projectsFolder');
         const directory = await new ObsidianBackend(projectionSdk, scopeFor(config)).readPeople(signal);
@@ -1980,7 +1918,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
       } catch (error) {
         return { state: 'waiting' as const, reason: signal.aborted ? 'cancelled' : safeError(error, signal).code === 'unconfigured' ? 'unconfigured' : 'unavailable' };
       }
-    });
+    }, invalidate);
     if (result.state === 'imported') {
       peopleImport = { state: 'imported' };
       const { people: count, contacts, roles } = peopleCatalog.counts();
@@ -2069,7 +2007,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     await fillProfiles(signal);
   };
   bb.background.service('project-catalog-import', { async start(signal) {
-    void importBoth(AbortSignal.any([signal, namingLifetime.signal, AbortSignal.timeout(180_000)]))
+    void importBoth(AbortSignal.any([signal, writes.lifetime, AbortSignal.timeout(180_000)]))
       .catch(() => {
         const stage = !catalog.scope() ? 'import' : !conversationCatalog.imported() ? 'conversation_import' : !areaCatalog.imported() ? 'area_import' : !areaCatalog.standardsImported() ? 'standard_import'
           : !peopleCatalog.imported() ? 'people_import' : 'profile_fill';
@@ -2091,31 +2029,31 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     if (importsDone() < 6) await jobs.run('imports', async () => {
       // Obsidian can start after GTD. Until the import succeeds, try again, except while Projects need attention.
       if (!catalog.scope() && catalogImport.state === 'waiting' && catalogImport.reason !== 'projects')
-        await importCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)])).catch(() => undefined);
+        await importCatalog(AbortSignal.any([writes.lifetime, AbortSignal.timeout(180_000)])).catch(() => undefined);
       // A conversation import that waits for Obsidian is tried again each pass; one that waits for notes the owner must fix
       // is tried again every PROFILE_CHECK_MS.
       if (catalog.scope() && !conversationCatalog.imported() && conversationImport.state !== 'running' &&
           (conversationImport.reason !== 'correspondence' || Date.now() - conversationsCheckedAt >= PROFILE_CHECK_MS))
-        await importConversations(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
+        await importConversations(AbortSignal.any([writes.lifetime, AbortSignal.timeout(180_000)]));
       // Areas that need attention wait for the next start; any other reason is tried again.
       if (catalog.scope() && !areaCatalog.imported() && areaImport.state !== 'running' && areaImport.reason !== 'areas')
-        await importAreaCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)])).catch(() => {
+        await importAreaCatalog(AbortSignal.any([writes.lifetime, AbortSignal.timeout(180_000)])).catch(() => {
           areaImport = { state: 'waiting', reason: 'unavailable' };
         });
       // A Standard import that waits for Obsidian is tried again each pass; one that waits for notes the owner must fix is
       // tried again every PROFILE_CHECK_MS.
       if (areasReady() && !areaCatalog.standardsImported() && standardImport.state !== 'running' &&
           (standardImport.reason !== 'standards' || Date.now() - standardsCheckedAt >= PROFILE_CHECK_MS))
-        await importStandards(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
+        await importStandards(AbortSignal.any([writes.lifetime, AbortSignal.timeout(180_000)]));
       // People that need attention wait for the next start too.
       if (areasReady() && !peopleCatalog.imported() && peopleImport.state !== 'running' && peopleImport.reason !== 'people')
-        await importPeopleCatalog(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
+        await importPeopleCatalog(AbortSignal.any([writes.lifetime, AbortSignal.timeout(180_000)]));
       // A profile copy that waits is tried again each pass: a note that could not be read may read now.
       if (peopleReady() && !peopleCatalog.filled() && profileFill.state !== 'running')
-        await fillProfiles(AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]));
+        await fillProfiles(AbortSignal.any([writes.lifetime, AbortSignal.timeout(180_000)]));
       return { covered: importsDone(), result: importsDone() < 6 ? 'waiting' : 'complete' };
     });
-    const signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(45_000)]);
+    const signal = AbortSignal.any([writes.lifetime, AbortSignal.timeout(45_000)]);
     await refreshListings(signal);
     await withWrite(async () => {
       await runProjection(signal);
@@ -2146,7 +2084,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
     }),
     'catalog check': cliCommand({ summary: 'List Projects whose notes differ from what GTD would project, before or after the import. Reads only.',
       async run() {
-        const signal = AbortSignal.any([namingLifetime.signal, AbortSignal.timeout(180_000)]);
+        const signal = AbortSignal.any([writes.lifetime, AbortSignal.timeout(180_000)]);
         const scope = catalog.scope();
         if (!scope) return { exitCode: 0, stdout: JSON.stringify(await checkCatalog(signal, true)) };
         // After the import, compare each projected Project with its note. Areas GTD never read are information.
@@ -2174,7 +2112,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         const path = project ?? area;
         if (project && area || !path && source || path && offset)
           throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
-        const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, namingLifetime.signal, AbortSignal.timeout(90_000)]);
+        const signal = AbortSignal.any([context.signal ?? writes.lifetime, writes.lifetime, AbortSignal.timeout(90_000)]);
         const result = await withWrite(() => production.sync(path, source, offset ?? 0, signal, area ? 'area' : 'project'));
         return { exitCode: result.state === 'held' || result.state === 'multiple' && result.owners.some(row => row.state === 'held') ? 2 : 0,
           stdout: JSON.stringify(result) };
@@ -2205,7 +2143,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: {
         json: { type: 'boolean', description: 'Emit structured outcomes and recovery plans' },
       },
       async run({ options }, context) {
-        const signal = AbortSignal.any([context.signal ?? namingLifetime.signal, AbortSignal.timeout(120_000)]);
+        const signal = AbortSignal.any([context.signal ?? writes.lifetime, AbortSignal.timeout(120_000)]);
         const targets: z.infer<typeof reference>[] = [];
         const owner = context.threadId ?? 'cli';
         // Collect a bounded selection before starting any moves.
