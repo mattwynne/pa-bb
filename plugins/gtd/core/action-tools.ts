@@ -194,12 +194,11 @@ export function actionCommands(ports: Ports) {
     catch { throw new PluginCliError(writeError, { code: 'source_unavailable' }); }
     const { outcome, reason } = result;
     const operation = 'operationId' in result ? ` Operation ID: ${result.operationId}` : '';
+    // The CLI never passes an operation ID, so each change is new: saved, unchanged or not saved.
     const message = outcome === 'saved_in_gtd' ? 'Action saved in GTD.'
-      : outcome === 'saved_locally_pending_sync' ? 'Action saved locally in Obsidian.'
       : outcome === 'unchanged' ? 'Action already matches.'
-        : outcome === 'uncertain' ? 'Save unconfirmed. Inspect its receipt before trying again.'
-          : reason ? messages[reason] : 'Could not save the action.';
-    return { exitCode: outcome === 'not_saved' || outcome === 'uncertain' ? 1 : 0,
+        : reason ? messages[reason] : 'Could not save the action.';
+    return { exitCode: outcome === 'not_saved' ? 1 : 0,
       stdout: json ? JSON.stringify(result) : message + operation };
   };
   return {
