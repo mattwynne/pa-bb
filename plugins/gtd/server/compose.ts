@@ -38,6 +38,8 @@ import { sqliteCheckStore } from '../adapters/check-sqlite.ts';
 import { inStep } from '../application/in-step.ts';
 import { sqliteInStepStore } from '../adapters/in-step-sqlite.ts';
 import { GtdError } from '../core/model.ts';
+import { linkedThreads } from '../application/thread-links.ts';
+import { readThreadReferences } from '../core/thread-references.ts';
 import type { BackendSelection } from '../core/model.ts';
 
 export type Dependencies = {
@@ -112,6 +114,12 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const projectionSdk = bb.sdk;
   const guarded: BbPluginApi = Object.create(bb, { sdk: { value: production.guardedSdk } });
   const sources = sourceSelection(settings, guarded.sdk), { configured, backendFor, invalidate } = sources;
+  /** The threads linked to a Project or Area, from BB's thread scan. */
+  const linked = linkedThreads({ scan: (source, signal, areas) => readThreadReferences(guarded.sdk, source, signal, areas),
+    references: target => {
+      const id = target.kind === 'project' ? localProject(target)?.project.id : localArea(target)?.area.id;
+      return id ? [id, ...(target.kind === 'project' ? catalog.aliases(id) : areaCatalog.aliases(id))] : [];
+    } });
   // Modules register agent tools through this view; the composition root registers them in one order.
   const tools = new Map<string, AgentTool>();
   const view: BbPluginApi = Object.create(guarded, { agents: { value: Object.create(guarded.agents, {
@@ -168,6 +176,6 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     projectList.stop();
     areas.stop();
   });
-  return { jobs, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock };
+  return { jobs, linked, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock };
 }
 export type Gtd = Awaited<ReturnType<typeof compose>>;

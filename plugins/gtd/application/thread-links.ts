@@ -98,3 +98,25 @@ export function threadLinkOperations(ports: ThreadLinkPorts) {
   };
 }
 export type ThreadLinkOperations = ReturnType<typeof threadLinkOperations>;
+
+/** A thread linked to a GTD Project or Area, by the reference its BB metadata holds, as BB's thread scan reads it. */
+export type LinkedThread = { threadId: string; archived: boolean; kind: 'project' | 'area'; id: string };
+/** What reading a Project's or Area's linked threads needs: BB's scan of every thread's links, and what GTD knows of a reference. */
+export type LinkedThreadPorts<Open> = {
+  /** Every thread linked to anything in one source, open then archived; `areas` false leaves Area links unread. */
+  scan(source: string, signal: AbortSignal, areas: boolean): Promise<{ refs: LinkedThread[]; warnings: string[]; open: Open[] }>;
+  /** The GTD ID a reference names and every earlier path GTD holds for it, or nothing when GTD does not have it. */
+  references(target: Target): string[];
+};
+
+/**
+ * The threads linked to the Project or Area a reference names, open and archived: by the reference itself, its GTD ID and
+ * every earlier path GTD holds for it. With the scan's warnings, and the open threads it listed, for what archiving one
+ * would reach. A link GTD cannot read is a warning when it is of the target's kind, or of either kind with `everyKind`.
+ */
+export const linkedThreads = <Open>(ports: LinkedThreadPorts<Open>) => async (target: Target, signal: AbortSignal, everyKind = false) => {
+  const references = [...new Set([target.id, ...ports.references(target)])];
+  const { refs, warnings, open } = await ports.scan(target.source, signal, everyKind || target.kind === 'area');
+  return { source: target.source, references, threads: refs.filter(ref => ref.kind === target.kind && references.includes(ref.id)), warnings, open };
+};
+export type LinkedThreads<Open> = ReturnType<typeof linkedThreads<Open>>;

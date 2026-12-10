@@ -104,6 +104,8 @@ export function sqliteAreaStore(db: Db) {
     store, imported,
     /** The Area a reference names, by ID or by a path it has held. */
     resolve(id: string) { const row = find(id); return row && { area: state(row), generation: row.generation, path: row.path }; },
+    /** The earlier paths an Area has held. */
+    aliases: (id: string) => db.prepare<[string], { path: string }>('SELECT path FROM gtd_area_aliases WHERE area_id = ?').all(id).map(row => row.path),
     generation: (id: string) => record(id)?.generation,
     owns: (generation: string) => !!db.prepare('SELECT 1 FROM gtd_areas WHERE generation = ?').get(generation),
     /** Every Area, as listed, with where Obsidian has it. */

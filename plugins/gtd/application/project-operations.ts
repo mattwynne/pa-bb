@@ -11,7 +11,7 @@ export type ProjectChange = { name: string } | { status: 'active' | 'deferred' |
 /** What the Project operations need from GTD: its catalog and commands, write admission, the import, and BB's threads. */
 export type ProjectPorts = {
   catalog: { store: Pick<ProjectStore, 'transaction' | 'get' | 'request'>; scope(): { source: string } | undefined;
-    resolve(ref: Ref): { project: ProjectState } | undefined; aliases(id: string): string[]; aliasOwner(path: string): unknown;
+    resolve(ref: Ref): { project: ProjectState } | undefined; aliasOwner(path: string): unknown;
     alias(path: string, id: string): void; setBody(id: string, body: string): void };
   projects: ProjectCommands; areaCommands: AreaCommands;
   area(ref: Ref): { area: { id: string } } | undefined; areasReady(): boolean;
@@ -22,8 +22,8 @@ export type ProjectPorts = {
   writes: { withWrite<T>(run: () => Promise<T>): Promise<T>; admit(signal: AbortSignal): void; lifetime: AbortSignal };
   blocked(): Blocked; waiting(): string; invalidate(): void; newId(): string;
   emoji: { leading(title: string): unknown; choose(title: string, signal: AbortSignal): Promise<string | undefined> };
-  /** Archive the unarchived threads linked to any of these IDs, leaving open what would reach the `keep` thread or a running turn. */
-  archiveThreads(source: string, ids: string[], signal: AbortSignal, keep?: string): Promise<ThreadsArchived>;
+  /** Archive the unarchived threads linked to this Project, leaving open what would reach the `keep` thread or a running turn. */
+  archiveThreads(project: Ref, signal: AbortSignal, keep?: string): Promise<ThreadsArchived>;
   warn(line: string): void; diagnose(stage: 'project_create', error: unknown, signal: AbortSignal): void;
   /** One page of the Project listing, as every listing door reads it. */
   list(input: { status: 'active'; cursor?: string }, signal: AbortSignal, owner: string):
@@ -162,7 +162,7 @@ export function projectOperations(ports: ProjectPorts) {
         const { id } = outcome.project;
         // A replayed request answers what it did then: archive only a Project that is Done now.
         if (catalog.store.get(id)?.status !== 'done') return outcome;
-        try { return { ...outcome, threads: await ports.archiveThreads(ref.source, [id, ...catalog.aliases(id)], signal, archive.keep) }; }
+        try { return { ...outcome, threads: await ports.archiveThreads({ source: ref.source, id }, signal, archive.keep) }; }
         catch {
           ports.warn('GTD project_done thread_archive_unconfirmed');
           return { ...outcome, threads: 'unconfirmed' };
