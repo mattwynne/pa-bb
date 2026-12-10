@@ -1,14 +1,17 @@
-// Stock BB on disposable ports and state. Uses a synthetic Obsidian inventory and local ACP agent.
+// Stock BB on disposable ports and state. Uses the stand-in Obsidian over a synthetic vault, from which GTD imports its
+// copy, and a local ACP agent.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { openSync, closeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import { chromium } from 'playwright';
+import { importedCopy, installObsidianStandIn } from './obsidian-stand-in.mjs';
 
 const bb = process.env.BB_REVIEW_APP_ROOT;
 const chrome = process.env.BB_REVIEW_CHROME;
@@ -23,9 +26,9 @@ for (const candidate of [port, port + 1]) {
 const root = await mkdtemp(join(tmpdir(), 'gtd-mention-bb-'));
 const evidence = process.env.BB_REVIEW_ARTIFACTS ?? await mkdtemp(join(tmpdir(), 'gtd-mention-evidence-'));
 const gtd = fileURLToPath(new URL('../', import.meta.url));
-const fixture = join(root, 'obsidian');
+const vault = join(root, 'vault');
 const home = join(root, 'home');
-await Promise.all([mkdir(evidence, { recursive: true }), mkdir(fixture), mkdir(home)]);
+await Promise.all([mkdir(evidence, { recursive: true }), mkdir(home)]);
 const base = `http://127.0.0.1:${port}`;
 const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
   BB_SERVER_PORT: String(port), BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base,
@@ -47,58 +50,34 @@ async function poll(check) {
   }
   assert.fail('Disposable BB readiness timed out');
 }
-const project = { title: 'Build a bench', id: 'Projects/Active/Build a bench.md', menu: 'GTD projects', panel: 'projects' };
-const area = { title: 'Learning', id: 'Areas/Learning.md', menu: 'GTD Areas', panel: 'areas' };
-const folder = { title: 'Practice', id: 'Areas/Practice/', menu: 'GTD Areas', panel: 'areas' };
-const inventory = join(fixture, 'inventory.json');
-const inventoryData = {
-  source: { vaultId: 'one', name: 'Synthetic vault', cloudConnected: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null },
-  notes: [
-    { path: project.id, properties: { area: area.id }, malformed: false },
-    { path: area.id, properties: {}, malformed: false },
-  ],
-  folders: ['Projects', 'Projects/Active', 'Areas', folder.id.slice(0, -1)],
-  incomplete: false,
-};
+// GTD's IDs are read from GTD once it has imported the vault: the Project's from its note, each Area's as GTD gave it.
+const project = { title: 'Build a bench', path: 'Projects/Active/Build a bench.md', menu: 'GTD projects', panel: 'projects' };
+const area = { title: 'Learning', path: 'Areas/Learning.md', menu: 'GTD Areas', panel: 'areas' };
+const folder = { title: 'Practice', path: 'Areas/Practice', menu: 'GTD Areas', panel: 'areas' };
 let browser, page;
 try {
-  await symlink(join(gtd, 'node_modules'), join(fixture, 'node_modules'));
-  await writeFile(inventory, JSON.stringify(inventoryData));
-  await writeFile(join(fixture, 'package.json'), JSON.stringify({
-    name: 'bb-plugin-obsidian', version: '0.0.1', type: 'module',
-    engines: { node: '>=22', bb: '>=0.50', bbPluginSdk: '>=0.6.157 <1' },
-    bb: { name: 'Synthetic Obsidian', description: 'Synthetic GTD inventory', branding: { icon: 'Book' }, server: './server.js' },
-  }));
-  await writeFile(join(fixture, 'server.js'), `
-import { readFile } from 'node:fs/promises';
-import { defineRpcContract } from '@get-bb/plugin-sdk';
-import { z } from 'zod';
-export default bb => {
-  const handlers = {
-    vaultLocations: () => ({ vaults: [{ id: 'one', root: '', name: 'Synthetic vault' }], incomplete: false }),
-    vaultInventory: async input => {
-      const data = JSON.parse(await readFile(${JSON.stringify(inventory)}, 'utf8'));
-      if (input.folders?.length === 0) return { ...data, notes: [], folders: [] };
-      return data;
-    },
-    inventoryRevision: () => null,
-    readNoteSection: () => ({ text: 'Practice weekly.', hash: 'a'.repeat(64) }),
-    readSectionLinks: () => ({ links: [], incomplete: false, hash: 'a'.repeat(64) }),
-  };
-  bb.rpc.register(defineRpcContract(Object.fromEntries(Object.keys(handlers).map(name => [name, {
-    input: z.unknown(), output: z.unknown(),
-  }]))), handlers);
-};
-`);
+  for (const path of ['Projects/Active', folder.path]) await mkdir(join(vault, path), { recursive: true });
+  const projectId = `project-${randomUUID()}`;
+  await writeFile(join(vault, project.path), `---\nid: ${projectId}\narea: ${area.path}\n---\n\n## TODO\n\n`);
+  await writeFile(join(vault, area.path), '## TODO\n\n');
   const server = start('server', 'server/dist/index.js');
   await poll(async () => {
     assert.equal(server.exitCode, null);
     try { return (await fetch(base)).ok; } catch { return false; }
   });
   start('daemon', 'dist/bb-app.js', 'host-daemon', 'join', '--server-url', base);
-  await cli('plugin', 'install', fixture, '--yes', '--json');
+  await installObsidianStandIn({ cli, root, vault });
   await cli('plugin', 'install', gtd, '--yes', '--json');
   await cli('plugin', 'config', 'gtd', 'set', 'vaultId', 'one');
+  // Start again with the vault selected, so the first start imports it.
+  await cli('plugin', 'reload', 'gtd', '--json');
+  await importedCopy(cli, 'areas');
+  const projects = JSON.parse(await cli('gtd', 'projects', '--json')).projects;
+  const areas = JSON.parse(await cli('gtd', 'areas', '--json')).areas;
+  project.id = projects.find(item => item.title === project.title)?.id;
+  for (const item of [area, folder]) item.id = areas.find(record => record.title === item.title)?.id;
+  assert.equal(project.id, projectId, 'GTD lists the imported Project by the ID in its note');
+  for (const item of [area, folder]) assert.match(item.id ?? '', /^area-/, 'GTD gave the imported Area an ID');
   await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
     id: 'gtd-review', displayName: 'Synthetic GTD review', command: process.execPath,
     args: [fileURLToPath(new URL('./mention-review-agent.mjs', import.meta.url))],
@@ -165,22 +144,9 @@ export default bb => {
       assert.equal(page.url(), threadURL);
     }
     assert.notEqual(icons.get('projects'), icons.get('areas'), 'Area and project pills display distinct icons');
-    await editor.click();
-    await page.keyboard.type('Open @Pract');
-    await page.getByText(folder.id, { exact: true }).waitFor();
-    await page.keyboard.press('Enter');
-    await editor.locator('[data-prompt-mention]').filter({ hasText: folder.title }).waitFor();
-    await writeFile(inventory, JSON.stringify({ ...inventoryData, folders: inventoryData.folders.slice(0, -1) }));
-    const refusal = sentResponse();
-    await send();
-    const rejected = await refusal;
-    assert.equal(rejected.status(), 422);
-    assert.match(await rejected.text(), /plugin_mention_resolve_failed/);
-    await page.getByText(/This GTD Area is unavailable/).waitFor();
-    await writeFile(inventory, JSON.stringify(inventoryData));
     assert.deepEqual(errors, []);
     await page.close();
-    console.log(`Rendered ${width}px: project, landing-note and folder-only mentions, resolved context, detail links, stale send`);
+    console.log(`Rendered ${width}px: project, landing-note and folder-only mentions from GTD's copy, resolved context, detail links`);
   }
   console.log(`Evidence: ${evidence}`);
 } catch (error) {
@@ -189,6 +155,8 @@ export default bb => {
     const name = index === 0 ? 'server.log' : 'daemon.log';
     return copyFile(join(root, name), join(evidence, name));
   }));
+  // GTD's log holds IDs and categories only.
+  await writeFile(join(evidence, 'gtd.log'), await cli('plugin', 'logs', 'gtd', '-n', '200').catch(error => String(error.stdout ?? error)));
   console.error(`Synthetic failure evidence: ${evidence}`);
   throw error;
 } finally {

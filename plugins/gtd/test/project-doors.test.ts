@@ -251,16 +251,16 @@ test('before the import every door says what it waits for', async t => {
   assert.deepEqual(await rpc('inventoryRevision', null), { answer: null, logs: [] });
   const inventory = await rpc('browseInventory', { includeAreas: true });
   assert.deepEqual(inventory.answer, { waiting: { stage: 'projects', reason: 'not_started', categories: [] } });
-  assert.deepEqual(inventory.logs.map(line => line.replace(/correlation_id=\S+/, 'correlation_id=*')),
-    ['warn GTD browse_inventory outcome=failed scope=projects_and_areas elapsed_ms=0 correlation_id=* reason=import_waiting']);
+  assert.deepEqual(inventory.logs.map(line => line.replace(/correlation_id=\S+/, 'correlation_id=*').replace(/elapsed_ms=\d+/, 'elapsed_ms=*')),
+    ['warn GTD browse_inventory outcome=failed scope=projects_and_areas elapsed_ms=* correlation_id=* reason=import_waiting']);
   assert.deepEqual(await rpc('resolveAreaReference', { source, id: 'Areas/Home.md' }), { answer: null, logs: [] });
   assert.deepEqual(await rpc('resolveProjectReference', { source, id: 'Projects/A.md' }), { answer: null, logs: [] });
   assert.deepEqual(await tool('gtd_browse_area_targets', {}),
     { answer: { isError: true, answer: 'GTD has not listed this Areas folder yet. Try again in a minute.' }, logs: ['warn GTD project_change not_confirmed'] });
   const detail = await tool('gtd_resolve_detail_link', { kind: 'project', source, id: 'x' });
   assert.deepEqual(detail.answer, { isError: true, answer: importWaiting });
-  assert.deepEqual(detail.logs.map(line => line.replace(/correlation_id=\S+/, 'correlation_id=*')),
-    ['warn GTD browse_inventory outcome=failed scope=projects elapsed_ms=0 correlation_id=* reason=import_waiting']);
+  assert.deepEqual(detail.logs.map(line => line.replace(/correlation_id=\S+/, 'correlation_id=*').replace(/elapsed_ms=\d+/, 'elapsed_ms=*')),
+    ['warn GTD browse_inventory outcome=failed scope=projects elapsed_ms=* correlation_id=* reason=import_waiting']);
 });
 
 test('while the first import runs, the panel and the tools are refused at once', async t => {

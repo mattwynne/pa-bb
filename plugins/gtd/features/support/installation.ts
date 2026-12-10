@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../../server.ts';
+import { answer, type PersonWrite, type StandInVault } from './obsidian-stand-in.ts';
 
 type Call = { pluginId: string; method: string; input: any };
 export type InstallationOptions = {
@@ -14,38 +15,20 @@ export type InstallationOptions = {
   /** GTD settings beside the synthetic vault. */
   settings?: Record<string, unknown>;
 };
-const sha = (text: string) => createHash('sha256').update(text).digest('hex');
-const props = (text: string) => {
-  const front = /^---\n([\s\S]*?)\n---\n/.exec(text)?.[1] ?? '';
-  return Object.fromEntries(front.split('\n').filter(Boolean).map(line => {
-    const [key, ...rest] = line.split(': ');
-    const value = rest.join(': ');
-    try { return [key, JSON.parse(value)]; } catch { return [key, value]; }
-  }));
-};
-/** The note's single `## <heading>` section, as the Obsidian plugin exposes it. */
-const todo = (note: string, name = 'TODO') => {
-  const heading = new RegExp(`^## ${name}\\r?$`, 'mi').exec(note);
-  const start = heading ? heading.index + heading[0].length + 1 : note.length;
-  const end = /^#{1,2} /m.exec(note.slice(start))?.index ?? note.length - start;
-  const trim = (text: string) => text.replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
-  return {
-    section: heading ? trim(note.slice(start, start + end)) : '', valid: !!heading,
-    put: (draft: string) => heading ? note.slice(0, start) + '\n' + (trim(draft) ? trim(draft) + '\n\n' : '') + note.slice(start + end)
-      : note + `\n## ${name}\n\n` + trim(draft) + '\n',
-  };
-};
-
 /**
  * A synthetic installation: the GTD plugin in the SDK's fake host, which keeps its database in a real SQLite file,
  * over a synthetic vault answering the Obsidian plugin's RPCs.
  */
-export class Installation {
+export class Installation implements StandInVault {
   constructor(private options: InstallationOptions = {}) {
     this.host = this.start();
     this.ready = this.load(this.host.bb);
   }
+  vaultId = 'vault';
+  name = 'Synthetic';
   notes = new Map<string, string>();
+  attachments = new Map<string, Uint8Array>();
+  personWrites: PersonWrite[] = [];
   folders = ['Projects', 'Projects/Active', 'Projects/Deferred', 'Projects/Someday', 'Projects/Done', 'Areas'];
   /** Thread ID → linked Project reference, as BB stores it in thread metadata. */
   links = new Map<string, string>();
@@ -109,104 +92,8 @@ export class Installation {
     return id;
   }
 
-  private async rpc(method: string, input: any): Promise<unknown> {
-    const fingerprint = sha('synthetic vault');
-    switch (method) {
-      case 'vaultLocations': return { vaults: [{ id: 'vault', root: '', name: 'Synthetic' }], incomplete: false };
-      case 'vaultDirectoryEvidence': return { fingerprint, legacyPending: false };
-      case 'gtdOwnershipScope': return { state: 'granted', fingerprint };
-      case 'gtdOwnershipEvidence': return { fingerprint, pending: false, ...(input.requireAreaIdentityExclusions && { areaIdentityExclusions: true }) };
-      case 'inventoryRevision': return null;
-      case 'vaultInventory': {
-        const keep = (path: string) => !input.folders || input.folders.some((folder: string) => path === folder || path.startsWith(folder + '/'));
-        const fields = new Set<string>(input.fields ?? []);
-        return {
-          source: { vaultId: 'vault', name: 'Synthetic', cloudConnected: false, enabled: true, phase: 'idle', lastSuccess: null, failure: null },
-          folders: this.folders.filter(keep), incomplete: this.incomplete,
-          notes: [...this.notes].filter(([path]) => keep(path)).map(([path, text]) => ({ path, malformed: false,
-            properties: Object.fromEntries(Object.entries(props(text)).filter(([key]) => fields.has(key))) })),
-        };
-      }
-    }
-    if (method === 'movePath' && input.kind === 'folder') {
-      const index = this.folders.indexOf(input.path);
-      if (index < 0 || this.folders.includes(input.destination) || this.refuseFolderMove)
-        return this.refuseFolderMove = false, { operationId: input.operationId, outcome: 'not_moved' };
-      this.writes.push('movePath');
-      // A folder takes everything in it along.
-      const inside = (path: string) => path.startsWith(input.path + '/') ? input.destination + path.slice(input.path.length) : path;
-      this.folders = this.folders.map(folder => folder === input.path ? input.destination : inside(folder));
-      this.notes = new Map([...this.notes].map(([path, text]) => [inside(path), text]));
-      return { operationId: input.operationId, outcome: 'moved_locally_pending_sync' };
-    }
-    if (method === 'createNote') {
-      if (this.notes.has(input.path)) return { operationId: input.operationId, outcome: 'not_saved', reason: 'conflict' };
-      this.writes.push(method);
-      this.notes.set(input.path, input.text);
-      return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
-    }
-    if (method === 'noteEvidence') await this.gate?.();
-    const note = this.notes.get(input.path);
-    if (method === 'noteSaveReceipt') return this.receipts.get(input.operationId) ?? null;
-    if (note === undefined) {
-      if (method === 'noteEvidence' && input.reportMissing) return null;
-      throw new Error(`Synthetic vault has no note for ${method}`);
-    }
-    switch (method) {
-      case 'noteEvidence': {
-        const proof = { hash: sha(note), properties: props(note), receipt: null };
-        if (!input.requiredSection) return proof;
-        // Obsidian cannot read a section exactly when the note has two headings with its name.
-        if ((note.match(new RegExp(`^#+ ${input.requiredSection}[ \\t]*$`, 'gmi')) ?? []).length > 1)
-          throw new Error(`Synthetic note has two ${input.requiredSection} sections`);
-        const { section, valid } = todo(note, input.requiredSection);
-        if (!valid && !input.allowMissingSection) throw new Error(`Synthetic note has no ${input.requiredSection} section`);
-        return { ...proof, section, ...(input.allowMissingSection && { sectionNewline: '\n', ...(!valid && { sectionMissing: true }) }) };
-      }
-      case 'readNoteSection': return { hash: sha(note), text: todo(note, input.heading).section };
-      // A People note's profile, as the Obsidian plugin reads it. The synthetic vault has no images.
-      case 'readPerson': {
-        const properties = Object.fromEntries(Object.entries(props(note)).filter(([key]) =>
-          ['name', 'organization', 'organisation', 'email'].includes(key) && typeof props(note)[key] === 'string'));
-        const bio = todo(note, 'Bio').section;
-        return { hash: sha(note), properties: { ...properties, ...(bio && { bio }) }, avatar: null };
-      }
-      // The section's first open task, as Obsidian reads it.
-      case 'readSectionTask': return { text: /^(?:[-*+]|\d+[.)]) \[[ /]\] (.+)$/m.exec(todo(note, input.heading).section)?.[1] ?? null };
-      case 'writeNoteSection': {
-        if (this.refuseSections) return { operationId: input.operationId, outcome: 'not_saved', reason: 'invalid_section' };
-        if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
-        this.writes.push(method);
-        this.notes.set(input.path, todo(note, input.heading).put(input.text));
-        this.receipts.set(input.operationId, { outcome: 'saved_locally_pending_sync', hash: sha(this.notes.get(input.path)!), previousHash: sha(note) });
-        return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
-      }
-      case 'movePath': {
-        if (sha(note) !== input.expectedHash || this.notes.has(input.destination))
-          return { operationId: input.operationId, outcome: 'not_moved' };
-        this.writes.push(method);
-        this.notes.delete(input.path);
-        this.notes.set(input.destination, note);
-        return { operationId: input.operationId, outcome: 'moved_locally_pending_sync' };
-      }
-      case 'writeProperties': {
-        if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved' };
-        this.writes.push(method);
-        this.propertyWrites.push(input.path);
-        // As the Obsidian plugin does: change only the named properties' lines, adding new ones last.
-        const line = (key: string, value: unknown) => `${key}: ${JSON.stringify(value)}`;
-        const [, front = null, rest = note] = /^---\n([\s\S]*?\n)?---\n([\s\S]*)$/.exec(note) ?? [];
-        const lines = (front ?? '').split('\n').slice(0, -1).filter(row => !(input.remove ?? []).includes(row.split(':')[0]));
-        for (const [key, value] of Object.entries(input.set ?? {})) {
-          const at = lines.findIndex(row => row.split(':')[0] === key);
-          if (at < 0) lines.push(line(key, value)); else lines[at] = line(key, value);
-        }
-        this.notes.set(input.path, `---\n${lines.map(row => row + '\n').join('')}---\n${rest}`);
-        return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
-      }
-      default: throw new Error(`Synthetic vault does not support ${method}`);
-    }
-  }
+  /** The Obsidian plugin's answers, from the one stand-in the rendered review also installs. */
+  private rpc(method: string, input: any) { return answer(this, method, input); }
 
   async cli(...argv: string[]) {
     const result = await this.host.harness.behavior.runCli(argv);

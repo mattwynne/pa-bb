@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -6,24 +7,31 @@ const work = 'Areas/Work.md';
 const learning = 'Areas/Learning.md';
 const day = 24 * 60 * 60 * 1000;
 
-export async function installFlowFixture({ cli, vault, root, project }) {
+/** The notes the flow review counts, written into the synthetic vault before GTD's first start imports it. */
+export async function writeFlowNotes({ vault, project }) {
   await writeFile(join(vault, work), '# Work\n');
-  await writeFile(join(vault, learning), '# Learning\n\n## TODO\n\n- [ ] Find materials\n');
-  await writeFile(join(vault, project), `---\narea: ["${learning}", "${work}"]\n---\n\n## TODO\n\n- [/] Cut wood\n- [x] Order tools\n`);
+  await writeFile(join(vault, learning), '# Learning\n\n## Standard\n\nPractice weekly.\n\n## TODO\n\n- [ ] Find materials\n');
+  await writeFile(join(vault, project), `---\nid: project-${randomUUID()}\narea: ["${learning}", "${work}"]\n---\n\n## TODO\n\n- [/] Cut wood\n- [x] Order tools\n`);
+}
+
+/** After the import, a start of GTD records the day's sample from GTD's copy with no view open; a reload keeps it. */
+export async function checkFlowStartup({ cli, root }) {
   const read = async (method, query) => {
     const input = join(root, 'gtd-flow-query.json');
     await writeFile(input, JSON.stringify(query));
     const result = JSON.parse(await cli('plugin', 'rpc', 'call', 'gtd', method, '--input-file', input, '--json'));
     return result.result ?? result;
   };
-  const reload = await cli('plugin', 'reload', 'gtd', '--json');
+  const areas = JSON.parse(await cli('gtd', 'areas', '--json')).areas;
+  assert.ok(areas.some(area => area.title === 'Work'), 'GTD imported the Work Area');
+  await cli('plugin', 'reload', 'gtd', '--json');
   let data;
   for (let i = 0; i < 30; i++) {
     data = await read('readFlow', { dataset: 'actions' });
     if (data.samples.length) break;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
-  assert.equal(data.state, 'observed', `Startup collects with the view closed. ${reload}
+  assert.equal(data.state, 'observed', `Startup collects with the view closed.
 ${await cli('plugin', 'logs', 'gtd', '-n', '12')}`);
   assert.equal(data.samples.length, 1);
   assert.deepEqual(data.samples[0].counts, { todo: 1, in_progress: 1, done: 1 });

@@ -1,4 +1,5 @@
-import { installFlowFixture, renderedFlow } from './rendered-flow.mjs';
+import { checkFlowStartup, renderedFlow, writeFlowNotes } from './rendered-flow.mjs';
+import { importedCopy, installObsidianStandIn } from './obsidian-stand-in.mjs';
 import { inStepView, renderedInStep } from './rendered-in-step.mjs';
 // Actual disposable BB host + built GTD app; all account/thread writes are synthetic.
 // Set BB_REVIEW_APP_ROOT to the installed bb-app package, BB_REVIEW_CHROME to Chrome.
@@ -13,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 const exec = promisify(execFile);
 const bb = process.env.BB_REVIEW_APP_ROOT; assert.ok(bb);
 const chrome = process.env.BB_REVIEW_CHROME; assert.ok(chrome);
@@ -57,6 +58,55 @@ const statusProjects = [
   { id: 'Projects/Done/Replace the living room window.md', title: '🪟 Replace the living room window', status: 'done', label: 'Done' },
 ];
 const projectNote = legacyTitle => `---\ntitle: ${legacyTitle}\narea: Areas/Learning.md\n---\n`;
+const sha = value => createHash('sha256').update(value).digest('hex');
+let standIn, averyNote;
+/**
+ * The flow and People modes: the stand-in Obsidian replaces the real plugin after its runtime checks, over a synthetic
+ * vault, and GTD fills its copy through its first-start import. Avery's note is then as GTD's import left it.
+ */
+async function standInVault() {
+  await cli('plugin', 'uninstall', 'obsidian', '--json');
+  for (const directory of ['Projects', 'Areas', 'People/Avery Chen']) await mkdir(join(vault, directory), { recursive: true });
+  await writeFile(join(vault, avery.id), exampleNote);
+  await writeFile(join(vault, averyReference), '# Meeting notes\n');
+  if (flowPreview) await writeFlowNotes({ vault, project: ref.id });
+  else {
+    await writeFile(join(vault, 'Areas/Learning.md'), '# Learning\n\n## Standard\n\nPractice weekly.\n\n## TODO\n\n');
+    await writeFile(join(vault, ref.id), `---\nid: project-${randomUUID()}\narea: Areas/Learning.md\n---\n\n## TODO\n\n`);
+  }
+  standIn = await installObsidianStandIn({ cli, root, vault });
+  await cli('plugin', 'reload', 'gtd', '--json');
+  await cli('plugin', 'config', 'gtd', 'set', 'vaultId', 'one');
+  // Start again with the vault selected, so the first start imports it.
+  await cli('plugin', 'reload', 'gtd', '--json');
+  await importedCopy(cli, 'profiles');
+  if (!peoplePreview) return;
+  // The projection then writes each People note's ID; wait until nothing awaits Obsidian.
+  for (let attempt = 0; attempt < 60 && JSON.parse(await cli('gtd', 'catalog', 'status')).people?.awaitingObsidian; attempt++)
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  averyNote = await readFile(join(vault, avery.id), 'utf8');
+  assert.ok(/^id: "?person-/m.test(averyNote), 'GTD wrote the Person ID into the People note');
+  // GTD's copy takes in its own ID write at its next People version check.
+  console.log(`person-avatar: GTD copied the People note with its ID after ${await untilCopied()}s`);
+}
+/**
+ * Seconds until GTD's copy of Avery's note is the note now in the vault, with no photo or bio. GTD checks every People
+ * note's version every five minutes, and at its first minute after it starts, so the review restarts GTD as BB would.
+ */
+async function untilCopied() {
+  const input = join(root, 'read-person.json');
+  await writeFile(input, JSON.stringify(avery));
+  const expected = sha(averyNote);
+  const started = Date.now();
+  await cli('plugin', 'reload', 'gtd', '--json');
+  for (;;) {
+    const shown = JSON.parse(await cli('plugin', 'rpc', 'call', 'gtd', 'readPerson', '--input-file', input, '--json'));
+    const person = shown.result ?? shown;
+    if (person.version === expected && !person.avatar && !person.bio) return Math.round((Date.now() - started) / 1000);
+    assert.ok(Date.now() - started < 3 * 60_000, 'GTD did not copy the People note at its first minute after starting');
+    await new Promise(resolve => setTimeout(resolve, 5_000));
+  }
+}
 async function connectSyntheticVault(pkg) {
   for (const directory of ['.obsidian', 'Projects/Done', 'Projects/Someday', 'Areas', 'Elsewhere']) await mkdir(join(vault, directory), { recursive: true });
   await writeFile(join(vault, '.obsidian/app.json'), '{"alwaysUpdateLinks":true}');
@@ -104,22 +154,6 @@ export default function (bb) {
   await cli('plugin', 'config', 'gtd', 'set', 'vaultId', 'one');
   // Start again with the vault selected, so the first start imports the catalog.
   await cli('plugin', 'reload', 'gtd', '--json');
-  if (peoplePreview) {
-    // GTD's People pages show its copy, which the first start fills after importing the catalog through
-    // Obsidian Desktop's vault listing.
-    let status;
-    for (let attempt = 0; attempt < 90; attempt++) {
-      status = JSON.parse(await cli('gtd', 'catalog', 'status'));
-      if (status.people?.profiles?.state === 'filled') break;
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    }
-    if (status.people?.profiles?.state !== 'filled') {
-      const output = failure => failure.stdout ?? String(failure);
-      await writeFile(join(artifacts, 'catalog-check.txt'), await cli('gtd', 'catalog', 'check').catch(output));
-      await writeFile(join(artifacts, 'obsidian.log'), await cli('plugin', 'logs', 'obsidian', '-n', '100').catch(output));
-    }
-    assert.equal(status.people?.profiles?.state, 'filled', JSON.stringify(status));
-  }
   if (!native) return;
   const inventory = JSON.parse(await cli('gtd', 'projects', '--status', 'active', '--json'));
   assert.equal(inventory.coverage, 'complete');
@@ -147,8 +181,9 @@ try {
   assert.ok(unconfigured, 'Harmless GTD read must fail honestly before vault selection');
   assert.match(await cli('plugin', 'logs', 'gtd', '-n', '5'), /GTD list unconfigured/);
   console.log('Runtime checks: Obsidian status and property-write caller refusal, GTD unconfigured guard and bounded diagnostic verified.');
-  if (native || peoplePreview || flowPreview) await connectSyntheticVault(pkg);
-  if (flowPreview) await installFlowFixture({ cli, vault, root, project: ref.id });
+  if (native) await connectSyntheticVault(pkg);
+  else if (peoplePreview || flowPreview) await standInVault();
+  if (flowPreview) await checkFlowStartup({ cli, root });
   if (peoplePreview) {
     const log = openSync(join(root, 'daemon.log'), 'w', 0o600);
     daemon = spawn(process.execPath, [join(bb, 'dist/bb-app.js'), 'host-daemon', 'join', '--server-url', base],
@@ -205,21 +240,10 @@ try {
     let directoryState = 'error', relationshipFailure = true, personWaiting = true;
     const profilesWaiting = { stage: 'profiles', reason: 'profiles', categories: ['note_unreadable'] };
     const jo = { source: 'one', id: 'People/Jo Example.md' };
-    if (mode === 'person-avatar' && await readFile(join(vault, avery.id), 'utf8') !== exampleNote) {
+    if (mode === 'person-avatar' && await readFile(join(vault, avery.id), 'utf8') !== averyNote) {
       // Put the note back as an edit made in Obsidian. GTD shows it once its next version check copies it.
-      await writeFile(join(vault, avery.id), exampleNote);
-      const input = join(root, 'read-person.json');
-      await writeFile(input, JSON.stringify(avery));
-      const expected = createHash('sha256').update(exampleNote).digest('hex');
-      const started = Date.now();
-      for (;;) {
-        const shown = JSON.parse(await cli('plugin', 'rpc', 'call', 'gtd', 'readPerson', '--input-file', input, '--json'));
-        const person = shown.result ?? shown;
-        if (person.version === expected && !person.avatar && !person.bio) break;
-        assert.ok(Date.now() - started < 7 * 60_000, 'GTD did not copy the edited People note within its version check');
-        await new Promise(resolve => setTimeout(resolve, 10_000));
-      }
-      console.log(`person-avatar ${width}: an edit made in the vault was copied after ${Math.round((Date.now() - started) / 1000)}s`);
+      await writeFile(join(vault, avery.id), averyNote);
+      console.log(`person-avatar ${width}: an edit made in the vault was copied after ${await untilCopied()}s`);
     }
     const errors = []; const consoleErrors = []; page.on('pageerror', error => errors.push(error.message)); page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
     const projectEmoji = mode === 'project-actions' && width === 390 ? '👩🏽‍🚀' : '';
@@ -428,7 +452,7 @@ try {
           id: `00000000-0000-4000-8000-00000000000${index}`, provider: 'brave', label,
           thumbnail: { mime: 'image/gif', base64: previewPhoto(index ? [122, 85, 153] : [48, 120, 104]) }, source: `https://example.org/avery/${index}`,
         })) : [];
-        return route.fulfill({ json: { ok: true, result: { version: createHash('sha256').update(exampleNote).digest('hex'), candidates, providers: {
+        return route.fulfill({ json: { ok: true, result: { version: sha(averyNote ?? exampleNote), candidates, providers: {
           contacts: 'unsupported', gravatar: 'no_match', brave: candidates.length ? 'ready' : 'unavailable',
         } } } });
       }
@@ -998,16 +1022,24 @@ try {
       await profile.getByText('Brave Image Search is unavailable.', { exact: false }).waitFor();
       await profile.getByLabel('Choose image file').setInputFiles({ name: 'avery.gif', mimeType: 'image/gif', buffer: Buffer.from(avatarBase64, 'base64') });
       await profile.getByLabel('Photo source page (optional)').fill('https://example.test/staff/avery');
+      // The stand-in's record keeps the saves of earlier widths.
+      let saves = (await standIn.personWrites()).length;
       await profile.getByRole('button', { name: 'Save image' }).press('Enter');
       await profile.getByText('Photo saved in Obsidian.').waitFor();
       const image = profile.locator('.gtd-person-heading img');
       await image.waitFor();
       assert.equal(await image.evaluate(el => el.complete && el.naturalWidth === 1), true);
+      // What GTD asked Obsidian to save, as hashes and categories: the chosen photo, with its source page, at the version GTD held.
+      // Each step sends exactly one save; the check reads the one it sent.
+      const lastSave = async () => {
+        const writes = await standIn.personWrites();
+        assert.equal(writes.length, ++saves, 'GTD sent one save');
+        const { method, outcome, path, expectedHash, photoSha, sourceSha, bioSha } = writes.at(-1);
+        return { method, outcome, note: path === avery.id, version: expectedHash, ...(photoSha && { photoSha, sourceSha }), ...(bioSha && { bioSha }) };
+      };
+      assert.deepEqual(await lastSave(), { method: 'savePersonAvatar', outcome: 'saved_locally_pending_sync', note: true, version: sha(averyNote),
+        photoSha: sha(Buffer.from(avatarBase64, 'base64')), sourceSha: sha('https://example.test/staff/avery') });
       const stored = await readFile(join(vault, avery.id), 'utf8');
-      const filename = /!\[Avatar\]\(<\.\/(avatar-[a-f0-9]{64}\.gif)>\)/.exec(stored)?.[1];
-      assert.ok(filename);
-      assert.deepEqual(await readFile(join(vault, 'People', filename)), Buffer.from(avatarBase64, 'base64'));
-      assert.match(stored, /https:\/\/example.test\/staff\/avery/);
       await page.screenshot({ path: join(artifacts, `person-saved-${width}.png`) });
       const draftBio = profile.getByRole('button', { name: 'Draft bio' });
       const editor = profile.getByRole('textbox', { name: 'Bio draft' });
@@ -1023,10 +1055,17 @@ try {
       await page.screenshot({ path: join(artifacts, `person-bio-review-${width}.png`) });
       const path = join(vault, avery.id);
       assert.equal(await readFile(path, 'utf8'), stored);
-      await writeFile(path, stored + '\nVerified synthetic edit.\n');
+      const edited = stored + '\nVerified synthetic edit.\n';
+      await writeFile(path, edited);
+      const drafted = await editor.inputValue();
       await saveBio.press('Enter');
-      await profile.getByText(/The People note changed. Draft a new bio/).waitFor();
-      assert.doesNotMatch(await readFile(path, 'utf8'), /^bio:/m);
+      // Nothing is saved after the note changed: GTD sends the version it drafted from, Obsidian refuses, the note keeps the edit, and the page says so.
+      const settled = profile.getByText(/The People note changed\. Draft a new bio|Bio saved in Obsidian\./);
+      await settled.waitFor();
+      assert.deepEqual(await lastSave(), { method: 'savePersonBio', outcome: 'not_saved', note: true, version: sha(stored), bioSha: sha(drafted) },
+        'Nothing is saved: GTD sent the draft at the old version');
+      assert.equal(await readFile(path, 'utf8'), edited, 'Nothing is saved: the note keeps the edit');
+      assert.match(await settled.textContent(), /The People note changed/, 'Nothing is saved: the page says so');
       await draftBio.press('Enter');
       await editor.waitFor({ timeout: 90000 });
       const editedBio = 'Avery Chen is a director of the North Shore Arts Council.';
@@ -1035,9 +1074,8 @@ try {
       await profile.getByText('Bio saved in Obsidian.').waitFor();
       await profile.getByText(editedBio, { exact: true }).waitFor();
       assert.equal(await profile.getByLabel('Public organization or context').inputValue(), 'North Shore Arts Council');
-      const withBio = await readFile(path, 'utf8');
-      assert.doesNotMatch(withBio, /^bio:/m);
-      assert.ok(withBio.endsWith('Verified synthetic edit.\n\n## Bio\n\n' + editedBio + '\n'));
+      assert.deepEqual(await lastSave(), { method: 'savePersonBio', outcome: 'saved_locally_pending_sync', note: true, version: sha(edited),
+        bioSha: sha(editedBio) });
       await page.screenshot({ path: join(artifacts, `person-bio-saved-${width}.png`) });
       // With Obsidian unreachable, the directory, pills and person page show GTD's copy unchanged.
       await cli('plugin', 'disable', 'obsidian', '--json');
