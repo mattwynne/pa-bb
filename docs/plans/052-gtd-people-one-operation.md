@@ -1,6 +1,6 @@
 # 052 — People: one operation, every front door
 
-**Status** · Implemented and reviewed; go-live pending. Follows [051](051-gtd-mail-one-operation.md).
+**Status** · Delivered and running on local-path BB. Follows [051](051-gtd-mail-one-operation.md).
 
 Every user operation on a person, and on the roles people have on an Area or Project, now has one operation function in `application/people-operations.ts`. Its RPC method and its agent tool each parse, call that function and format the answer. `server/people.ts` builds the operations from a ports object and registers their doors; `server/areas.ts` registers the two role tools and the role read over the same operations. Calls to Obsidian, the bio research thread, Gravatar, the image search and public pages go through ports whose adapters are in `adapters/`. Nothing a person, an agent or Inbox Zero sees changed. The rule is set out in [ADR 0014](../adrs/0014-one-operation-every-front-door.md).
 
@@ -174,4 +174,18 @@ No rendered run reached a real outside service. In the default run nothing asks 
 
 ## Go-live
 
-Pending.
+The slice went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data.
+
+**Before the reload:**
+- No Inbox Zero review was in progress, no request was queued or in delivery, no bio research thread or review form was open, and GTD had written nothing for over an hour. Two reads 14 minutes apart agreed.
+- A database backup and checksums of the Areas, Projects, People and Contexts folders were taken.
+- The build before and the final build were tried on fresh copies of the live database and vault through one full audit rotation, the final build twice. All three runs kept the same owners, lists, counts, holds and conversations, changed no vault file, attempted no write and called no other plugin. They differed only in one timing figure and one extra startup pass of the people check, which earlier slices also saw vary with timing.
+- Every Project, Area and person page, 322 in all, was captured as counts and section states. The People jobs covered 150 people.
+- The loaded build is byte for byte the build that was compared, tried and reviewed.
+
+**After the reload, reads only:**
+- All 322 pages were identical, and so were the in-step read, the job checks and the audit rotation.
+- Every minute and five-minute job ran after the reload with the same coverage, and none was overdue. The People jobs still cover 150 people. The one-time imports job does not run once the imports are done, as before.
+- A session started after the reload received the same 47 GTD tools, each with the same description, byte for byte. That session lists tools alphabetically, so the order rests on the loaded build being the compared build, whose tool order is unchanged.
+- No vault file changed, and no warning appeared.
+- Neither the owner nor an agent drafted or saved a bio, looked up or saved a photo, or changed a role between the reload and the last check.
