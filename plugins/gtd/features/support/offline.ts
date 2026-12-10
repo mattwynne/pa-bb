@@ -56,7 +56,6 @@ export const classification: Record<string, Entry> = {
     url: 'https://app.fastmail.com/mail/Inbox/T-receipt', title: 'Receipt', operationId: randomUUID() })),
   'rpc:inspectReviewCorrespondence': shows(fx => ({ ...project(fx), url: fx.url })),
   'rpc:readCorrespondence': shows(project),
-  'rpc:readCorrespondenceStatus': needs('mail', 'asks the mail plugins for unread counts', project),
   'rpc:refreshCorrespondence': needs('mail', 'asks the mail plugins for unread counts, then returns due conversations in GTD', project),
   'rpc:changeCorrespondenceSnooze': needs('mail', 'a snooze needs the mail plugin to confirm no unread messages', fx => ({ ...project(fx), url: mail('receipt'),
     operationId: randomUUID(), change: { kind: 'snooze', returnDate: '2027-01-15' } })),

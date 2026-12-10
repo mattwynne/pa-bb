@@ -232,7 +232,6 @@ export const rpcContract = defineRpcContract({
   },
   // Until GTD has imported the conversations, which part of the one-time import is waiting.
   readCorrespondence: { input: reference, output: z.union([projectCorrespondence, z.object({ waiting: importWaiting }).strict()]) },
-  readCorrespondenceStatus: { input: reference, output: correspondenceStatus },
   refreshCorrespondence: { input: reference, output: correspondenceRefresh },
   changeCorrespondenceSnooze: {
     input: reference.extend({ url: correspondenceLink.shape.url, operationId: z.uuid(), change: correspondenceChange }),

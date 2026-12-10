@@ -1,4 +1,4 @@
-import { lookupCorrespondence, mailProvider, mailStatus, type MailStatus } from '../core/correspondence.ts';
+import { mailProvider, mailStatus, type MailStatus } from '../core/correspondence.ts';
 import { correspondenceActions, correspondenceOf, conversationId, registerCorrespondenceTools } from '../core/correspondence-tools.ts';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { rpcContract } from '../contract.ts';
@@ -73,11 +73,6 @@ export function correspondenceSurface(guarded: BbPluginApi, gtd: Gtd) {
       refreshCorrespondence: (input, context) => mailActions.refresh(input, context.experimental_signal),
       changeCorrespondenceSnooze: ({ url, change, ...input }, context) =>
         mailActions.change({ ...input, conversationId: conversationId(url) }, change, context.experimental_signal),
-      readCorrespondenceStatus(input, context) {
-        const current = mailActions.view(input);
-        if (!current) throw new GtdError(current === null ? 'import_waiting' : 'invalid_source');
-        return lookupCorrespondence(correspondenceOf(current).active.links, lookupMail, context.experimental_signal);
-      },
   } satisfies Partial<Handlers> };
 }
 export type MailSurface = ReturnType<typeof correspondenceSurface>;

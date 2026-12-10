@@ -87,7 +87,7 @@ test('saved conversations are read from GTD and their mail is looked up at both 
     snoozed: { links: [] },
   });
   assert.equal(mailReads, 0);
-  assert.deepEqual(await rpc('readCorrespondenceStatus', ref), [
+  assert.deepEqual((await rpc('refreshCorrespondence', ref) as { mail: unknown }).mail, [
     { url: gmail, mail: { status: 'ok', unread: 2, sender: null, latestAt: null } },
     { url: fastmail, mail: { status: 'ok', unread: 3, sender: null, latestAt: null, threadKey: 'a'.repeat(64) } },
   ]);
