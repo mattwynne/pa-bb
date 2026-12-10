@@ -1,6 +1,6 @@
 # 043 — Archiving a conversation is never refused
 
-**Status** · Implemented and passing; review and go-live pending. Continues [041](041-gtd-project-conversations-read-gtd-data.md) under [ADR 0012](../adrs/0012-note-shows-part-of-a-gtd-list.md).
+**Status** · Delivered and running on local-path BB. Continues [041](041-gtd-project-conversations-read-gtd-data.md) under [ADR 0012](../adrs/0012-note-shows-part-of-a-gtd-list.md).
 
 ## Owner decisions
 
@@ -114,4 +114,21 @@ The `correspondence` and `area-mail` modes were run again and pass unchanged. Th
 
 ## Done
 
-Go-live pending.
+The update is running in the owner's existing BB installation. Before the reload:
+
+- the GTD database was backed up and checked;
+- the vault's Areas, Projects, People and Contexts folders (542 files) were checksummed;
+- every page's lists were captured as counts, states and private hashes;
+- no Inbox Zero review was in progress.
+
+A trial of the final build on fresh copies of the database and vault found that every one of the 92 Projects with conversations already shows its whole window: none has more than 33 archived. A full projection and take-in pass then changed no list, wrote nothing and changed no vault file, leaving 571 conversations with nothing waiting or held. On the copy only, one Project was then given 43 archived conversations. Its note showed the newest 40, the newest last. Deleting the oldest shown line took 42 into GTD, and the note was written back to 40. The page and the list tool showed all 42, newest first. No other file changed.
+
+After the reload:
+
+- Catalog status shows 571 conversations, nothing waiting for Obsidian and nothing held.
+- Every page matched the capture: 155 Projects, 175 active, 396 archived and 0 snoozed conversations, with Archived compared in GTD's order. The list hashes only match because the reloaded code serves Archived newest first.
+- After one full audit rotation, the in-step view agreed, with nothing held or waiting. Every scheduled check had run since the reload, and none was overdue.
+- The 542 vault files were unchanged by checksum.
+- No warnings were logged in the first rotation.
+
+Three minutes after that check, the owner's vault changed one Project note and added two files beside it. The next audit held that note's actions with the reason *observation*: "The project note changed while GTD was updating it." The hold was still in place 13 minutes later. The conversations part of the note was not affected: its list, baseline and revision are as before the reload, and nothing is waiting. GTD made no request for that note, and this slice changed none of the action-ownership code. Its two log warnings, the action hold and a thread-suggestion helper timeout, are kinds GTD logged before the reload. The hold is reported to the parent for a separate investigation; going back would not change it.
