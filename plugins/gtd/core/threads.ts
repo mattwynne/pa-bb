@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import { actionThreadTitle } from './action-thread-title.ts';
 import type { askGtdHelper } from './project-emoji.ts';
 import { readThreadReferences } from './thread-references.ts';
+import { ActionChangedError } from '../domain/errors.ts';
 import { newThreadInput, reference, type threadTarget } from '../contract.ts';
 import { areaSnapshotSchema, snapshotSchema, type AreaBackendSelection, type BackendSelection } from './model.ts';
 export type ProjectReference = z.infer<typeof reference>;
@@ -12,7 +13,6 @@ type ThreadWorkflow = { kind: 'project' | 'area'; purpose?: 'conversation' }
   | { kind: 'project' | 'area'; purpose: 'action'; line: number; version: string;
       readText: () => Promise<string>; onCreated: () => Promise<void> };
 
-export class ActionChangedError extends Error {}
 export function threadActions(bb: BbPluginApi, select: () => Promise<BackendSelection>, selectAreas: () => Promise<AreaBackendSelection>,
   askActionThreadTitle?: typeof askGtdHelper,
   catalogProject?: (target: ThreadTarget, signal: AbortSignal) => Promise<{ id: string; title: string; stableId: string; status?: 'active' | 'deferred' | 'someday' | 'done' } | undefined>) {
