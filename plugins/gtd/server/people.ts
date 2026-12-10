@@ -13,7 +13,7 @@ import { publicReferences, safeCitation } from '../core/person-profile.ts';
 import { panelHref, recordDestination } from '../app-routes.ts';
 import { peopleOperations } from '../application/people-operations.ts';
 import { obsidianNoteLink, personNoteTarget, personNotes } from '../adapters/person-notes.ts';
-import { photoSettingsKey } from '../adapters/person-services.ts';
+import { bioResearcher, citable, photoSettingsKey, publicLinks } from '../adapters/person-services.ts';
 import { areaRoleOwners, roleOwnerTitle } from '../adapters/people-catalog.ts';
 import { GtdError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
@@ -28,7 +28,9 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     scope: () => catalog.scope(), peopleFolder,
     areaOwners: areaRoleOwners({ areasReady: ready.areas, area: localArea, areas: () => areaCatalog.listed(), projects: () => catalog.store.list() }),
     involvedIn: owners => peopleCatalog.involvedIn(owners),
-    settings: () => settings.get(), photoSettings: photoSettingsKey, notes, photos: lookup, writes, noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
+    settings: () => settings.get(), photoSettings: photoSettingsKey, notes, photos: lookup,
+    research: bioResearcher(dependencies?.researchBio ?? researchPersonBio(guarded, dependencies?.publicRead)), publicLinks, citable,
+    newId: () => randomUUID(), now: () => Date.now(), writes, noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
     roleOwner: roleOwnerTitle({ project: localProject, area: id => areaCatalog.resolve(id) }),
     links: { person: (source, id) => panelHref(recordDestination('people', source, id)),
       note: (path, selection) => obsidianNoteLink(choices.vaults, selection, path) },
@@ -45,67 +47,18 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     if (directory.complete) people.reconcile(directory.notes);
     return { complete: directory.complete, notes: new Set(directory.notes.map(note => note.path)) };
   };
-  const research = dependencies?.researchBio ?? researchPersonBio(guarded, dependencies?.publicRead);
-  const bioDrafts = new Map<string, { source: string; id: string; version: string; vault: string; expires: number }>();
-  const draftPersonBio = async (ref: z.infer<typeof personReference>, signal: AbortSignal) => {
-    const request = AbortSignal.any([signal, writes.lifetime]);
-    try {
-      const config = await settings.get();
-      const { profile, photoContext, references } = await readPersonNote(ref, config, request);
-      const affiliation = photoContext?.match(/^[\p{L}\p{M} &'’.,()-]+$/u)?.[0];
-      const result = bioResearch.parse(await research({ name: profile.name, affiliation, references: publicReferences(references) }, request));
-      request.throwIfAborted();
-      if (result.outcome === 'insufficient_evidence') return result;
-      if (!result.sources.every(source => safeCitation(source.url))) throw new Error('invalid sources');
-      const draftId = randomUUID();
-      if (bioDrafts.size >= 64) bioDrafts.delete(bioDrafts.keys().next().value!);
-      bioDrafts.set(draftId, { ...ref, version: profile.version, vault: config.vaultId, expires: Date.now() + 15 * 60_000 });
-      return { ...result, draftId };
-    } catch {
-      if (!request.aborted) guarded.log.warn('GTD person_bio_draft unavailable');
-      return { outcome: 'unavailable' as const };
-    }
-  };
-  const savePersonBio = (input: z.infer<typeof bioSave>, signal: AbortSignal) => writes.withWrite(async () => {
-    const { operationId } = input;
-    const draft = bioDrafts.get(input.draftId);
-    const notSaved = (reason: 'expired' | 'changed' | 'unavailable') => ({ operationId, outcome: 'not_saved' as const, reason });
-    let dispatched = false;
-    try {
-      const config = await settings.get();
-      const target = personTarget(input, config);
-      if (!draft || draft.expires <= Date.now() || draft.source !== input.source || draft.id !== input.id) return notSaved('expired');
-      bioDrafts.delete(input.draftId);
-      if (config.vaultId !== draft.vault || signal.aborted) return notSaved('changed');
-      dispatched = true;
-      const result = bioSaved.parse(await vaultRpc(guarded.sdk, 'savePersonBio',
-        { ...target, expectedHash: draft.version, operationId, bio: input.text }, signal));
-      if (result.operationId !== operationId) throw new Error('receipt');
-      if (result.outcome === 'saved_locally_pending_sync') await recopy(input, target.path, config, { bio: input.text });
-      else if (result.reason === 'changed') await recopy(input, target.path, config);
-      return result;
-    } catch {
-      guarded.log.warn(`GTD person_bio_save ${dispatched ? 'uncertain' : 'unavailable'}`);
-      return dispatched ? { operationId, outcome: 'uncertain' as const } : notSaved('unavailable');
-    }
-  });
   guarded.agents.registerTool({
     name: 'gtd_draft_person_bio', parameters: personReference,
     description: 'On request, draft a short public bio for one exact GTD People note. Opens an editable review form with source links. Saves only after the user selects Save bio. Inspect the Obsidian receipt before retrying an unconfirmed save.',
     async execute(input, context) {
-      const draft = await draftPersonBio(input, context.signal);
-      if (draft.outcome !== 'draft') return { content: [toolText(draft)] };
-      try {
+      const answer = await operations.reviewBio(input, context.signal, async payload => {
         const review = await guarded.ui.requestInput({ threadId: context.threadId, rendererId: 'person-bio',
-          title: `Bio for ${posix.basename(input.id, '.md').slice(0, 120)}`, payload: { text: draft.text, sources: draft.sources } },
-        { signal: context.signal });
-        const text = review.outcome === 'submitted' ? bioText.safeParse(review.value).data : undefined;
-        if (!text) return { content: [toolText({ outcome: 'not_saved' })] };
-        return { content: [toolText(await savePersonBio({ ...input, draftId: draft.draftId, text, operationId: noteOperationId() }, context.signal))] };
-      } catch {
-        guarded.log.warn('GTD person_bio_review unavailable');
+          title: `Bio for ${posix.basename(input.id, '.md').slice(0, 120)}`, payload }, { signal: context.signal });
+        return review.outcome === 'submitted' ? bioText.safeParse(review.value).data : undefined;
+      }, noteOperationId);
+      if (answer.outcome === 'review_unavailable')
         return { isError: true, content: [toolText('The bio review did not complete. Open the People note before trying again.')] };
-      } finally { bioDrafts.delete(draft.draftId); }
+      return { content: [toolText(answer)] };
     },
   });
   guarded.agents.registerTool({
@@ -152,8 +105,8 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
       listPeople: async input => operations.list(input),
       resolvePeople: async input => operations.resolve(input),
       listPersonRelationships: (input, context) => operations.involvement(input, context.experimental_signal),
-      draftPersonBio(input, context) { return draftPersonBio(input, context.experimental_signal); },
-      savePersonBio(input, context) { return savePersonBio(input, context.experimental_signal); },
+      draftPersonBio: (input, context) => operations.draftBio(input, context.experimental_signal),
+      savePersonBio: (input, context) => operations.saveBio(input, context.experimental_signal),
       lookupPersonAvatar: (input, context) => operations.findPhotos(input, context.experimental_signal),
       savePersonAvatar: (input, context) => operations.savePhoto(input, context.experimental_signal),
   } satisfies Partial<Handlers> };

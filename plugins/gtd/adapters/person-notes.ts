@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { obsidianNoteHref } from '../app-routes.ts';
 import { isPersonNotePath } from '../core/relationships.ts';
-import { avatarSaved } from '../person-contract.ts';
+import { avatarSaved, bioSaved } from '../person-contract.ts';
 import { ObsidianBackend, relativeFolder, vaultRpc } from './obsidian.ts';
 import { scopeFor, type Config } from './settings.ts';
 
@@ -17,6 +17,9 @@ export function personNotes(sdk: BbPluginApi['sdk']) {
     /** Obsidian's receipt for a photo save, checked against the contract; throws when it cannot be read. */
     saveAvatar: async (input: { vaultId: string; root: string; path: string; operationId: string; attachmentOperationId: string; expectedHash: string;
       base64: string; source?: string }, signal: AbortSignal) => avatarSaved.parse(await vaultRpc(sdk, 'savePersonAvatar', input, signal)),
+    /** Obsidian's receipt for a bio save, checked against the contract; throws when it cannot be read. */
+    saveBio: async (input: { vaultId: string; root: string; path: string; expectedHash: string; operationId: string; bio: string }, signal: AbortSignal) =>
+      bioSaved.parse(await vaultRpc(sdk, 'savePersonBio', input, signal)),
   };
 }
 

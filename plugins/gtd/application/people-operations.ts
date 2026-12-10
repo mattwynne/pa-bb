@@ -27,6 +27,13 @@ type PhotoSaved = { operationId: string; attachmentOperationId: string; attachme
 type PhotoSave = Ref & { expectedHash: string; operationId: string; attachmentOperationId: string;
   selection: { kind: 'candidate'; candidateId: string } | { kind: 'image'; base64: string; source?: string } };
 
+/** Obsidian's receipt for a bio save. */
+type BioSaved = { operationId: string; outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain'; reason?: 'changed' | 'expired' | 'invalid_section' | 'unavailable' };
+/** What bio research answers: a draft with its sources, or too little public evidence. */
+type BioResearch = { outcome: 'draft'; text: string; sources: { title: string; url: string }[] } | { outcome: 'insufficient_evidence' };
+/** A bio save: the reviewed text of a draft this GTD made. */
+type BioSave = Ref & { draftId: string; text: string; operationId: string };
+
 /** What the People operations need: GTD's People and their copies, the import, the settings, the page links and the People notes. */
 export type PeoplePorts<C extends PersonConfig = PersonConfig> = {
   ready: { people(): boolean; profiles(): boolean };
@@ -46,13 +53,22 @@ export type PeoplePorts<C extends PersonConfig = PersonConfig> = {
   notes: { read(config: C, path: string, signal: AbortSignal): Promise<PersonNote>;
     profile(config: C, path: string, signal: AbortSignal): Promise<Profile & { version: string }>;
     saveAvatar(input: NoteTarget & { operationId: string; attachmentOperationId: string; expectedHash: string; base64: string; source?: string },
-      signal: AbortSignal): Promise<PhotoSaved> };
+      signal: AbortSignal): Promise<PhotoSaved>;
+    saveBio(input: NoteTarget & { expectedHash: string; operationId: string; bio: string }, signal: AbortSignal): Promise<BioSaved> };
+  /** Research a short public bio from the person's name, affiliation and public links. */
+  research(seed: { name: string; affiliation?: string; references: string[] }, signal: AbortSignal): Promise<BioResearch>;
+  /** The links in a note that may be sent to research: public pages only, without query strings, at most four. */
+  publicLinks(references: string[]): string[];
+  /** Whether a draft may cite this page. */
+  citable(url: string): boolean;
+  newId(): string; now(): number;
   /** Photo candidates from the person's linked profiles, Gravatar and the image search, each within its own time. */
   photos: { search(scope: PhotoScope, input: { name: string; organization?: string; email?: string; references?: string[] },
     config: { gravatarEnabled: boolean; braveImageKey?: string }, signal: AbortSignal): Promise<PhotoResults>;
     /** A candidate offered for this scope, with its image; none once it has expired or was offered for another scope. */
     selected(id: string, scope: PhotoScope, signal: AbortSignal): Promise<{ state: 'ready'; base64: string; source?: string } | { state: 'unavailable' } | null> };
-  writes: { withWrite<T>(run: () => Promise<T>): Promise<T> };
+  /** Write admission, and GTD's lifetime: aborted once shutdown begins. */
+  writes: { withWrite<T>(run: () => Promise<T>): Promise<T>; lifetime: AbortSignal };
   /** The Person whose note is, or was, at this path. */
   noteOwner(path: string): string | undefined;
   /** The note a command reads or writes in the configured vault, or none for another source or any other path. */
@@ -227,6 +243,68 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
         : { ...ids, outcome: 'not_saved' as const, reason: 'unavailable' as const };
     }
   });
-  return { findPerson, target, readNote, recopy, read, portrait, list, resolve, involvement, findPhotos, savePhoto };
+  /** Drafts this GTD made, by ID, for the note version they were researched from; each is valid for 15 minutes and saved once. */
+  const bioDrafts = new Map<string, { source: string; id: string; version: string; vault: string | undefined; expires: number }>();
+  /** Research a bio from the note's public details. Only public links leave GTD, and a draft citing any other page is refused. */
+  const draftBio = async (ref: Ref, signal: AbortSignal) => {
+    const request = AbortSignal.any([signal, ports.writes.lifetime]);
+    try {
+      const config = await ports.settings();
+      const { profile, photoContext, references } = await readNote(ref, config, request);
+      const affiliation = photoContext?.match(/^[\p{L}\p{M} &'’.,()-]+$/u)?.[0];
+      const result = await ports.research({ name: profile.name, affiliation, references: ports.publicLinks(references) }, request);
+      request.throwIfAborted();
+      if (result.outcome === 'insufficient_evidence') return result;
+      if (!result.sources.every(source => ports.citable(source.url))) throw new Error('invalid sources');
+      const draftId = ports.newId();
+      if (bioDrafts.size >= 64) bioDrafts.delete(bioDrafts.keys().next().value!);
+      bioDrafts.set(draftId, { ...ref, version: profile.version, vault: config.vaultId, expires: ports.now() + 15 * 60_000 });
+      return { ...result, draftId };
+    } catch {
+      if (!request.aborted) ports.warn('GTD person_bio_draft unavailable');
+      return { outcome: 'unavailable' as const };
+    }
+  };
+  /** Save a reviewed draft into the note it was researched from, then copy the note. Uncertain once Obsidian was asked and did not confirm. */
+  const saveBio = (input: BioSave, signal: AbortSignal) => ports.writes.withWrite(async () => {
+    const { operationId } = input;
+    const draft = bioDrafts.get(input.draftId);
+    const notSaved = (reason: 'expired' | 'changed' | 'unavailable') => ({ operationId, outcome: 'not_saved' as const, reason });
+    let dispatched = false;
+    try {
+      const config = await ports.settings();
+      const located = target(input, config);
+      if (!draft || draft.expires <= ports.now() || draft.source !== input.source || draft.id !== input.id) return notSaved('expired');
+      bioDrafts.delete(input.draftId);
+      if (config.vaultId !== draft.vault || signal.aborted) return notSaved('changed');
+      dispatched = true;
+      const result = await ports.notes.saveBio({ ...located, expectedHash: draft.version, operationId, bio: input.text }, signal);
+      if (result.operationId !== operationId) throw new Error('receipt');
+      if (result.outcome === 'saved_locally_pending_sync') await recopy(input, located.path, config, { bio: input.text });
+      else if (result.reason === 'changed') await recopy(input, located.path, config);
+      return result;
+    } catch {
+      ports.warn(`GTD person_bio_save ${dispatched ? 'uncertain' : 'unavailable'}`);
+      return dispatched ? { operationId, outcome: 'uncertain' as const } : notSaved('unavailable');
+    }
+  });
+  /**
+   * Draft a bio, have the owner review it, and save what they submit. The draft is forgotten however the review ends.
+   * The review answers the submitted text, or none when cancelled or empty; it throws when the form fails.
+   */
+  const reviewBio = async (ref: Ref, signal: AbortSignal, review: (draft: { text: string; sources: { title: string; url: string }[] }) => Promise<string | undefined>,
+    operationId: () => string) => {
+    const draft = await draftBio(ref, signal);
+    if (draft.outcome !== 'draft') return draft;
+    try {
+      const text = await review({ text: draft.text, sources: draft.sources });
+      if (!text) return { outcome: 'not_saved' as const };
+      return await saveBio({ ...ref, draftId: draft.draftId, text, operationId: operationId() }, signal);
+    } catch {
+      ports.warn('GTD person_bio_review unavailable');
+      return { outcome: 'review_unavailable' as const };
+    } finally { bioDrafts.delete(draft.draftId); }
+  };
+  return { findPerson, target, readNote, recopy, read, portrait, list, resolve, involvement, findPhotos, savePhoto, draftBio, saveBio, reviewBio };
 }
 export type PeopleOperations = ReturnType<typeof peopleOperations>;
