@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { withPreview } from './preview.mjs';
+import { withCodingFixture } from './coding-fixture.mjs';
+
+const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? join(tmpdir(), 'pa-mode-evidence');
+await mkdir(artifacts, { recursive: true });
+
+await withPreview(async setup => {
+  const { browser, base, cli } = setup;
+  await cli('plugin', 'install', fileURLToPath(new URL('../', import.meta.url)), '--yes', '--json');
+  assert.deepEqual(JSON.parse(await cli('pa-mode', 'list-devices')), []);
+  await withCodingFixture(setup, async ({ thread }) => {
+    for (const width of process.env.BB_REVIEW_WIDTH ? [Number(process.env.BB_REVIEW_WIDTH)] : [1280, 390]) {
+      const page = await browser.newPage({
+        viewport: { width, height: 800 }, hasTouch: width < 500, isMobile: width < 500,
+      });
+      page.setDefaultTimeout(12000);
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
+      await page.goto(base);
+      const group = page.getByRole('radiogroup', { name: 'PA Mode' });
+      const simple = group.getByRole('radio', { name: 'Simple', checked: true });
+      const builder = group.getByRole('radio', { name: 'Builder', checked: true });
+      const mobileDrawer = page.locator('[data-sidebar="panel"][data-state="open"]');
+      const toggleSidebar = () => page.getByRole('button', { name: /Toggle sidebar/i }).first().click();
+      async function openSidebar() {
+        if (width >= 500 || await mobileDrawer.count()) return;
+        await toggleSidebar();
+        await mobileDrawer.waitFor({ state: 'attached' });
+      }
+      async function closeSidebar() {
+        if (width >= 500 || !await mobileDrawer.count()) return;
+        const bounds = await mobileDrawer.boundingBox();
+        assert.ok(bounds);
+        await page.mouse.click(width - 12, 100);
+        await mobileDrawer.waitFor({ state: 'detached' });
+      }
+      await openSidebar();
+      await simple.waitFor();
+      await simple.focus();
+      await page.keyboard.press('ArrowRight');
+      await builder.waitFor();
+      await group.getByRole('radio', { name: 'Simple' }).click();
+      await simple.waitFor();
+      const projectPicker = page.getByRole('button', { name: /Project:/, includeHidden: true }).first();
+      await page.locator('[data-pa-mode-hidden][data-promptbox-project-control]').waitFor({ state: 'attached' });
+      await page.screenshot({ path: join(artifacts, `simple-${width}.png`) });
+
+      await closeSidebar();
+      if (width < 500) {
+        await page.getByRole('button', { name: /Provider, model and reasoning/ }).focus();
+      }
+      await page.keyboard.press('Control+Shift+F7');
+      await openSidebar();
+      await builder.waitFor();
+      await closeSidebar();
+      await projectPicker.waitFor();
+      await projectPicker.click();
+      await page.getByRole('option', { name: /Synthetic project/ }).click();
+      await page.getByRole('button', { name: /Project: Synthetic project/ }).waitFor();
+      await page.getByRole('button', { name: 'Environment' }).first().waitFor();
+      await openSidebar();
+      await page.screenshot({ path: join(artifacts, `builder-${width}.png`) });
+      await closeSidebar();
+      await page.keyboard.press('Control+Shift+p');
+      const palette = page.getByPlaceholder(/Search commands|Type a command/i);
+      await palette.fill('PA Mode');
+      await page.getByText('PA Mode: switch Simple/Builder', { exact: true }).click();
+      await openSidebar();
+      await simple.waitFor();
+      await closeSidebar();
+      await page.locator('[data-pa-mode-hidden][data-promptbox-project-control][aria-label="Project: No project"]').waitFor({ state: 'attached' });
+      const label = await projectPicker.getAttribute('aria-label');
+      assert.match(label, /No project/);
+
+      await projectPicker.evaluate(element => element.removeAttribute('data-promptbox-project-control'));
+      await projectPicker.waitFor();
+      await page.screenshot({ path: join(artifacts, `fail-open-${width}.png`) });
+      await projectPicker.evaluate(element => element.setAttribute('data-promptbox-project-control', ''));
+      await projectPicker.waitFor({ state: 'hidden' });
+
+      const list = JSON.parse(await cli('pa-mode', 'list-devices'));
+      const id = await page.evaluate(() => JSON.parse(sessionStorage.getItem('pa-mode.device.v1')).id);
+      assert.equal(list.find(device => device.id === id).mode, 'simple');
+      await cli('pa-mode', 'set-mode', id, 'builder');
+      await projectPicker.waitFor();
+      await openSidebar();
+      await builder.waitFor();
+      console.log(`${width}px: composer, personal-project routing, shortcut, palette and fail-open verified`);
+      await page.reload();
+      await openSidebar();
+      await builder.waitFor();
+      await closeSidebar();
+      await page.goto(`${base}/projects/${thread.projectId}/threads/${thread.id}`);
+      const branch = page.locator('[data-promptbox-hide-branch-compact]').first();
+      if (width >= 500) await branch.waitFor({ state: 'attached' });
+      const changes = page.getByRole('button', { name: /Changed files:/ });
+      await changes.waitFor();
+      const diff = page.getByRole('button', { name: /Show diff panel/ });
+      if (!await diff.isVisible()) {
+        await page.getByRole('button', { name: /Show right panel/ }).first().click();
+      }
+      await diff.waitFor();
+      if (width < 500) {
+        const info = page.getByRole('button', { name: /Show thread info panel/ });
+        await info.click();
+        const copyBranch = page.getByRole('button', { name: 'Copy branch name' });
+        const uncommitted = page.getByRole('button', { name: /Uncommitted files/ });
+        await copyBranch.waitFor();
+        await uncommitted.waitFor();
+        await cli('pa-mode', 'set-mode', id, 'simple');
+        await diff.waitFor({ state: 'hidden' });
+        await copyBranch.waitFor({ state: 'hidden' });
+        await uncommitted.waitFor({ state: 'hidden' });
+        await cli('pa-mode', 'set-mode', id, 'builder');
+        await copyBranch.waitFor();
+      }
+      await diff.click();
+      await page.locator('[data-testid="git-diff-toolbar-layout"]').waitFor();
+      await cli('pa-mode', 'set-mode', id, 'simple');
+      if (width >= 500) {
+        await page.locator('[data-promptbox-hide-branch-compact][data-pa-mode-hidden]').first().waitFor({ state: 'attached' });
+      }
+      await page.locator('[id="thread-prompt-banner-git-toggle"][data-pa-mode-hidden]').waitFor({ state: 'attached' });
+      await changes.waitFor({ state: 'hidden' });
+      await diff.waitFor({ state: 'hidden' });
+      await page.locator('[data-testid="git-diff-toolbar-layout"]').waitFor({ state: 'hidden' });
+      await page.screenshot({ path: join(artifacts, `coding-simple-${width}.png`) });
+
+      await cli('pa-mode', 'set-mode', id, 'builder');
+      await diff.waitFor();
+      await page.locator('[data-testid="git-diff-toolbar-layout"]').waitFor();
+      await page.screenshot({ path: join(artifacts, `coding-builder-${width}.png`) });
+      console.log(`${width}px: branch, Changes and Diff verified`);
+      await page.getByRole('button', { name: /Open new tab/ }).first().click();
+      await page.getByRole('button', { name: 'Start terminal', exact: true }).click();
+      const terminal = page.locator('[data-app-terminal]');
+      await terminal.waitFor();
+      console.log(`${width}px: synthetic terminal opened`);
+      await cli('thread', 'tell', thread.id, `PA_MODE_REVIEW_DEVICE=${id}`);
+      await cli('thread', 'wait', thread.id, '--status', 'idle', '--timeout', '20s');
+      await terminal.waitFor({ state: 'hidden' });
+      await page.locator('[data-tab-pill][data-pa-mode-hidden]').filter({
+        has: page.locator('[data-icon="Terminal"]'),
+      }).waitFor({ state: 'attached' });
+
+      console.log(`${width}px: agent changed the open window and Terminal was hidden`);
+      await page.goto(`${base}/settings/keyboard`);
+      await page.getByRole('textbox', { name: 'Search keyboard shortcuts' }).fill('PA Mode');
+      await page.getByText('PA Mode: switch Simple/Builder', { exact: true }).waitFor();
+      await page.screenshot({ path: join(artifacts, `keyboard-${width}.png`) });
+      if (width === 390) {
+        await page.goto(base);
+        await page.locator('[data-pa-mode-hidden][data-promptbox-project-control]').waitFor({ state: 'attached' });
+        await cli('plugin', 'disable', 'pa-mode', '--json');
+        await projectPicker.waitFor();
+      }
+      assert.deepEqual(errors, []);
+      await page.close();
+      console.log(`${width}px: switch, shortcut, palette, fail-open, CLI delivery, and reload verified`);
+    }
+    console.log(`Evidence: ${artifacts}`);
+  });
+});
