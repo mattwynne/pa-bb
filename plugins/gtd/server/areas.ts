@@ -6,12 +6,13 @@ import { actionTarget, areaStandardInput, reference, relationshipUpdate } from '
 import { GtdError, safeError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import type { PeopleSurface } from './people.ts';
+import { roleReadError } from '../application/people-operations.ts';
 import type { InventorySurface } from './inventory.ts';
 import type { MailSurface } from './correspondence.ts';
 import { answerTool, plainText, type Handlers } from './answers.ts';
 
-export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { readDirectory }: PeopleSurface, { browseInventory }: InventorySurface, { areaMail, areaMailStatus }: MailSurface) {
-  const { writes, diagnose, ready, localProject, localArea, peopleFolder, people, standards, inStepView, configured, imports } = gtd;
+export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { readDirectory, operations }: PeopleSurface, { browseInventory }: InventorySurface, { areaMail, areaMailStatus }: MailSurface) {
+  const { writes, diagnose, ready, localProject, localArea, people, standards, configured, imports } = gtd;
   /** An Area's Standard, from GTD. Until the Standards are imported, why it waits. */
   const readStandard = (input: z.infer<typeof reference>) => {
     if (!ready.standards()) return { waiting: imports.standardWaiting() };
@@ -41,7 +42,6 @@ export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { readDirectory }: P
     name: 'gtd_save_area_standard', parameters: areaStandardInput,
     description: 'Save an explicitly requested Standard for one GTD Area. Read it first with gtd_read_area_standard and pass that version as expectedHash, with a fresh UUID operationId; repeating an operationId returns its first outcome. saved_in_gtd means GTD saved it; Obsidian\'s Area note follows when it can, and otherwise gtd_read_area_standard reports notUpdated with the reason. import_waiting means GTD has not read the Area note yet: try again shortly. no_standard means the Area has no note. not_saved with changed means the Standard changed since it was read: read it again. invalid_section means the text has a heading that would start a new section, an unclosed code block, HTML block or comment, or a Standard, TODO or Relationships heading. Edit the Standard here, not in the Area note.' },
     (input) => saveStandard(input));
-  const relationshipReadError = 'Could not load relationships. Try again shortly.';
   /** The Project or Area a relationships target names, by ID or by a path it has had. A folder Area has no roles. */
   const roleOwner = (target: ActionTarget) => {
     const owner = target.kind === 'project' ? localProject(target)?.project : localArea(target)?.area;
@@ -50,16 +50,6 @@ export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { readDirectory }: P
   };
   const relationshipRows = (ownerId: string) => people.involved(ownerId)
     .map(({ person, role }) => ({ person: person.id, name: person.name, notePath: person.path, role }));
-  const readRelationships = async (input: ActionTarget, signal: AbortSignal) => {
-    try {
-      if (!ready.people()) return { state: 'waiting', waiting: imports.waitingState() } as const;
-      const ownerId = roleOwner(input), notUpdated = inStepView.hold(ownerId, 'relationships');
-      return { state: 'ready', peopleFolder: peopleFolder(), relationships: relationshipRows(ownerId), ...(notUpdated && { notUpdated }) } as const;
-    } catch (error) {
-      diagnose('relationships_read', safeError(error, signal).code);
-      throw new Error(relationshipReadError);
-    }
-  };
   /** Apply role changes in GTD. A People note GTD has not seen must be in the People folder now, which needs Obsidian. */
   const updateRelationships = (input: z.output<typeof relationshipUpdate>, signal: AbortSignal) => writes.withWrite(async () => {
     try {
@@ -86,7 +76,7 @@ export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { readDirectory }: P
   answerTool(guarded, {
     name: 'gtd_list_relationships', parameters: actionTarget,
     description: 'List people and roles on one GTD Area or project. Use the kind and exact source and ID from GTD inventory. Each row gives the Person ID, name and People note path. Complete with Obsidian offline. Until GTD has imported People, says the import is waiting and why.' },
-    (input, context) => readRelationships(input, context.signal), plainText(relationshipReadError));
+    (input, context) => operations.roles(input, context.signal), plainText(roleReadError));
   answerTool(guarded, {
     name: 'gtd_update_relationships', parameters: relationshipUpdate,
     description: 'Apply user-authorized role changes to one GTD Area or project, all together or none. An explicit Area update request covers clear changes under the relationship review skill. Name each person by Person ID or the exact path of a note directly in the People folder. Set adds or updates a role; remove drops it. A People note GTD has not seen needs Obsidian. Use a fresh request UUID; repeating it returns the first outcome. Saved in GTD when applied; Obsidian is updated afterwards.' },
@@ -97,7 +87,7 @@ export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { readDirectory }: P
     area: ref => localArea(ref)?.area.id, areasOf: projectAreas, closing: writes.closing, lifetime: areaMailLifetime.signal });
   return {rpc: {
       readAreaMailStatus: (input, context) => areaMailStatus(input, context.experimental_signal),
-      readRelationships: (input, context) => readRelationships(input, context.experimental_signal),
+      readRelationships: (input, context) => operations.roles(input, context.experimental_signal),
       readAreaStandard: input => readStandard(input),
       saveAreaStandard: input => saveStandard(input),
   } satisfies Partial<Handlers> };

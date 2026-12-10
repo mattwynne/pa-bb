@@ -26,3 +26,11 @@ export function areaRoleOwners({ areasReady, area, areas, projects }: { areasRea
       .map(project => project.id)];
   };
 }
+/** The Project or Area a role listing or change names, by ID or by a path it has had, and whether it is a folder Area; none when GTD has neither. */
+export function roleTarget({ project, area }: { project(ref: Ref): { project: { id: string } } | undefined;
+  area(ref: Ref): { area: { id: string; folder?: unknown } } | undefined }) {
+  return (target: Ref & { kind: 'project' | 'area' }) => {
+    const owner = target.kind === 'project' ? project(target)?.project : area(target)?.area;
+    return owner && { id: owner.id, folder: 'folder' in owner && Boolean(owner.folder) };
+  };
+}

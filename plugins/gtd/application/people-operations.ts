@@ -73,6 +73,12 @@ export type PeoplePorts<C extends PersonConfig = PersonConfig> = {
   noteOwner(path: string): string | undefined;
   /** The note a command reads or writes in the configured vault, or none for another source or any other path. */
   noteTarget(vaultSelection: string | undefined, source: string, note: string): NoteTarget | undefined;
+  /** The Project or Area a role listing or change names, and whether it is a folder Area; none when GTD has neither. */
+  roleTarget(target: Ref & { kind: 'project' | 'area' }): { id: string; folder: boolean } | undefined;
+  /** A Project's or Area's hold on its relationships, as the page's status line shows it. */
+  hold(id: string): { id: string; reason: string } | undefined;
+  /** Record a refused role listing or change by its category. */
+  diagnose(stage: 'relationships_read' | 'relationships_write', code: string): void;
   /** The Project or Area a role is on, by kind and title. */
   roleOwner(source: string, ownerId: string): { kind: 'project' | 'area'; id: string; title: string } | undefined;
   links: {
@@ -83,6 +89,9 @@ export type PeoplePorts<C extends PersonConfig = PersonConfig> = {
   };
   warn(line: string): void;
 };
+
+/** What every door answers when the roles on a Project or Area cannot be listed. */
+export const roleReadError = 'Could not load relationships. Try again shortly.';
 
 // A copy GTD has not made yet has no version, so a save against it is refused as changed and copies the note.
 const noVersion = '0'.repeat(64);
@@ -305,6 +314,25 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       return { outcome: 'review_unavailable' as const };
     } finally { bioDrafts.delete(draft.draftId); }
   };
-  return { read, portrait, list, resolve, involvement, findPhotos, savePhoto, draftBio, saveBio, reviewBio };
+  /** The Project or Area whose roles a request names. A folder Area has no roles. */
+  const roleOwnerId = (input: Ref & { kind: 'project' | 'area' }) => {
+    const owner = ports.roleTarget(input);
+    if (!owner || owner.folder) throw new GtdError('invalid_source');
+    return owner.id;
+  };
+  const roleRows = (ownerId: string) => people.involved(ownerId)
+    .map(({ person, role }) => ({ person: person.id, name: person.name, notePath: person.path, role }));
+  /** Who has which role on a Project or Area, from GTD. Every refusal is the same words, recorded by category. */
+  const roles = async (input: Ref & { kind: 'project' | 'area' }, signal: AbortSignal) => {
+    try {
+      if (!ready.people()) return { state: 'waiting', waiting: ports.waiting() } as const;
+      const ownerId = roleOwnerId(input), notUpdated = ports.hold(ownerId);
+      return { state: 'ready', peopleFolder: ports.peopleFolder(), relationships: roleRows(ownerId), ...(notUpdated && { notUpdated }) } as const;
+    } catch (error) {
+      ports.diagnose('relationships_read', safeError(error, signal).code);
+      throw new Error(roleReadError);
+    }
+  };
+  return { roles, read, portrait, list, resolve, involvement, findPhotos, savePhoto, draftBio, saveBio, reviewBio };
 }
 export type PeopleOperations = ReturnType<typeof peopleOperations>;

@@ -9,13 +9,13 @@ import { panelHref, recordDestination } from '../app-routes.ts';
 import { peopleOperations } from '../application/people-operations.ts';
 import { obsidianNoteLink, personNoteTarget, personNotes } from '../adapters/person-notes.ts';
 import { bioResearcher, citable, photoSettingsKey, publicLinks } from '../adapters/person-services.ts';
-import { areaRoleOwners, roleOwnerTitle } from '../adapters/people-catalog.ts';
+import { areaRoleOwners, roleOwnerTitle, roleTarget } from '../adapters/people-catalog.ts';
 import { GtdError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import { answerTool, toolText, type Handlers } from './answers.ts';
 
 export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
-  const { settings, choices, writes, catalog, areaCatalog, peopleCatalog, ready, localProject, localArea, peopleFolder, people, profiles, configured, backendFor, imports, dependencies } = gtd;
+  const { settings, choices, writes, diagnose, inStepView, catalog, areaCatalog, peopleCatalog, ready, localProject, localArea, peopleFolder, people, profiles, configured, backendFor, imports, dependencies } = gtd;
   const lookup = new PersonLookup(dependencies?.avatarFetch ?? fetch, (stage, category) => guarded.log.warn(`GTD avatar_${stage} ${category}`),
     Date.now, dependencies?.publicRead);
   const notes = personNotes(guarded.sdk);
@@ -26,6 +26,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     settings: () => settings.get(), photoSettings: photoSettingsKey, notes, photos: lookup,
     research: bioResearcher(dependencies?.researchBio ?? researchPersonBio(guarded, dependencies?.publicRead)), publicLinks, citable,
     newId: () => randomUUID(), now: () => Date.now(), writes, noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
+    roleTarget: roleTarget({ project: localProject, area: localArea }), hold: id => inStepView.hold(id, 'relationships'), diagnose,
     roleOwner: roleOwnerTitle({ project: localProject, area: id => areaCatalog.resolve(id) }),
     links: { person: (source, id) => panelHref(recordDestination('people', source, id)),
       note: (path, selection) => obsidianNoteLink(choices.vaults, selection, path) },
@@ -90,7 +91,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
       catch { return { isError: true, content: [toolText('GTD is shutting down. Check the People note before trying again.')] }; }
     },
   });
-  return { readDirectory, rpc: {
+  return { readDirectory, operations, rpc: {
       readPerson: (input, context) => operations.read(input, context.experimental_signal),
       readPersonPortrait: async input => operations.portrait(input),
       listPeople: async input => operations.list(input),
