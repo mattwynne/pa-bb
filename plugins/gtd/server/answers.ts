@@ -20,6 +20,6 @@ export function answerTool<S extends z.ZodType>(bb: BbPluginApi, tool: PluginAge
   bb.agents.registerTool({ ...tool, async execute(input, context) {
     if (!refusal) return { content: [toolText(await run(input, context))] };
     try { return { content: [toolText(await run(input, context))] }; }
-    catch (error) { return { isError: true, content: [typeof refusal === 'function' ? refusal(error, context) : refusal] }; }
+    catch (error) { return { isError: true, content: [typeof refusal === 'function' ? refusal(error, context) : { ...refusal }] }; }
   } });
 }

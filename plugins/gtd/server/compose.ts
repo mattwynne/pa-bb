@@ -168,6 +168,6 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     projectList.stop();
     areas.stop();
   });
-  return { db, jobs, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, peoplePaths, wakeProjection, people, profiles, production, projectActions, projects, areaCmds, standards, conversations, inStepView, projectionSdk, guarded, tools, view, sources, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock };
+  return { jobs, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock };
 }
 export type Gtd = Awaited<ReturnType<typeof compose>>;
