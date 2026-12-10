@@ -76,8 +76,6 @@ export const classification: Record<string, Entry> = {
   'rpc:createProjectFromAction': changes(fx => ({ ...action(fx), name: 'Sand the fence', operationId: randomUUID() })),
   'rpc:undoActionProjectRemoval': changes(fx => ({ undoToken: fx.earlier['rpc:createProjectFromAction'].undoToken,
     operationId: randomUUID() })),
-  'rpc:readAreaActions': shows(area),
-  'rpc:changeAreaAction': changes(fx => ({ ...area(fx), operationId: randomUUID(), change: { operation: 'add', text: 'Wash windows' } })),
   'rpc:readAreaStandard': shows(area),
   'rpc:saveAreaStandard': changes(fx => ({ ...area(fx), text: 'Keep it tidy, weekly.', expectedHash: fx.standard, operationId: randomUUID() })),
   'rpc:listProjects': shows(() => ({})),

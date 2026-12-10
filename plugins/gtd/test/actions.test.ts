@@ -151,7 +151,6 @@ test('Area Action tools, CLI and RPC share one list in GTD and check its version
     return JSON.parse((response.content[0] as { text: string }).text);
   };
   const list = await tool('list_actions', area);
-  assert.deepEqual(await harness.behavior.callRpc('readAreaActions', areaRef), list);
   assert.deepEqual(await harness.behavior.callRpc('readNoteActions', area), list);
   assert.deepEqual(list.actions.map(({ text, status }: { text: string; status: string }) => [text, status]),
     [['Buy **paint**', 'todo'], ['Call the shop', 'done']]);
@@ -175,11 +174,11 @@ test('Area Action tools, CLI and RPC share one list in GTD and check its version
   const operationId = 'd3091c3e-00bb-4dc3-a52f-f1ba7f5069b6';
   const current = await tool('list_actions', area);
   const edit = { operation: 'edit', line: current.actions[0].line, version: current.version, complete: false };
-  assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId, change: edit }), { outcome: 'saved_in_gtd' });
-  assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId: randomUUID(), change: { ...edit, complete: true } }), {
+  assert.deepEqual(await harness.behavior.callRpc('changeNoteAction', { ...area, operationId, change: edit }), { outcome: 'saved_in_gtd' });
+  assert.deepEqual(await harness.behavior.callRpc('changeNoteAction', { ...area, operationId: randomUUID(), change: { ...edit, complete: true } }), {
     outcome: 'not_saved', reason: 'changed',
   });
-  assert.deepEqual(await harness.behavior.callRpc('changeAreaAction', { ...areaRef, operationId: randomUUID(),
+  assert.deepEqual(await harness.behavior.callRpc('changeNoteAction', { ...area, operationId: randomUUID(),
     change: { operation: 'add', text: 'Check the supplies' } }), { outcome: 'saved_in_gtd' });
   assert.deepEqual(await texts(area), ['todo:Check the supplies', 'todo:Buy **primer**']);
   // Completion offers an undo while the list is unchanged.

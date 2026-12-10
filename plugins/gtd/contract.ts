@@ -282,8 +282,6 @@ export const rpcContract = defineRpcContract({
       z.object({ state: z.enum(['restored', 'changed', 'unavailable']) }).strict(),
     ]),
   },
-  readAreaActions: { input: reference, output: actionsSnapshot },
-  changeAreaAction: { input: areaActionInput, output: actionChangeResult },
   // Until GTD has imported the Standards, which part of the one-time import is waiting.
   readAreaStandard: { input: reference, output: z.union([areaStandard, z.object({ waiting: importWaiting }).strict()]) },
   saveAreaStandard: { input: areaStandardInput, output: standardSaveResult },

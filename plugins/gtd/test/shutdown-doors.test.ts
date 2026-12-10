@@ -16,9 +16,8 @@ async function shutdownAnswers() {
   }, { dependencies: { askActionThreadTitle: async () => '"Paint the fence"' } });
   const fence = (await d.tool('gtd_list_projects', { status: 'all' })).projects[0].id as string;
   const home = (await d.tool('gtd_list_areas', {})).areas[0].id as string;
-  const P = { kind: 'project', source, id: fence }, A = { kind: 'area', source, id: home };
+  const P = { kind: 'project', source, id: fence };
   const { version } = await d.rpc('readNoteActions', P);
-  const areaVersion = (await d.rpc('readNoteActions', A)).version;
   // An undo token and a plugin request taken before shutdown, to use after it.
   const converted = await d.rpc('createProjectFromAction', { ...P, line: 2, version, name: 'Gate oiling' });
   assert.equal(converted.state, 'converted');
@@ -56,9 +55,7 @@ async function shutdownAnswers() {
   await plugin('listActions', P);
   // Actions.
   await rpc('readNoteActions', P);
-  await rpc('readAreaActions', { source, id: home });
   await rpc('changeNoteAction', { ...P, operationId: randomUUID(), change: { operation: 'add', text: 'Buy brushes' } });
-  await rpc('changeAreaAction', { source, id: home, operationId: randomUUID(), change: { operation: 'edit', line: 1, version: areaVersion, status: 'done' } });
   await rpc('suggestActionProjectName', { ...P, line: 1, version: current });
   await rpc('createProjectFromAction', { ...P, line: 1, version: current, name: 'Fence painting' });
   await rpc('undoActionProjectRemoval', { undoToken: converted.undoToken });
@@ -135,9 +132,7 @@ test('after shutdown begins, each door answers as it does today', async () => {
     listActions: { thrown: 'Could not load this Project’s actions. Open it from the GTD list.' },
     // Actions.
     readNoteActions: { thrown: 'Could not load this Project’s actions. Open it from the GTD list.' },
-    readAreaActions: { thrown: 'Could not load actions. Check the Area note in Obsidian.' },
     changeNoteAction: { outcome: 'not_saved', reason: 'unavailable' },
-    changeAreaAction: { outcome: 'not_saved', reason: 'unavailable' },
     suggestActionProjectName: { state: 'blocked' },
     createProjectFromAction: cancelled, undoActionProjectRemoval: cancelled, startActionThread: cancelled,
     gtd_add_action: { isError: true, answer: toolWrite }, gtd_edit_action: { isError: true, answer: toolWrite },

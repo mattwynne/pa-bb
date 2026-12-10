@@ -93,9 +93,6 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
       suggestActionProjectName: (input, context) => actions.suggestProjectName(input, context.experimental_signal),
       createProjectFromAction: (input, context) => actions.convertToProject(input, context.experimental_signal),
       undoActionProjectRemoval: (input, context) => actions.restoreConverted(input, context.experimental_signal),
-      readAreaActions: (input, context) => noteRead('area', () => actions.readNote({ ...input, kind: 'area' }, context.experimental_signal)),
-      changeAreaAction: ({ operationId, change, ...input }, context) =>
-        noteChange(() => actions.change({ ...input, kind: 'area', ...change }, context.experimental_signal, operationId, false)),
   } satisfies Partial<Handlers> };
 }
 export type ActionSurface = ReturnType<typeof actionSurface>;

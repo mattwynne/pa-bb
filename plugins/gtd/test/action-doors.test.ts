@@ -66,7 +66,6 @@ test('the Action reads answer the list, its version and the words each door uses
   const read = (actions: unknown[]) => ({ answer: { version: 'version', actions }, logs: [] });
   assert.deepEqual(plain(await rpc('readNoteActions', P)), read(fenceRows));
   assert.deepEqual(plain(await rpc('readNoteActions', A)), read([row(1, 'Sweep the porch')]));
-  assert.deepEqual(plain(await rpc('readAreaActions', { source, id: home })), read([row(1, 'Sweep the porch')]));
   // An Area by its note path, a Project by its note path.
   assert.deepEqual(plain(await rpc('readNoteActions', { ...A, id: 'Areas/Home.md' })), read([row(1, 'Sweep the porch')]));
   assert.deepEqual(plain(await rpc('readNoteActions', { ...P, id: 'Projects/Fence.md' })), read(fenceRows));
@@ -81,7 +80,6 @@ test('the Action reads answer the list, its version and the words each door uses
   const missing = ['warn GTD actions_read invalid_source'];
   assert.deepEqual(await rpc('readNoteActions', { ...P, id: 'project-nope' }), { answer: { thrown: projectRead }, logs: missing });
   assert.deepEqual(await rpc('readNoteActions', { ...A, id: 'area-nope' }), { answer: { thrown: areaRead }, logs: missing });
-  assert.deepEqual(await rpc('readAreaActions', { source, id: 'area-nope' }), { answer: { thrown: areaRead }, logs: missing });
   assert.deepEqual(await rpc('readNoteActions', { ...P, source: 'other' }), { answer: { thrown: projectRead }, logs: missing });
   assert.deepEqual(await answer(d, d.plugin('listActions', { ...P, id: 'project-nope' })), { answer: { thrown: projectRead }, logs: missing });
   assert.deepEqual(await answer(d, d.plugin('listActions', { ...A, id: 'area-nope' })), { answer: { thrown: areaRead }, logs: missing });
@@ -162,18 +160,12 @@ test('changeNoteAction words a nested delete as unavailable; the tool names it',
     { answer: { outcome: 'not_saved', operationId: 'operationId', reason: 'nested_actions' }, logs: [] });
 });
 
-test('changeAreaAction answers an Area change without an undo', async t => {
+test('changeNoteAction offers an Area completion its undo', async t => {
   const { d, home } = await catalog(t);
   const A = { kind: 'area', source, id: home };
-  const change = async (input: object, ref: object = { source, id: home }) =>
-    answer(d, d.rpc('changeAreaAction', { ...ref, operationId: randomUUID(), ...input }));
-  const { version } = await d.rpc('readNoteActions', A);
-  assert.deepEqual(await change({ change: { operation: 'edit', line: 1, version, status: 'done' } }), { answer: { outcome: 'saved_in_gtd' }, logs: [] });
-  assert.deepEqual(await change({ change: { operation: 'add', text: 'Rake the leaves' } }), { answer: { outcome: 'saved_in_gtd' }, logs: [] });
-  assert.deepEqual(await change({ change: { operation: 'edit', line: 1, version, status: 'todo' } }), { answer: { outcome: 'not_saved', reason: 'changed' }, logs: [] });
-  assert.deepEqual(await change({ change: { operation: 'add', text: 'X' } }, { source, id: 'area-nope' }), { answer: { outcome: 'not_saved', reason: 'unavailable' }, logs: [] });
-  // The same Area completion through changeNoteAction offers its undo; an in-progress Action names its earlier status.
+  // An Area completion through changeNoteAction offers its undo; an in-progress Action names its earlier status.
   const note = async (input: object) => answer(d, d.rpc('changeNoteAction', { ...A, operationId: randomUUID(), ...input }));
+  assert.deepEqual(await note({ change: { operation: 'add', text: 'Rake the leaves' } }), { answer: { outcome: 'saved_in_gtd' }, logs: [] });
   const fresh = await d.rpc('readNoteActions', A);
   const open = fresh.actions.find((action: { text: string }) => action.text === 'Rake the leaves').line;
   const done = await note({ change: { operation: 'edit', line: open, version: fresh.version, status: 'done' } });
@@ -378,12 +370,10 @@ test('before the import every Action door says it cannot yet', async t => {
   const waiting = ['warn GTD actions_read unknown'];
   assert.deepEqual(await rpc('readNoteActions', P), { answer: { thrown: projectRead }, logs: waiting });
   assert.deepEqual(await rpc('readNoteActions', A), { answer: { thrown: areaRead }, logs: waiting });
-  assert.deepEqual(await rpc('readAreaActions', { source, id: 'Areas/Home.md' }), { answer: { thrown: areaRead }, logs: waiting });
   assert.deepEqual(await answer(d, d.plugin('listActions', P)), { answer: { thrown: projectRead }, logs: waiting });
   assert.deepEqual(await tool('gtd_list_actions', P), { answer: { isError: true, answer: toolRead }, logs: waiting });
   const unavailable = { answer: { outcome: 'not_saved', reason: 'unavailable' }, logs: [] };
   assert.deepEqual(await rpc('changeNoteAction', { ...P, operationId: randomUUID(), change: { operation: 'add', text: 'X' } }), unavailable);
-  assert.deepEqual(await rpc('changeAreaAction', { source, id: 'Areas/Home.md', operationId: randomUUID(), change: { operation: 'add', text: 'X' } }), unavailable);
   assert.deepEqual(plain(await tool('gtd_add_action', { ...P, text: 'X' })),
     { answer: { outcome: 'not_saved', operationId: 'operationId', reason: 'unavailable' }, logs: [] });
   assert.deepEqual(await rpc('suggestActionProjectName', { ...P, line: 1, version }), { answer: { state: 'blocked' }, logs: waiting });
