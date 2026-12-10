@@ -1,6 +1,6 @@
 # 044 — A TODO edit made in Obsidian is taken in
 
-**Status** · Implemented and passing; go-live pending. Follows [042](042-gtd-offline-guarantee-and-in-step-view.md) and [043](043-gtd-archive-never-refused.md) under [ADR 0013](../adrs/0013-take-in-a-todo-edit-without-guessing.md).
+**Status** · Delivered and running on local-path BB. Follows [042](042-gtd-offline-guarantee-and-in-step-view.md) and [043](043-gtd-archive-never-refused.md) under [ADR 0013](../adrs/0013-take-in-a-todo-edit-without-guessing.md).
 
 ## Why
 
@@ -143,3 +143,23 @@ An independent review on copies found the following; each is settled:
 ## Rendered review
 
 Only words changed on the page and in the Obsidian view. The table above shows them. No layout or control changed.
+
+## Go-live
+
+On 10 December 2026, from `04659bb8`:
+
+- **Before the reload:**
+  - GTD's database was backed up online, with integrity ok, 172 active owners and no pending requests.
+  - Each owner's action count, list hash and hold were recorded, and every file in the vault's Projects and Areas folders was checksummed (371 files).
+  - No Inbox Zero review was in progress.
+- **Trial on fresh copies of both, with this build:** the result was as under Acceptance.
+- **Reload:** GTD was built and reloaded from the local-path checkout, with its ID, settings, enabled state and data kept.
+- **After the reload, reads only:**
+  - The held Project's hold cleared at the audit's first pass over it, eight minutes after the reload.
+  - It has 12 actions equal to the note's 12 lines, in order, with the same statuses. Its note's checksum is unchanged, so GTD wrote nothing.
+  - After one full audit rotation, that Project is the only one of 172 whose list changed. Every other owner's list, count and hold are as before.
+  - No hold of any kind remains, and the in-step view says GTD and Obsidian agree.
+  - All 371 vault files are unchanged.
+  - No warning or error has been logged since the reload.
+- **Way back:** revert the task commits, then rebuild and reload GTD. The old build reads the new state. The backup is kept with the operator's records.
+
