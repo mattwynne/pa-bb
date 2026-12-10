@@ -34,7 +34,7 @@ Added in [Plan 042](../plans/042-gtd-offline-guarantee-and-in-step-view.md), whi
 - **Showing** is any page, read tool, mention or command that returns what GTD holds. It reads GTD's tables and copies only, and returns the same with the source refusing every call.
 - **A change GTD owns** commits in one GTD transaction. It calls no source before the commit. The source follows through the projector afterwards; a refused or unreachable source leaves the change waiting, not undone.
 - **Live sources by design.** A few commands need another source because its data is not GTD's and GTD does not copy it:
-  - BB threads: links between threads and Projects live in BB thread metadata, and starting a thread is BB's;
+  - BB threads: starting and archiving a thread are BB's, and Done reads each thread's state before archiving it. Links between threads and Projects are GTD's since [ADR 0015](0015-gtd-owns-its-conversation-links.md);
   - mail: unread counts and the check before a conversation is added or snoozed;
   - the mail archive: searching and resolving archived mail;
   - the naming helper: suggested names and emoji;

@@ -1,0 +1,94 @@
+# 054 — GTD keeps its own record of which BB thread belongs to which Project or Area
+
+**Status** · 17a implemented; verification, review and go-live in progress. 17b (the pages) follows. Follows [053](053-gtd-cli-and-last-handlers-one-operation.md). Decision: [ADR 0015](../adrs/0015-gtd-owns-its-conversation-links.md).
+
+A Project's or Area's conversations are of two kinds: email correspondence and BB threads. GTD already kept its own record of the email. It now keeps its own record of the threads too: which BB thread belongs to which Project or Area, with a display copy of each thread (title, archived, created, last refreshed). GTD follows BB by events, with a bounded scheduled refresh by ID as the backstop. Reads never ask BB.
+
+The record was built for loose coupling, not for speed. BB's thread walk was measured first and was cheap (below). The reason for the change is that GTD's view of its own Projects should not depend on querying another domain at the moment it is needed.
+
+The slice is delivered in two reloads:
+
+- **17a** — the record with its display copy, the one-time import, the events, the scheduled check and the readers (Done, the creation retry, `readThreadLinks`, the suggestion check), all on the record. No page changed.
+- **17b** — the Project and Area pages list their threads from the record, archived ones included, through one RPC method and one read tool. `gtd_link_thread` links to an Area as well as a Project.
+
+## Where links lived before
+
+A link lived in one place: the `project` or `area` key of GTD's plugin metadata on the BB thread. To find "the threads of this Project", GTD walked every thread in BB, open then archived, 100 at a time, with one metadata call per page. Done walked once to choose what to archive and once more to check. The creation retry walked to find a thread GTD started whose reply was lost. The page took BB's sidebar thread list and asked GTD for each thread's link, so it could show archived threads only from the pages of BB's archive it had loaded.
+
+## What the walk cost
+
+Measured on the owner's BB with reads only, three times:
+
+- 1,576 threads: 221 open and 1,355 archived. One walk is 19 list calls and 17 metadata calls.
+- One walk took 0.26 s, 0.19 s and 0.18 s, about 0.12 s per 1,000 threads. It cost Done about half a second.
+- 68 links: 48 to Projects (18 on open threads, 30 on archived) and 20 to Areas (3 open, 17 archived). Five Area links point at an ID GTD does not have. Of the 63 known links, 62 hold an earlier note path rather than the GTD ID.
+- BB answers `threads.list` with `threadIds` (at most 200) in about 17 ms, archived threads included.
+
+## The record
+
+`gtd_thread_links` in GTD's database, in `adapters/thread-link-sqlite.ts`: one row per thread and kind (Project or Area), with the link's source and GTD ID or reference, and the thread's title, archived state, creation time and when GTD last refreshed it. It is separate from the correspondence tables; the two are named as two kinds of a Project's conversations. Two small tables sit beside it: the threads whose BB copy last failed, and the import's mark.
+
+The operations are in `application/thread-links.ts`; BB is reached through one port, `ThreadBb`, in `core/thread-references.ts`.
+
+### The import
+
+The seventh import, after the six from Obsidian and the Areas. In one transaction it records every GTD link BB holds, exactly as BB holds it (by path or ID, to a target GTD has or not), with each thread's title and archived state. Unknown targets are kept and counted; on the owner's data five are expected. A thread whose last link change GTD could not copy to BB keeps GTD's record. A walk with a warning (the listing changing, the size limit, a link GTD cannot read) leaves the import unmarked, and the next scheduled pass tries again. This is the last use of the full walk.
+
+Until the import is done, a read of a thread's links refuses with "GTD has not recorded its thread links yet.", Done answers that the archive is unconfirmed and archives nothing, the retry answers unconfirmed, and suggestions wait. None of these walk BB instead.
+
+### Following BB
+
+- **Events.** `thread.archived`, `thread.unarchived` and `thread.idle` refresh a recorded thread's copy; `thread.deleted` removes its rows. BB has no rename event: a title set by BB's naming shows at idle, and any other change at the next pass. An event for a thread GTD does not record writes nothing and asks BB nothing.
+- **The scheduled pass** (job `thread_links`, every minute) reads at most 200 recorded threads by ID, least recently refreshed first. A thread BB no longer lists is removed only if BB says it was deleted. The pass writes only GTD's database and never lists BB's threads in full.
+- **Thread starts.** The request row is written before spawning. The link and the display copy are recorded in the transaction that confirms the request. If BB's reply is lost, BB's `thread.created` event for a thread GTD started is matched by the request ID in its metadata, while a request from the last day is unconfirmed. If GTD missed that event too, the next pass looks among the threads GTD itself started since the request (BB's `originPluginId` filter, from a minute before the request, at most 2,000 threads), not the full walk. The caller's retry then answers the thread.
+
+### Link commands
+
+Manual link, unlink, the automatic link and accepting a suggestion commit to GTD first, and that is the answer the caller gets. Before committing, GTD checks that BB has the thread, by ID, and refuses in today's words if not. After the commit GTD writes the link into the thread's BB metadata as before, best effort: a failure is the log line `GTD thread_link_copy unconfirmed` and a count in status. No background job writes to the owner's threads to repair it.
+
+**Going back.** The build before reads links only from BB's metadata. Going back to it would lose every link change whose copy failed; `catalog status` counts them as `threadLinks.copyFailures`. The metadata copy can be dropped once no build reads it.
+
+### Readers
+
+- **Done** takes its candidates from the record and reads their current state from BB by ID. Before each archive, inside a per-thread lock shared with link commands, it checks the thread is still linked in the record and reads its state from BB by ID. The final check re-reads the record's threads by ID.
+- **The keep rule** is unchanged: an agent's Done never archives its own thread, or a linked thread whose archive would reach a thread mid-turn (running, queued, starting or stopping), including hidden workflow workers owned by it. To see what an archive would reach it keeps today's listing of BB's open threads, hidden included. That listing is the one remaining `threads.list` without `threadIds` outside the import and the lost-start lookup.
+- **The creation retry** reads GTD's request row; failing that, the lost-start lookup above.
+- **`readThreadLinks`** and the suggestion's "already linked?" check read the record.
+
+### Status
+
+`catalog status` gains `threadLinkImport` (`waiting` with a reason, or `imported`) and a `threadLinks` block: `project`, `area`, `threads`, `archived`, `unknownTargets`, `copyFailures` and the last pass (`refreshed`, `changed`, `gone`, `startsFound`). The `thread_links` job is in the jobs table, the in-step read's jobs and the overdue words ("refreshing GTD's copy of its linked BB threads"). The import count is seven.
+
+## Intended changes to pinned answers
+
+The tests written first ([`test/linked-threads.test.ts`](../../plugins/gtd/test/linked-threads.test.ts) and the pins from [046](046-gtd-projects-and-thread-links-one-operation.md)) were kept. These answers change on purpose:
+
+1. A link change whose BB metadata write fails now succeeds (the panel's link, `gtd_link_thread`, the link-order and the automatic link), and logs `GTD thread_link_copy unconfirmed` instead of the association being unconfirmed.
+2. A link to a thread BB does not have is refused, in today's words.
+3. `readThreadLinks` refuses before the import. A link in BB's metadata that GTD cannot read is no longer shown raw; it keeps the import waiting.
+4. Before the import, Done is unconfirmed and archives nothing.
+5. The retry finds a lost thread even when it was linked to another Project since.
+6. Done skips a thread deleted or archived before its per-thread check, so the window in which Done can answer partial is narrower.
+7. Done archives newest first, as BB lists open threads.
+8. `catalog status` and the in-step read gain the job, `threadLinkImport` and `threadLinks`.
+9. Suggestions wait for the import.
+
+## The tests
+
+- [`test/thread-record.test.ts`](../../plugins/gtd/test/thread-record.test.ts): what the import records, its counts and log line, threads with failed copies kept, a link change before the import kept by it; each event; the pass refreshing title, archived and deleted by ID, a thread missing from the listing but not deleted kept, the 200 bound and its order; a start recorded on confirmation, from BB's creation event, and by the pass after a missed event, with the retry answering it.
+- [`test/linked-threads.test.ts`](../../plugins/gtd/test/linked-threads.test.ts): Done and the retry from the record, with every BB thread call pinned, and none listing BB's threads without `threadIds` other than the agent's open listing and the lost-start lookup.
+- [`test/project-done.test.ts`](../../plugins/gtd/test/project-done.test.ts): the keep rule, including hidden workers queued or stopping under a linked thread.
+
+Unit tests 297, specs 238 and 73 scenarios, UI tests 35, typecheck clean.
+
+## Verification
+
+To be completed before go-live: rendered review, Inbox Zero's tests and sync rehearsal against the build before and after, the registration capture comparison, and after the reload the import's log line and status counts on the owner's data.
+
+## Review
+
+To be completed.
+
+## Size
+
+Non-test GTD source is 15,440 lines, against 14,957 at the slice's base (+483), counted as `.ts` and `.tsx` under `plugins/gtd` outside `test/` and `features/`. Most of it is the record's operations and the BB port (`application/thread-links.ts`, `core/thread-references.ts`) and the store (`adapters/thread-link-sqlite.ts`, 88 lines).
