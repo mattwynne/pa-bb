@@ -21,7 +21,7 @@ const agentTools = [
   'gtd_change_project', 'gtd_rename_area', 'gtd_list_contexts', 'gtd_browse_actions', 'gtd_resolve_detail_link',
   'gtd_start_area_relationship_review', 'gtd_start_action_thread', 'gtd_suggest_action_project_name', 'gtd_create_project_from_action',
   'gtd_restore_converted_action', 'gtd_create_project_in_area', 'gtd_create_project', 'gtd_create_project_note',
-  'gtd_prefix_project_emoji', 'gtd_list_projects', 'gtd_list_areas', 'gtd_create_project_thread', 'gtd_link_thread',
+  'gtd_prefix_project_emoji', 'gtd_list_projects', 'gtd_list_areas', 'gtd_create_project_thread', 'gtd_create_area_thread', 'gtd_link_thread',
   'gtd_read_thread_suggestion', 'gtd_decide_thread_suggestion',
 ] as const;
 

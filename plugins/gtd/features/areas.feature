@@ -76,3 +76,11 @@ Feature: Areas are saved in GTD
     And someone adds the Action "Weed the beds" to the note "Areas/House.md"
     And GTD checks Obsidian for changes
     Then the Area "House" is at "Areas/House.md" with its folder, and lists "Review the Area" and "Weed the beds"
+
+  @installation
+  Scenario: An agent starts a thread for an Area, as the panel does
+    Given an installation with a personal BB project that has imported its Areas
+    When an agent starts a thread for the Area "School"
+    Then a personal thread titled "School" is started, linked to the Area "School"
+    When the agent asks again with the same request
+    Then no second thread is started

@@ -139,6 +139,7 @@ export const classification: Record<string, Entry> = {
   'tool:gtd_list_projects': shows(() => ({})),
   'tool:gtd_list_areas': shows(() => ({})),
   'tool:gtd_create_project_thread': needs('bb', 'starts a BB thread', fx => ({ ...project(fx), requestId: randomUUID() })),
+  'tool:gtd_create_area_thread': needs('bb', 'starts a BB thread', fx => ({ ...area(fx), requestId: randomUUID() })),
   'tool:gtd_link_thread': needs('bb', THREAD, fx => ({ threadId: thread, project: project(fx) })),
   'tool:gtd_read_thread_suggestion': needs('bb', 'reads the thread to suggest a Project', () => ({ threadId: thread })),
   'tool:gtd_decide_thread_suggestion': needs('bb', THREAD, fx => ({ threadId: thread, target: { kind: 'project', ...project(fx) }, decision: 'dismiss' })),

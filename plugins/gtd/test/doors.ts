@@ -9,6 +9,8 @@ type Ref = { source: string; id: string };
 export type Thread = {
   id: string; status?: 'active' | 'idle' | 'error' | 'pending' | 'starting' | 'stopping'; parentThreadId?: string; lifecycleOwnerThreadId?: string; sourceThreadId?: string;
   visibility?: 'visible' | 'hidden'; archived?: boolean; project?: Ref | Record<string, unknown>; area?: Ref | Record<string, unknown>;
+  /** The request GTD started the thread for, as it records it in the thread's metadata. */
+  creationRequest?: string;
 };
 
 /** A synthetic BB thread host: it lists, links, archives (with everything under a thread, as BB does) and spawns threads. */
@@ -20,10 +22,12 @@ export class ThreadHost {
   failLink = false;
   /** Spawning throws. */
   failSpawn = false;
+  /** Spawning starts the thread, then its reply is lost. */
+  loseReply = false;
   archiveCalls: string[] = [];
   /** Archiving a thread already archived answers it again, as BB may. */
   repeatArchived = false;
-  spawned: { title: string; pluginMetadata: Record<string, unknown> }[] = [];
+  spawned: { title: string; pluginMetadata: Record<string, unknown>; prompt: string }[] = [];
   add(...threads: Thread[]) { for (const thread of threads) this.threads.set(thread.id, thread); }
   /** The thread and every thread under it that BB archives with it: children, lifecycle dependents and hidden forks. */
   tree(id: string): string[] {
@@ -51,7 +55,7 @@ export class ThreadHost {
         },
         async getPluginMetadata({ threadId }: { threadId: string }) {
           const t = host.threads.get(threadId);
-          return t ? metadata(t) : {};
+          return t ? { ...metadata(t), ...(t.creationRequest && { creationRequest: t.creationRequest }) } : {};
         },
         async updatePluginMetadata({ threadId, set = {}, remove = [] }: { threadId: string; set?: Record<string, Ref>; remove?: string[] }) {
           if (host.failLink) throw new Error('PRIVATE_LINK_SENTINEL');
@@ -74,11 +78,12 @@ export class ThreadHost {
             parentThreadId: t?.parentThreadId ?? null, lifecycleOwnerThreadId: t?.lifecycleOwnerThreadId ?? null,
             sourceThreadId: t?.sourceThreadId ?? null, originKind: null, originPluginId: null };
         },
-        async spawn(input: { title: string; pluginMetadata: Record<string, unknown> }) {
+        async spawn(input: { title: string; pluginMetadata: Record<string, unknown>; prompt: string }) {
           if (host.failSpawn) throw new Error('PRIVATE_SPAWN_SENTINEL');
-          host.spawned.push({ title: input.title, pluginMetadata: input.pluginMetadata });
+          host.spawned.push({ title: input.title, pluginMetadata: input.pluginMetadata, prompt: input.prompt });
           const id = 'thread-' + randomUUID();
           host.add({ id, ...input.pluginMetadata as Partial<Thread> });
+          if (host.loseReply) throw new Error('PRIVATE_REPLY_SENTINEL');
           return { id };
         },
         events: { list: async () => [] },

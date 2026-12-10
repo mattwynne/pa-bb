@@ -6,7 +6,8 @@ import type { ProjectOutcome } from '../../application/projects.ts';
 import { Installation } from '../support/installation.ts';
 import type { GtdWorld } from '../support/world.ts';
 
-type AreaWorld = GtdWorld & { areaOutcome?: AreaOutcome | ProjectOutcome; request?: string; before?: string; installation?: Installation };
+type AreaWorld = GtdWorld & { areaOutcome?: AreaOutcome | ProjectOutcome; request?: string; before?: string; installation?: Installation;
+  threadRequest?: { source: string; id: string; requestId: string }; areaThread?: { threadId: string }; repeated?: { threadId: string } };
 const areaOwner = (world: GtdWorld, title: string) => ({ kind: 'area' as const, id: world.area(title).id });
 const titles = (world: GtdWorld, owner: { kind: 'project' | 'area'; id: string }) =>
   world.actions.queries.list(owner).map(action => action.title);
@@ -94,10 +95,14 @@ Then('{string} is in the Next Actions of the Area {string}', function (this: Are
 After(async function (this: AreaWorld) {
   await this.installation?.host.harness.lifecycle.dispose();
 });
-Given('an installation that has imported its Areas', async function (this: AreaWorld) {
-  const installation = this.installation = new Installation();
+async function schoolInstallation(world: AreaWorld, options?: ConstructorParameters<typeof Installation>[0]) {
+  const installation = world.installation = new Installation(options);
   installation.notes.set('Areas/School.md', '---\nid: area-' + randomUUID() + '\n---\n\n## TODO\n\n- [ ] Review the term\n');
   await installation.imported();
+}
+Given('an installation that has imported its Areas', async function (this: AreaWorld) { await schoolInstallation(this); });
+Given('an installation with a personal BB project that has imported its Areas', async function (this: AreaWorld) {
+  await schoolInstallation(this, { sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } } });
 });
 When('Inbox Zero asks GTD to create the Project {string} in {string} with the Action {string}',
   async function (this: AreaWorld, title: string, area: string, action: string) {
@@ -196,3 +201,23 @@ Then('the Area {string} is at {string} with its folder, and lists {string} and {
     assert.ok(this.installation!.folders.includes(path.slice(0, -3)), this.installation!.folders.join(', '));
     assert.deepEqual((await listed(this, area.id)).sort(), [...actions].sort());
   });
+const spawns = (world: AreaWorld) => world.installation!.host.harness.inspection.sdk.callsTo('threads.spawn')
+  .map(([call]) => call as { projectId: string; title: string; pluginMetadata: Record<string, unknown> });
+When('an agent starts a thread for the Area {string}', async function (this: AreaWorld, title: string) {
+  const area = await areaId(this, title);
+  this.threadRequest = { source: 'vault', id: area.id, requestId: randomUUID() };
+  this.areaThread = await this.installation!.tool('gtd_create_area_thread', this.threadRequest);
+});
+Then('a personal thread titled {string} is started, linked to the Area {string}', async function (this: AreaWorld, title: string, area: string) {
+  const [spawn] = spawns(this);
+  assert.deepEqual([spawn.projectId, spawn.title], ['personal', title]);
+  assert.deepEqual(spawn.pluginMetadata, { area: { source: 'vault', id: (await areaId(this, area)).id }, creationRequest: this.threadRequest!.requestId });
+  assert.match(this.areaThread!.threadId, /^thread-/);
+});
+When('the agent asks again with the same request', async function (this: AreaWorld) {
+  this.repeated = await this.installation!.tool('gtd_create_area_thread', this.threadRequest);
+});
+Then('no second thread is started', function (this: AreaWorld) {
+  assert.equal(spawns(this).length, 1);
+  assert.deepEqual(this.repeated, this.areaThread);
+});

@@ -99,6 +99,12 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { readNoteActions,
     presentation: { label: { pending: 'Creating project conversation', completed: 'Created project conversation' } } },
     (input, context) => start(input, context.signal), plainText('Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically or use a new requestId to bypass uncertainty.'));
   answerTool(guarded, {
+    name: 'gtd_create_area_thread',
+    parameters: newThreadInput.extend({ title: newThreadInput.shape.title.describe('Optional conversation title; defaults to the existing Area title.') }),
+    description: 'Create a personal conversation only when the user requests it, linked to an existing GTD Area. Supply exact source.id and Area id from gtd_list_areas, using the values exactly as returned. Optional title (240 chars) and summary (4000 chars) are context only; the new thread acknowledges readiness and waits. Retain requestId (UUID): completed duplicates return the original threadId. On uncertainty inspect threads, never automatically retry or use a new requestId. No notes or accounts are changed.',
+    presentation: { label: { pending: 'Creating Area conversation', completed: 'Created Area conversation' } } },
+    (input, context) => start(input, context.signal, { kind: 'area' }), plainText('Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically or use a new requestId to bypass uncertainty.'));
+  answerTool(guarded, {
     name: 'gtd_link_thread', parameters: z.object({ threadId: z.string().min(1).max(128).optional(), project: reference.nullable() }).strict(),
     description: 'Link one BB thread to an existing GTD project, or remove its GTD link with project null, on the user\'s request or as a scheduled GTD follow-up\'s first step. threadId defaults to the calling thread. Supply the exact {source,id} returned by gtd_list_projects. A manual change supersedes any suggestion. On uncertainty inspect the thread before another change.',
     presentation: { label: { pending: 'Linking thread to GTD project', completed: 'Updated GTD project link' } } },
