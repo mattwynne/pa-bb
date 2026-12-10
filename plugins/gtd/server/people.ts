@@ -35,14 +35,13 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     name: 'gtd_draft_person_bio', parameters: personReference,
     description: 'On request, draft a short public bio for one exact GTD People note. Opens an editable review form with source links. Saves only after the user selects Save bio. Inspect the Obsidian receipt before retrying an unconfirmed save.',
     async execute(input, context) {
-      const answer = await operations.reviewBio(input, context.signal, async payload => {
-        const review = await guarded.ui.requestInput({ threadId: context.threadId, rendererId: 'person-bio',
-          title: `Bio for ${posix.basename(input.id, '.md').slice(0, 120)}`, payload }, { signal: context.signal });
-        return review.outcome === 'submitted' ? bioText.safeParse(review.value).data : undefined;
-      }, noteOperationId);
-      if (answer.outcome === 'review_unavailable')
-        return { isError: true, content: [toolText('The bio review did not complete. Open the People note before trying again.')] };
-      return { content: [toolText(answer)] };
+      try {
+        return { content: [toolText(await operations.reviewBio(input, context.signal, async payload => {
+          const review = await guarded.ui.requestInput({ threadId: context.threadId, rendererId: 'person-bio',
+            title: `Bio for ${posix.basename(input.id, '.md').slice(0, 120)}`, payload }, { signal: context.signal });
+          return review.outcome === 'submitted' ? bioText.safeParse(review.value).data : undefined;
+        }, noteOperationId))] };
+      } catch { return { isError: true, content: [toolText('The bio review did not complete. Open the People note before trying again.')] }; }
     },
   });
   guarded.agents.registerTool({

@@ -302,6 +302,7 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
   /**
    * Draft a bio, have the owner review it, and save what they submit. The draft is forgotten however the review ends.
    * The review answers the submitted text, or none when cancelled or empty; it throws when the form fails.
+   * Throws, after its line, when the review or the save does not complete.
    */
   const reviewBio = async (ref: Ref, signal: AbortSignal, review: (draft: { text: string; sources: { title: string; url: string }[] }) => Promise<string | undefined>,
     operationId: () => string) => {
@@ -313,7 +314,7 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       return await saveBio({ ...ref, draftId: draft.draftId, text, operationId: operationId() }, signal);
     } catch {
       ports.warn('GTD person_bio_review unavailable');
-      return { outcome: 'review_unavailable' as const };
+      throw new Error('review incomplete');
     } finally { bioDrafts.delete(draft.draftId); }
   };
   /** The Project or Area whose roles a request names. A folder Area has no roles. */
