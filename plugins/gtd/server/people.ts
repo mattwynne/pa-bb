@@ -7,10 +7,9 @@ import { PersonLookup } from '../core/person-lookup.ts';
 import { researchPersonBio } from '../core/person-bio.ts';
 import { panelHref, recordDestination } from '../app-routes.ts';
 import { peopleOperations } from '../application/people-operations.ts';
-import { obsidianNoteLink, personNoteTarget, personNotes } from '../adapters/person-notes.ts';
+import { obsidianNoteLink, peopleFolderNotes, personNoteTarget, personNotes } from '../adapters/person-notes.ts';
 import { bioResearcher, citable, photoSettingsKey, publicLinks } from '../adapters/person-services.ts';
 import { areaRoleOwners, roleOwnerTitle, roleTarget } from '../adapters/people-catalog.ts';
-import { GtdError } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import { answerTool, toolText, type Handlers } from './answers.ts';
 
@@ -26,19 +25,12 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     settings: () => settings.get(), photoSettings: photoSettingsKey, notes, photos: lookup,
     research: bioResearcher(dependencies?.researchBio ?? researchPersonBio(guarded, dependencies?.publicRead)), publicLinks, citable,
     newId: () => randomUUID(), now: () => Date.now(), writes, noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
-    roleTarget: roleTarget({ project: localProject, area: localArea }), hold: id => inStepView.hold(id, 'relationships'), diagnose,
+    roleTarget: roleTarget({ project: localProject, area: localArea }), hold: id => inStepView.hold(id, 'relationships'),
+    peopleNotes: peopleFolderNotes({ configured, backendFor }), diagnose,
     roleOwner: roleOwnerTitle({ project: localProject, area: id => areaCatalog.resolve(id) }),
     links: { person: (source, id) => panelHref(recordDestination('people', source, id)),
       note: (path, selection) => obsidianNoteLink(choices.vaults, selection, path) },
     warn: line => guarded.log.warn(line) });
-  /** The People folder now, for a role change that names a note GTD has not seen. */
-  const readDirectory = async (signal: AbortSignal) => {
-    const selection = await configured('projectsFolder');
-    const directory = await backendFor(selection).readPeople(signal);
-    if ((await configured('projectsFolder')).key !== selection.key) throw new GtdError('source_unavailable');
-    if (directory.complete) people.reconcile(directory.notes);
-    return { complete: directory.complete, notes: new Set(directory.notes.map(note => note.path)) };
-  };
   guarded.agents.registerTool({
     name: 'gtd_draft_person_bio', parameters: personReference,
     description: 'On request, draft a short public bio for one exact GTD People note. Opens an editable review form with source links. Saves only after the user selects Save bio. Inspect the Obsidian receipt before retrying an unconfirmed save.',
@@ -91,7 +83,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
       catch { return { isError: true, content: [toolText('GTD is shutting down. Check the People note before trying again.')] }; }
     },
   });
-  return { readDirectory, operations, rpc: {
+  return { operations, rpc: {
       readPerson: (input, context) => operations.read(input, context.experimental_signal),
       readPersonPortrait: async input => operations.portrait(input),
       listPeople: async input => operations.list(input),

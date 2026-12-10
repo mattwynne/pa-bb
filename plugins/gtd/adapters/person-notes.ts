@@ -2,6 +2,7 @@ import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { obsidianNoteHref } from '../app-routes.ts';
 import { isPersonNotePath } from '../core/relationships.ts';
+import type { PersonEntry } from '../application/people.ts';
 import { avatarSaved, bioSaved } from '../person-contract.ts';
 import { ObsidianBackend, relativeFolder, vaultRpc } from './obsidian.ts';
 import { scopeFor, type Config } from './settings.ts';
@@ -38,4 +39,20 @@ export function personNoteTarget(vaultSelection: string | undefined, source: str
 export function obsidianNoteLink(vaults: { selection: string; name: string; root: string }[], selection: string | undefined, path: string) {
   const location = vaults.find(vault => vault.selection === selection);
   return location && obsidianNoteHref(path, { vault: location.name, root: location.root });
+}
+
+/**
+ * The notes in the People folder now, from the configured vault, with the key of the settings they were listed under;
+ * and that key now, so a listing made under settings that have since changed can be refused.
+ */
+export function peopleFolderNotes<S extends { key: string }>({ configured, backendFor }: { configured(folder: 'projectsFolder'): Promise<S>;
+  backendFor(selection: S): { readPeople(signal: AbortSignal): Promise<{ complete: boolean; notes: PersonEntry[] }> } }) {
+  return {
+    list: async (signal: AbortSignal) => {
+      const selection = await configured('projectsFolder');
+      const directory = await backendFor(selection).readPeople(signal);
+      return { key: selection.key, complete: directory.complete, notes: directory.notes };
+    },
+    key: async () => (await configured('projectsFolder')).key,
+  };
 }

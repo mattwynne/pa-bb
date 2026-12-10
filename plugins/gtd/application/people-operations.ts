@@ -1,6 +1,6 @@
 import { GtdError, safeError } from '../domain/errors.ts';
 import { bioAffiliation } from '../domain/people.ts';
-import { photoMime, type PeopleCommands, type PeopleProfiles, type PhotoMime, type Profile } from './people.ts';
+import { photoMime, type PeopleCommands, type PeopleProfiles, type PersonEntry, type PhotoMime, type Profile, type RoleChange } from './people.ts';
 
 type Ref = { source: string; id: string };
 /** Which part of the one-time import GTD waits for, as the People doors answer it. */
@@ -77,6 +77,8 @@ export type PeoplePorts<C extends PersonConfig = PersonConfig> = {
   roleTarget(target: Ref & { kind: 'project' | 'area' }): { id: string; folder: boolean } | undefined;
   /** A Project's or Area's hold on its relationships, as the page's status line shows it. */
   hold(id: string): { id: string; reason: string } | undefined;
+  /** The notes in the People folder now, with the key of the settings they were listed under, and that key now. */
+  peopleNotes: { list(signal: AbortSignal): Promise<{ key: string; complete: boolean; notes: PersonEntry[] }>; key(): Promise<string> };
   /** Record a refused role listing or change by its category. */
   diagnose(stage: 'relationships_read' | 'relationships_write', code: string): void;
   /** The Project or Area a role is on, by kind and title. */
@@ -333,6 +335,36 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       throw new Error(roleReadError);
     }
   };
-  return { roles, read, portrait, list, resolve, involvement, findPhotos, savePhoto, draftBio, saveBio, reviewBio };
+  /** The People folder now, for a role change that names a note GTD has not seen. */
+  const readDirectory = async (signal: AbortSignal) => {
+    const directory = await ports.peopleNotes.list(signal);
+    if (await ports.peopleNotes.key() !== directory.key) throw new GtdError('source_unavailable');
+    if (directory.complete) people.reconcile(directory.notes);
+    return { complete: directory.complete, notes: new Set(directory.notes.map(note => note.path)) };
+  };
+  /** Apply role changes in GTD. A People note GTD has not seen must be in the People folder now, which needs Obsidian. */
+  const changeRoles = (input: Ref & { kind: 'project' | 'area'; requestId: string; changes: RoleChange[] }, signal: AbortSignal) => ports.writes.withWrite(async () => {
+    try {
+      if (!ready.people()) return { outcome: 'not_saved', reason: 'import_waiting' } as const;
+      const ownerId = roleOwnerId(input);
+      const unseen = people.unseen(input.changes);
+      let found: string[] = [];
+      if (unseen.length) {
+        // GTD catches up with the People folder first, so a new note at an earlier note's path is its own Person.
+        const directory = await readDirectory(signal);
+        found = unseen.filter(path => directory.notes.has(path));
+        if (found.length < unseen.length && !directory.complete) return { outcome: 'not_saved', reason: 'unavailable' } as const;
+      }
+      const outcome = people.update({ requestId: input.requestId, ownerId, changes: input.changes, found });
+      return outcome.state === 'applied' || outcome.state === 'unchanged'
+        ? { outcome: outcome.state, relationships: roleRows(ownerId) }
+        : { outcome: 'not_saved', reason: outcome.state } as const;
+    } catch (error) {
+      const { code } = safeError(error, signal);
+      ports.diagnose('relationships_write', code);
+      return { outcome: 'not_saved', reason: code === 'invalid_source' ? 'invalid' : 'unavailable' } as const;
+    }
+  });
+  return { roles, changeRoles, read, portrait, list, resolve, involvement, findPhotos, savePhoto, draftBio, saveBio, reviewBio };
 }
 export type PeopleOperations = ReturnType<typeof peopleOperations>;
