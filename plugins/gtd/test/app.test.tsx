@@ -454,3 +454,48 @@ test('in the evening in Vancouver the return date field starts at tomorrow in Va
     slot.lifecycle.unmount();
   } finally { vi.useRealTimers(); }
 });
+
+test('while email refreshes in the background the conversation controls stay usable, and a save made then is read back after it', async () => {
+  const gmail = 'https://mail.google.com/mail/u/0/#inbox/FMfcgzR';
+  let returnDate = '2027-01-12', reads = 0, release: (() => void) | undefined;
+  const links = () => ({ active: { links: [] }, archived: { links: [] }, snoozed: { links: [{ title: 'Invoice', url: gmail, returnDate }] } });
+  const ok = { status: 'ok', unread: 0, sender: null, latestAt: null };
+  const panel = app.navPanels.find(panel => panel.path === woodwork.panel)!;
+  const slot = renderSlot(panel, { subPath: woodwork.subPath ?? '' }, { rpc: {
+    inventoryRevision: async () => null,
+    browseInventory: async () => ({ projects: { source, projects: [project], complete: true, warnings: [] },
+      areas: { source, areas: [{ id: 'Areas/Learning.md', title: 'Learning' }], complete: true, warnings: [] } }),
+    readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [] }),
+    readRelationships: async () => ({ state: 'ready', peopleFolder: 'People', relationships: [] }),
+    readThreadLinks: async () => ({}),
+    readCorrespondence: async () => { reads++; return links(); },
+    refreshCorrespondence: async () => {
+      // Every refresh after the first waits until the test lets it finish.
+      if (reads > 1) await new Promise<void>(resolve => { release = resolve; });
+      return { correspondence: links(), returned: [], snoozedMailIncomplete: false, mail: [{ url: gmail, mail: ok }] };
+    },
+    changeCorrespondenceSnooze: async (input: unknown) => {
+      returnDate = (input as { change: { returnDate: string } }).change.returnDate;
+      return { state: 'snoozed' };
+    },
+  }, sidebarThreads: { status: 'ready', threads: [] } } as never);
+  const change = await slot.findByRole('button', { name: 'Change return date for Invoice' });
+  await vi.waitFor(() => expect(change.hasAttribute('disabled')).toBe(false));
+  // Returning to the tab refreshes email; the controls stay enabled while it runs.
+  window.dispatchEvent(new Event('focus'));
+  await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+  expect(slot.getByRole('button', { name: 'Change return date for Invoice' }).hasAttribute('disabled')).toBe(false);
+  expect(slot.getByRole('button', { name: 'Unsnooze Invoice' }).hasAttribute('disabled')).toBe(false);
+  fireEvent.click(slot.getByRole('button', { name: 'Change return date for Invoice' }));
+  fireEvent.change(slot.getByLabelText('Return date'), { target: { value: '2027-02-01' } });
+  fireEvent.submit(slot.getByRole('form', { name: 'Return date for Invoice' }));
+  await slot.findByText('Snoozed until Feb 1, 2027.');
+  const readsAtSave = reads;
+  const first = release!;
+  release = undefined;
+  first();
+  // The refresh asked for by the save runs after the one in flight, and shows the new date.
+  await vi.waitFor(() => expect(reads).toBeGreaterThan(readsAtSave));
+  await vi.waitFor(() => { release?.(); expect(slot.getByText('Feb 1, 2027')).toBeTruthy(); });
+  slot.lifecycle.unmount();
+});

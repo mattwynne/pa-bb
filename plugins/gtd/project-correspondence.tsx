@@ -34,8 +34,9 @@ const blocked = {
   conflict: 'The change could not be saved. Refresh email and try again.',
   import_waiting: 'GTD has not finished importing the saved conversations. Try again shortly.',
 };
-function ConversationRows({ links, mail, busy, onChange }: {
-  links: Row[]; mail?: ReadonlyMap<string, MailStatus>; busy?: boolean;
+/** Rows of conversations. `busy` says mail is being checked; controls are disabled only while a change is `saving`. */
+function ConversationRows({ links, mail, busy, saving, onChange }: {
+  links: Row[]; mail?: ReadonlyMap<string, MailStatus>; busy?: boolean; saving?: boolean;
   onChange?: (url: string, change: Change) => Promise<boolean>;
 }) {
   const [editing, setEditing] = useState<string>();
@@ -57,18 +58,18 @@ function ConversationRows({ links, mail, busy, onChange }: {
         {onChange && (returnDate || (provider && status?.status === 'ok' && status.unread === 0)) && <div className="gtd-correspondence-controls">
           {provider && (editing === url ? <form aria-label={`Return date for ${title}`} onSubmit={async event => {
             event.preventDefault();
-            if (busy) return;
+            if (saving) return;
             const date = new FormData(event.currentTarget).get('returnDate');
             if (typeof date === 'string' && await onChange(url, { kind: 'snooze', returnDate: date }))
               setEditing(undefined);
           }}>
             <label>Return date <input type="date" name="returnDate" autoFocus required defaultValue={returnDate}
               min={correspondenceDate(Date.now() + 24 * 60 * 60_000)} /></label>
-            <button type="submit" disabled={busy}>{returnDate ? 'Save date' : 'Snooze'}</button>
+            <button type="submit" disabled={saving}>{returnDate ? 'Save date' : 'Snooze'}</button>
             <button type="button" onClick={() => setEditing(undefined)}>Cancel</button>
           </form> : <button type="button" aria-label={`${returnDate ? 'Change return date for' : 'Snooze'} ${title}`}
-            disabled={busy} onClick={() => setEditing(url)}>{returnDate ? 'Change date' : 'Snooze'}</button>)}
-          {returnDate && <button type="button" aria-label={`Unsnooze ${title}`} disabled={busy}
+            disabled={saving} onClick={() => setEditing(url)}>{returnDate ? 'Change date' : 'Snooze'}</button>)}
+          {returnDate && <button type="button" aria-label={`Unsnooze ${title}`} disabled={saving}
             onClick={() => { void onChange(url, { kind: 'unsnooze' }); }}>Unsnooze</button>}
         </div>}
       </li>;
@@ -94,8 +95,10 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
   const refresh = useRef<() => void>(() => {});
   useEffect(() => {
     let active = true;
-    let pending = false;
+    let pending = false, again = false;
     const load = async (explicit = false) => {
+      // A refresh asked for while one runs, such as after a save, runs once that one ends, so it reads after the save.
+      if (pending && explicit) again = true;
       if (pending || editing.current || document.visibilityState === 'hidden') return;
       pending = true;
       setBusy(true);
@@ -121,6 +124,7 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
       } finally {
         pending = false;
         if (active) setBusy(false);
+        if (active && again) { again = false; void load(true); }
       }
     };
     const onFocus = () => { void load(); };
@@ -138,7 +142,7 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
   }, [source, id, revision]);
 
   const change = async (url: string, edit: Change) => {
-    if (editing.current || busy) return false;
+    if (editing.current) return false;
     editing.current = true;
     setSaving(true);
     setFeedback('');
@@ -161,7 +165,7 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
   };
 
   const attach = async ({ url, title }: { url: string; title: string }) => {
-    if (editing.current || busy) return false;
+    if (editing.current) return false;
     editing.current = true;
     setSaving(true);
     setFeedback('');
@@ -203,14 +207,14 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
     {conversations && selected && <>
       {selected.links.length
         ? <ConversationRows key={filter} links={selected.links} mail={filter === 'active' ? mail : undefined}
-          busy={busy || saving} onChange={filter === 'active' ? change : undefined} />
+          busy={busy} saving={saving} onChange={filter === 'active' ? change : undefined} />
         : <p className="gtd-empty" role="status">No {filter} conversations.</p>}
       {!!conversations.snoozed.links.length && <details className="gtd-correspondence-snoozed">
         <summary>Snoozed conversations ({conversations.snoozed.links.length})</summary>
         {snoozedMailIncomplete && <p role="status">Unread status is unavailable for some snoozed conversations. Their return dates still apply.</p>}
-        <ConversationRows links={conversations.snoozed.links} busy={busy || saving} onChange={change} />
+        <ConversationRows links={conversations.snoozed.links} busy={busy} saving={saving} onChange={change} />
       </details>}
-      <ArchiveMailFinder attach={attach} busy={busy || saving} />
+      <ArchiveMailFinder attach={attach} busy={saving} />
     </>}
   </FoldableSection>;
 }

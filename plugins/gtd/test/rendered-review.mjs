@@ -244,7 +244,8 @@ try {
     let archiveOutcome = 'unresolved';
     let workshopReturnDate, failCorrespondenceRead = false;
     let archivedFixture = 'ready', conversationHold, conversationsWaiting = false;
-    const snoozeDate = offset => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
+    // Days as GTD counts them, in Vancouver (UTC-7 all year), so the dates are right at any hour.
+    const snoozeDate = offset => new Date(Date.now() - 7 * 3600000 + offset * 86400000).toISOString().slice(0, 10);
     let workshopArchived = false;
     let unread = 2, areaUnread = true;
     const composerArea = { id: 'Areas/Practice/Café #50%.md', title: 'Café #50%' };
@@ -2148,7 +2149,10 @@ try {
       await page.keyboard.press('Enter');
       await snoozed.getByRole('link', { name: 'Workshop logistics' }).waitFor();
       const changeDate = snoozed.getByRole('button', { name: 'Change return date for Workshop logistics' });
+      // The controls stay enabled while email refreshes, so focus stays where the keyboard put it.
       await changeDate.focus();
+      await page.waitForTimeout(300);
+      assert.equal(await changeDate.evaluate(el => document.activeElement === el), true);
       await page.keyboard.press('Enter');
       await dateForm.getByLabel('Return date').fill(snoozeDate(8));
       await dateForm.getByRole('button', { name: 'Save date' }).click();
