@@ -19,7 +19,7 @@ The owner can see, from GTD alone, whether GTD and Obsidian agree and why not. T
 
 ## Design
 
-- **The offline table.** [`features/support/offline.ts`](../../plugins/gtd/features/support/offline.ts) classifies each entry and builds its input from a fixture read from GTD. [`features/offline.feature`](../../plugins/gtd/features/offline.feature) checks that the table and the registrations match, runs the three groups as above, and runs every CLI command that shows or changes GTD with Obsidian refusing. A command that reaches GTD through a classified method or tool inherits its row. The operator diagnostics `catalog check`, `ownership sync` and `sources` read the vault by design and are not run. The synthetic vault records every call to the Obsidian plugin, answered or refused.
+- **The offline table.** [`features/support/offline.ts`](../../plugins/gtd/features/support/offline.ts) classifies each entry and builds its input from a fixture read from GTD. [`features/offline.feature`](../../plugins/gtd/features/offline.feature) checks that the table and the registrations match, runs the three groups as above, delivers each queued request with Obsidian refusing and requires it applied, checks that every registered agent tool is offered to agents, and runs every CLI command that shows or changes GTD with Obsidian refusing. A command that reaches GTD through a classified method or tool inherits its row. The operator diagnostics `catalog check`, `ownership sync` and `sources` read the vault by design and are not run. The synthetic vault records every call to the Obsidian plugin, answered or refused.
 - **The job record.** [`application/checks.ts`](../../plugins/gtd/application/checks.ts) wraps each job's work and stores one row per job in `gtd_job_runs` ([`adapters/check-sqlite.ts`](../../plugins/gtd/adapters/check-sqlite.ts)). The 11 jobs:
 
   | Job | Interval | Covered |
@@ -36,7 +36,7 @@ The owner can see, from GTD alone, whether GTD and Obsidian agree and why not. T
   | `reactivation` | 1 min | — |
   | `history` | 1 hour | — |
 
-  The schedules registered inside the flow and request modules are recorded through a view of the plugin API, so those modules are unchanged. What the jobs do and how often they run is unchanged. Until the first imports finish, the jobs that follow them are never overdue; after, the imports are not. The audit rotation is the active owner count divided by the 16 owners read each minute.
+  Each row keeps the last start and finish, the coverage count, the duration and a result category, and when the job last finished with a result GTD can stand on: complete, held, some notes unread, or not recorded. A run Obsidian refused or left incomplete does not move that time, so it neither counts as a check nor keeps the job from being overdue. A job is overdue when that time is more than three intervals old. The schedules registered inside the flow and request modules are recorded through a view of the plugin API, so those modules are unchanged. What the jobs do and how often they run is unchanged. Until the first imports finish, the jobs that follow them are never overdue; after, the imports are not. The audit rotation is the active owner count divided by the 16 owners read each minute.
 - **Folder copies.** GTD already copied the Contexts and Areas listings. It now also keeps the Projects folder listing the TODO audit reads (refreshed at most every 5 minutes) and the People folder listing the People follow reads each minute, in `gtd_folder_note_copies`. No new vault read was added.
 - **The in-step read.** [`application/in-step.ts`](../../plugins/gtd/application/in-step.ts) over [`adapters/in-step-sqlite.ts`](../../plugins/gtd/adapters/in-step-sqlite.ts), which only reads. It reports:
   - holds from every failure column, the Relationships tables and the TODO registry (a pending move is `move_pending`);
@@ -46,8 +46,8 @@ The owner can see, from GTD alone, whether GTD and Obsidian agree and why not. T
   - overdue jobs, the time since which every comparison has run, and the audit rotation.
 
   A gone entity's other holds are not listed separately. `readInStep` (RPC) and `gtd_read_in_step` (tool) return the same value.
-- **Words.** [`domain/hold-words.ts`](../../plugins/gtd/domain/hold-words.ts) words every category for its owner and section. [`test/hold-words.test.ts`](../../plugins/gtd/test/hold-words.test.ts) reads the categories GTD's code records and fails if any lacks its own words, or if words exist for a category nothing records.
-- **The view.** The *Obsidian* tab ([`in-step-panel.tsx`](../../plugins/gtd/in-step-panel.tsx)) is reached like the other views and refreshes each minute while visible. When all agree it says so in one line with the time of the last check. Otherwise it shows overdue checks and waiting changes first, then sections for holds, missing notes and notes GTD does not follow, each row linking to its page. The tab count is a small badge read as ", N to check" by a screen reader.
+- **Words.** [`domain/hold-words.ts`](../../plugins/gtd/domain/hold-words.ts) words every category in a few sentence forms, with the note and the section filled in, and says how each job's last run ended. [`test/hold-words.test.ts`](../../plugins/gtd/test/hold-words.test.ts) reads the categories GTD's code records and fails if any lacks its own words, or if words exist for a category nothing records.
+- **The view.** The *Obsidian* tab ([`in-step-panel.tsx`](../../plugins/gtd/in-step-panel.tsx)) is reached like the other views and refreshes each minute while visible. When all agree it says so in one line with the time of the last check. Otherwise it shows overdue checks and waiting changes first, then sections for holds, missing notes and notes GTD does not follow, each row linking to its page. A *Scheduled checks* disclosure says how each job's last run ended and when. The tab count is a small badge read as ", N to check" by a screen reader. When the view cannot be read, the tab shows `?`, read as ", state unknown", and the view says GTD's records could not be read, with Retry.
 
 ## Classification
 
@@ -181,11 +181,17 @@ Groups: *shows* reads GTD only; *changes GTD* commits in one GTD transaction wit
 - **A new Project note can take 5 minutes to appear as not followed, and a deleted one 5 minutes to appear as gone,** because the Projects folder copy comes from the TODO audit's cached listing. A restart lists it at once.
 - **A held Standard clears up to 5 minutes after the note is changed to match,** because Standards are re-read by the 5-minute version check.
 - **People notes no entity follows** arise only when two notes name one person: every other People note becomes a Person on the next pass.
-- **`plugin_requests`, `reactivation` and `history` record `complete` and no coverage count.** Their ticks log and swallow their own failures, and this slice does not change what jobs do.
+- **`plugin_requests`, `reactivation` and `history` are recorded as run, with the outcome not recorded,** and no coverage count. Their ticks log and swallow their own failures, and this slice does not change what jobs do. The view says so in words.
+- **The TODO audit and the projector catch Obsidian's failures inside each note,** so their runs record `complete` or `held` while Obsidian refuses. Those failures appear as holds on the notes, so the view does not say GTD and Obsidian agree.
+- **Request deliveries started by a new request, outside the minute's schedule, are not recorded.** The scheduled run that follows is.
 - **Changes waiting to be written are counted from when this GTD process first saw them,** so a restart starts their clock again. A restart cannot make the view report a change as waiting longer than it has.
 - **The mention providers' search and resolve are run through the fake host's registrations,** not through BB's composer.
 - **The bio and photo commands need Obsidian by design** until GTD copies a person's links and email. The copy holds no email today.
 - **A role for a People note GTD has not listed** needs Obsidian to confirm the note exists. With Obsidian refusing, it is refused plainly and saves nothing; the offline scenarios cover it.
+
+## Also fixed
+
+- **Conversation controls during an email refresh.** The rendered review found it. The Project page disabled every conversation control, and the Find and attach search, during each background email refresh: after a save, on returning to the tab, and every 5 minutes. A keyboard user's focus on one of them was dropped to the page, and a click was ignored. The controls are now disabled only while a change saves; GTD already handles a change made during a refresh. A refresh asked for during another runs after it, so a save is read back. Snooze dates were also checked at 6:30 pm in Vancouver, when UTC is already the next day: GTD, the panel's handler and its date field all use Vancouver's day. Scenarios and UI tests cover both.
 
 ## Not in this slice
 
@@ -195,13 +201,16 @@ Groups: *shows* reads GTD only; *changes GTD* commits in one GTD transaction wit
 
 ## Size
 
-Non-test GTD source (`.ts`/`.tsx`) was 13,412 lines before this slice and 13,936 after (+524), against a budget of about 420. CSS adds 12.
+Non-test GTD source (`.ts`/`.tsx`) was 13,412 lines before this slice and 13,926 after (+514), against a target of 450, including the correspondence fix above (+4). CSS adds 15.
 
-- **Added:** the in-step read and its store (+165), the view and tab (+118), the job record and its store (+89), the hold words (+63), `server.ts` wiring (+40, after deleting two dead helpers), folder copies (+34), the contract (+19), routes and page lines (+15).
+- **Added:** the in-step read and its store (+149), the view and tab, with the shared polling hook, the error state and the scheduled checks disclosure (+125), the job record and its store (+92), the hold words and job outcome words (+66), `server.ts` wiring (+39, after deleting two dead helpers), folder copies (+34), the contract (+19), page lines (+5).
 - **Removed:** the two local hold-word maps (−16), and in the ownership adapter the dead projection-path helper, net of the listing hook and the undelivered read (−3).
+- **Above the target:** the error state and `?` marker (+6), job outcome words and the disclosure that shows them (+10), the last good finish behind the review's fix (+5), and the polling hook shared by the tab and the view (+20, which replaced two copies). Each was asked for after the budget was set.
 
 ## Acceptance
 
 - [`features/offline.feature`](../../plugins/gtd/features/offline.feature): 7 scenarios on SQLite, as described above.
 - [`features/in-step.feature`](../../plugins/gtd/features/in-step.feature): agreement; one hold on each section listed and shown on its page; a hold leaving the list; gone and unfollowed notes; a folder Area and a child Area not reported gone; two People notes naming one person; waiting changes; overdue checks; the job record in catalog status, across a restart; a quiet pass logging nothing.
 - [`test/hold-words.test.ts`](../../plugins/gtd/test/hold-words.test.ts): words for every recorded category, and no words for categories nothing records.
+- The in-step feature also covers a check Obsidian refuses: the last check time does not move and the listing and People checks become overdue.
+- **Rendered review** ([`test/rendered-in-step.mjs`](../../plugins/gtd/test/rendered-in-step.mjs)), in a disposable BB with synthetic results in the contract's shape, at 1280 and 390 pixels: the tab reached by Tab and opened by Enter, focus on the heading, the agreeing line and the scheduled checks opened by keyboard, one hold of each section with links reached by Tab, missing and unfollowed notes, a list of 60 long names, the error state with `?` and Retry, and the Project page's status lines. The tab is read as "Obsidian, 12 to check" or "Obsidian, state unknown". Modes that need Obsidian Desktop were not run.
