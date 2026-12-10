@@ -269,8 +269,6 @@ export const rpcContract = defineRpcContract({
     input: versionedAction.extend({ name: projectName, operationId: z.uuid().optional() }),
     output: z.discriminatedUnion('state', [
       z.object({ state: z.literal('converted'), ...createdProject, undoToken: z.uuid() }).strict(),
-      z.object({ state: z.literal('action_kept'), ...createdProject }).strict(),
-      z.object({ state: z.literal('removal_unconfirmed'), ...createdProject, operationId: z.uuid() }).strict(),
       z.object({ state: z.literal('uncertain'), operationId: z.uuid() }).strict(),
       z.object({ state: z.enum(['changed', 'has_details', 'no_area', 'exists', 'blocked']) }).strict(),
     ]),

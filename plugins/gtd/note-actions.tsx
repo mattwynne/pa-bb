@@ -283,18 +283,6 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
           action: { label: 'Undo', onClick: event => runRestore.current?.(result.undoToken, event) },
         });
         break;
-      case 'action_kept':
-        closeProject(trigger);
-        setError(`Project created. The action could not be removed. Review the refreshed actions.`);
-        refresh();
-        refreshProjects();
-        break;
-      case 'removal_unconfirmed':
-        closeProject(trigger);
-        setError(`Project created. Check whether the action was removed.`);
-        setUncertainId(result.operationId);
-        refreshProjects();
-        break;
       case 'changed':
         closeProject(trigger);
         setError('The note changed. Review the refreshed action before creating a project.');
