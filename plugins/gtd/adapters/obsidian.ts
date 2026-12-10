@@ -2,7 +2,7 @@ import type { ActionTarget } from '../core/actions.ts';
 import { isPersonNotePath } from '../core/relationships.ts';
 import { contextColor, contextName, contextsFolder } from '../core/contexts.ts';
 import { posix } from 'node:path';
-import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { noteSection, noteSaveReceipt } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
@@ -49,6 +49,21 @@ export const noteEvidence = z.object({
 });
 type RpcInput = Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'];
 
+const rpcErrorEnvelope = z.object({ body: z.object({ ok: z.literal(false), error: z.object({
+  code: z.enum(['invalid', 'conflict', 'handler_error', 'forbidden']),
+  message: z.string(),
+}) }) });
+function rpcRefusal(error: unknown) {
+  if (error instanceof experimental_PluginRpcCallError) return error;
+  // Stock BB's server SDK preserves RPC failures in its HTTP error body.
+  return rpcErrorEnvelope.safeParse(error).data?.body.error;
+}
+/** Whether Obsidian refused a checked note read because the note has an unresolved sync conflict. */
+export function noteConflict(error: unknown) {
+  const refusal = rpcRefusal(error);
+  return refusal?.code === 'conflict' || refusal?.code === 'handler_error' &&
+    refusal.message === 'Inspect and resolve the note conflict before retrying.';
+}
 export function vaultRpc(sdk: BbPluginApi['sdk'], method: string, input: RpcInput, signal: AbortSignal) {
   return sdk.plugins.callRpc<unknown>({ pluginId: 'obsidian', method, input, outputSchema: z.unknown(), signal });
 }

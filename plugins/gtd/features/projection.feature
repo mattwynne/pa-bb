@@ -45,6 +45,12 @@ Feature: Obsidian shows what GTD decided
     Then the Project is Done in GTD
     And GTD shows that Obsidian is not yet updated for it
 
+  Scenario: A note with an unresolved sync conflict says why it is not updated
+    Given the note has an unresolved sync conflict in Obsidian
+    When I mark "Paint the fence" Done
+    Then the Project is Done in GTD
+    And GTD shows that Obsidian is not yet updated for it because of the sync conflict
+
   Scenario: A change made in Obsidian is not read back
     When someone moves the note into the Done folder in Obsidian
     Then "Paint the fence" is still Active in GTD

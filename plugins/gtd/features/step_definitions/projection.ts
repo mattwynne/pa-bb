@@ -66,6 +66,9 @@ When('the projection runs again', async function (this: GtdWorld) {
 Given('Obsidian refuses to move the note', function (this: GtdWorld) {
   this.vault!.refuseMoves = true;
 });
+Given('the note has an unresolved sync conflict in Obsidian', function (this: GtdWorld) {
+  this.vault!.conflicted.add(active + '.md');
+});
 When('someone moves the note into the Done folder in Obsidian', async function (this: GtdWorld) {
   const entries = this.vault!.entries;
   entries.set('Projects/Done/Paint the fence.md', entries.get(active + '.md')!);
@@ -124,6 +127,15 @@ Then('GTD shows that Obsidian is not yet updated for it', async function (this: 
   const shown = projects.find(project => project.title === 'Paint the fence');
   assert.equal(shown?.status, 'done');
   assert.equal(shown?.obsidian, 'not_updated');
+  assert.equal(shown?.obsidianReason?.code, 'move_refused');
+  assert.equal(this.pathOf('Paint the fence'), active + '.md');
+});
+Then('GTD shows that Obsidian is not yet updated for it because of the sync conflict', async function (this: GtdWorld) {
+  const { projects } = await this.catalog!.backend.readProjects(AbortSignal.timeout(1_000));
+  const shown = projects.find(project => project.title === 'Paint the fence');
+  assert.equal(shown?.obsidian, 'not_updated');
+  assert.deepEqual(shown?.obsidianReason, { code: 'conflict',
+    text: 'Obsidian has an unresolved sync conflict on the project note. GTD keeps its own copy and leaves the note alone until the conflict is resolved in Obsidian.' });
   assert.equal(this.pathOf('Paint the fence'), active + '.md');
 });
 Then('{string} is still Active in GTD', function (this: GtdWorld, title: string) {
@@ -198,5 +210,7 @@ Given('someone deletes the note for the Area {string} in Obsidian', function (th
 Then('GTD shows that Obsidian is not yet updated for the Area {string} because its note is missing', function (this: GtdWorld, title: string) {
   const listed = this.areaCatalog!.listed().find(area => area.title === title);
   assert.equal(listed?.obsidian, 'not_updated');
+  assert.equal(listed?.obsidianReason?.code, 'note_missing');
+  assert.match(listed!.obsidianReason!.text, /^The Area note is missing in Obsidian\./);
   assert.deepEqual(this.areaCatalog!.failures(), [{ reason: 'note_missing', count: 1 }]);
 });

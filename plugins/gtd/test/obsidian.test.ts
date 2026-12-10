@@ -154,3 +154,22 @@ test('the inventory ignores top-level status values and preserves path classific
   for (const entry of f.result.notes) delete entry.properties.status;
   assert.deepEqual((await f.backend.readProjects(signal())).projects, before.projects);
 });
+
+test('the projection holds a note Obsidian refuses for a sync conflict as a conflict, not as unavailable', async () => {
+  const { experimental_PluginRpcCallError } = await import('@get-bb/plugin-sdk');
+  const { obsidianVault, ProjectionHold } = await import('../adapters/project-obsidian.ts');
+  let failure: unknown;
+  const sdk = { plugins: { callRpc: async () => { throw failure; } } } as unknown as BbPluginApi['sdk'];
+  const vault = obsidianVault(sdk, 'one', '');
+  const held = async () => {
+    try { await vault.note('Projects/Active/Example.md', signal()); }
+    catch (error) { return error instanceof ProjectionHold ? error.reason : 'other'; }
+    return 'read';
+  };
+  failure = new experimental_PluginRpcCallError({ code: 'conflict', message: 'This note has an unresolved sync conflict.' });
+  assert.equal(await held(), 'conflict');
+  failure = { body: { ok: false, error: { code: 'conflict', message: 'Inspect and resolve the note conflict before retrying.' } } };
+  assert.equal(await held(), 'conflict');
+  failure = new experimental_PluginRpcCallError({ code: 'handler_error', message: 'Check source status.' });
+  assert.equal(await held(), 'other');
+});

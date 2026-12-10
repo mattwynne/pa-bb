@@ -15,6 +15,8 @@ export const projectSchema = z.object({
   areaIds: areaIdsSchema.optional(),
   /** Set when GTD could not yet bring the Obsidian note up to date. */
   obsidian: z.literal('not_updated').optional(),
+  /** Why the note is not updated: a hold category such as conflict, and the owner's words for it. */
+  obsidianReason: z.object({ code: z.string().min(1).max(64), text: z.string().min(1).max(400) }).strict().optional(),
   notePath: z.string().max(1024).optional(),
 }).strict();
 export type Project = z.infer<typeof projectSchema>;

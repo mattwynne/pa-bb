@@ -2,6 +2,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { AreaJournalEntry, AreaJournalValue, AreaOutcome, AreaStandard, AreaState, AreaStore } from '../application/areas.ts';
 import type { Area } from '../core/model.ts';
 import { pathKey } from '../core/path-key.ts';
+import { holdWords } from '../domain/hold-words.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 /** One Area as the import found it. `paths` are the earlier paths that refer to it. */
@@ -12,7 +13,8 @@ type Row = { id: string; generation: string; title: string; parent_id: string | 
 const state = (row: Row): AreaState => ({ id: row.id, title: row.title, parentId: row.parent_id, folder: row.folder === 1 });
 /** The listing shape. `notePath` is where Obsidian has the Area. */
 const listedArea = (row: Row): Area => ({ id: row.id, title: row.title, notePath: row.path,
-  ...(row.parent_id && { parentId: row.parent_id }), ...(row.failure && { obsidian: 'not_updated' as const }) });
+  ...(row.parent_id && { parentId: row.parent_id }), ...(row.failure && { obsidian: 'not_updated' as const,
+    obsidianReason: { code: row.failure, text: holdWords('area', 'note', row.failure) } }) });
 
 export function sqliteAreaStore(db: Db) {
   db.exec(`

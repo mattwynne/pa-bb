@@ -14,7 +14,7 @@ import type { ProjectState } from '../application/projects.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
 import { bindingId, productionActionRegistry, sameIdentity, projectIdKey, type Attempt, type Binding, type HoldReason, type Registry } from './project-action-registry.ts';
 import { pathKey } from '../core/path-key.ts';
-import { areaFromNote, noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
+import { areaFromNote, noteConflict, noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
 import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from './project-sqlite.ts';
 import type { ImportedArea, SqliteAreas } from './area-sqlite.ts';
 import type { AreaState } from '../application/areas.ts';
@@ -36,15 +36,6 @@ const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unw
 const digest = (input: unknown) => createHash('sha256').update(JSON.stringify(input)).digest('hex');
 type Selection = { vaultId: string; projectsFolder: string; areasFolder: string };
 class Hold extends Error { constructor(readonly reason: HoldReason) { super(reason); } }
-const moveErrorEnvelope = z.object({ body: z.object({ ok: z.literal(false), error: z.object({
-  code: z.enum(['invalid', 'conflict', 'handler_error', 'forbidden']),
-  message: z.string(),
-}) }) });
-function moveRpcError(error: unknown) {
-  if (error instanceof experimental_PluginRpcCallError) return error;
-  // Stock BB's server SDK preserves RPC failures in its HTTP error body.
-  return moveErrorEnvelope.safeParse(error).data?.body.error;
-}
 type Request = { id: string; generation: string; fingerprint: string; state: 'pending' | 'applied' | 'unchanged' | 'needs_attention' | 'local';
   action_id: string; effect: string; save_id: string | null };
 type Status = 'todo' | 'in_progress' | 'done';
@@ -81,10 +72,7 @@ function touches(ownerPath: string, path: string) {
 function reason(error: unknown): HoldReason {
   if (error instanceof Hold) return error.reason;
   if (error instanceof TodoSectionError) return error.reason === 'gtd_fault' ? 'gtd_fault' : 'section';
-  const refusal = moveRpcError(error);
-  if (refusal?.code === 'conflict' || refusal?.code === 'handler_error' &&
-      refusal.message === 'Inspect and resolve the note conflict before retrying.') return 'conflict';
-  return 'unavailable';
+  return noteConflict(error) ? 'conflict' : 'unavailable';
 }
 function tryRender(base: Registry['baseline'], items: BoundAction[]) {
   try { return renderTodo(base, items); } catch { return plainTodo(items, base.newline); }

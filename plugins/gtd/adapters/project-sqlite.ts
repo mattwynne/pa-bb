@@ -4,6 +4,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { JournalEntry, ProjectOutcome, ProjectState, ProjectStore } from '../application/projects.ts';
 import type { Area, AreaBackend, Project, ProjectBackend } from '../core/model.ts';
 import { pathKey } from '../core/path-key.ts';
+import { holdWords } from '../domain/hold-words.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 export type CatalogScope = { source: string; root: string; projectsFolder: string; areasFolder: string; areas?: Area[];
@@ -22,7 +23,7 @@ export function listedProject(project: ProjectState, failure?: string | null, no
   return { id: project.id, title: project.title, status: project.status, ...(notePath && { notePath }),
     ...(project.deferUntil !== null && { deferUntil: project.deferUntil }),
     ...(project.areaIds.length && { areaIds: project.areaIds }),
-    ...(failure && { obsidian: 'not_updated' as const }) };
+    ...(failure && { obsidian: 'not_updated' as const, obsidianReason: { code: failure, text: holdWords('project', 'note', failure) } }) };
 }
 
 export function sqliteProjectStore(db: Db) {

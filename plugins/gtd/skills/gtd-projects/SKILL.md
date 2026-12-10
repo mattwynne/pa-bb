@@ -18,7 +18,7 @@ Prefer `gtd_list_projects` for requests such as “list all my projects” or �
 
 ## GTD-owned Projects
 
-`bb gtd catalog status` shows whether GTD keeps its own Project catalog. After the one-time import it does: GTD is the record for each Project's title, status, Areas and deferral date, and saves every change at once, whether or not Obsidian is connected. Obsidian shows those values and catches up afterwards. A Project that has not caught up is listed with `obsidian: "not_updated"`; the GTD change still stands.
+`bb gtd catalog status` shows whether GTD keeps its own Project catalog. After the one-time import it does: GTD is the record for each Project's title, status, Areas and deferral date, and saves every change at once, whether or not Obsidian is connected. Obsidian shows those values and catches up afterwards. A Project or Area that has not caught up is listed with `obsidian: "not_updated"` and an `obsidianReason` code and plain-words text; the GTD change still stands. Code `conflict` means the note has an unresolved Obsidian sync conflict: inspect it with `obsidian_status` and its path. GTD updates the note once the conflict is resolved.
 
 - Change Projects only with GTD tools: `gtd_create_project_in_area` or `gtd_create_project_note` to create, `gtd_change_project` to rename (`name`), set status or set `areaPaths`, `gtd_defer_project` to defer, and `gtd_create_project_from_action` to convert an Action. A result of `applied` (or `deferred` for a deferral) means GTD saved it.
 - Never move or rename a Project note or its folder in Obsidian, or edit its `id`, `area` or `defer-until` properties. GTD does not read those changes back and Obsidian will be set back to match GTD.

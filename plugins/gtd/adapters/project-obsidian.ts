@@ -13,7 +13,7 @@ import { standardText } from '../core/standard-section.ts';
 import type { SqliteAreas } from './area-sqlite.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import { noteSection } from '../contract.ts';
-import { areaLookup, noteEvidence, projectFromNote, readVaultInventory, vaultRpc } from './obsidian.ts';
+import { areaLookup, noteConflict, noteEvidence, projectFromNote, readVaultInventory, vaultRpc } from './obsidian.ts';
 
 /** The vault operations the projection needs. Paths are vault-relative. */
 export interface ProjectVault {
@@ -528,7 +528,9 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
 const moveReply = z.object({ outcome: z.string() });
 /** The projection's vault boundary over the Obsidian plugin. */
 export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: string): ProjectVault {
-  const rpc = (method: string, input: Parameters<typeof vaultRpc>[2], signal: AbortSignal) => vaultRpc(sdk, method, input, signal);
+  // A note with an unresolved sync conflict is held for that reason, not as unavailable.
+  const rpc = (method: string, input: Parameters<typeof vaultRpc>[2], signal: AbortSignal) => vaultRpc(sdk, method, input, signal)
+    .catch(error => { throw noteConflict(error) ? new ProjectionHold('conflict') : error; });
   return {
     async inventory(folders, signal) {
       const result = await readVaultInventory(sdk, { vaultId: source, root, folders, metadataFolders: folders, metadataDepth: 2,
