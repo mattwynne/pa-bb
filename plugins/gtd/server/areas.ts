@@ -1,7 +1,7 @@
 import { type ActionTarget } from '../core/actions.ts';
 import { projectAreas } from '../core/area-presentation.ts';
 import { lookupAreaCorrespondence } from '../core/correspondence.ts';
-import { correspondenceOf } from '../core/correspondence-tools.ts';
+import { correspondenceOf } from '../application/correspondence-operations.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { actionTarget, areaStandardInput, rpcContract, reference, relationshipUpdate } from '../contract.ts';

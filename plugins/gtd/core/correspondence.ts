@@ -2,6 +2,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { z } from 'zod';
 import { bullet } from '../domain/conversation-note.ts';
 import { mailProvider } from '../domain/mail-links.ts';
+import { lookupCorrespondence } from '../application/correspondence-operations.ts';
 export { correspondenceDate, mailProvider } from '../domain/mail-links.ts';
 
 export const correspondenceLink = z.object({ title: z.string().min(1).max(1024), url: z.string().min(1).max(2048) }).strict();
@@ -25,7 +26,6 @@ export const mailStatus = z.discriminatedUnion('status', [
 export const correspondenceStatus = z.array(z.object({ url: correspondenceLink.shape.url, mail: mailStatus }).strict()).max(linkLimit);
 export type MailStatus = z.infer<typeof mailStatus>;
 
-const supportsMailLookup = (url: string) => mailProvider(url) !== null;
 
 type Entry = { title: string; url: string; returnDate?: string; line: string };
 /**
@@ -73,24 +73,6 @@ export function uniqueConversations<T extends { url: string }>(links: T[], mail:
   });
 }
 
-export async function lookupCorrespondence(
-  links: z.infer<typeof correspondenceLinks>['links'],
-  lookup: (url: string) => Promise<MailStatus>,
-  signal: AbortSignal,
-) {
-  const rows: z.infer<typeof correspondenceStatus> = new Array(links.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(4, links.length) }, async () => {
-    while (next < links.length) {
-      signal.throwIfAborted();
-      const index = next++;
-      const { url } = links[index]!;
-      rows[index] = { url, mail: supportsMailLookup(url) ? await lookup(url) : { status: 'unsupported' } };
-    }
-  }));
-  return rows;
-}
-
 export const areaNoteBudget = 12;
 export const areaMailBudget = 16;
 export const areaMailStatus = z.array(z.object({
@@ -108,7 +90,7 @@ export async function lookupAreaCorrespondence(
   const selected = new Map<string, z.infer<typeof correspondenceLink>>();
   for (const link of notes.flatMap(note => note.links ?? [])) {
     if (selected.size >= areaMailBudget) break;
-    if (supportsMailLookup(link.url)) selected.set(link.url, link);
+    if (mailProvider(link.url) !== null) selected.set(link.url, link);
   }
   const status = new Map((await lookupCorrespondence([...selected.values()], lookup, signal))
     .map(row => [row.url, row.mail]));

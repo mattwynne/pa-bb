@@ -27,7 +27,8 @@ import { pathKey } from '../../core/path-key.ts';
 import { projectConversations, type ProjectConversations } from '../../application/correspondence.ts';
 import { memoryConversationStore } from '../../adapters/conversation-memory.ts';
 import { sqliteConversationStore, type SqliteConversations } from '../../adapters/conversation-sqlite.ts';
-import { correspondenceActions } from '../../core/correspondence-tools.ts';
+import { correspondenceOperations } from '../../application/correspondence-operations.ts';
+import { conversationId } from '../../core/correspondence-tools.ts';
 import type { MailStatus } from '../../core/correspondence.ts';
 
 export const layout = { source: 'vault', root: '', projectsFolder: 'Projects', areasFolder: 'Areas' };
@@ -188,7 +189,7 @@ export class GtdWorld extends World {
   memoryConversations?: ReturnType<typeof memoryConversationStore>;
   conversations!: ProjectConversations;
   /** The saved conversations as the panel and the agent change them, with mail looked up in `mailbox`. */
-  mail!: ReturnType<typeof correspondenceActions>;
+  mail!: ReturnType<typeof correspondenceOperations>;
   /** The mail status the mail plugins report for each conversation URL; the rest have no unread mail. */
   mailbox = new Map<string, MailStatus>();
   /** GTD's clock: noon in Vancouver on 9 December 2026. */
@@ -247,8 +248,8 @@ export class GtdWorld extends World {
       ? (this.memoryConversations ??= memoryConversationStore(id => !!this.store.get(id))).store
       : (this.conversationCatalog = sqliteConversationStore(this.db as never)).store;
     this.conversations = projectConversations(conversations, value => createHash('sha256').update(value).digest('hex'));
-    this.mail = correspondenceActions(this.conversations, { project: ref => ref.id,
-      verify: async url => this.mailbox.get(url) ?? { status: 'ok', unread: 0, sender: null, latestAt: null } }, () => this.now);
+    this.mail = correspondenceOperations({ conversations: this.conversations, project: ref => ref.id,
+      mail: async url => this.mailbox.get(url) ?? { status: 'ok', unread: 0, sender: null, latestAt: null }, conversationId, clock: () => this.now });
   }
   /** The vault as the conversations' source: each Project note's three conversation sections. */
   get conversationSource() {

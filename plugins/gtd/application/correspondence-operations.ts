@@ -1,0 +1,162 @@
+import { GtdError } from '../domain/errors.ts';
+import { correspondenceDate, mailProvider } from '../domain/mail-links.ts';
+import type { Conversation, ConversationOutcome, ConversationState, ProjectConversations } from './correspondence.ts';
+
+type Reference = { source: string; id: string };
+type Link = { title: string; url: string };
+/** What a mail provider says of one conversation; GTD looks it up live and never stores it. */
+export type MailStatus = { status: 'ok'; unread: number; sender: string | null; latestAt: string | null; threadKey?: string }
+  | { status: 'unsupported' | 'account_missing' | 'account_mismatch' | 'not_found' | 'incomplete' | 'unavailable' };
+/** A Project's conversations as the panel and Inbox Zero read them, and why its note does not show them, if it waits. */
+export type ProjectCorrespondence = { active: { links: Link[] }; archived: { links: Link[] };
+  snoozed: { links: (Link & { returnDate: string })[] }; notUpdated?: { id: string; reason: string } };
+type Refused = Exclude<ConversationOutcome['state'], 'applied' | 'unchanged'>;
+type ChangeResult = { state: 'snoozed' | 'unsnoozed' | 'unchanged' }
+  | { state: 'blocked'; reason: 'not_listed' | 'archived' | 'unread' | 'mail_unavailable' | 'full' | 'date_due' | 'conflict' | 'import_waiting' };
+
+/** What the Mail operations need: GTD's saved conversations and catalog, the mail-status lookup and the clock. */
+export type CorrespondencePorts = {
+  conversations: ProjectConversations;
+  /** The Project's ID in GTD's catalog. */
+  project(input: Reference): string | undefined;
+  /** A conversation's mail status from its provider. */
+  mail(url: string): Promise<MailStatus>;
+  /** The ID GTD gives a saved URL. */
+  conversationId(url: string): string;
+  clock(): number;
+};
+
+/** What to do next after each refusal, in the words every door answers. */
+export const refusals: Record<Refused | 'unknown', string> = {
+  not_listed: 'List the project correspondence again and select the saved conversation ID.',
+  not_found: 'List the project correspondence again and select the saved conversation ID.',
+  unknown: 'Check the project reference with gtd_list_projects.',
+  snoozed: 'Unsnooze this conversation before archiving it.',
+  archived: 'Archived conversations cannot be snoozed.',
+  full: 'Nothing changed: Active is full. A project keeps at most 40 active and snoozed conversations together; archive one to make room.',
+  conflict: 'Nothing changed: this operationId was used for a different change. Use a fresh operationId.',
+  not_read: 'GTD has not finished importing the conversations from Obsidian. Try again shortly; bb gtd catalog status shows why.',
+};
+
+/** Snoozed by date, as pages showed it, and Archived newest first. */
+export const inState = (list: Conversation[], state: ConversationState) => state === 'archived'
+  ? list.filter(row => row.state === state).reverse()
+  : list.filter(row => row.state === state).sort((a, b) => (a.returnDate ?? '').localeCompare(b.returnDate ?? ''));
+
+/** The conversations as the panel and Inbox Zero read them: each list in GTD's order. */
+export const correspondenceOf = ({ conversations, notUpdated }: { conversations: Conversation[]; notUpdated?: { id: string; reason: string } }):
+  ProjectCorrespondence => ({
+  active: { links: inState(conversations, 'active').map(({ title, url }) => ({ title, url })) },
+  archived: { links: inState(conversations, 'archived').map(({ title, url }) => ({ title, url })) },
+  snoozed: { links: inState(conversations, 'snoozed').map(({ title, url, returnDate }) => ({ title, url, returnDate: returnDate! })) },
+  ...(notUpdated && { notUpdated }),
+});
+
+/** Each link's mail status, four lookups at a time; a link no provider serves is unsupported without a lookup. */
+export async function lookupCorrespondence<T extends { url: string }>(links: T[], lookup: (url: string) => Promise<MailStatus>,
+  signal: AbortSignal) {
+  const rows: { url: string; mail: MailStatus }[] = new Array(links.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, links.length) }, async () => {
+    while (next < links.length) {
+      signal.throwIfAborted();
+      const index = next++;
+      const { url } = links[index]!;
+      rows[index] = { url, mail: mailProvider(url) !== null ? await lookup(url) : { status: 'unsupported' } };
+    }
+  }));
+  return rows;
+}
+
+/** Each user operation on a Project's saved conversations, for every front door that offers it. */
+export function correspondenceOperations(ports: CorrespondencePorts) {
+  const app = ports.conversations;
+  /** The Project's conversations: `null` until the import, `undefined` for an unknown Project. */
+  const view = (input: Reference) => app.view(ports.project(input) ?? '');
+  /** The Project's conversations and the one with this ID, if it has it. */
+  const find = (input: Reference & { conversationId: string }) => {
+    const current = view(input);
+    return current && { current, row: current.conversations.find(row => ports.conversationId(row.url) === input.conversationId) };
+  };
+  const request = (input: Reference & { operationId: string }, url: string) =>
+    ({ requestId: 'conversation:' + input.operationId, projectId: ports.project(input)!, url });
+  const today = () => correspondenceDate(ports.clock());
+  const blocked = (state: Refused): ChangeResult => ({ state: 'blocked',
+    reason: state === 'not_found' || state === 'snoozed' ? 'not_listed' : state === 'not_read' ? 'import_waiting' : state });
+  const changed = (outcome: ConversationOutcome, state: 'snoozed' | 'unsnoozed'): ChangeResult =>
+    outcome.state === 'applied' ? { state } : outcome.state === 'unchanged' ? { state: 'unchanged' } : blocked(outcome.state);
+  /** Snooze a conversation, change its date, or return it to Active. A snooze needs its provider to confirm no unread mail. */
+  const change = async (input: Reference & { conversationId: string; operationId: string },
+    edit: { kind: 'snooze'; returnDate: string } | { kind: 'unsnooze' }, signal: AbortSignal): Promise<ChangeResult> => {
+    const found = find(input);
+    if (!found?.row) return blocked(found === null ? 'not_read' : 'not_listed');
+    const { row } = found;
+    if (edit.kind === 'unsnooze') return changed(app.unsnooze(request(input, row.url)), 'unsnoozed');
+    if (row.state === 'archived') return blocked('archived');
+    if (edit.returnDate <= today()) return { state: 'blocked', reason: 'date_due' };
+    if (!mailProvider(row.url)) return { state: 'blocked', reason: 'mail_unavailable' };
+    const mail = await ports.mail(row.url);
+    signal.throwIfAborted();
+    if (mail.status !== 'ok') return { state: 'blocked', reason: 'mail_unavailable' };
+    if (mail.unread) return { state: 'blocked', reason: 'unread' };
+    if (edit.returnDate <= today()) return { state: 'blocked', reason: 'date_due' };
+    return changed(app.snooze({ ...request(input, row.url), returnDate: edit.returnDate }), 'snoozed');
+  };
+  /** Look up mail for the active and snoozed conversations, and return each due or unread snoozed one to Active in one change. */
+  const refresh = async (input: Reference, signal: AbortSignal) => {
+    const before = view(input);
+    if (!before) throw new GtdError(before === null ? 'import_waiting' : 'invalid_source');
+    const snoozed = inState(before.conversations, 'snoozed');
+    const rows = await lookupCorrespondence([...inState(before.conversations, 'active'), ...snoozed], ports.mail, signal);
+    const mail = new Map(rows.map(({ url, mail }) => [url, mail]));
+    const date = today();
+    const due = snoozed.flatMap(({ title, url, returnDate }) => {
+      const status = mail.get(url);
+      const reason = returnDate! <= date ? 'date' as const : status?.status === 'ok' && status.unread > 0 ? 'unread' as const : undefined;
+      return reason ? [{ title, url, date: returnDate!, reason }] : [];
+    });
+    signal.throwIfAborted();
+    const moved = new Set(app.returnDue(ports.project(input)!, due.map(({ url, date }) => ({ url, returnDate: date }))));
+    const after = view(input)!;
+    return {
+      correspondence: correspondenceOf(after),
+      mail: inState(after.conversations, 'active').map(({ url }) => ({ url, mail: mail.get(url) ?? { status: 'unavailable' } as MailStatus })),
+      returned: due.filter(row => moved.has(row.url)).map(({ title, url, reason }) => ({ title, url, reason })),
+      snoozedMailIncomplete: inState(after.conversations, 'snoozed').some(row => row.returnDate! > date && mail.get(row.url)?.status !== 'ok'),
+    };
+  };
+  /** Move one conversation from Active to Archived: the store's outcome, or why GTD could not ask it. */
+  function archive(input: Reference & { conversationId: string; operationId: string }): ConversationOutcome {
+    const found = find(input);
+    if (!found?.row) return { state: found === null ? 'not_read' : 'not_listed' };
+    return app.archive(request(input, found.row.url));
+  }
+  /** Save a conversation its provider confirms. A repeated operation ID answers its first outcome. */
+  const add = async (input: Reference & { url: string; title: string; status?: 'active' | 'archived'; expectedHash?: string;
+    operationId: string }, signal: AbortSignal) => {
+    const { operationId } = input;
+    const notSaved = (code: Refused | 'unknown') => ({ state: 'not_saved' as const, operationId, nextAction: refusals[code],
+      ...(code === 'not_read' || code === 'unknown' ? { failure: { stage: 'project_read' as const, code: 'source_unavailable' as const } } : {}) });
+    const result = (outcome: ConversationOutcome) => outcome.state === 'applied'
+      ? { state: 'added' as const, operationId, status: outcome.conversation.state, conversationId: ports.conversationId(input.url) }
+      : outcome.state === 'unchanged' ? { state: 'already_linked' as const, status: outcome.conversation.state, conversationId: ports.conversationId(input.url) }
+        : outcome.state === 'full' ? { code: 'invalid_section' as const, nextAction: refusals.full } : notSaved(outcome.state);
+    if (!mailProvider(input.url)) return { code: 'unsupported' as const, nextAction: 'Supply a verified Fastmail or Gmail conversation URL.' };
+    const current = view(input);
+    if (!current) return notSaved(current === null ? 'not_read' : 'unknown');
+    // A repeated request returns its first outcome.
+    const prior = app.outcome('conversation:' + operationId);
+    if (prior) return result(prior);
+    if (input.expectedHash && input.expectedHash !== current.version) return { state: 'not_saved' as const, operationId, reason: 'changed' as const,
+      nextAction: 'Review the current correspondence before approving another write.' };
+    const existing = current.conversations.find(row => row.url === input.url);
+    if (existing) return { state: 'already_linked' as const, status: existing.state, conversationId: ports.conversationId(existing.url) };
+    const verified = await ports.mail(input.url);
+    signal.throwIfAborted();
+    if (verified.status !== 'ok') return { code: 'mail_unverified' as const, mailStatus: verified.status,
+      nextAction: 'Check the link and the connected mailbox before adding it.' };
+    return result(app.add({ ...request(input, input.url), title: input.title, state: input.status ?? 'active' }));
+  };
+  return { view, find, archive, change, refresh, add };
+}
+export type CorrespondenceOperations = ReturnType<typeof correspondenceOperations>;

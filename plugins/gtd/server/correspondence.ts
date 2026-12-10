@@ -1,5 +1,6 @@
 import { mailProvider, mailStatus, type MailStatus } from '../core/correspondence.ts';
-import { correspondenceActions, correspondenceOf, conversationId, registerCorrespondenceTools } from '../core/correspondence-tools.ts';
+import { conversationId, registerCorrespondenceTools } from '../core/correspondence-tools.ts';
+import { correspondenceOf, correspondenceOperations } from '../application/correspondence-operations.ts';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { rpcContract } from '../contract.ts';
 import { GtdError } from '../core/model.ts';
@@ -25,8 +26,8 @@ export function correspondenceSurface(guarded: BbPluginApi, gtd: Gtd) {
     pendingMail.set(url, lookup);
     return lookup;
   };
-  const mailActions = correspondenceActions(conversations, { project: ref => localProject(ref)?.project.id, verify: lookupMail },
-    reactivationClock);
+  const mailActions = correspondenceOperations({ conversations, project: ref => localProject(ref)?.project.id, mail: lookupMail,
+    conversationId, clock: reactivationClock });
   registerCorrespondenceTools(guarded, mailActions);
   return { lookupMail, rpc: {
       async findArchivedMail({ query }, context) {
