@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { Client, ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { createApi, descriptor, Failure, parseInput, readBack, scheduledTools, type Fetch, type LocalTool } from './scheduled.ts';
 
 const require = createRequire(import.meta.url);
 const timeout = 20_000;
@@ -24,15 +25,6 @@ function startTransport(token: string, allowWrites: boolean) {
     stderr: 'ignore',
     maxBufferSize: 1024 * 1024,
   });
-}
-
-class Failure extends Error {
-  readonly category: string;
-
-  constructor(category: string, message: string) {
-    super(message);
-    this.category = category;
-  }
 }
 
 function category(error: unknown) {
@@ -59,19 +51,32 @@ export function createConnection(
   initial: Configuration,
   log: (message: string) => void,
   transport: typeof startTransport = startTransport,
+  local: { tools?: LocalTool[]; fetch?: Fetch } = {},
 ) {
+  const localTools = new Map((local.tools ?? scheduledTools).map(tool => [tool.name, tool]));
+  const http: Fetch = local.fetch ?? ((url, init) => fetch(url, init));
   let configuration = initial;
   let lifetime = new AbortController();
   let disposed = false;
   let active: Promise<unknown> | undefined;
+
+  function admit() {
+    if (active) throw new Error('YNAB is busy. Try again when the current operation finishes.');
+    if (disposed) throw new Error('The YNAB plugin stopped. Try again after it reloads.');
+  }
+
+  async function exclusive<T>(work: Promise<T>) {
+    active = work;
+    try { return await work; }
+    finally { active = undefined; }
+  }
 
   async function run<T>(
     action: 'catalog' | 'plan_check' | 'tool_call',
     signal: AbortSignal | undefined,
     execute: (client: Client, operation: AbortSignal, token: string, setStage: (value: 'tool_call') => void) => Promise<T>,
   ): Promise<T> {
-    if (active) throw new Error('YNAB is busy. Try again when the current operation finishes.');
-    if (disposed) throw new Error('The YNAB plugin stopped. Try again after it reloads.');
+    admit();
     const operation = AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout), ...(signal ? [signal] : [])]);
     const { token, allowWrites } = configuration;
     const work = Promise.resolve().then(async () => {
@@ -95,9 +100,28 @@ export function createConnection(
         catch (error) { log(`YNAB connection_cleanup ${category(error)}`); }
       }
     });
-    active = work;
-    try { return await work; }
-    finally { active = undefined; }
+    return exclusive(work);
+  }
+
+  /** Runs one of the plugin's own tools against YNAB's REST API, without the community server. */
+  async function runLocal(tool: LocalTool, args: Record<string, unknown>, signal: AbortSignal) {
+    admit();
+    const operation = AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout), signal]);
+    const { token, allowWrites } = configuration;
+    return exclusive(Promise.resolve().then(async () => {
+      try {
+        if (!token) throw new Failure('unconfigured', 'Add a YNAB personal access token in the plugin’s BB settings.');
+        if (!allowWrites) throw new Failure('tool_unavailable', 'This tool is unavailable in the current YNAB configuration. Refresh the tool list.');
+        const result = await tool.execute(parseInput(tool, args), createApi(token, operation, http));
+        return boundedOutput({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] }, token);
+      } catch (error) {
+        const failure = error instanceof Failure ? error : undefined;
+        log(`YNAB ${tool.stage} ${failure?.category ?? 'unknown'}${failure?.status ? ` http_${failure.status}` : ''}`);
+        if (!failure) throw new Error(`YNAB did not confirm the result. ${readBack}`);
+        if (token && failure.message.includes(token)) throw new Error('YNAB returned a response that BB could not display safely. Check your plan before retrying a change.');
+        throw new Error(failure.message);
+      }
+    }));
   }
 
   async function catalog(client: Client, signal: AbortSignal) {
@@ -152,10 +176,21 @@ export function createConnection(
       });
     },
     list(signal?: AbortSignal) {
-      return run('catalog', signal, async (client, operation, token) =>
-        boundedOutput([...(await catalog(client, operation)).values()], token));
+      const writes = configuration.allowWrites;
+      return run('catalog', signal, async (client, operation, token) => {
+        const tools: unknown[] = [...(await catalog(client, operation)).values()];
+        if (writes) {
+          for (const tool of localTools.values()) {
+            if (tools.some(entry => (entry as Tool).name === tool.name)) throw new Failure('duplicate_tool', 'YNAB returned duplicate tool names.');
+            tools.push(descriptor(tool));
+          }
+        }
+        return boundedOutput(tools, token);
+      });
     },
     call(name: string, args: Record<string, unknown>, signal: AbortSignal) {
+      const tool = localTools.get(name);
+      if (tool) return runLocal(tool, args, signal);
       return run('tool_call', signal, async (client, operation, token, setStage) => {
         const tools = await catalog(client, operation);
         if (!tools.has(name)) throw new Failure('tool_unavailable', 'This tool is unavailable in the current YNAB configuration. Refresh the tool list.');
