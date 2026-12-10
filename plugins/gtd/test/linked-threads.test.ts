@@ -250,7 +250,7 @@ test('the Area creation retry finds a lost thread linked by the Area\'s ID, or b
     assert.deepEqual(await start(id, requestId), { threadId: lost.id }, id);
     // It reads the metadata of each thread linked by either, in the order BB lists them, and of no other.
     const candidates = [...d.threads.threads.values()].filter(thread => [id, home.id].includes((thread.area as { id?: string } | undefined)?.id ?? ''));
-    assert.deepEqual(d.threads.calls.filter(call => call.startsWith('getPluginMetadata')), candidates.map(thread => `getPluginMetadata ${thread.id}`), id);
+    assert.deepEqual(d.threads.calls, [...scan([[...d.threads.threads.keys()]], [[]]), ...candidates.map(thread => `getPluginMetadata ${thread.id}`)], id);
   }
   assert.ok(d.logs().every(line => line === 'warn GTD thread_create unconfirmed'));
 });
