@@ -263,7 +263,7 @@ test('before the import every door says what it waits for', async t => {
     ['warn GTD browse_inventory outcome=failed scope=projects elapsed_ms=0 correlation_id=* reason=import_waiting']);
 });
 
-test('while the first import runs, the panel is refused at once and the tool waits for it', async t => {
+test('while the first import runs, the panel and the tool are both refused at once', async t => {
   const installation = new Installation();
   t.after(() => installation.host.harness.lifecycle.dispose());
   const id = installation.project('Projects/Held.md');
@@ -278,11 +278,12 @@ test('while the first import runs, the panel is refused at once and the tool wai
   const settled = (call: Promise<unknown>) => Promise.race([call, new Promise(resolve => setTimeout(() => resolve('waiting'), 300))]);
   const { behavior } = installation.host.harness;
   assert.deepEqual(await settled(behavior.callRpc('changeProject', { source, id, change: { kind: 'done' } })), blockedUntilImport('running'));
+  // Deliberate change (slice 11): the tool refuses before write admission, as the panel does, instead of waiting for the import.
   const tool = behavior.callAgentTool('gtd_change_project', { source, id, status: 'done' }, { threadId: 'thr_caller' })
     .then(result => JSON.parse(typeof result === 'string' ? result : (result.content[0] as { text: string }).text));
-  assert.equal(await settled(tool), 'waiting');
+  assert.deepEqual(await settled(tool), blockedUntilImport('running'));
   release();
   installation.gate = undefined;
-  assert.deepEqual(await tool, { state: 'applied', project: { id, title: 'Held', status: 'done', areaIds: [], deferUntil: null } });
   await installation.projected();
+  assert.equal((await installation.tool('gtd_list_projects', { status: 'all' })).projects[0].status, 'active');
 });

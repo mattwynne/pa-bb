@@ -155,7 +155,9 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
       try {
         if (writes.closing() || context.signal.aborted) throw new GtdError('cancelled');
         const reads = name === changeNames[0];
-        const result = await (reads ? action(input,context.signal) : writes.withWrite(() => action(input,context.signal)));
+        // gtd_change_project refuses before write admission, as the panel does.
+        const result = await (reads ? action(input,context.signal) : name === changeNames[2] && !catalog.scope() ? imports.blockedUntilImport()
+          : writes.withWrite(() => action(input,context.signal)));
         return {content:[{type:'text' as const,text:JSON.stringify(result)}]};
       }
       catch(error){guarded.log.warn(name === changeNames[1] ? 'GTD project_defer not_confirmed' : 'GTD project_change not_confirmed');return {isError:true,content:[{type:'text' as const,text:safeChangeError(error)}]};}
