@@ -52,7 +52,7 @@ Manual link, unlink, the automatic link and accepting a suggestion commit to GTD
 
 - **Done** takes its candidates from the record and reads their current state from BB by ID. Before each archive, inside a per-thread lock shared with link commands, it checks the thread is still linked in the record and reads its state from BB by ID. The final check re-reads the record's threads by ID.
 - **The keep rule** is unchanged: an agent's Done never archives its own thread, or a linked thread whose archive would reach a thread mid-turn (running, queued, starting or stopping), including hidden workflow workers owned by it. To see what an archive would reach it keeps today's listing of BB's open threads, hidden included. That listing is the one remaining `threads.list` without `threadIds` outside the import and the lost-start lookup. The review found two gaps in it, now closed:
-  - BB lists by offset, so a thread leaving the open threads during the listing can move a later thread onto a page already read. The listing now reads every thread it listed by ID once it ends, and lists again (up to three times) if any left. A linked thread that is open but not in the listing is left open.
+  - BB lists by offset, so a thread leaving the open threads during the listing can move a later thread onto a page already read. The listing now reads every thread it listed by ID once it ends, and lists again (up to three times) if any left. A linked thread that was open when Done read it but is not in the complete listing was archived or deleted in between; Done leaves it alone and does not count it as left running.
   - Inside the per-thread lock, just before archiving, Done reads again by ID every thread the archive would reach, and leaves the thread open if a turn has started in any of them since the listing.
 - **The panel's Done** keeps nothing open, as before; it archives a thread mid-turn if the owner marks its Project Done in the panel. Unchanged by this slice.
 - **The creation retry** reads GTD's request row; failing that, the lost-start lookup above.
@@ -104,9 +104,11 @@ An independent read-only review checked the code against the requirements and ra
 - **A deleted thread stayed counted in `copyFailures`, fixed.**
 - **A start's metadata holding links of both kinds kept only the last, fixed;** GTD starts threads with one kind.
 - **Test wording.** A comment credited the refresh with what a second import did, and the "import keeps it" test passed through the BB copy rather than `keep`. Both corrected.
+- **A second look at the fix** found the skipped-page and late-turn gaps closed, no regression in recording starts (including the spawn reply racing BB's creation event), and one miscount, fixed: a thread left alone because it was archived during the listing was counted as left running.
 - **Left as known gaps:**
   - An event that arrives while the import walks BB can be overwritten by the walk's older copy. The next pass corrects it.
   - A link command racing the pass's lookup of a lost start, before GTD has recorded that start, can still see the start recorded from BB's metadata. It needs a caller to change a thread GTD has not yet recorded, within the lookup's round trip.
+  - The keep rule's two remaining windows, from a second look at the fix. A thread created under an idle linked thread after the listing (a new subthread that starts running) is not in what Done re-reads before the archive, and BB's archive reaches it; re-listing inside each lock would cost a full listing per thread. And one BB round trip remains between Done's last read and the archive, which GTD cannot close: BB has no conditional archive.
   - The per-thread lock is exercised in tests by changing GTD's record directly, not by a competing link command.
   - The tests' synthetic BB includes archived threads in a by-ID listing; that BB does so rests on the live measurement above.
 

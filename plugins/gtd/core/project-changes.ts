@@ -112,7 +112,7 @@ async function openThreads(bb: BbPluginApi, signal: AbortSignal) {
 export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts, signal: AbortSignal, keep?: string) {
   const ids = [...new Set(ports.linked().threads.map(ref => ref.threadId))];
   const current = await threadsById(bb.sdk, ids, signal);
-  const left = new Map<string, 'caller' | 'running'>();
+  const left = new Map<string, 'caller' | 'running' | 'unlisted'>();
   /** For an agent's Done, the threads each linked thread's archive would reach, as BB's open threads showed them. */
   const reach = new Map<string, string[]>();
   if (keep !== undefined) {
@@ -123,8 +123,9 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
       || t.lifecycleOwnerThreadId === id || t.visibility === 'hidden' && t.sourceThreadId === id).flatMap(t => under(t.id))];
     for (const id of ids) {
       if (!open.some(t => t.id === id)) {
-        // Opened since the listing: what its archive would reach is not known, so it is left open.
-        if (current.get(id) && current.get(id)!.archivedAt == null) left.set(id, 'running');
+        // Open when Done read it, but not in the complete listing after: archived or deleted in between. What its archive
+        // would reach is not known, so Done leaves it alone, and does not count it as left running.
+        if (current.get(id) && current.get(id)!.archivedAt == null) left.set(id, 'unlisted');
         continue;
       }
       const reached = under(id);
