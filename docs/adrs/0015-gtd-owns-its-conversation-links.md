@@ -1,12 +1,12 @@
 # 0015 — GTD owns the links to a Project's conversations
 
-**Status** · Accepted. First applied in [plan 054](../plans/054-gtd-threads-linked-to-a-project-or-area.md). Amends the live-source list in [ADR 0011](0011-show-gtd-from-its-own-copy.md#amendment-what-works-without-the-source).
+**Status** · Accepted. First applied in [plan 055](../plans/055-gtd-threads-linked-to-a-project-or-area.md). Amends the live-source list in [ADR 0011](0011-show-gtd-from-its-own-copy.md#amendment-what-works-without-the-source).
 
 ## Context
 
 A Project or Area has conversations of two kinds: email correspondence and BB threads. GTD already keeps its own record of a Project's email conversations. The links between BB threads and Projects or Areas lived somewhere else: in GTD's plugin metadata on each BB thread. To answer "the threads of this Project", GTD walked every thread in BB, and the Project page asked BB's sidebar list which threads it had loaded. GTD's view of its own Projects depended on a query to another domain at the moment it was needed.
 
-That walk was cheap (plan 054 measured about 0.2 s for 1,576 threads). Speed was not the reason to change it. The reason is coupling. A Project page, a read tool and Done should not have to know how another domain stores or lists its records, or be as available as that domain.
+That walk was cheap (plan 055 measured about 0.2 s for 1,576 threads). Speed was not the reason to change it. The reason is coupling. A Project page, a read tool and Done should not have to know how another domain stores or lists its records, or be as available as that domain.
 
 ## Decision
 

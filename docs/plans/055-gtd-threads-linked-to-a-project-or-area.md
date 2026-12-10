@@ -1,4 +1,4 @@
-# 054 — GTD keeps its own record of which BB thread belongs to which Project or Area
+# 055 — GTD keeps its own record of which BB thread belongs to which Project or Area
 
 **Status** · 17a implemented; verification, review and go-live in progress. 17b (the pages) follows. Follows [053](053-gtd-cli-and-last-handlers-one-operation.md). Decision: [ADR 0015](../adrs/0015-gtd-owns-its-conversation-links.md).
 
