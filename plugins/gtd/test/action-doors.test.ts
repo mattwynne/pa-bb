@@ -172,6 +172,21 @@ test('changeAreaAction answers an Area change without an undo', async t => {
   assert.deepEqual(await change({ change: { operation: 'add', text: 'Rake the leaves' } }), { answer: { outcome: 'saved_in_gtd' }, logs: [] });
   assert.deepEqual(await change({ change: { operation: 'edit', line: 1, version, status: 'todo' } }), { answer: { outcome: 'not_saved', reason: 'changed' }, logs: [] });
   assert.deepEqual(await change({ change: { operation: 'add', text: 'X' } }, { source, id: 'area-nope' }), { answer: { outcome: 'not_saved', reason: 'unavailable' }, logs: [] });
+  // The same Area completion through changeNoteAction offers its undo; an in-progress Action names its earlier status.
+  const note = async (input: object) => answer(d, d.rpc('changeNoteAction', { ...A, operationId: randomUUID(), ...input }));
+  const fresh = await d.rpc('readNoteActions', A);
+  const open = fresh.actions.find((action: { text: string }) => action.text === 'Rake the leaves').line;
+  const done = await note({ change: { operation: 'edit', line: open, version: fresh.version, status: 'done' } });
+  assert.match(done.answer.completionVersion, /^[a-f0-9]{64}$/);
+  assert.deepEqual({ ...done, answer: { ...done.answer, completionVersion: 'v' } }, { answer: { outcome: 'saved_in_gtd', completionVersion: 'v' }, logs: [] });
+  assert.deepEqual(await note({ change: { operation: 'add', text: 'Wash the windows' } }), { answer: { outcome: 'saved_in_gtd' }, logs: [] });
+  const started = await d.rpc('readNoteActions', A);
+  const next = started.actions.find((action: { text: string }) => action.text === 'Wash the windows').line;
+  assert.deepEqual(await note({ change: { operation: 'edit', line: next, version: started.version, status: 'in_progress' } }), { answer: { outcome: 'saved_in_gtd' }, logs: [] });
+  const progressing = await d.rpc('readNoteActions', A);
+  const finished = await note({ change: { operation: 'edit', line: next, version: progressing.version, status: 'done' } });
+  assert.deepEqual({ ...finished, answer: { ...finished.answer, completionVersion: 'v' } },
+    { answer: { outcome: 'saved_in_gtd', completionVersion: 'v', previousStatus: 'in_progress' }, logs: [] });
 });
 
 test('the Action tools answer each outcome with its operation ID', async t => {
