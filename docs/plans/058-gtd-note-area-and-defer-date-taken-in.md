@@ -9,7 +9,7 @@ Not in this slice: renamed notes, notes moved between status folders, new Projec
 ## Decisions
 
 1. **The note's Area files the Project.** A second Area files it under both, deleting the Area leaves it under none, and a child Area is named like any other. A note's Area is matched by link or exact name only, as GTD already reads Area links. A nested note that is not an Area is not one, and a note edit never creates a child Area.
-2. **An Area GTD cannot match is never guessed.** The Project stays where it is, the note is not rewritten, and the out-of-step view says so (`area_unmatched`).
+2. **An Area GTD cannot match is never guessed.** The Project stays where it is, the note is not rewritten, and the out-of-step view says so (`area_unmatched`). So does a note that names more Areas than a Project can be filed under, eight (`area_refused`); a date GTD's Defer refuses is held as one it cannot read.
 3. **The note's defer date is the wake date,** through the same operations as GTD's Defer and status change:
    - A future date on an Active Project defers it, and its note moves to the Deferred folder.
    - Deleting the date from a Deferred Project, or giving it today or a passed date, makes it Active now.
@@ -19,7 +19,7 @@ Not in this slice: renamed notes, notes moved between status folders, new Projec
 4. **What is an edit.** For each Project, GTD keeps each field as the note had it when GTD last wrote it or took it in, and what that meant. The note's field is an edit only when its text and its meaning both differ. Another way of writing the same Areas, or the same date, is adopted silently. So is a note that already says what GTD has. GTD's own writes are never taken back.
 5. **GTD never overwrites an edit it has not taken in.** The projector writes `area` or `defer-until` only when the note still means what GTD last wrote or took in, or already means what GTD has. Otherwise it leaves that field as it is and makes every other change: a rename, a move, the other field.
 6. **When both sides changed the same field, the later one wins, in GTD and in the note, with no hold.** GTD cannot see when a note was edited, so "later" is the order in which the changes reached GTD. GTD's change wins when it came after the last time GTD found the note unedited; the note's edit wins otherwise. GTD's changes are counted by its journal, never by file times. Two gaps follow from this order (see [Known gaps](#known-gaps)). When GTD's change wins, GTD logs that it dropped an edit, with the field and no names: `GTD note_fields stage=projection outcome=dropped field=area`.
-7. **A difference from before this slice waits until one side changes it.** At its first start on this build GTD records, for every Project, its own values and no note text. A note that means the same is adopted on its first look. One that differs is held (`note_differs_area` or `note_differs_defer`), and the note is left as it is. Then a later edit in the note is taken in, and a later change in GTD wins.
+7. **A difference from before this slice waits until one side changes it.** At its first start on this build GTD records, for every Project, its own values and no note text. A Project still marked for projection is recorded from before every GTD change, so a change GTD had not yet written is still written. A note that means the same is adopted on its first look. One that differs is held (`note_differs_area` or `note_differs_defer`), and the note is left as it is. Then a later edit in the note is taken in, and a later change in GTD wins.
 8. **A link to an Area note renamed in Obsidian still names that Area.** When the owner renames an Area note in Obsidian, Obsidian rewrites the links to it in Project notes, and GTD's Area check later moves the note back to the Area's name.
    - A link to a live note that declares an Area's ID names that Area.
    - When GTD moves an Area's note back to its name, after finding it by its ID, it records the name the owner gave it as a name the Area once had.
@@ -32,6 +32,7 @@ Not in this slice: renamed notes, notes moved between status folders, new Projec
 ### Words
 
 - `area_unmatched`: "The project note names an Area GTD does not have. GTD keeps the project filed where it is and leaves the note's Areas as they are until the Area is corrected in Obsidian or the project is filed in GTD."
+- `area_refused`: "GTD cannot file the project under the Areas the project note names; a project can be filed under eight at most. GTD keeps the project filed where it is and leaves the note's Areas as they are until they are changed in Obsidian or the project is filed in GTD."
 - `defer_unreadable`: "GTD cannot read the defer date in the project note as a date. GTD keeps its own and leaves the note's date as it is until the date is corrected in Obsidian or the project is deferred in GTD."
 - `defer_passed`: "The defer date in the project note has already passed, so GTD leaves the project Active. GTD leaves the note's date as it is until the date is changed in Obsidian or the project is deferred in GTD."
 - `defer_status`: "The project note has a defer date, but the project is Someday or Done in GTD, and a date does not change that. GTD leaves the note's date as it is until it is removed in Obsidian or the project's status is changed in GTD."
@@ -57,11 +58,11 @@ A note held for more than one reason shows each sentence, in one entry.
 - **The defer date in the note is the date GTD wakes the Project:** moving it; a date on an Active Project defers it into the Deferred folder; deleting it, or moving it to today, wakes it now; an unreadable date; a passed date; a date on a Someday or Done Project.
 - **GTD takes an edit in within the minute after Obsidian lists it:** with 44 Projects, four edits, each taken in at the next minute's look. Without the per-minute listing, this scenario fails.
 - **GTD never overwrites a note edit it has not taken in:** an Area edit survives a rename, a move to Someday and a deferral made in GTD before GTD looks; a defer date edit survives a rename and a filing; what GTD itself writes is not taken back.
-- **When the note and GTD both change the same thing, the change that reached GTD later wins:** a filing in GTD after the note's edit stands in both, and logs one dropped edit; a note edited after a GTD change that Obsidian refused to save stands in both.
+- **When the note and GTD both change the same thing, the change that reached GTD later wins:** a filing in GTD after the note's edit stands in both, and logs one dropped edit; a note edited after a GTD change that Obsidian refused to save stands in both; a GTD change Obsidian had not yet saved when GTD started taking in note edits is still written.
 - **A difference from before GTD took in note edits waits until one side changes it:** it is shown and kept through other changes; a later note edit is taken in; a later filing in GTD is written.
 - **A link to an Area note renamed in Obsidian still names that Area:** in both orders of reading, with no notice and one stale link rewritten; the owner's added Area is kept; a name another Area has now names that Area; a name only another Area once had is not matched.
 
-The scenarios that check GTD's log lines also check that no line holds a Project or Area name or a path. Unit tests pin the decision table, the earlier-name rule, the per-minute listing's memory of values already looked at, and the words.
+The scenarios that check GTD's log lines also check that no line holds a Project or Area name or a path. Unit tests pin the decision table, the earlier-name rule, the per-minute listing's memory of values already looked at (a copy sharing a Project's ID included), a refused take-in held once, and the words.
 
 ### Expectations changed, and why
 
@@ -90,9 +91,9 @@ Inbox Zero's own tests, run unedited against this build and the build before: 6 
 
 ## Size
 
-Non-test GTD source is 16,864 lines, against 16,389 at the slice's base (+475), counted as `.ts`, `.tsx`, `.css`, `.mjs` and `.js` under `plugins/gtd` outside `test/`, `features/`, `docs/` and `skills/`:
+Non-test GTD source is 16,875 lines, against 16,389 at the slice's base (+486), counted as `.ts`, `.tsx`, `.css`, `.mjs` and `.js` under `plugins/gtd` outside `test/`, `features/`, `docs/` and `skills/`:
 
-- **New behaviour: +390.** The decisions, meanings and take-in, the projector's guard and baselines, the baseline store and its seeding, the per-minute listing's look at edited notes, the earlier-name rule and its record, the out-of-step join, the catalog check's reasons and six sets of words.
+- **New behaviour: +401.** The decisions, meanings and take-in, the projector's guard and baselines, the baseline store and its seeding, the per-minute listing's look at edited notes, the earlier-name rule and its record, the out-of-step join, the catalog check's reasons and seven sets of words. The review's fixes added 11 of these.
 - **Port declarations and wiring: +82.** The take-in's, baseline store's and Area names' ports, the ownership adapter's take-in port, and their wiring in `server/compose.ts` and `server/sync.ts`.
 - **Everything else: +3.** One helper that reads a link's target, now shared by both Area lookups.
 
@@ -105,6 +106,10 @@ Non-test GTD source is 16,864 lines, against 16,389 at the slice's base (+475), 
 - **A note GTD has never looked at is left to the rotation** for its first look, so edits in the first rotation after this build starts may take up to about 12 minutes.
 - **A recorded earlier name blocks that name for another Area,** as every earlier path an Area has held already does.
 - **Obsidian's metadata cache can lag** the file; the rotation covers a listing that shows an old value.
+- **An old copy of a note that comes back is taken in as an edit.** GTD keeps only the text it last wrote, so a stale device's copy, or a copy restored when resolving a sync conflict, that reaches GTD after GTD's change files the Project or moves its date back, with no notice. This is "the change that reached GTD later wins" applied to an old copy.
+- **A half-typed value can be taken in.** A look during a pause in typing reads what the note says then: a deleted date wakes a Deferred Project before the new date defers it again; `[[Garden]]` on the way to `[[Garden Shed]]` files under Garden, and if Garden Shed is not an Area the hold keeps Garden.
+- **A late-evening postponement can lose to the midnight wake.** A date moved just before the old one falls due, and looked at after GTD's midnight wake, is dropped and logged as a GTD change that came later.
+- **A Project named exactly like an Area.** A bare `[[Kitchen]]` is ambiguous to the projector when a Project note shares the Area's name, so the next projection rewrites an adopted `[[Kitchen]]` to the Area's path, as the projector already did.
 
 ## Candidates
 
@@ -112,7 +117,19 @@ Non-test GTD source is 16,864 lines, against 16,389 at the slice's base (+475), 
 
 ## Review
 
-To follow.
+One independent, read-only review of the slice's code before going live. Nine findings:
+
+1. **A GTD change not yet written at the first start would never be written** and would be held as an old difference: the start recorded every Project from the latest GTD change. Fixed: a Project still marked for projection is recorded from before every change. A scenario covers it, and fails without the fix.
+2. **An old copy of a note that comes back undoes a change GTD made and wrote,** with no notice. Recorded under [Known gaps](#known-gaps): it is the agreed rule applied to an old copy.
+3. **A take-in GTD's command refuses showed nothing,** and the note's value was never written or taken in (nine Areas). Fixed: held with words (`area_refused`), logged once.
+4. **A half-typed value can be taken in.** Recorded under known gaps; waiting for a value to settle would slow every edit.
+5. **A hold that stands is not decided again until its text changes,** even after the Area it names appears. Already a known gap, as its words say.
+6. **An earlier name recorded for an Area blocks that name for a new Area.** Already a known gap.
+7. **A copy that shares a Project's ID sent the Project to be looked at every minute,** and a minute the edited notes used up sent the rotation back to its start. Fixed: every note listed with the ID counts as one, and the rotation resumes where it stopped.
+8. **A Project named exactly like an Area.** Recorded under known gaps; the rewrite is the projector's existing behaviour.
+9. **Midnight's wake beats a postponement typed just before** and looked at after. The agreed rule; recorded under known gaps.
+
+It found no way to change a Someday or Done Project's status, to change GTD or rewrite the note for an unmatched Area or unreadable date, to take GTD's own write back as an edit, to make GTD and the note undo each other in turn, to take in a half-synced file, or to file a Project under the wrong Area by an earlier name.
 
 ## Go-live
 
