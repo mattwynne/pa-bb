@@ -1882,6 +1882,7 @@ try {
       await actions.getByRole('status').getByText('Could not load actions. Check the Area note in Obsidian.').waitFor();
       await openArea('Folder');
       await actions.getByText('Add an Area note in Obsidian to record actions.').waitFor();
+      await page.screenshot({ path: join(artifacts, `area-folder-only-${width}.png`) });
       actionState = 'empty';
       await openArea('Learning');
       await actions.getByText('No actions recorded.').waitFor();
