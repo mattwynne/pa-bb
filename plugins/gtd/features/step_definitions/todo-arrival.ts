@@ -9,7 +9,9 @@ type Call = { method: string; path?: string; section: boolean };
 type Action = { text: string; status: string; id: string };
 type ArrivalWorld = GtdWorld & { installation?: Installation; calls: Call[]; paths: Map<string, string>;
   /** Each action's ID by owner and text, as the last edit found them. */
-  actionIds: Map<string, Map<string, string>>; loggedAt: number; perLook: Call[][] };
+  actionIds: Map<string, Map<string, string>>; loggedAt: number; perLook: Call[][];
+  /** The line the owner cut, and the note as it was before. */
+  cut?: { line: string; before: string } };
 
 const todo = (titles: string[]) => `## TODO\n\n${titles.map(title => `- [ ] ${title}\n`).join('')}`;
 const db = (world: ArrivalWorld) => world.installation!.host.bb.storage.database();
@@ -128,6 +130,16 @@ Given("Obsidian's folder counter does not move", async function (this: ArrivalWo
 Given('Obsidian declines to show the version of the note of {string}', function (this: ArrivalWorld, name: string) {
   this.installation!.declinedNotes.add(pathOf(this, name));
 });
+Given('{string} in the note of {string} has the context {string}, and GTD has taken that in',
+  async function (this: ArrivalWorld, title: string, name: string, context: string) {
+    const path = pathOf(this, name);
+    setNote(this, path, text => text.replace(`- [ ] ${title}\n`, `- [ ] ${title} [[Contexts/${context}]]\n`));
+    for (let i = 0; i < 2 * rotation(this); i++) {
+      await look(this);
+      if ((await read(this, path)).actions.some(action => action.text === `${title} [[Contexts/${context}]]`)) return;
+    }
+    assert.fail(JSON.stringify((await read(this, path)).actions));
+  });
 Given("Obsidian answers neither its folder counter nor a note's version", function (this: ArrivalWorld) {
   this.installation!.folderCounter = 'refused';
   this.installation!.versionsRefused = true;
@@ -154,6 +166,21 @@ When('the owner deletes the second {string} line in the note of {string}', funct
 });
 When('the owner writes under another heading in the note of {string}', function (this: ArrivalWorld, name: string) {
   setNote(this, pathOf(this, name), text => text.replace('## TODO\n', '## Notes\n\nThe shop shuts at six.\n\n## TODO\n'));
+});
+When('the owner cuts the line {string} from the note of {string}', function (this: ArrivalWorld, title: string, name: string) {
+  const path = pathOf(this, name), before = this.installation!.notes.get(path)!;
+  const line = before.split('\n').find(line => line.startsWith('- [') && line.slice(6).startsWith(title))!;
+  assert.ok(line, title);
+  this.cut = { line, before };
+  setNote(this, path, text => text.replace(line + '\n', ''));
+});
+When('the owner pastes the line {string} below {string} in the note of {string}', function (this: ArrivalWorld, title: string, below: string, name: string) {
+  assert.ok(this.cut!.line.slice(6).startsWith(title));
+  setNote(this, pathOf(this, name), text => text.replace(new RegExp(`(- \\[.\\] ${below}[^\\n]*\\n)`), `$1${this.cut!.line}\n`));
+});
+When('the owner pastes the line {string} back where it was in the note of {string}', function (this: ArrivalWorld, title: string, name: string) {
+  assert.ok(this.cut!.line.slice(6).startsWith(title));
+  setNote(this, pathOf(this, name), () => this.cut!.before);
 });
 When('the owner rewords {string} as {string} in the note of {string}', function (this: ArrivalWorld, from: string, to: string, name: string) {
   setNote(this, pathOf(this, name), text => text.replace(`] ${from}\n`, `] ${to}\n`));
@@ -223,6 +250,14 @@ Then('{string} in {string} is the action that was {string}', async function (thi
   const path = pathOf(this, name);
   assert.equal((await read(this, path)).actions.find(action => action.text === now)?.id, this.actionIds.get(path)!.get(before));
 });
+Then('{string} in {string} is the action that was {string}, with the context {string}',
+  async function (this: ArrivalWorld, now: string, name: string, before: string, context: string) {
+    // An Action's Contexts are links in its line.
+    const path = pathOf(this, name), withContext = (title: string) => `${title} [[Contexts/${context}]]`;
+    const action = (await read(this, path)).actions.find(action => action.text === withContext(now));
+    assert.ok(action, withContext(now));
+    assert.equal(action.id, this.actionIds.get(path)!.get(withContext(before)));
+  });
 Then('GTD asked Obsidian once whether its folders changed, and checked no note\'s version', function (this: ArrivalWorld) {
   const [calls] = this.perLook;
   assert.equal(calls!.filter(call => call.method === 'inventoryRevision').length, 1);
@@ -249,7 +284,7 @@ Then('GTD checked the version of {int} notes in that look', function (this: Arri
 });
 Then('GTD logged that it took in {int} note at once, with counts only', function (this: ArrivalWorld, count: number) {
   const lines = messages(this).map(entry => entry.message).filter(message => message.startsWith('GTD todo_changes stage=look'));
-  assert.deepEqual(lines, [`GTD todo_changes stage=look outcome=taken_in notes=${count} held=0 swept=${owners(this)}`]);
+  assert.deepEqual(lines, [`GTD todo_changes stage=look outcome=taken_in notes=${count} held=0 swept=${count} settling=0`]);
   for (const message of messages(this).map(entry => entry.message))
     assert.ok(!/Errand|Garden|Home|Buy paint|Call Alex|Projects\/|Areas\//.test(message), message);
 });
