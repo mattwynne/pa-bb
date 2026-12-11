@@ -193,8 +193,8 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
       try { await vault.note(path, signal); } catch (error) {
         signal.throwIfAborted();
         if (error instanceof ProjectionHold && error.reason === 'conflict') conflicted.push(path);
-        // Obsidian could not say: the copy stays as it was until the next look.
-        else { unlistedLookedAt = key; unlistedCheckedAt = Date.now(); return; }
+        // Obsidian could not say: the copy stays as it was, and the next minute looks again.
+        else return;
       }
     }
     unlistedLookedAt = key; unlistedCheckedAt = Date.now();

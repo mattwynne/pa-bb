@@ -13,7 +13,7 @@ export function sqliteInStepStore(db: Db): InStepStore {
     SELECT * FROM (
       SELECT 'project' AS owner, id, title AS name, 'note' AS part, failure AS reason FROM gtd_projects WHERE failure IS NOT NULL
       UNION ALL SELECT 'area', id, title, 'note', failure FROM gtd_areas WHERE failure IS NOT NULL
-      UNION ALL SELECT 'area', id, title, 'note', companion_failure FROM gtd_areas WHERE companion_failure IS NOT NULL AND companion = 0
+      UNION ALL SELECT 'area', id, title, 'note', companion_failure FROM gtd_areas WHERE companion_failure IS NOT NULL AND companion = 0 AND failure IS NULL
       UNION ALL SELECT 'person', id, name, 'person', failure FROM gtd_people WHERE failure IS NOT NULL
       UNION ALL SELECT 'area', s.area_id, a.title, 'standard', s.failure FROM gtd_area_standards s JOIN gtd_areas a ON a.id = s.area_id
         WHERE s.failure IS NOT NULL

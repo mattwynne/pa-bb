@@ -186,7 +186,8 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
     },
     /** The Areas whose note GTD has not yet read: an Area added after the import. */
     unread<T extends { id: string }>(notes: T[]) {
-      return store.transaction(() => notes.filter(note => !store.standard(note.id)));
+      // A note found in a sync conflict waits for the full check, so Obsidian is not asked about it every minute.
+      return store.transaction(() => notes.filter(note => !store.standard(note.id) && unreadable.get(note.id) !== 'conflict'));
     },
     save({ requestId, id, text, expectedVersion }: { requestId: string; id: string; text: string; expectedVersion: string }): StandardOutcome {
       const draft = rules.normalize(text);
@@ -227,6 +228,16 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
           version = await source.noteVersion(path, signal);
           // Only a note that changed is read. A section GTD could not read waits for the note to change too; a note held
           // for a sync conflict is read once the conflict is resolved, whatever it then holds.
+          // A conflict resolved by removing the note stops holding: the note is missing, not in conflict.
+          if (version === null && row?.failure === 'conflict') {
+            if (store.transaction(() => {
+              const now = current(id);
+              if (JSON.stringify(now) !== JSON.stringify(seen)) return false;
+              store.putStandard(id, { ...now, failure: null });
+              return true;
+            })) counts.cleared++;
+            return;
+          }
           if (version === null || row?.failure !== 'conflict' && version === (row ? row.version : unreadable.get(id))) return;
           const read = await source.readStandard(path, signal);
           if (!read) return;

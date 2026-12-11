@@ -153,6 +153,10 @@ Then('GTD\'s check of the Area notes held {int} note(s) and found nothing unread
 When('the sync conflict on {string} is resolved in Obsidian', function (this: StandardWorld, path: string) {
   this.vault!.conflicted.delete(path);
 });
+When('the sync conflict on {string} is resolved in Obsidian by removing the note', function (this: StandardWorld, path: string) {
+  this.vault!.conflicted.delete(path);
+  this.vault!.entries.delete(path);
+});
 Then('the journal records that GTD took in the Standard of {string} once', function (this: StandardWorld, title: string) {
   const observed = standardJournal(this).filter(entry => entry.command === 'standard_observed');
   assert.deepEqual(observed.map(entry => entry.areaId), [this.area(title).id]);

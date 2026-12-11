@@ -148,6 +148,15 @@ Feature: An Area's Standard is GTD's
       And the Standard of "Home" is "Sweep weekly."
       And nothing was written to the vault
 
+    Scenario: A sync conflict resolved by removing the note stops holding the Standard
+      Given Obsidian has an unresolved sync conflict on "Areas/Home.md"
+      When GTD checks the Area notes
+      Then GTD shows that the Standard of "Home" waits because conflict
+      When the sync conflict on "Areas/Home.md" is resolved in Obsidian by removing the note
+      And GTD checks the Area notes
+      Then GTD shows nothing waiting for Standards
+      And the Standard of "Home" is "Sweep weekly."
+
   @installation
   Rule: In the installed plugin
 

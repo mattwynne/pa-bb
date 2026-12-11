@@ -163,7 +163,8 @@ export function projectConversations(store: ConversationStore, digest: (value: s
     async refresh(notes: { id: string; path: string; version: string }[], source: ConversationSource, signal: AbortSignal) {
       const counts = { takenIn: 0, unread: 0, held: 0, cleared: 0 };
       await inTurn(notes, async ({ id, path, version }) => {
-        if (store.transaction(() => !store.imported() || current(id).version === version)) return;
+        // A note held for a sync conflict is read once it is resolved, whatever it then holds.
+        if (store.transaction(() => !store.imported() || current(id).version === version && current(id).failure !== 'conflict')) return;
         const seen = snapshot(id);
         try {
           const read = await source.read(path, signal);

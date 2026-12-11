@@ -15,6 +15,8 @@ type ConversationWorld = GtdWorld & {
   seen?: Map<string, { list: Set<string>; baseline: Set<string> }>;
   /** A note that comes to have an unresolved sync conflict just after the TODO audit reads it. */
   conflictAfterAudit?: string;
+  /** The note as GTD last read it, before the edit the conflict came with. */
+  beforeConflict?: string;
 };
 type Note = { properties: Record<string, unknown>; body: string };
 const states = Object.keys(correspondenceSections) as ConversationState[];
@@ -237,6 +239,12 @@ Then('GTD shows that Obsidian is not yet updated for the conversations of {strin
 });
 When('Obsidian has an unresolved sync conflict on the note for {string} just after the TODO audit reads it', function (this: ConversationWorld, title: string) {
   this.conflictAfterAudit = this.pathOf(title)!;
+  this.beforeConflict = JSON.stringify(entry(this, title));
+});
+When('the sync conflict on the note for {string} is resolved in Obsidian, keeping the note as GTD last read it', function (this: ConversationWorld, title: string) {
+  const path = this.pathOf(title)!;
+  this.vault!.conflicted.delete(path);
+  this.vault!.entries.set(path, JSON.parse(this.beforeConflict!));
 });
 When('the sync conflict on the note for {string} is resolved in Obsidian', function (this: ConversationWorld, title: string) {
   this.vault!.conflicted.delete(this.pathOf(title)!);
