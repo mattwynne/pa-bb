@@ -18,7 +18,7 @@ export const settleTime = 45_000;
  * once-only bound keeps a hold another read does not clear to one wasted read per settled edit. Every other hold waits
  * for the rotation or for the owner's next change to the TODO section (Plan 061), as does an incomplete listing, which
  * reading the note again does not clear. GTD's own writes have their own set (own-writes.ts) without 'receipt': a save
- * whose outcome is uncertain is settled by reading the note, not by writing again.
+ * whose outcome is uncertain is settled at a read, from its receipt or by replaying that same save, not by a new write.
  */
 export const readAgainHolds: ReadonlySet<string> = new Set(['observation', 'unavailable', 'receipt']);
 
