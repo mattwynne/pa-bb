@@ -206,6 +206,23 @@ When('the owner types {string} under TODO in the note of {string}, a few letters
       await look(this);
     }
   });
+/** His save, with more he wrote under another heading, lands while GTD reads the note: between GTD's two reads of a changed
+ * TODO section, where GTD checks the note's first open task. */
+function savesWhileRead(world: ArrivalWorld, name: string, times: number) {
+  const path = pathOf(world, name);
+  let saves = 0;
+  world.onCall = call => {
+    if (call.method !== 'readSectionTask' || call.path !== path || saves >= times) return;
+    saves++;
+    setNote(world, path, text => text.replace('## TODO\n', `## Notes\n\nBring the brushes (${saves}).\n\n## TODO\n`));
+  };
+}
+When('his note of {string} will save more of what he writes under another heading while GTD reads it, once', function (this: ArrivalWorld, name: string) {
+  savesWhileRead(this, name, 1);
+});
+When('his note of {string} will save more of what he writes under another heading each time GTD reads it', function (this: ArrivalWorld, name: string) {
+  savesWhileRead(this, name, Infinity);
+});
 When('GTD takes its next look', async function (this: ArrivalWorld) { await looks(this, 1); });
 When('GTD takes {int} more looks', async function (this: ArrivalWorld, count: number) { for (let i = 0; i < count; i++) await look(this); });
 When('GTD takes another look seconds later', async function (this: ArrivalWorld) { await look(this, 5_000); });
@@ -280,6 +297,10 @@ Then('GTD asked Obsidian once whether its folders changed, and checked no note\'
 Then('GTD did not look at the TODO section of {string}', function (this: ArrivalWorld, name: string) {
   const path = pathOf(this, name);
   assert.ok(this.perLook.every(calls => !lookedAt(calls, path)), JSON.stringify(this.perLook.map(calls => calls.filter(call => call.path === path))));
+});
+Then('GTD read {string} in {int} of those looks', function (this: ArrivalWorld, name: string, count: number) {
+  const path = pathOf(this, name);
+  assert.equal(this.perLook.filter(calls => readsOf(calls, path) > 0).length, count);
 });
 Then('GTD did not read {string} again', function (this: ArrivalWorld, name: string) {
   const path = pathOf(this, name);

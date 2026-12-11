@@ -10,6 +10,14 @@
 /** How long a changed TODO section must stay the same, across two looks, before the minute's look takes it in. */
 export const settleTime = 45_000;
 
+/**
+ * The holds a settled note's read may meet that another read can clear, so the note is read again at the next look, once:
+ * the note changed while GTD read it, Obsidian did not answer, or a save's outcome was not yet certain. Every other hold
+ * waits for the rotation or for the owner's next change to the TODO section (Plan 061), as does an incomplete listing,
+ * which reading the note again does not clear.
+ */
+export const retriedHolds: ReadonlySet<string> = new Set(['observation', 'unavailable', 'receipt']);
+
 /** An owner as the look needs it: whether it is held, and the version of its note GTD last read or wrote. */
 export type LookOwner = { generation: string; held: boolean; record: string };
 type Settling = { version: string; section: string; look: number; at: number };
@@ -30,6 +38,8 @@ export function todoLook() {
   const held = new Map<string, string>();
   /** A version whose TODO section was compared and found as GTD last read or wrote it, with that record, by generation. */
   const matched = new Map<string, { version: string; record: string }>();
+  /** Settled notes queued again after a read met a hold in `retriedHolds`: each is read again once, then left. */
+  const retried = new Set<string>();
 
   /** Stop waiting for an owner's note: it has gone, Obsidian declines it, or it is as GTD last read it. */
   const stopWaiting = (generation: string) => { settling.delete(generation); queued.delete(generation); };
@@ -39,8 +49,11 @@ export function todoLook() {
     settling.delete(generation);
     queued.set(generation, { version: entry.version, section: entry.section });
   }
-  const startSettling = (generation: string, version: string, section: string, now: number) =>
+  /** A changed TODO section starts to settle; a read of it may be tried again once. */
+  function startSettling(generation: string, version: string, section: string, now: number) {
+    retried.delete(generation);
     settling.set(generation, { version, section, look, at: now });
+  }
 
   return {
     /** A new look begins. */
@@ -125,10 +138,18 @@ export function todoLook() {
     /**
      * After the minute's batch, for one picked note: the version the delivery read, if any, whether the batch reached it,
      * and the hold it has now. Not reached, or Obsidian did not answer before GTD read it: queued again for the next
-     * minute. Otherwise its version is looked at, and a held note remembers the section it held on.
+     * minute. Read and held for a reason another read can clear: queued again for the next look, where it is read
+     * without settling again, once; held so a second time in a row, it is left. Otherwise its version is looked at, and a
+     * held note remembers the section it held on.
      */
     afterRead(generation: string, found: Queued, read: { version?: string; reached: boolean; hold?: string }) {
       if (!read.version && (read.hold === 'unavailable' || !read.reached)) return void queued.set(generation, found);
+      if (read.version && read.hold && retriedHolds.has(read.hold) && !retried.has(generation)) {
+        retried.add(generation);
+        held.delete(generation);
+        return void queued.set(generation, found);
+      }
+      if (!read.hold) retried.delete(generation);
       examined.set(generation, read.version ?? found.version);
       if (read.hold) held.set(generation, found.section);
       else held.delete(generation);

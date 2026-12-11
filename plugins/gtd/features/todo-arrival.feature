@@ -54,6 +54,32 @@ Feature: An action ticked or typed in a note reaches GTD at the second minute's 
       When GTD takes its next look
       Then "Buy paint" is done in each of "Errand 1" to "Errand 20"
 
+  Rule: A note that changed while GTD read it is read again at the next look, once
+
+    Scenario: A tick made while the owner keeps writing under another heading, saved as GTD reads it, is Done in GTD at the next look, not after the rotation
+      Given the rotation has just read the note of "Errand 7"
+      When the owner ticks "Buy paint" in the note of "Errand 7"
+      And his note of "Errand 7" will save more of what he writes under another heading while GTD reads it, once
+      And GTD takes its next 2 looks
+      Then "Buy paint" is not yet done in "Errand 7"
+      And the actions of "Errand 7" are held
+      When the owner writes under another heading in the note of "Errand 7"
+      And GTD takes its next look
+      Then "Buy paint" is done in "Errand 7"
+      And nothing is held for "Errand 7"
+
+    Scenario: A note that keeps changing while GTD reads it is read again once, then left to the rotation
+      Given the rotation has just read the note of "Errand 7"
+      When the owner ticks "Buy paint" in the note of "Errand 7"
+      And his note of "Errand 7" will save more of what he writes under another heading each time GTD reads it
+      And GTD takes its next 3 looks
+      Then "Buy paint" is not yet done in "Errand 7"
+      And GTD read "Errand 7" in 2 of those looks
+      Given the rotation has just read the note of "Errand 7"
+      When the owner writes under another heading in the note of "Errand 7"
+      And GTD takes its next 2 looks
+      Then GTD did not read "Errand 7" again
+
   Rule: An edit part-way through is not taken in
 
     Scenario: An action line cut and pasted elsewhere across a look is the same Action afterwards, with its contexts

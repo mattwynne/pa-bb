@@ -4,7 +4,7 @@ import test from 'node:test';
 import { changeCheck, counterPatience, sweepLimit } from '../application/change-check.ts';
 import { frontLimit, minuteBatch, minuteReads, rotationPage, rotationResumes } from '../application/minute-batch.ts';
 import { ownWriteLimit, ownWrites } from '../application/own-writes.ts';
-import { settleTime, todoLook, type LookOwner } from '../application/todo-look.ts';
+import { retriedHolds, settleTime, todoLook, type LookOwner } from '../application/todo-look.ts';
 import { auditPage } from '../application/checks.ts';
 
 const owner = (generation: string, record = 'v0', held = false): LookOwner => ({ generation, record, held });
@@ -201,6 +201,66 @@ test('a picked note is taken off the queue, and goes back only when not reached 
   assert.deepEqual(look.queuedOwners(), ['a', 'b']);
   assert.equal(look.versionFound(owner('c'), 'v2', t0), undefined);
   assert.equal(look.versionFound(owner('d'), 'v1', t0), undefined);
+});
+
+/** A look whose note 'a' settled on section s1 at version v1 and has just been picked by the minute's batch. */
+function picked(look = todoLook()) {
+  look.nextLook();
+  look.sectionFound(owner('a'), look.versionFound(owner('a'), 'v1', t0)!, 'v1', 's1', false, t0);
+  look.nextLook();
+  look.versionFound(owner('a'), 'v1', t0 + 60_000);
+  return { look, found: look.take(['a']).get('a')! };
+}
+
+test('a picked note held by a change under the read, no answer or an uncertain save is queued again once, read at the next look without settling again, then left', () => {
+  assert.deepEqual([...retriedHolds].sort(), ['observation', 'receipt', 'unavailable']);
+  for (const hold of retriedHolds) {
+    const { look, found } = picked();
+    const held = owner('a', 'v0', true);
+    look.afterRead('a', found, { version: 'v2', reached: true, hold });
+    assert.deepEqual(look.queuedOwners(), ['a'], hold);
+    // The next look: he wrote elsewhere again (v3), TODO as it settled. It stays queued for this look's batch.
+    look.nextLook();
+    look.sectionFound(held, look.versionFound(held, 'v3', t0 + 120_000)!, 'v3', 's1', false, t0 + 120_000);
+    assert.deepEqual(look.queuedOwners(), ['a'], hold);
+    assert.equal(look.settlingCount(), 0);
+    // Held the same way again: remembered and left to the rotation, so the note is not read every minute.
+    look.afterRead('a', look.take(['a']).get('a')!, { version: 'v3', reached: true, hold });
+    assert.deepEqual(look.queuedOwners(), [], hold);
+    look.nextLook();
+    look.sectionFound(held, look.versionFound(held, 'v4', t0 + 180_000)!, 'v4', 's1', false, t0 + 180_000);
+    assert.equal(look.waiting('a'), false, hold);
+  }
+});
+
+test('the one retry is given back by a read that does not hold, or by a new section starting to settle; a fresh look has it', () => {
+  const { look, found } = picked();
+  const held = owner('a', 'v0', true);
+  look.afterRead('a', found, { version: 'v2', reached: true, hold: 'observation' });
+  look.afterRead('a', look.take(['a']).get('a')!, { version: 'v2', reached: true });
+  // A later edit settles and holds the same way: tried again once more.
+  look.afterRead('a', picked(look).found, { version: 'v5', reached: true, hold: 'observation' });
+  assert.deepEqual(look.queuedOwners(), ['a']);
+  // Requeued, then he changes the TODO section: it settles anew, and its read may be tried again once.
+  look.nextLook();
+  look.sectionFound(held, look.versionFound(held, 'v6', t0 + 300_000)!, 'v6', 's2', false, t0 + 300_000);
+  assert.equal(look.settlingCount(), 1);
+  look.nextLook();
+  look.versionFound(held, 'v6', t0 + 360_000);
+  look.afterRead('a', look.take(['a']).get('a')!, { version: 'v6', reached: true, hold: 'observation' });
+  assert.deepEqual(look.queuedOwners(), ['a']);
+  // After a reload, the first such hold is tried again.
+  const fresh = picked();
+  fresh.look.afterRead('a', fresh.found, { version: 'v2', reached: true, hold: 'receipt' });
+  assert.deepEqual(fresh.look.queuedOwners(), ['a']);
+});
+
+test('a hold that reading will not clear is remembered and left to the rotation, as is an incomplete listing', () => {
+  for (const hold of ['section', 'heading_missing', 'first_task', 'duplicate_action', 'conflict', 'scope', 'binding', 'inventory', 'gtd_fault']) {
+    const { look, found } = picked();
+    look.afterRead('a', found, { version: 'v2', reached: true, hold });
+    assert.deepEqual(look.queuedOwners(), [], hold);
+  }
 });
 
 test('GTD may write to a note at its record, with a save pending, or at a version matched to that same record', () => {
