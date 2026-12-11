@@ -223,14 +223,14 @@ export type LinkedThreads = ReturnType<typeof linkedThreads>;
 export type LinkedThread = { threadId: string; title: string; archived: boolean; createdAt: number };
 /**
  * The threads a Project's or Area's page lists, and its read tool answers: each once, open ones first, then archived, each
- * newest first. An Area's list leaves out a thread that is also linked to a Project, which the Project lists.
+ * newest first. An Area's list leaves out a thread that is also linked to a Project GTD has, which that Project lists.
  */
 export const linkedThreadList = (ports: LinkedThreadPorts & { record: Pick<ThreadLinkStore, 'links'> }) => {
   const linked = linkedThreads(ports);
   return (target: Target): LinkedThread[] => {
     const { threads } = linked(target);
-    const projects = new Set(target.kind === 'area'
-      ? ports.record.links(threads.map(thread => thread.threadId)).filter(link => link.kind === 'project').map(link => link.threadId) : []);
+    const projects = new Set(target.kind === 'area' ? ports.record.links(threads.map(thread => thread.threadId))
+      .filter(link => link.kind === 'project' && ports.references(link).length).map(link => link.threadId) : []);
     const list = new Map<string, LinkedThread>();
     for (const { threadId, title, archived, createdAt } of threads)
       if (!projects.has(threadId) && !list.has(threadId)) list.set(threadId, { threadId, title, archived, createdAt });
@@ -354,6 +354,8 @@ export function threadLinkRecord(ports: ThreadRecordPorts) {
       try { record.transaction(() => record.import(scanned.links, keep, ports.clock())); }
       catch (error) { importState = { state: 'waiting', reason: 'unavailable' }; throw error; }
       importState = { state: 'imported' };
+      // Reads that waited for the import (the pages' lists, each thread's link) read the record now.
+      ports.changed([...new Set(scanned.links.map(link => link.threadId))]);
       const unknown = scanned.links.filter(link => !ports.known(link)).length;
       ports.log.info(`GTD catalog stage=thread_link_import outcome=imported links=${scanned.links.length} ` +
         `threads=${new Set(scanned.links.map(link => link.threadId)).size} unknown_targets=${unknown} kept=${keep.size}`);

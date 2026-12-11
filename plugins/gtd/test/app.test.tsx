@@ -15,7 +15,7 @@ function linkedThreads(mode: string) {
   if (mode === 'threads-error') throw new Error('synthetic');
   return [{ threadId: 't1', title: 'Woodwork thread 0', archived: false, createdAt: Date.UTC(2026, 11, 3) },
     { threadId: 't2', title: 'Woodwork thread 1', archived: false, createdAt: Date.UTC(2026, 11, 2) },
-    { threadId: 'old', title: 'Old bench plans', archived: true, createdAt: Date.UTC(2025, 4, 6) }];
+    { threadId: 'old', title: 'Old bench plans', archived: true, createdAt: Date.UTC(2025, 4, 6, 12) }];
 }
 function setup(mode = 'normal', newThread = async () => ({ threadId: 'created' }), destination: Destination = learning) {
   const panel = app.navPanels.find(panel => panel.path === destination.panel)!;

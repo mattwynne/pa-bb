@@ -124,3 +124,40 @@ test('a caller that passes only project gets the same bytes back from gtd_link_t
   assert.equal(await raw({ threadId: 'thr_nowhere', project: fence }),
     '{"isError":true,"content":[{"type":"text","text":"Association was not confirmed. Refresh the GTD list and inspect the thread before another change; do not retry automatically. Its coding environment was not moved."}]}');
 });
+
+test('an Area keeps a thread whose Project link names a Project GTD does not have, so some page lists it', async t => {
+  const { d, home } = await linked();
+  t.after(() => d.dispose());
+  d.threads.add({ id: 'thr_lost', title: 'Lost', area: home, project: { source, id: 'Projects/Gone.md' }, createdAt: 10 });
+  await d.importLinks();
+  assert.deepEqual(await d.rpc('readLinkedThreads', { kind: 'area', ...home }), [row('thr_lost', 'Lost', false, 10)]);
+});
+
+test('the lists refresh when the import finishes and when a link changes', async t => {
+  const { d, fence, home } = await linked();
+  t.after(() => d.dispose());
+  d.threads.add({ id: 'thr_one', project: fence }, { id: 'thr_caller' });
+  const invalidations = d.installation.host.harness.inspection.experimental_rpcInvalidations;
+  const since = (start: number) => invalidations.slice(start).flatMap(tags => tags ?? []);
+  let start = invalidations.length;
+  await d.importLinks();
+  assert.ok(since(start).includes('thread-links'));
+  assert.ok(since(start).includes('thread-link:thr_one'));
+  start = invalidations.length;
+  await d.tool('gtd_link_thread', { area: home }, 'thr_caller');
+  assert.deepEqual(since(start).filter(tag => tag.startsWith('thread-link')), ['thread-link:thr_caller', 'thread-links']);
+});
+
+test('a read that fails is refused plainly and logged without titles or names', async t => {
+  const { d, fence } = await linked();
+  t.after(() => d.dispose());
+  d.threads.add({ id: 'thr_one', title: 'One', project: fence });
+  await d.importLinks();
+  const db = d.installation.host.bb.storage.database();
+  db.prepare('ALTER TABLE gtd_thread_links RENAME TO gtd_thread_links_aside').run();
+  assert.deepEqual(await answer(d, d.tool('gtd_list_linked_threads', { kind: 'project', ...fence })),
+    { answer: { isError: true, answer: 'Linked threads could not be read.' }, logs: ['warn GTD linked_threads outcome=failed kind=project'] });
+  assert.ok('thrown' in await d.rpc('readLinkedThreads', { kind: 'project', ...fence }));
+  assert.deepEqual(d.logs(), ['warn GTD linked_threads outcome=failed kind=project']);
+  db.prepare('ALTER TABLE gtd_thread_links_aside RENAME TO gtd_thread_links').run();
+});

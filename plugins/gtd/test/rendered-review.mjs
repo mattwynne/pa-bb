@@ -224,7 +224,8 @@ try {
       await page.close();
       continue;
     }
-    if (mode === 'composer-project') await page.addInitScript(() => {
+    // Lets the review tell the page what GTD's server would: which reads a change made stale.
+    await page.addInitScript(() => {
       const OriginalSocket = window.WebSocket;
       window.WebSocket = class extends OriginalSocket {
         send(message) {
@@ -782,7 +783,14 @@ try {
           return target?.source === input.source && target.id === input.id && !(input.kind === 'area' && links.project);
         }).sort((left, right) => Number(left.archived) - Number(right.archived) || right.createdAt - left.createdAt);
       }
-      if (method === 'associate') { if (input.project) associations.set(input.threadId, input.project); else associations.delete(input.threadId); result = null; }
+      if (method === 'associate') {
+        if (input.project) associations.set(input.threadId, input.project); else associations.delete(input.threadId);
+        // As GTD's server does, the link change makes that thread's link and the pages' lists stale.
+        await route.fulfill({ json: { ok: true, result: null } });
+        return page.evaluate(tags => window.gtdFixtureSocket?.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify({ type: 'changed', entity: 'plugin', pluginId: 'gtd', tags }),
+        })), [`thread-link:${input.threadId}`, 'thread-links']);
+      }
       if (method === 'readThreadSuggestion') result = input.threadId === 'unlinked' ? suggestion : null;
       if (method === 'decideThreadSuggestion') {
         assert.equal(input.threadId, 'unlinked');
