@@ -16,6 +16,7 @@ import { bindingId, bindingOf, ownerKind, productionActionRegistry, sameIdentity
   type OwnerKind, type Registry } from './project-action-registry.ts';
 import { digest } from '../core/digest.ts';
 import { Hold, Later, reason } from './owner-holds.ts';
+import { ownerNotes, type NoteSnapshot } from './owner-notes.ts';
 import { scopeOf, vaultAccess, type ObsidianCall, type Selected, type Selection } from './vault-access.ts';
 import { pathKey } from '../core/path-key.ts';
 import { areaFromNote, noteEvidence, rpcDeclined, projectFromNote, projectPlace, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
@@ -34,10 +35,6 @@ const declaredAreaId = /^area[-_][a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f
 const isDeclaredAreaId = (value: unknown): value is string => typeof value === 'string' && declaredAreaId.test(value);
 const stableProjectId = z.string().refine(id => id.startsWith('project-') && z.uuid().safeParse(id.slice(8)).success);
 const pathInput = z.object({ vaultId: vaultIdSchema, path: relativeFolder, destination: relativeFolder.optional() });
-const noteSnapshot = noteEvidence.extend({ section: z.string().max(16000), sectionMissing: z.literal(true).optional(),
-  sectionNewline: z.enum(['\n', '\r\n']).optional(),
-}).refine(note => !note.sectionMissing || note.section === '' && note.sectionNewline !== undefined);
-const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unwrap(), hash, previousHash: hash.nullable() });
 type Request = { id: string; generation: string; fingerprint: string; state: 'pending' | 'applied' | 'unchanged' | 'needs_attention' | 'local';
   action_id: string; effect: string; save_id: string | null };
 type Status = 'todo' | 'in_progress' | 'done';
@@ -46,7 +43,7 @@ type Change = ActionChange | { operation: 'editById'; actionId: string; status: 
   | { operation: 'undoCompletion'; line: number; sectionVersion: string; previousStatus?: 'todo' | 'in_progress' };
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
 type LegacyEvidence = { held: boolean; revision: string };
-type Review = { binding: Binding; note: z.infer<typeof noteSnapshot>; values: ActionValues[];
+type Review = { binding: Binding; note: NoteSnapshot; values: ActionValues[];
   legacyRevision: string; identityRevision: string };
 /** How many owners a page of `status` and of `sync` on request shows. */
 export const ownershipBatchLimit = 16;
@@ -129,46 +126,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const rpc: ObsidianCall = (method, input, signal) => vaultRpc(bb.sdk, method, input, signal);
   const { selection, scope, refreshAccess, assertAccess, requireGrant, directory } =
     vaultAccess({ select, rpc, grants: { scopeAccess: registry.scopeAccess, recordScopeAccess: registry.recordScopeAccess }, warn: message => bb.log.warn(message) });
-  const noteInput = ({ source, path }: Pick<Binding, 'source' | 'path'>) =>
-    ({ vaultId: source, path, requireUnconflicted: true, reportMissing: true });
-  async function snapshot(binding: Pick<Binding, 'source' | 'path'>, signal: AbortSignal) {
-    const input = { ...noteInput(binding), requiredSection: 'TODO' };
-    const evidence = await rpc('noteEvidence', { ...input, allowMissingSection: true }, signal).catch(error => {
-      // Older Obsidian rejects the opt-in field. Its strict requiredSection
-      // proof still works for existing headings.
-      if (!(error instanceof experimental_PluginRpcCallError) || error.code !== 'invalid_input') throw error;
-      return rpc('noteEvidence', input, signal);
-    });
-    if (evidence === null) throw new Hold('binding');
-    return noteSnapshot.parse(evidence);
-  }
-  async function checkedNote<T extends { properties: Record<string, unknown> }>(
-    binding: Registry, signal: AbortSignal, read: () => Promise<T>) {
-    await scope(binding);
-    await directory(binding, signal);
-    const note = await read();
-    if (!sameIdentity(binding, note.properties)) throw new Hold('binding');
-    await scope(binding);
-    return note;
-  }
-  const checkedSnapshot = (binding: Registry, signal: AbortSignal) =>
-    checkedNote(binding, signal, () => snapshot(binding, signal));
-  async function readIdentity(binding: Binding, signal: AbortSignal) {
-    const evidence = await rpc('noteEvidence', noteInput(binding), signal);
-    if (evidence === null) throw new Hold('binding');
-    const note = noteEvidence.parse(evidence);
-    if (!sameIdentity(binding, note.properties)) throw new Hold('binding');
-    return note;
-  }
-  const checkedIdentity = (binding: Registry, signal: AbortSignal) =>
-    checkedNote(binding, signal, () => readIdentity(binding, signal));
-  async function verifyNext(binding: Binding, note: z.infer<typeof noteSnapshot>, signal: AbortSignal) {
-    const { text } = z.object({ text: z.string().max(16000).nullable() }).parse(await rpc('readSectionTask',
-      { vaultId: binding.source, path: binding.path, heading: 'TODO' }, signal));
-    // The provider reads the first open item for a section. Area browsing
-    // applies its existing rule for which items count as Next Actions.
-    if ((openActions(note.section, 'project').find(row => row.next)?.text ?? null) !== text) throw new Hold('first_task');
-  }
+  const { snapshot, checkedSnapshot, checkedIdentity, verifyNext, readReceipt } = ownerNotes({ rpc, access: { scope, directory } });
   async function inventory(selected: Selected, signal: AbortSignal, kind: OwnerKind = 'project', fields = ['id']) {
     const projectRoot = posix.join(selected.root, selected.projectsFolder);
     const folder = kind === 'area' ? posix.join(selected.root, selected.areasFolder) : projectRoot;
@@ -305,9 +263,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (restoredDelete) bb.log.warn('GTD ownership stage=sync outcome=needs_attention reason=changed_item');
     return updated;
   }
-  const readReceipt = async (row: Binding, operationId: string, signal: AbortSignal) =>
-    receiptEvidence.nullable().parse(await rpc('noteSaveReceipt',
-      { vaultId: row.source, path: row.path, operationId }, signal));
   async function receipt(row: Registry, attempt: Attempt, signal: AbortSignal) {
     const result = await readReceipt(row, attempt.operationId, signal);
     if (!result) return { state: 'absent' } as const;
@@ -673,7 +628,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const stem = (path: string) => path.replace(/\/$|\.md$/u, '');
       const problems: { title: string; reason: string }[] = [];
       const candidates: { area: AreaState; path: string; aliases: string[]; owner?: Registry; undeclared: boolean;
-        note?: z.infer<typeof noteSnapshot>; values: ActionValues[] }[] = [];
+        note?: NoteSnapshot; values: ActionValues[] }[] = [];
       const add = async (title: string, path: string, parentId: string | null, owner: Registry | undefined, aliases: string[]) => {
         try {
           const entries = evidence.paths.get(pathKey(path));
@@ -911,9 +866,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
   /** An owner as the look needs it: whether it is held, and the version of its note GTD last read or wrote. */
   const lookOwner = (row: Registry): LookOwner => ({ generation: row.generation, held: !!row.hold, record: row.baseline.hash });
-  const sectionDigest = (note: z.infer<typeof noteSnapshot>) => digest([note.section, note.sectionNewline, note.sectionMissing]);
+  const sectionDigest = (note: NoteSnapshot) => digest([note.section, note.sectionNewline, note.sectionMissing]);
   /** Whether a note's TODO section is the one GTD last read or wrote. */
-  const asRead = (row: Registry, note: z.infer<typeof noteSnapshot>) => note.section === row.baseline.text &&
+  const asRead = (row: Registry, note: NoteSnapshot) => note.section === row.baseline.text &&
     note.sectionNewline === row.baseline.newline && note.sectionMissing === row.baseline.missing;
   /**
    * Whether GTD may write its own Action change to an owner's note at this look (Plan 062): the note's version when its
