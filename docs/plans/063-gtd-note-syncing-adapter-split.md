@@ -54,7 +54,7 @@ Plain objects made by a factory. Each holds its own memory in private maps, take
 | `owner-notes.ts` | 68 | Obsidian's reads of one owner's note: its version and TODO section, its identity, its first open task, the receipt of a save. |
 | `owner-inventory.ts` | 139 | The folder listing owners are checked against, its identity rules (plans 059 and 060), and the listing cache. |
 | `owner-actions.ts` | 177 | GTD's own Action changes for an owner and their request record. Talks to GTD's database only. |
-| `todo-delivery.ts` | 251 | The delivery for one owner under its lock: take in the note's TODO edit, write GTD's list back, settle a save from its receipt, hold with the reason. Keeps the versions read while a minute is open and the owners left for the next look. |
+| `todo-delivery.ts` | 251 | The delivery for one owner under its lock: take in the note's TODO edit, write GTD's list back, settle a save from its receipt, hold with the reason. Keeps the versions read while a minute is open and the owners left for the next look (since plan 064, only the owners left for the next look). |
 | `owner-binding.ts` | 137 | Which note each owner is bound to, owner status, and binding and rebinding an owner when the projection moves or makes its note. |
 | `owner-imports.ts` | 186 | The one-time Project catalog and Area imports. |
 | `guarded-writes.ts` | 98 | The SDK the rest of GTD writes to Obsidian through, which refuses writes that could break an owner's note. |
@@ -72,11 +72,11 @@ The minute's change signals (the folder counter, version and TODO-section compar
 | Waiting, tried and retry for GTD's own writes | the `ownWrites` object, made by `todo-minute.ts` |
 | The counter last checked, the check's place, the counter's misses | the `changeCheck` object, made by `todo-minute.ts` |
 | The rotation's place | `todo-minute.ts` |
-| Versions read while the minute is open; owners left for the next look; when an identity hold began | `todo-delivery.ts` |
+| Versions read while the minute is open; owners left for the next look; when an identity hold began | `todo-delivery.ts` (since plan 064 the minute keeps its own record of versions read, made fresh each minute by `todo-minute.ts`) |
 | The listing cache | `owner-inventory.ts` |
 | The grant cache | `vault-access.ts` |
 | The owner lock | the composition root |
-| Writes under way to an owner's note | `guarded-writes.ts` |
+| Writes under way to an owner's note | `guarded-writes.ts` (removed in plan 064: nothing read it) |
 
 ### How the parts depend on each other
 
@@ -143,7 +143,7 @@ The owner lock, `serial`, is passed down from the root, not owned by any part.
 
 ## Faults found and left
 
-The brief was no change of behaviour, so these stay exactly as they were.
+The brief was no change of behaviour, so these stayed exactly as they were. [Plan 064](064-gtd-adapter-split-faults-closed.md) closed all three.
 
 1. **A record of writes under way that nothing reads.** The guarded SDK adds each write to an owner's note to a set and removes it after, but nothing reads the set. A later fix removes it, or uses it if it was meant to stop something.
 2. **A delivery outside the scheduled minute adds to that minute's memory.** While the minute is open, a rebind from a projection woken by a page or a tool delivers outside the minute's batch lock. That delivery's version is added to the minute's record of versions read, and plan 058's take-in of an Area or defer date runs for that owner. It is under the owner's lock and reads the right version, so no harm has been seen, but it ties the minute to deliveries that are not its own. The method is now named for what it does: `addToOpenMinute` in `todo-delivery.ts`. A later fix gives the minute its own record, passed to the deliveries in its batch, and runs the take-in only from them.
@@ -169,8 +169,8 @@ One independent, read-only review before going live. It compared every function 
 1. **Nit: the minute reads the clock more often.** The old code read the clock only on the paths that started or checked a settle; the decision objects are given `now` on each call. Each value is read at the same point between the same awaits, and GTD's clock and the test clocks return the same value when read twice, so nothing changes. Left: giving the decisions `now` is the rule they follow.
 2. **Structure: one page size became three names,** all still 16: the front of the batch, the rotation's page and the status and sync page. Changing one no longer changes the others. Intended; see [Faults found and left](#faults-found-and-left).
 3. **Nit: the audit takes the status and sync page size from the binding part.** It is the only value one part imports from another, with no cycle. Left.
-4. **Structure: the root keeps two small rules,** inside the two callbacks that break cycles: which owners get the take-in of an Area or defer date (a Project GTD keeps), and whether an owner whose note has gone goes back to the Area or the Project projection. Left at composition, where the cycle is broken. The first moves with the later fix to fault 2.
-5. **Structure: the delivery also keeps the minute's record and the identity-hold clock,** because the delivery writes them. Its header says so. Splitting it is the later fix to fault 2.
+4. **Structure: the root keeps two small rules,** inside the two callbacks that break cycles: which owners get the take-in of an Area or defer date (a Project GTD keeps), and whether an owner whose note has gone goes back to the Area or the Project projection. Left at composition, where the cycle is broken. The first moves with the later fix to fault 2, done in plan 064.
+5. **Structure: the delivery also keeps the minute's record and the identity-hold clock,** because the delivery writes them. Its header says so. Splitting it is the later fix to fault 2, done in plan 064.
 6. **Nits: small repeated definitions,** such as the legacy-evidence type, the version schema and two type aliases. The listing's `audit` is renamed where the audit part has the same name. Left.
 
 ## The way back
