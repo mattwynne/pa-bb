@@ -202,4 +202,4 @@ Non-test GTD source is 16,978 lines, +77 on the live slice: the record and its c
 
 ### Go-live
 
-To follow.
+Went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data, after the same backups and saved reads as the slice. The live build was byte-identical to the one compared, tried and rendered. After the reload, reads only: the list of replaced edits is empty, nothing was taken in, held, marked or rewritten, no vault file or folder changed, the out-of-step view agrees, all 323 pages are identical, every job ran with none overdue, and GTD logged two information lines once each with no warnings.
