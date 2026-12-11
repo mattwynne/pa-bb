@@ -1414,6 +1414,8 @@ try {
       assert.equal(await active.isChecked(), true);
       assert.equal(await archived.isChecked(), true);
       await page.keyboard.press('Tab');
+      assert.equal(await active.evaluate(el => el.matches(':focus-visible')), true);
+      await page.keyboard.press('Tab');
       assert.equal(await archived.evaluate(el => el.matches(':focus-visible')), true);
       await page.keyboard.press('Space');
       await archivedLink('Past practice plan').waitFor({ state: 'hidden' });
@@ -1472,6 +1474,8 @@ try {
       await threadFilter.press('Enter');
       assert.equal(await active.isChecked(), true);
       assert.equal(await archived.isChecked(), true);
+      await page.keyboard.press('Tab');
+      assert.equal(await active.evaluate(el => el.matches(':focus-visible')), true);
       await page.keyboard.press('Tab');
       assert.equal(await archived.evaluate(el => el.matches(':focus-visible')), true);
       await page.keyboard.press('Space');
