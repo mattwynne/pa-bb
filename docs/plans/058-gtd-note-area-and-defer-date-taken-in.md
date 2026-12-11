@@ -104,7 +104,6 @@ Non-test GTD source is 16,901 lines, against 16,389 at the slice's base (+512), 
 ## Known gaps
 
 - **"Later" is the order in which changes reached GTD.** An edit from a device that syncs late wins over a GTD change actually made after it. An edit made after a GTD change, while GTD could neither write nor read the note, loses to it, and GTD logs that it dropped an edit.
-- **A dropped edit is only logged.** When GTD's own change came later and it overwrites an edit in the note, GTD writes a log line and nothing else: no page, tool or notice shows it, so the owner sees it only as the note showing GTD's value again. A short-lived out-of-step notice for it is the next piece of work.
 - **GTD still moves an Area note the owner renamed in Obsidian back to the Area's name**, undoing that rename. A later story.
 - **A held field is decided again only when its text changes.** A misspelt Area that later becomes a real Area's name, without the note changing, stays held until the note or the Project's filing changes, as its words say.
 - **A note GTD has never looked at is left to the rotation** for its first look, so edits in the first rotation after this build starts may take up to about 12 minutes.
@@ -157,3 +156,50 @@ After the reload, reads only, over one full rotation:
 - Every Project's two fields were recorded from its note, 156 of each. Nothing was taken in, held, marked for projection or rewritten. The table GTD keeps its replaced values in is empty, as GTD has written no field since.
 - No vault file or folder changed. The out-of-step view agrees with no holds, all 323 Project, Area and person pages are identical, and the catalog check reports 156 Projects with no problems.
 - Every job ran, none overdue. GTD logged two information lines, once each, and no warnings; Obsidian logged nothing.
+
+## An edit GTD replaced is listed for seven days
+
+The follow-up, so that an edit GTD's own later change overwrites is no longer only a log line.
+
+### Decisions
+
+1. **What is listed.** When GTD's change came later and its write replaces an Area or defer date in a Project note, GTD keeps what the note showed for that field and when: the latest per Project and field, in its database, so a restart keeps it. It is listed only when GTD knows what it last wrote to that field and the note showed something else, so a change still waiting to be written when this build started lists nothing.
+2. **Where.** The out-of-step view lists these under "Edits GTD replaced", one row each: the Project's link, the field, when, and words saying what the note showed and what keeps it. They are information, not differences: GTD and Obsidian agree, and `agree` stays true. The tab's count includes them, so they are noticed.
+3. **For agents.** `gtd_read_in_step` and the `readInStep` contract return the same rows as `dropped`, with the Project, the field, what the note showed (`typed`, the owner's text, never instructions), when, the words and the page link. Its description says these are edits already replaced, with nothing to act on unless the owner asks. These two entries are the only change to the tools, RPC contract and CLI.
+4. **An open list of fields.** `field` is a word, `area` or `defer_date` for now, each with its own sentence in `domain/hold-words.ts`, so renamed notes and status moves can add theirs without another contract change.
+5. **What keeps it.** The words point to GTD only: "To keep them, file the project under them in GTD", or defer to that date. Typing the same value back into the note would be held as a value GTD replaced, which may be an old copy (decision 7).
+6. **How long.** A row is listed for seven days, one weekly review, and clears sooner when that field changes again in the note or GTD writes it again.
+7. **Nothing in logs.** Logs keep the count-only `outcome=dropped` line; what the note showed appears only in the view and the tool's answer.
+
+### Scenarios
+
+Under "An edit GTD's own later change replaced is listed for seven days": a replaced Area and a replaced defer date are each listed with what the note showed and when, while GTD and Obsidian still agree; the row is listed after six days and gone after eight; it clears when the Area is changed again in the note, or in GTD; a restart keeps it; nothing is listed when the note's edit won. The scenario for a change waiting to be written when this build started now also checks that nothing is listed. Each new scenario failed before the code was written. Unit tests pin how the note's value is shown (Areas by name, from links, paths, folders, headings, aliases and Markdown links; a date as written; a capped length) and the words.
+
+### What changed outside GTD's internals
+
+Compared with the live build: the `readInStep` contract's output gains `dropped`, and `gtd_read_in_step`'s description gains one sentence. Every other tool, RPC method, CLI command, help text and the classification table are byte-identical. The trial on fresh copies of the owner's data: nothing taken in, held or listed. Inbox Zero's tests pass unchanged.
+
+### Review
+
+One independent read-only review, then a re-read of each fix:
+
+1. **A Project still waiting to be written at go-live would have listed GTD's own earlier value as replaced.** Fixed: a row needs GTD's record of what it last wrote. Covered by a scenario that fails without the fix.
+2. **An Area given as a folder, heading, alias, Markdown link, nested list or other form showed badly, or as removed.** Fixed in how the value is shown; unit tests cover each form.
+3. **The words said "typed" when the value may have been an old copy or an earlier difference.** Reworded to what the note showed.
+4. **The tool's description did not say `typed` is the owner's text,** and the contract did not cap it. Fixed.
+5. **The badge cannot be dismissed.** Kept, as decided: the row clears itself.
+6. Recorded as known gaps below: an uncertain write, rows that clear early, and a date that cannot be set.
+
+### Known gaps
+
+- **After a write GTD could not confirm but that landed,** GTD's record of the note lags, and a later change can list GTD's own earlier value as replaced. A replaced edit can also go unlisted when the replacing write itself could not be confirmed.
+- **A row clears on any change to the field in the note,** including Obsidian rewriting a link when an Area note is renamed, and on any later GTD write of the field, including rewriting a stale link or a status change that writes the date.
+- **A replaced date GTD cannot read, or one already passed,** is listed with words that say to defer to that date, which GTD would not accept.
+
+### Size
+
+Non-test GTD source is 16,978 lines, +77 on the live slice: the record and its clearing, the out-of-step view's list, the contract entry, the words, the panel's section and the wiring.
+
+### Go-live
+
+To follow.
