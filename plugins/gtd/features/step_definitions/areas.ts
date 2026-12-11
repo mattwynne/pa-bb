@@ -353,3 +353,27 @@ Then('in those checks GTD logged one projection line, that it was complete, and 
   assert.match(projection[0]!, /^GTD projection outcome=complete areas=1 /);
   assert.deepEqual(creates, []);
 });
+Given('an installation whose Area {string} is only a folder holding the note {string}, and someone\'s note {string} without an id',
+  async function (this: AreaWorld, title: string, nested: string, path: string) {
+    const installation = this.installation = new Installation();
+    installation.folders.push(`Areas/${title}`);
+    installation.notes.set(nested, '## Notes\n\nCompost first.\n');
+    installation.refuseNotes = true;
+    await installation.imported();
+    // The owner's own note appears after the import, while Obsidian has refused GTD's.
+    installation.notes.set(path, '## Notes\n\nMine.\n');
+    installation.refuseNotes = false;
+  });
+When('someone adds the Area {string}\'s id to the note {string}', async function (this: AreaWorld, title: string, path: string) {
+  const installation = this.installation!;
+  installation.notes.set(path, `---\nid: ${(await areaId(this, title)).id}\n---\n${installation.notes.get(path)}`);
+});
+When('an hour passes and GTD runs its minute checks {int} more times', async function (this: AreaWorld, times: number) {
+  const now = Date.now;
+  Date.now = () => now() + 61 * 60_000;
+  try {
+    (this as AreaWorld & { checks: Checks }).checks = checksFrom(this);
+    for (let pass = 0; pass < times; pass++) await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+    await this.installation!.projected();
+  } finally { Date.now = now; }
+});

@@ -181,3 +181,15 @@ Feature: Areas are saved in GTD
     And GTD runs its minute checks 1 more times
     Then GTD lists the Area "Garden" at "Areas/Garden.md", and its out-of-step view shows nothing held or waiting
     And in those checks GTD logged one projection line, that it was complete, and asked Obsidian to create nothing
+
+  @installation
+  Scenario: A held Area note that the owner fixes without changing the Areas folder's listing is taken within the hour
+    Given an installation whose Area "Garden" is only a folder holding the note "Areas/Garden/Beds.md", and someone's note "Areas/Garden.md" without an id
+    And Obsidian catches up
+    And GTD's out-of-step view says of the Area "Garden": "Another note or folder in Obsidian already has the name GTD would give the Area note. GTD leaves the note where it is until that name is free."
+    When someone adds the Area "Garden"'s id to the note "Areas/Garden.md"
+    And GTD runs its minute checks 5 more times
+    Then in those checks GTD logged nothing about the projection and asked Obsidian to create nothing
+    When an hour passes and GTD runs its minute checks 1 more times
+    Then GTD lists the Area "Garden" at "Areas/Garden.md", and its out-of-step view shows nothing held or waiting
+    And in those checks GTD logged one projection line, that it was complete, and asked Obsidian to create nothing
