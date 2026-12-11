@@ -30,12 +30,6 @@
    "stderr": "",
    "logs": []
   },
-  "mutations needing-attention": {
-   "exitCode": 0,
-   "stdout": "[]",
-   "stderr": "",
-   "logs": []
-  },
   "contexts": {
    "exitCode": 1,
    "stdout": "",
@@ -503,24 +497,6 @@
    "stdout": "{\"state\":\"held\",\"reason\":\"unavailable\",\"owners\":[]}",
    "stderr": "",
    "logs": []
-  },
-  "mutations needing-attention": {
-   "exitCode": 0,
-   "stdout": "[]",
-   "stderr": "",
-   "logs": []
-  },
-  "mutations needing-attention, one": {
-   "exitCode": 0,
-   "stdout": "[{\"requestId\":\"<id23>\",\"command\":{\"requestId\":\"<id23>\",\"action\":{\"target\":{\"source\":\"vault\",\"id\":\"project-<id20>\",\"kind\":\"project\"},\"text\":\"Paint the shed\"},\"status\":\"done\",\"kind\":\"change_action\"}}]",
-   "stderr": "",
-   "logs": []
-  },
-  "mutations needing-attention --json": {
-   "exitCode": 1,
-   "stdout": "{\n  \"ok\": false,\n  \"error\": {\n    \"code\": \"unknown_option\",\n    \"message\": \"unknown option '--json'\",\n    \"hint\": \"bb gtd mutations needing-attention\"\n  }\n}\n",
-   "stderr": "unknown option '--json'\n\nUsage:\n  bb gtd mutations needing-attention\n",
-   "logs": []
   }
  },
  "imported: listings": {
@@ -974,12 +950,6 @@
    "stderr": "",
    "logs": []
   },
-  "mutations needing-attention": {
-   "exitCode": 0,
-   "stdout": "[]",
-   "stderr": "",
-   "logs": []
-  },
   "contexts": {
    "exitCode": 1,
    "stdout": "",
@@ -1393,12 +1363,6 @@
    "exitCode": 1,
    "stdout": "",
    "stderr": "Could not prepare the action change. Check the GTD reference and the TODO section in Obsidian.\n",
-   "logs": []
-  },
-  "mutations needing-attention": {
-   "exitCode": 0,
-   "stdout": "[]",
-   "stderr": "",
    "logs": []
   },
   "contexts": {

@@ -1,4 +1,3 @@
-import { storedRequest } from '../features/support/stored-request.ts';
 // Every answer GTD's CLI commands give through the registered CLI, and every answer of `inventoryRevision`, on synthetic
 // data: stdout, stderr, the exit code and the log lines, for success in plain and --json form, each refusal, before the
 // import, during shutdown, an unknown source, a stale cursor and a page boundary. The answers are pinned in
@@ -84,7 +83,6 @@ test('before a vault is chosen', async t => {
   await a.cli('catalog check', ['catalog', 'check']);
   await a.cli('ownership status', ['ownership', 'status']);
   await a.cli('ownership sync', ['ownership', 'sync']);
-  await a.cli('mutations needing-attention', ['mutations', 'needing-attention']);
   await a.cli('contexts', ['contexts']);
   await a.cli('actions browse', ['actions', 'browse']);
   await a.cli('actions list', ['actions', 'list', '--kind', 'project', '--source', source, '--id', 'Projects/Fix the gate.md']);
@@ -111,7 +109,6 @@ test('before the import', async t => {
   await a.cli('ownership status', ['ownership', 'status']);
   await a.cli('ownership status --project', ['ownership', 'status', '--project', 'Projects/Fix the gate.md']);
   await a.cli('ownership sync', ['ownership', 'sync']);
-  await a.cli('mutations needing-attention', ['mutations', 'needing-attention']);
   await a.cli('contexts', ['contexts']);
   await a.cli('actions browse', ['actions', 'browse']);
   await a.cli('actions browse --json', ['actions', 'browse', '--json']);
@@ -179,17 +176,6 @@ test('the catalog, ownership and request reads after the import', async t => {
   await a.cli('ownership sync --source alone', ['ownership', 'sync', '--source', source]);
   await a.cli('ownership sync --area --offset', ['ownership', 'sync', '--area', 'Areas/Home.md', '--offset', '1']);
   await a.cli('ownership sync aborted', ['ownership', 'sync', '--project', 'Projects/Fix the gate.md'], { signal: AbortSignal.abort() });
-  await a.cli('mutations needing-attention', ['mutations', 'needing-attention']);
-  // A request whose Action is not in the list needs attention once delivered.
-  const projects = json(await d.installation.host.harness.behavior.runCli(['projects', '--json'])).projects as { id: string; title: string }[];
-  const fence = projects.find(project => project.title === 'Paint the fence')!.id;
-  const target = { kind: 'project' as const, source, id: fence };
-  storedRequest(d.installation, { kind: 'change_action', requestId: randomUUID(),
-    action: { target, text: 'Paint the shed' }, status: 'done' }, target);
-  await d.installation.host.harness.behavior.runSchedule('deliver-mutations');
-  d.logs();
-  await a.cli('mutations needing-attention, one', ['mutations', 'needing-attention']);
-  await a.cli('mutations needing-attention --json', ['mutations', 'needing-attention', '--json']);
   a.check('imported: catalog and ownership');
 });
 
@@ -483,7 +469,6 @@ test('every command after shutdown begins', async t => {
   await a.cli('actions add', ['actions', 'add', ...target, '--text', 'Oil it']);
   await a.cli('actions edit', ['actions', 'edit', ...target, '--line', '1', '--version', version, '--text', 'Oil it']);
   await a.cli('actions delete', ['actions', 'delete', ...target, '--line', '1', '--version', version]);
-  await a.cli('mutations needing-attention', ['mutations', 'needing-attention']);
   await a.cli('contexts', ['contexts']);
   await a.cli('actions browse', ['actions', 'browse']);
   await a.cli('prefix-project-emoji', ['prefix-project-emoji', '--source', source, '--id', gate]);

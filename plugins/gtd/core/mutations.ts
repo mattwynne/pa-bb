@@ -112,12 +112,6 @@ export function mutations(bb: BbPluginApi, run: (command: Command, scope: string
       while (row?.state === 'pending' && row.dependency) row = read(caller, row.dependency);
       return row?.state === 'needs_attention' ? 'needs_attention' : state;
     },
-    attention() {
-      return (db.prepare(`SELECT request_id, command FROM gtd_mutations WHERE state = 'needs_attention'
-        ORDER BY sequence DESC LIMIT 20`).all() as Pick<Row, 'request_id' | 'command'>[]).map(row => ({
-        requestId: row.request_id, command: mutationCommand.parse(JSON.parse(row.command)),
-      }));
-    },
     ownershipEvidence(vault: string, touches: (path: unknown) => boolean) {
       const rows = db.prepare(`SELECT sequence, request_id, target, state, prepared FROM gtd_mutations
         WHERE NOT json_valid(target) OR json_extract(target, '$[0]') = ? ORDER BY sequence`)

@@ -41,9 +41,8 @@ test('a stored action change cannot edit by text when its prerequisite lacks a c
 
   assert.deepEqual(await d.plugin('listActions', project), [{ text: 'Paint the fence', status: 'todo' }]);
   assert.equal(committed(d, change), false);
-  assert.deepEqual(await d.installation.cli('mutations', 'needing-attention'), [{
-    requestId: change, command: { requestId: change, kind: 'change_action', action: { addedBy: addition }, status: 'done' },
-  }]);
+  assert.deepEqual(d.installation.host.bb.storage.database().prepare("SELECT request_id FROM gtd_mutations WHERE state = 'needs_attention'")
+    .all().map(row => (row as { request_id: string }).request_id), [change]);
 });
 
 test('a failed stored request delays the next request for that target and retries after its backoff', async t => {

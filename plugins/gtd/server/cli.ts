@@ -40,7 +40,7 @@ export function formatAreas(page: AreaPage): string {
   return out.join('\n') + '\n';
 }
 export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPrefix, prefixActive, browseAreaTargets }: ProjectSurface,
-  { actionPorts, mutationQueue }: ActionSurface, { actionBrowseCommands, catalogOps, syncOwners }: InventorySurface) {
+  { actionPorts }: ActionSurface, { actionBrowseCommands, catalogOps, syncOwners }: InventorySurface) {
   const { diagnose, production } = gtd;
   const ownershipSelection = {
     project: { type: 'string', description: 'Exact Project note path' },
@@ -73,9 +73,6 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
           stdout: JSON.stringify(result) };
       } }),
     ...actionCommands(actionPorts),
-    'mutations needing-attention': cliCommand({ summary: 'List accepted project and action commands that need attention', async run() {
-      return { exitCode: 0, stdout: JSON.stringify(mutationQueue.attention()) };
-    } }),
     ...actionBrowseCommands,
     'prefix-project-emoji': cliCommand({ summary: 'Prefix one confirmed project title with a model-selected emoji',
       options: {
