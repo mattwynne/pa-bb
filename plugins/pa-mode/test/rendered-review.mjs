@@ -12,7 +12,7 @@ await mkdir(artifacts, { recursive: true });
 await withPreview(async setup => {
   const { browser, base, cli } = setup;
   await cli('plugin', 'install', fileURLToPath(new URL('../', import.meta.url)), '--yes', '--json');
-  assert.deepEqual(JSON.parse(await cli('pa-mode', 'list-devices')), []);
+  assert.deepEqual(JSON.parse(await cli('pa-mode', 'get')), { mode: 'simple' });
   await withCodingFixture(setup, async ({ thread }) => {
     for (const width of process.env.BB_REVIEW_WIDTH ? [Number(process.env.BB_REVIEW_WIDTH)] : [1280, 390]) {
       const page = await browser.newPage({
@@ -46,7 +46,17 @@ await withPreview(async setup => {
       const environmentPicker = page.locator('[data-new-thread-footer] button[aria-label="Environment"]');
       const permissionPicker = page.locator('[data-new-thread-footer] button[aria-label="Permission mode"]');
       const executionControls = page.getByRole('button', { name: /Provider, model and reasoning/ });
-      await homeSimple.waitFor();
+      await homepage.getByRole('radio', { name: 'Simple', checked: true }).waitFor();
+      const peerWidth = width < 500 ? 1280 : 390;
+      const peer = await browser.newPage({
+        viewport: { width: peerWidth, height: 800 }, isMobile: peerWidth < 500, hasTouch: peerWidth < 500,
+      });
+      peer.setDefaultTimeout(12000);
+      await peer.goto(base);
+      const peerHomepage = peer.locator('.pa-mode-homepage-switch');
+      await peerHomepage.getByRole('radio', { name: 'Simple', checked: true }).waitFor();
+      let peerNavigations = 0;
+      peer.on('framenavigated', frame => { if (frame === peer.mainFrame()) peerNavigations++; });
       const switchBounds = await homepage.boundingBox();
       const composerBounds = await page.getByTestId('root-compose-compact-composer').boundingBox();
       assert.ok(switchBounds.y < 100 && switchBounds.y + switchBounds.height <= composerBounds.y);
@@ -63,6 +73,8 @@ await withPreview(async setup => {
       assert.ok(await homeBuilder.evaluate(element => element.matches(':focus-visible')));
       await executionControls.waitFor();
       await permissionPicker.waitFor();
+      await peerHomepage.getByRole('radio', { name: 'Builder', checked: true }).waitFor();
+      await peer.locator('[data-new-thread-footer] [data-promptbox-project-control]').waitFor();
       await projectPicker.click();
       await page.getByRole('option', { name: /Synthetic project/ }).click();
       await environmentPicker.waitFor();
@@ -81,6 +93,14 @@ await withPreview(async setup => {
       assert.equal(await homeBuilder.getAttribute('tabindex'), '-1');
       assert.equal(page.url(), beforeSwitch);
       assert.equal(navigations, 0);
+      await peerHomepage.getByRole('radio', { name: 'Simple', checked: true }).waitFor();
+      await peer.locator('[data-new-thread-footer] [data-promptbox-project-control][data-pa-mode-hidden]').waitFor({ state: 'attached' });
+      assert.equal(peerNavigations, 0);
+      const observed = JSON.parse(await cli('pa-mode', 'get', '--diagnostics'));
+      assert.equal(observed.mode, 'simple');
+      assert.equal(Object.values(observed.diagnostics).filter(report => report.surface === 'new_thread').length, 2);
+      await peer.goto('about:blank');
+      await peer.close();
       await page.screenshot({ path: join(artifacts, `homepage-simple-${width}.png`) });
       console.log(`${width}px: homepage placement, keyboard focus, both mode changes, composer and sidebar sync verified`);
 
@@ -131,10 +151,8 @@ await withPreview(async setup => {
       await projectPicker.evaluate(element => element.setAttribute('data-promptbox-project-control', ''));
       await projectPicker.waitFor({ state: 'hidden' });
 
-      const list = JSON.parse(await cli('pa-mode', 'list-devices'));
-      const id = await page.evaluate(() => JSON.parse(sessionStorage.getItem('pa-mode.device.v1')).id);
-      assert.equal(list.find(device => device.id === id).mode, 'simple');
-      await cli('pa-mode', 'set-mode', id, 'builder');
+      assert.equal(JSON.parse(await cli('pa-mode', 'get')).mode, 'simple');
+      await cli('pa-mode', 'set', 'builder');
       await projectPicker.waitFor();
       await openSidebar();
       await builder.waitFor();
@@ -168,16 +186,16 @@ await withPreview(async setup => {
         const uncommitted = page.getByRole('button', { name: /Uncommitted files/ });
         await copyBranch.waitFor();
         await uncommitted.waitFor();
-        await cli('pa-mode', 'set-mode', id, 'simple');
+        await cli('pa-mode', 'set', 'simple');
         await diff.waitFor({ state: 'hidden' });
         await copyBranch.waitFor({ state: 'hidden' });
         await uncommitted.waitFor({ state: 'hidden' });
-        await cli('pa-mode', 'set-mode', id, 'builder');
+        await cli('pa-mode', 'set', 'builder');
         await copyBranch.waitFor();
       }
       await diff.click();
       await page.locator('[data-testid="git-diff-toolbar-layout"]').waitFor();
-      await cli('pa-mode', 'set-mode', id, 'simple');
+      await cli('pa-mode', 'set', 'simple');
       if (width >= 500) {
         await page.locator('[data-promptbox-hide-branch-compact][data-pa-mode-hidden]').first().waitFor({ state: 'attached' });
       }
@@ -191,7 +209,7 @@ await withPreview(async setup => {
       await page.locator('[data-testid="git-diff-toolbar-layout"]').waitFor({ state: 'hidden' });
       await page.screenshot({ path: join(artifacts, `coding-simple-${width}.png`) });
 
-      await cli('pa-mode', 'set-mode', id, 'builder');
+      await cli('pa-mode', 'set', 'builder');
       await diff.waitFor();
       await page.locator('[data-testid="git-diff-toolbar-layout"]').waitFor();
       if (width >= 500) {
@@ -205,7 +223,7 @@ await withPreview(async setup => {
       const terminal = page.locator('[data-app-terminal]');
       await terminal.waitFor();
       console.log(`${width}px: synthetic terminal opened`);
-      await cli('thread', 'tell', thread.id, `PA_MODE_REVIEW_DEVICE=${id}`);
+      await cli('thread', 'tell', thread.id, 'PA_MODE_REVIEW_SET_SIMPLE');
       await cli('thread', 'wait', thread.id, '--status', 'idle', '--timeout', '20s');
       await terminal.waitFor({ state: 'hidden' });
       const terminalIcon = page.locator('[data-icon="Terminal"]');
@@ -227,6 +245,7 @@ await withPreview(async setup => {
         await page.locator('.pa-mode-homepage-switch').waitFor({ state: 'detached' });
       }
       assert.deepEqual(errors, []);
+      await page.goto('about:blank');
       await page.close();
       console.log(`${width}px: switch, shortcut, palette, fail-open, CLI delivery, and reload verified`);
     }

@@ -1,12 +1,12 @@
 import type { HidingReport } from './diagnostics.ts';
-import { deviceLabel, isMode, openPreference, type Mode } from './mode.ts';
+import { isMode, type Mode } from './mode.ts';
 
 export function createWindowMode() {
-  let mode: Mode = 'simple';
+  let mode: Mode | null = null;
   let disconnected = false;
-  let setDeviceMode: (next: Mode) => void = () => {};
+  let requestMode: (next: Mode) => void = () => {};
   const listeners = new Set<() => void>();
-  function update(next: Mode, warning: boolean) {
+  function update(next: Mode | null, warning: boolean) {
     if (mode === next && disconnected === warning) return;
     mode = next;
     disconnected = warning;
@@ -20,88 +20,67 @@ export function createWindowMode() {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    set: (next: Mode) => setDeviceMode(next),
+    set: (next: Mode) => requestMode(next),
     start(win: Window, pluginId: string, signal: AbortSignal, report: () => HidingReport) {
       if (signal.aborted) return { stop: () => {}, refreshReport: () => {} };
       const lifetime = new AbortController();
       const active = AbortSignal.any([signal, lifetime.signal]);
-      let storage: Storage | undefined;
-      try { storage = win.sessionStorage; } catch { /* The window can run with in-memory state. */ }
-      const preference = openPreference(storage, () => {
-        // randomUUID requires a secure context. BB also supports plain HTTP on a LAN.
-        const bytes = win.crypto.getRandomValues(new Uint8Array(16));
-        bytes[6] = (bytes[6] & 0xf) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        const hex = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
-        return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
-      });
-      const name = deviceLabel(win.navigator.userAgent);
+      try { win.sessionStorage.removeItem('pa-mode.device.v1'); } catch { /* Storage may be blocked. */ }
+      // A fresh in-memory key for this mount, also on plain HTTP.
+      const windowId = Array.from(win.crypto.getRandomValues(new Uint8Array(16)),
+        value => value.toString(16).padStart(2, '0')).join('');
+      const endpoint = `/api/v1/plugins/${pluginId}/http/mode`;
       let running = false;
-      let forgotten = false;
       let observationPending = false;
       let reportTimer: number | undefined;
       let lastReport: string | undefined;
       let queued: Mode | undefined;
-      update(preference.get(), false);
+      let inFlight: Mode | undefined;
+      update(null, false);
 
       async function sync(onlyIfChanged = false) {
-        if (active.aborted || forgotten) return;
+        if (active.aborted) return;
         if (running) {
           if (onlyIfChanged) observationPending = true;
           return;
         }
         const diagnostics = report();
-        const observedMode = queued ?? preference.get();
-        const fingerprint = JSON.stringify([observedMode, diagnostics]);
+        const fingerprint = JSON.stringify(diagnostics);
         if (onlyIfChanged && queued === undefined && fingerprint === lastReport) return;
         running = true;
-        const requested = queued;
+        inFlight = queued;
         queued = undefined;
         try {
-          const response = await win.fetch(`/api/v1/plugins/${pluginId}/http/device`, {
+          const response = await win.fetch(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              id: preference.id, name, mode: observedMode, diagnostics,
-              ...(requested === undefined ? {} : { set: true }),
-            }),
+            body: JSON.stringify({ windowId, diagnostics, mode: inFlight }),
             signal: AbortSignal.any([active, AbortSignal.timeout(8_000)]),
           });
-          if (response.status === 410) {
-            forgotten = true;
-            queued = undefined;
-            return;
-          }
           if (!response.ok) throw new Error();
           const result: unknown = await response.json();
           const confirmed = (result as { mode?: unknown } | null)?.mode;
           if (!isMode(confirmed)) throw new Error();
           lastReport = fingerprint;
-          if (!active.aborted && queued === undefined) {
-            preference.save(confirmed);
-            update(confirmed, false);
-          }
+          if (!active.aborted) update(confirmed, false);
         } catch {
-          if (!active.aborted) update(preference.get(), true);
+          if (!active.aborted) update(mode, true);
         } finally {
           running = false;
+          inFlight = undefined;
           if (queued !== undefined) void sync();
           else if (observationPending) refreshReport();
           observationPending = false;
         }
       }
 
-      setDeviceMode = next => {
-        if (next === preference.get() || active.aborted) return;
-        preference.save(next);
-        update(next, disconnected);
-        if (!forgotten) {
-          queued = next;
-          void sync();
-        }
+      requestMode = next => {
+        if (active.aborted || next === (queued ?? inFlight ?? mode)) return;
+        queued = next;
+        void sync();
       };
       function refreshReport() {
-        if (reportTimer !== undefined || forgotten || active.aborted) return;
+        if (reportTimer !== undefined || active.aborted) return;
         reportTimer = win.setTimeout(() => {
           reportTimer = undefined;
           void sync(true);
@@ -114,15 +93,28 @@ export function createWindowMode() {
       win.document.addEventListener('visibilitychange', retry);
       void sync();
       const stop = () => {
+        if (lifetime.signal.aborted) return;
         lifetime.abort();
         win.clearInterval(timer);
         win.clearTimeout(reportTimer);
         win.removeEventListener('online', retry);
         win.removeEventListener('resize', refreshReport);
+        win.removeEventListener('pagehide', onPageHide);
         win.document.removeEventListener('visibilitychange', retry);
         signal.removeEventListener('abort', stop);
-        setDeviceMode = () => {};
+        requestMode = () => {};
+        void win.fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ windowId, closed: true }),
+          keepalive: true,
+          signal: AbortSignal.timeout(8_000),
+        }).catch(() => { /* Reports also expire on the server. */ });
       };
+      function onPageHide(event: PageTransitionEvent) {
+        if (!event.persisted) stop();
+      }
+      win.addEventListener('pagehide', onPageHide);
       signal.addEventListener('abort', stop, { once: true });
       return { stop, refreshReport };
     },

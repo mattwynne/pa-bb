@@ -140,23 +140,24 @@ export function ModeSwitch({ state }: {
       onKeyDown={event => {
         if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault();
+        const focusedMode = (event.target as HTMLElement).dataset.mode;
         const next = event.key === 'Home' ? 'simple' : event.key === 'End' ? 'builder'
-          : mode === 'simple' ? 'builder' : 'simple';
+          : focusedMode === 'builder' ? 'simple' : 'builder';
         state.set(next);
         event.currentTarget.querySelector<HTMLButtonElement>(`[data-mode="${next}"]`)?.focus();
       }}>
       {(['simple', 'builder'] as const).map(value => {
         const label = value === 'simple' ? 'Simple' : 'Builder';
-        return <Tip key={value} label={unavailable ? `${label}. Device sync unavailable.` : label}>
+        return <Tip key={value} label={unavailable ? `${label}. Shared mode unavailable.` : `${label} on all BB windows`}>
           <button type="button" role="radio" aria-label={label} aria-checked={mode === value}
-            tabIndex={mode === value ? 0 : -1} data-mode={value}
+            tabIndex={(mode ?? 'simple') === value ? 0 : -1} data-mode={value}
             onClick={() => state.set(value)}>
             <Icon name={value === 'simple' ? 'MessageSquare' : 'Code'} aria-hidden="true" />
           </button>
         </Tip>;
       })}
     </div>
-    {unavailable && <span className="sr-only" role="status">PA Mode device sync is unavailable.</span>}
+    {unavailable && <span className="sr-only" role="status">PA Mode could not reach the shared setting. Try again when BB reconnects.</span>}
   </Tooltip.Provider>;
 }
 

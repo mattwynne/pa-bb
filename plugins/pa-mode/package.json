@@ -8,7 +8,7 @@
   },
   "bb": {
     "name": "PA Mode",
-    "description": "Switch this BB window between Simple and Builder.",
+    "description": "Switch BB between Simple and Builder across all windows.",
     "branding": {
       "icon": "MessageSquare"
     },

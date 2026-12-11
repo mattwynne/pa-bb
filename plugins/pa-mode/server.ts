@@ -1,98 +1,76 @@
 import { cliCommand, defineCli, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { deviceInput, deviceOperations, forgetInput, setInput } from './devices.ts';
+import { setInput, sharedMode, windowInput } from './shared-mode.ts';
 
-const listTool = 'pa_mode_list_devices';
-const setTool = 'pa_mode_set_device_mode';
-const forgetTool = 'pa_mode_forget_device';
+const getTool = 'pa_mode_get';
+const setTool = 'pa_mode_set';
 
-export default function activate(bb: BbPluginApi) {
-  const devices = deviceOperations(
+export default async function activate(bb: BbPluginApi) {
+  const state = sharedMode(
     bb.storage.kv,
     (stage, category) => bb.log.warn(`PA Mode ${stage} failed (${category})`),
-    Date.now,
     check => bb.log.warn(`PA Mode inspect_controls failed (${check})`),
   );
+  await state.retireDevices();
 
   // Content scripts run in all windows, even with the sidebar closed.
-  bb.http.route('POST', '/device', async context => {
-    const result = deviceInput.safeParse(await context.req.json().catch(() => null));
-    if (!result.success) return context.json({ error: 'invalid_device' }, 400);
+  bb.http.route('POST', '/mode', async context => {
+    const result = windowInput.safeParse(await context.req.json().catch(() => null));
+    if (!result.success) return context.json({ error: 'invalid_window_report' }, 400);
+    const input = result.data;
+    if ('closed' in input) {
+      state.close(input.windowId);
+      return context.body(null, 204);
+    }
+    state.observe(input.windowId, input.diagnostics);
     try {
-      const device = await devices.observe(result.data);
-      return device ? context.json({ mode: device.mode }) : context.json({ error: 'device_forgotten' }, 410);
+      const mode = input.mode === undefined ? await state.get() : await state.set(input.mode);
+      return context.json({ mode });
     } catch {
-      return context.json({ error: 'registry_unavailable' }, 503);
+      return context.json({ error: 'mode_unavailable' }, 503);
     }
   }, { auth: 'local' });
 
+  async function get(diagnostics = false) {
+    const mode = await state.get();
+    return diagnostics ? { mode, diagnostics: state.diagnostics() } : { mode };
+  }
+
   bb.cli.register(defineCli({
     name: 'pa-mode',
-    summary: 'Inspect or change PA Mode on a BB device',
+    summary: 'Inspect or change the mode shared by every BB window',
     commands: {
-      'list-devices': cliCommand({
-        summary: 'List BB devices with their modes and last seen times',
-        options: { diagnostics: { type: 'boolean', description: 'Include the latest control check reported by each device' } },
-        async run({ options }) { return { exitCode: 0, stdout: JSON.stringify(await devices.list(options.diagnostics), null, 2) }; },
+      get: cliCommand({
+        summary: 'Get the shared PA Mode',
+        options: { diagnostics: { type: 'boolean', description: 'Include the most recent control report from open windows' } },
+        async run({ options }) { return { exitCode: 0, stdout: JSON.stringify(await get(options.diagnostics), null, 2) }; },
       }),
-      'forget-device': cliCommand({
-        summary: 'Remove a BB device from the PA Mode registry',
-        positionals: [{ name: 'device', description: 'Device ID or unique name', required: true }],
+      set: cliCommand({
+        summary: 'Set Simple or Builder across all BB windows',
+        positionals: [{ name: 'mode', description: 'simple or builder', required: true }],
         async run({ positionals }) {
-          const parsed = forgetInput.safeParse(positionals);
-          if (!parsed.success) return { exitCode: 2, stderr: 'Usage: bb pa-mode forget-device <device>' };
-          const result = await devices.forget(parsed.data);
-          return result.status === 'forgotten' ? { exitCode: 0, stdout: JSON.stringify(result) }
-            : { exitCode: 2, stderr: result.message };
-        },
-      }),
-      'set-mode': cliCommand({
-        summary: 'Set Simple or Builder for a device ID or unique name',
-        positionals: [
-          { name: 'device', description: 'Device ID or unique name', required: true },
-          { name: 'mode', description: 'simple or builder', required: true },
-        ],
-        async run(input) {
-          const parsed = setInput.safeParse(input.positionals);
-          if (!parsed.success) return { exitCode: 2, stderr: 'Usage: bb pa-mode set-mode <device> <simple|builder>' };
-          const result = await devices.set(parsed.data);
-          return result.status === 'saved' ? { exitCode: 0, stdout: JSON.stringify(result) }
-            : { exitCode: 2, stderr: result.message };
+          const parsed = setInput.safeParse(positionals);
+          if (!parsed.success) return { exitCode: 2, stderr: 'Usage: bb pa-mode set <simple|builder>' };
+          return { exitCode: 0, stdout: JSON.stringify({ mode: await state.set(parsed.data.mode) }) };
         },
       }),
     },
   }));
   bb.agents.registerTool({
-    name: listTool,
-    description: 'List BB devices registered with PA Mode, with their mode and last seen. Request diagnostics to include the latest fixed control names and failed checks for each device. A thread has no current device.',
+    name: getTool,
+    description: 'Get the Simple or Builder mode shared by every BB window. Request diagnostics to include bounded control reports keyed by temporary window IDs.',
     parameters: z.object({ diagnostics: z.boolean().optional() }).strict(),
     execute: async ({ diagnostics }) => ({
-      content: [{ type: 'text', text: JSON.stringify(await devices.list(diagnostics)) }],
+      content: [{ type: 'text', text: JSON.stringify(await get(diagnostics)) }],
     }),
   });
   bb.agents.registerTool({
     name: setTool,
-    description: 'Set Simple or Builder on an exact BB device at the user’s request. Use its listed device ID or unique name.',
+    description: 'Set Simple or Builder for all BB windows at the user’s request.',
     parameters: setInput,
-    execute: async input => {
-      const result = await devices.set(input);
-      return {
-        isError: result.status !== 'saved',
-        content: [{ type: 'text', text: JSON.stringify(result) }],
-      };
-    },
+    execute: async ({ mode }) => ({
+      content: [{ type: 'text', text: JSON.stringify({ mode: await state.set(mode) }) }],
+    }),
   });
-  bb.agents.registerTool({
-    name: forgetTool,
-    description: 'Forget an explicitly requested device by ID or unique name. Its registration and current diagnostics are removed.',
-    parameters: forgetInput,
-    execute: async input => {
-      const result = await devices.forget(input);
-      return {
-        isError: result.status !== 'forgotten',
-        content: [{ type: 'text', text: JSON.stringify(result) }],
-      };
-    },
-  });
-  bb.agents.configure(() => ({ tools: [listTool, setTool, forgetTool], skills: ['pa-mode'] }));
+  bb.agents.configure(() => ({ tools: [getTool, setTool], skills: ['pa-mode'] }));
 }

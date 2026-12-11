@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 let bridge;
 const write = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 
-async function setMode(device) {
+async function setMode() {
   const child = spawn(bridge.command, bridge.args, {
     env: { ...process.env, ...Object.fromEntries(bridge.env.map(({ name, value }) => [name, value])) },
     stdio: ['pipe', 'pipe', 'ignore'],
@@ -28,12 +28,12 @@ async function setMode(device) {
       clientInfo: { name: 'pa-mode-review', version: '1' } }, 1);
     await receive(1);
     send('notifications/initialized');
-    send('tools/call', { name: 'pa_mode_list_devices', arguments: { diagnostics: true } }, 2);
+    send('tools/call', { name: 'pa_mode_get', arguments: { diagnostics: true } }, 2);
     const listing = JSON.parse((await receive(2)).content[0].text);
-    if (!listing.some(item => item.id === device && item.mode === 'builder' && Array.isArray(item.diagnostics?.failed))) throw new Error('Synthetic device missing');
-    send('tools/call', { name: 'pa_mode_set_device_mode', arguments: { device, mode: 'simple' } }, 3);
+    if (listing.mode !== 'builder' || !Object.values(listing.diagnostics).some(report => Array.isArray(report.failed))) throw new Error('Synthetic window report missing');
+    send('tools/call', { name: 'pa_mode_set', arguments: { mode: 'simple' } }, 3);
     const change = JSON.parse((await receive(3)).content[0].text);
-    if (change.status !== 'saved' || change.device.id !== device) throw new Error('Synthetic change failed');
+    if (change.mode !== 'simple') throw new Error('Synthetic change failed');
   } finally {
     child.kill();
   }
@@ -54,8 +54,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     if (method === 'session/prompt') {
       const text = params.prompt.map(block => block.text ?? '').join('\n');
-      const device = /PA_MODE_REVIEW_DEVICE=([0-9a-f-]{36})/.exec(text)?.[1];
-      if (device) await setMode(device);
+      if (text.includes('PA_MODE_REVIEW_SET_SIMPLE')) await setMode();
       result = { stopReason: 'end_turn' };
     }
     write({ id, result });

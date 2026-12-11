@@ -63,7 +63,7 @@ export default definePluginApp(app => {
     const permission = supportsAuto && permissionMode === 'auto' ? 'ready'
       : status === 'error' || supportsAuto === false || autoRefused ? 'unavailable'
       : 'waiting';
-    return mode === 'builder' ? null : <span hidden
+    return mode !== 'simple' ? null : <span hidden
       data-pa-mode-routing={projectId === personalProject ? 'ready' : 'waiting'}
       data-pa-mode-permission={permission} />;
   }
@@ -88,7 +88,7 @@ export default definePluginApp(app => {
     id: 'switch',
     title: 'PA Mode: switch Simple/Builder',
     defaultShortcut: { key: 'F7', mod: true, shift: true },
-    run: () => { state.set(state.get() === 'simple' ? 'builder' : 'simple'); },
+    run: () => { state.set(state.get() === 'builder' ? 'simple' : 'builder'); },
   });
   app.contentScripts.register({
     id: 'window-mode',

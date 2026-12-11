@@ -12,6 +12,7 @@ test('a changed screen sends a fresh diagnostic before the next heartbeat', asyn
   Object.assign(win, {
     fetch: async (_url: string, init: RequestInit) => {
       const { diagnostics } = JSON.parse(init.body as string);
+      if (!diagnostics) return new Response(null, { status: 204 });
       observations.push(diagnostics);
       return Response.json({ mode: 'simple' });
     },
@@ -34,6 +35,51 @@ test('a changed screen sends a fresh diagnostic before the next heartbeat', asyn
     assert.deepEqual(observations.map(({ surface, hidden }) => [surface, hidden]), [
       ['no_composer', []], ['new_thread', ['project', 'permission']], ['existing_thread', ['permission']],
     ]);
+  } finally {
+    lifecycle.abort();
+    dom.window.close();
+  }
+});
+
+test('a window waits for the shared setting, keeps no device state, and closes its report', async () => {
+  const dom = new JSDOM('', { url: 'http://localhost:1234' });
+  const win = dom.window;
+  win.sessionStorage.setItem('pa-mode.device.v1', '{"id":"old","mode":"simple"}');
+  const requests: Array<{ windowId: string; mode?: string; closed?: boolean }> = [];
+  let confirmed = 'builder';
+  let failWrite = true;
+  Object.assign(win, {
+    fetch: async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string);
+      requests.push(body);
+      if (body.closed) return new Response(null, { status: 204 });
+      if (body.mode && failWrite) return new Response(null, { status: 503 });
+      if (body.mode) confirmed = body.mode;
+      return Response.json({ mode: confirmed });
+    },
+  });
+  const lifecycle = new AbortController();
+  const state = createWindowMode();
+  const report = (): HidingReport => ({ hidden: [], failed: [], surface: 'new_thread', visibility: 'visible' });
+  state.start(win as unknown as Window, 'pa-mode', lifecycle.signal, report);
+  async function until(predicate: () => boolean) {
+    const limit = AbortSignal.timeout(2_000);
+    while (!predicate()) await delay(20, undefined, { signal: limit });
+  }
+  try {
+    assert.equal(state.get(), null);
+    await until(() => state.get() === 'builder');
+    assert.equal(win.sessionStorage.length, 0);
+    state.set('simple');
+    await until(state.unavailable);
+    assert.equal(state.get(), 'builder');
+    failWrite = false;
+    state.set('simple');
+    await until(() => state.get() === 'simple');
+    assert.equal(state.unavailable(), false);
+    lifecycle.abort();
+    assert.deepEqual(requests.map(request => request.windowId), Array(4).fill(requests[0].windowId));
+    assert.equal(requests.at(-1)?.closed, true);
   } finally {
     lifecycle.abort();
     dom.window.close();

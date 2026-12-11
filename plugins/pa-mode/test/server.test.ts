@@ -3,19 +3,19 @@ import { test } from 'node:test';
 import { Hono, type Handler } from 'hono';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import activate from '../server.ts';
+import { reportLifetimeMs, sharedMode } from '../shared-mode.ts';
 
-const id = '11111111-1111-4111-8111-111111111111';
-const other = '22222222-2222-4222-8222-222222222222';
-const name = 'Mac · Chrome';
+const windowId = '1'.repeat(32);
+const otherWindow = '2'.repeat(32);
+const diagnostics = { hidden: ['project', 'permission'], failed: [], surface: 'new_thread', visibility: 'visible' } as const;
 
-function host() {
-  const data = new Map();
+async function host(data = new Map<string, unknown>()) {
   const logs: string[] = [];
   const routes = new Hono();
-  const tools = new Map<string, (input: unknown) => Promise<{ content: [{ text: string }]; isError?: boolean }>>();
+  const tools = new Map<string, (input: unknown) => Promise<{ content: [{ text: string }] }>>();
   let command!: Parameters<BbPluginApi['cli']['register']>[0];
   const failures = { read: false, write: false };
-  activate({
+  await activate({
     cli: { register: (registration: typeof command) => { command = registration; } },
     agents: {
       registerTool: (tool: { name: string; execute: typeof tools extends Map<string, infer T> ? T : never }) =>
@@ -37,111 +37,94 @@ function host() {
         if (failures.write) throw Error('synthetic secret from write');
         data.set(key, structuredClone(value));
       },
+      delete: async (key: string) => { data.delete(key); },
     } },
   } as unknown as BbPluginApi);
   return {
     logs, failures, data,
-    observe: (body: unknown) => routes.request('/device', {
+    observe: (body: unknown, path = '/mode') => routes.request(path, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     }),
     cli: (...args: string[]) => command.run(args, { cwd: '/synthetic', signal: AbortSignal.timeout(1000) }),
+    toolNames: [...tools.keys()],
     tool: async (tool: string, input: unknown) => {
       const result = await tools.get(`pa_mode_${tool}`)!(input);
-      return { error: result.isError ?? false, value: JSON.parse(result.content[0].text) };
+      return JSON.parse(result.content[0].text);
     },
   };
 }
 
-test('window check-in, CLI and agent share a durable registry and explicit device targeting', async () => {
-  const app = host();
-  assert.deepEqual(JSON.parse((await app.cli('list-devices')).stdout!), []);
-  const observation = { id, name, mode: 'simple' };
-  assert.deepEqual(await (await app.observe(observation)).json(), { mode: 'simple' });
-  const listed = JSON.parse((await app.cli('list-devices')).stdout!);
-  assert.equal(listed[0].name, name);
-  assert.equal(listed[0].mode, 'simple');
-  assert.ok(Number.isFinite(Date.parse(listed[0].lastSeen)));
-  assert.deepEqual((await app.tool('list_devices', {})).value, listed);
-  assert.equal((await app.cli('set-mode', name, 'builder')).exitCode, 0);
-  assert.deepEqual(await (await app.observe(observation)).json(), { mode: 'builder' });
-  const updated = await app.tool('set_device_mode', { device: id, mode: 'simple' });
-  assert.equal(updated.value.device.mode, 'simple');
-  assert.deepEqual(await (await app.observe({ ...observation, mode: 'builder' })).json(), { mode: 'simple' });
-  assert.deepEqual(await (await app.observe({ ...observation, mode: 'builder', set: true })).json(), { mode: 'builder' });
-  await app.observe({ ...observation, id: other });
-  assert.equal((await app.cli('set-mode', name, 'simple')).exitCode, 2);
-  assert.equal((await app.tool('set_device_mode', { device: 'Unknown', mode: 'simple' })).value.status, 'unknown_device');
-  assert.equal((await app.cli('set-mode', id, 'invalid')).exitCode, 2);
-  assert.equal((await app.observe({ ...observation, name: '<bad>' })).status, 400);
+test('retire old storage, default to Simple, and share mode across HTTP, CLI, agents and restart', async () => {
+  const app = await host(new Map([['devices-v1', { rows: [{ mode: 'builder' }] }]]));
+  assert.equal(app.data.has('devices-v1'), false);
+  assert.deepEqual(app.toolNames, ['pa_mode_get', 'pa_mode_set']);
+  assert.deepEqual(JSON.parse((await app.cli('get')).stdout!), { mode: 'simple' });
+  assert.equal((await app.observe({}, '/device')).status, 404);
+  assert.equal((await app.cli('set', 'invalid')).exitCode, 2);
+  const observe = async (windowId: string, mode?: string) => (await app.observe({ windowId, diagnostics, mode })).json();
+  assert.deepEqual(await observe(windowId), { mode: 'simple' });
+  assert.deepEqual(await observe(windowId, 'builder'), { mode: 'builder' });
+  assert.deepEqual(await observe(otherWindow), { mode: 'builder' });
+  assert.deepEqual(await app.tool('get', {}), { mode: 'builder' });
+  assert.equal((await app.cli('set', 'simple')).exitCode, 0);
+  assert.deepEqual(await observe(windowId), { mode: 'simple' });
+  assert.deepEqual(await app.tool('set', { mode: 'builder' }), { mode: 'builder' });
+  assert.deepEqual([...app.data], [['mode-v1', 'builder']]);
+  const restarted = await host(app.data);
+  assert.deepEqual(await restarted.tool('get', { diagnostics: true }), { mode: 'builder', diagnostics: {} });
 });
 
-test('simultaneous registrations retain both devices', async () => {
-  const app = host();
-  await Promise.all([id, other].map(id => app.observe({ id, name, mode: 'simple' })));
-  assert.equal((await app.tool('list_devices', {})).value.length, 2);
-});
-
-test('read, write and corrupt data failures return a safe diagnostic', async () => {
-  const app = host();
-  await app.observe({ id, name, mode: 'simple' });
+test('read, write and corrupt mode failures produce bounded diagnostics', async () => {
+  const app = await host();
   app.failures.write = true;
-  await assert.rejects(app.tool('set_device_mode', { device: id, mode: 'builder' }), /could not access the device registry/i);
+  await assert.rejects(app.tool('set', { mode: 'builder' }), /could not access the shared setting/i);
   app.failures.read = true;
-  await assert.rejects(app.tool('list_devices', {}), /could not access the device registry/i);
+  await assert.rejects(app.tool('get', {}), /could not access the shared setting/i);
   app.failures.read = false;
-  app.data.set('devices-v1', { private: 'synthetic private content' });
-  const unavailable = await app.observe({ id, name, mode: 'simple' });
+  app.data.set('mode-v1', { private: 'synthetic private content' });
+  const input = { windowId, diagnostics };
+  const unavailable = await app.observe(input);
   assert.equal(unavailable.status, 503);
-  assert.equal((await app.observe({ id, name, mode: 'simple' })).status, 503);
-  assert.deepEqual(await unavailable.json(), { error: 'registry_unavailable' });
+  assert.equal((await app.observe(input)).status, 503);
+  assert.deepEqual(await unavailable.json(), { error: 'mode_unavailable' });
   assert.deepEqual(app.logs, [
     'PA Mode set_mode failed (storage_unavailable)',
-    'PA Mode list_devices failed (storage_unavailable)',
-    'PA Mode observe_device failed (invalid_registry)',
+    'PA Mode get_mode failed (storage_unavailable)',
+    'PA Mode get_mode failed (invalid_mode)',
   ]);
 });
 
-test('CLI and agent show the same bounded and read-only control report', async () => {
-  const app = host();
-  const input = { id, name, mode: 'simple' };
-  await app.observe(input);
-  const read = async () => JSON.parse((await app.cli('list-devices', '--diagnostics')).stdout!);
-  assert.equal((await read())[0].diagnostics, null);
-
-  const diagnostics = { hidden: ['project', 'branch'], failed: ['environment_picker_unrecognized'] };
-  assert.equal((await app.observe({ ...input, diagnostics })).status, 200);
-  const stored = structuredClone(app.data);
-  const rows = await read();
-  assert.deepEqual(rows, (await app.tool('list_devices', { diagnostics: true })).value);
-  assert.deepEqual(app.data, stored);
-  assert.equal(JSON.parse((await app.cli('list-devices')).stdout!)[0].diagnostics, undefined);
-  const { observedAt, ...report } = rows[0].diagnostics;
-  assert.ok(Date.parse(observedAt) >= Date.parse(rows[0].lastSeen));
-  assert.deepEqual(report, { ...diagnostics, mode: 'simple' });
-  await app.observe({ ...input, diagnostics });
+test('reports are bounded, keyed by open windows, and available through CLI and agent', async () => {
+  const app = await host();
+  const read = async () => JSON.parse((await app.cli('get', '--diagnostics')).stdout!);
+  const report = { ...diagnostics, failed: ['environment_picker_unrecognized'] };
+  await app.observe({ windowId, diagnostics: report });
+  await app.observe({ windowId, diagnostics: report });
+  await app.observe({ windowId: otherWindow, diagnostics });
+  const listed = await read();
+  assert.deepEqual(listed, await app.tool('get', { diagnostics: true }));
+  assert.deepEqual(Object.keys(listed.diagnostics), [windowId, otherWindow]);
+  const { observedAt, ...observations } = listed.diagnostics[windowId];
+  assert.ok(Number.isFinite(Date.parse(observedAt)));
+  assert.deepEqual(observations, report);
+  assert.deepEqual([...app.data], []);
   assert.deepEqual(app.logs, ['PA Mode inspect_controls failed (environment_picker_unrecognized)']);
-
   const secret = 'synthetic account content';
-  assert.equal((await app.observe({ ...input, diagnostics: { ...diagnostics, page: secret } })).status, 400);
-  assert.equal((await app.observe({ ...input, diagnostics: { ...diagnostics, failed: [secret] } })).status, 400);
-  assert.ok(!JSON.stringify([await read(), app.logs, [...app.data]]).includes(secret));
+  assert.equal((await app.observe({ windowId, diagnostics: { ...report, page: secret } })).status, 400);
+  assert.equal((await app.observe({ windowId, diagnostics: { ...report, failed: [secret] } })).status, 400);
+  assert.ok(!JSON.stringify([await read(), app.logs]).includes(secret));
+  assert.equal((await app.observe({ windowId, closed: true })).status, 204);
+  assert.deepEqual(Object.keys((await read()).diagnostics), [otherWindow]);
 });
 
-test('forget removes the exact device and its report, including after restart and check-in', async () => {
-  const app = host();
-  const simple = { name, mode: 'simple', diagnostics: { hidden: ['permission'], failed: [], surface: 'existing_thread', visibility: 'visible' } };
-  await app.observe({ id, ...simple });
-  await app.observe({ id: other, ...simple });
-  assert.equal((await app.cli('forget-device', name)).exitCode, 2);
-  assert.equal((await app.cli('forget-device', id)).exitCode, 0);
-  assert.equal((await app.observe({ id, ...simple })).status, 410);
-  assert.equal((await app.tool('set_device_mode', { device: id, mode: 'builder' })).value.status, 'unknown_device');
-  const report = (await app.tool('list_devices', { diagnostics: true })).value;
-  assert.deepEqual(report.map((device: { id: string }) => device.id), [other]);
-  assert.deepEqual(report[0].diagnostics.surface, 'existing_thread');
-  assert.equal((await app.tool('forget_device', { device: other })).value.status, 'forgotten');
-  assert.deepEqual((await app.tool('list_devices', { diagnostics: true })).value, []);
-  const restarted = host();
-  for (const [key, val] of app.data) restarted.data.set(key, val);
-  assert.equal((await restarted.observe({ id, ...simple })).status, 410);
+test('inactive reports expire independently when a window cannot notify on close', () => {
+  let time = 0;
+  const state = sharedMode({ get: async () => undefined, set: async () => {}, delete: async () => {} },
+    () => {}, () => {}, () => time);
+  const report = { hidden: [], failed: [], surface: 'no_composer', visibility: 'hidden' } as const;
+  state.observe(windowId, { ...report, hidden: [], failed: [] });
+  time = reportLifetimeMs - 1;
+  state.observe(otherWindow, { ...report, hidden: [], failed: [] });
+  time += 1;
+  assert.deepEqual(Object.keys(state.diagnostics()), [otherWindow]);
 });
