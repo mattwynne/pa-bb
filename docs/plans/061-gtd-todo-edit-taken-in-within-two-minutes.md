@@ -1,6 +1,6 @@
 # 061 — An action ticked or typed in a note reaches GTD within about two minutes
 
-**Status** · Built and reviewed; going live.
+**Status** · Delivered and running on local-path BB.
 
 The owner's words, on 11 December, on hearing that an edit in a note takes up to 12 minutes to reach GTD: "12 minutes seems long".
 
@@ -80,19 +80,20 @@ Measured on copies of his vault's 173 owner notes (156 Projects, 17 Areas), medi
 | --- | --- |
 | Folder counter, a quiet minute | One call. The live `listings` job, the same kind of desktop call, does its listings in 48 ms. |
 | A version for every note (Obsidian's own work) | 44.5 ms median, 50.5 ms worst |
-| The same through BB, live rate | About 14 ms a call: about 2.4 s a minute for 173 notes |
+| The same through BB, estimated from People's live check | About 14 ms a call: about 2.4 s for 173 notes |
+| Measured live after go-live | A minute that checked all 173 versions took 5.4 s and 6.0 s for the TODO audit, against 0.9 to 1.9 s for a quiet minute: about 4 to 4.5 s for the check |
 | The TODO section for every note, for comparison | 2,459 ms median on copies, which is why the check does not ask for it |
 
 - **A quiet minute** costs one counter call.
-- **A minute after a change** costs one version per note, about 2.4 s at the live rate, plus one section look for each note whose version changed. The check is capped at 200 notes and 10 s.
+- **A minute after a change** costs one version per note, about 4 to 4.5 s live, plus one section look for each note whose version changed. The check is capped at 200 notes and 10 s.
 - **A note settling** costs one version check in the next minute, plus a section look if the note changed again, on top of whatever else that minute does. These checks share the check's 10 seconds and come first.
-- **With the counter unavailable for good,** for example in Obsidian's file-scan mode, every minute is a checking minute: about 2.4 s a minute on his vault, growing with the number of notes until the cap. An edit still arrives at the second look.
+- **With the counter unavailable for good,** for example in Obsidian's file-scan mode, every minute is a checking minute: about 4 to 4.5 s a minute on his vault, growing with the number of notes until the cap. An edit still arrives at the second look.
 
 In a fake host on copies, the whole minute job took a median of 194 ms on a quiet minute and 161 ms on a minute that checked all 173 versions (worst 215 ms and 189 ms), against 136 ms and 137 ms for the build before (worst 151 ms and 169 ms). One run of the same build gave 234 ms for a quiet minute, so differences of a few tens of milliseconds are noise. The fake host answers far faster than live BB, so these show the job's own work, not live time. The live times are in [Go-live](#go-live).
 
 ### A cheaper signal, not built
 
-The listing GTD already takes every minute could return each note's modified time and size from Obsidian's own file table. On copies a stat of all 173 notes took 4.4 ms median and 7.1 ms worst, against about 2.4 s for versions through BB. That would make a checking minute nearly free and would not depend on the desktop watch. It needs a change to the Obsidian plugin: an opt-in input and two fields in the listing's output. It was not built, because it needs the owner's agreement to an Obsidian change and the counter-gated check is cheap on a quiet minute. Ask for it if the check's cost ever matters, for example if the counter is often unavailable or the vault grows well past 200 notes.
+The listing GTD already takes every minute could return each note's modified time and size from Obsidian's own file table. On copies a stat of all 173 notes took 4.4 ms median and 7.1 ms worst, against about 4 to 4.5 s for versions through BB, measured live. That would make a checking minute nearly free and would not depend on the desktop watch. It needs a change to the Obsidian plugin: an opt-in input and two fields in the listing's output. It was not built, because it needs the owner's agreement to an Obsidian change and the counter-gated check is cheap on a quiet minute. Ask for it if the check's cost ever matters, for example if the counter is often unavailable or the vault grows well past 200 notes.
 
 ## Also in this slice
 
@@ -173,7 +174,7 @@ Non-test GTD source is 17,612 lines, against 17,440 at the slice's base (+172), 
 ## Known gaps
 
 - **A missed watch event waits for the rotation.** If Obsidian's desktop watch misses a change, the counter does not move and the change waits for the rotation, up to about 12 minutes.
-- **A busy vault checks often.** While notes in the Projects or Areas folders keep changing, through his edits, sync or GTD's own writes, the counter moves most minutes and each of those minutes checks every note, about 2.4 s at the live rate. The cheaper signal above would remove most of that cost.
+- **A busy vault checks often.** While notes in the Projects or Areas folders keep changing, through his edits, sync or GTD's own writes, the counter moves most minutes and each of those minutes checks every note, about 4 to 4.5 s live. GTD's own write to a note moves it too: on the first rotation after go-live, GTD's write of two Actions to an Area note caused one full check. The cheaper signal above would remove most of that cost.
 - **A check can skip a note while the list of notes changes.** The check walks GTD's owner list a page at a time. A note added or removed during a check that spans minutes can shift the pages, so one note may be skipped until the next check or the rotation. The rotation pages the same way.
 - **The rotation can still read a note mid-edit, as before.** It reads whatever it reaches, settled or not, so a cut and paste that straddles the rotation's read of the note can still delete the Action and make a new one. This slice did not change the rotation.
 - **A cut and paste whose gap spans two looks still loses the Action's identity.** If the line stays cut for a whole minute, the section settles without it, the Action is deleted, and the paste makes a new one.
@@ -215,4 +216,31 @@ The previous build runs unchanged on a database this build has used: this slice 
 
 ## Go-live
 
-Going live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data.
+Went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data. iCloud sync kept running and the Obsidian plugin was not touched. The live build was byte-identical to the one compared and tried. The build took under a second and the reload under two.
+
+Before the reload:
+- no Inbox Zero review was running;
+- GTD had changed nothing for over seven hours and logged nothing for over an hour and a half;
+- the GTD database was backed up and checked, and the vault's Areas, Projects, People and Contexts folders were checksummed;
+- the catalog status, the catalog check and the out-of-step view were saved: in step, no holds, nothing waiting to be written, nothing overdue; the catalog check reported 156 Projects with no problems.
+
+The first look found the folder counter available. It checked every note's version, as the first look after a start always does. No TODO section had changed, so nothing settled and nothing was taken in. The counts of versions and sections a look compares are logged only in a minute that takes something in, so this is from the code and the timing: that look's TODO audit took 5.4 s, against 1.1 s the next minute.
+
+The every-minute jobs, five minutes before and the rotation after:
+
+| Job | Before | After |
+| --- | --- | --- |
+| Listings | 49–74 ms | 46–86 ms |
+| Projection | 95–114 ms | 91–141 ms, and about 2.7 s every five to six minutes, its existing inventory refresh |
+| TODO audit | 1.0–1.5 s | 0.9–1.9 s, and 5.4 s and 6.0 s on the two minutes that checked every note |
+
+After the reload, by reads only, over one full rotation (13 minutes):
+- no Project's title, status or path changed, no Area changed, and GTD's Project journal has no new entry;
+- two Actions in one Area were marked Done directly in GTD, by the owner or an agent, five and seven minutes after the reload. GTD wrote them to the Area note when the rotation reached it. That note is the only vault file that changed. No other Action changed, and this slice took in nothing;
+- no BB thread's archived state changed;
+- the out-of-step view agrees, with nothing held, gone or waiting, and the catalog check reports 156 Projects with no problems;
+- every job that runs on its own ran, and none is overdue;
+- GTD logged three information lines, once each, at start, and no warnings;
+- a fresh agent session was offered the same 48 GTD tools, with `gtd_save_area_standard`'s new description.
+
+One thing differed from expected. Two minutes' runs started about 10 seconds late, and one minute had no run. The delay came before each run's first step, the listing, so before any code this slice changed. Its cause was not established. Nothing was overdue, and the runs after it started on time.
