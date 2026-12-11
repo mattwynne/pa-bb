@@ -29,7 +29,7 @@ export type SyncSources = {
  * Keeping Obsidian in step with GTD: the projection that writes what GTD committed, and the refreshes that copy or take
  * in what Obsidian owns. Each records its run as its job through `run`. Obsidian being unavailable changes nothing.
  */
-/** How often a landing note held for something in Obsidian is looked at again when the Areas listing has not changed. */
+/** How often a held landing note, or a companion folder GTD could not make, is looked at again when the Areas listing has not changed. */
 const LANDING_CHECK_MS = 60 * 60_000;
 
 export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, catalog, areaCatalog, peopleCatalog, conversationCatalog,
@@ -41,7 +41,8 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
   // Obsidian catches up with committed Project state. A failure leaves the Project marked for the next pass.
   let projecting: Promise<void> | undefined;
   let projectAgain = false;
-  // A landing note held for something in Obsidian is looked at again after a start, when the Areas listing changes, and
+  // A landing note held for something in Obsidian, and a companion folder GTD could not make, are looked at again after a
+  // start, when the Areas listing changes, and
   // hourly for a change the listing does not show, such as a note's ID. A hold that stands is logged once.
   let listingChanges = 1, landingsLookedAt = 0, landingsCheckedAt = 0, standingHold = '';
   function wakeProjection() {
@@ -59,7 +60,8 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
     projecting = writes.withWrite(async () => void await run('projection', async () => {
       const changes = listingChanges, due = changes !== landingsLookedAt || Date.now() - landingsCheckedAt >= LANDING_CHECK_MS;
       const areas = areaCatalog.imported()
-        ? { ...areaCatalog, pending: (limit: number) => areaCatalog.pending(limit, due) } : undefined;
+        ? { ...areaCatalog, pending: (limit: number) => areaCatalog.pending(limit, due),
+          companions: (limit: number) => areaCatalog.companions(limit, due) } : undefined;
       const project = projector(scope, areas);
       // Roles are projected once People are imported, to the note each Project or Area now has.
       const roles = ready.people() ? {
@@ -86,13 +88,14 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
         if (due) landingsCheckedAt = Date.now();
       }
       inStepView.observe();
-      const covered = pass.projects + pass.areas + pass.roles + pass.people + pass.standards + pass.conversations;
+      const covered = pass.projects + pass.areas + pass.folders + pass.roles + pass.people + pass.standards + pass.conversations;
       if (!covered) return { covered, result: 'complete' };
       // Only the same Areas held for the same reasons as before: holds that stand, already logged.
-      const held = covered === pass.areas && pass.failed === pass.areas && !pass.changed ? pass.areaHolds.join(',') : '';
+      const areaEntries = pass.areas + pass.folders;
+      const held = covered === areaEntries && pass.failed === areaEntries && !pass.changed ? pass.areaHolds.join(',') : '';
       if (held && held === standingHold) return { covered, result: 'held' };
-      if (pass.areas) standingHold = held;
-      log[pass.failed ? 'warn' : 'info'](`GTD projection outcome=${pass.failed ? 'held' : 'complete'} areas=${pass.areas} projects=${pass.projects} roles=${pass.roles} people=${pass.people} standards=${pass.standards} conversations=${pass.conversations} ` +
+      if (areaEntries) standingHold = held;
+      log[pass.failed ? 'warn' : 'info'](`GTD projection outcome=${pass.failed ? 'held' : 'complete'} areas=${pass.areas} folders=${pass.folders} projects=${pass.projects} roles=${pass.roles} people=${pass.people} standards=${pass.standards} conversations=${pass.conversations} ` +
         `vault_changes=${pass.changed} failed=${pass.failed}${pass.reasons.length ? ' reasons=' + pass.reasons.join(',') : ''}`);
       return { covered, result: pass.failed ? 'held' : 'complete' };
     })).finally(() => {

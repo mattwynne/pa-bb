@@ -193,3 +193,18 @@ Feature: Areas are saved in GTD
     When an hour passes and GTD runs its minute checks 1 more times
     Then GTD lists the Area "Garden" at "Areas/Garden.md", and its out-of-step view shows nothing held or waiting
     And in those checks GTD logged one projection line, that it was complete, and asked Obsidian to create nothing
+
+  @installation
+  Scenario: Where Obsidian cannot make folders, each Area's folder waits in words, is logged once and looked at again within the hour
+    Given an installation whose Areas "Home" and "Work" are notes without folders, and Obsidian cannot make folders
+    And Obsidian catches up
+    Then GTD's out-of-step view says of the Area "Home": "The Obsidian plugin cannot make the Area's folder yet. GTD keeps the Area and makes its folder beside the note once Obsidian can."
+    When GTD runs its minute checks 5 more times
+    Then in those checks GTD logged nothing about the projection and asked Obsidian to make no folder
+    When Obsidian can make folders
+    And GTD runs its minute checks 5 more times
+    Then in those checks GTD logged nothing about the projection and asked Obsidian to make no folder
+    When an hour passes and GTD runs its minute checks 1 more times
+    Then GTD lists the Area "Home" at "Areas/Home.md", and its out-of-step view shows nothing held or waiting
+    And in those checks GTD logged one projection line, that it was complete with 2 folders made
+    And only the empty folders "Areas/Home" and "Areas/Work" were added to the vault, and nothing else in it changed

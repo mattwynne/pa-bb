@@ -176,7 +176,8 @@ Then('its note and companion folder are called {string}', function (this: GtdWor
 // Areas in the vault. GTD writes a Project's Area field from where Obsidian has the Area; it never creates an Area note.
 Given('GTD has imported the Areas and {string} has a companion folder', async function (this: GtdWorld, title: string) {
   this.importAreas(['Home', 'Work']);
-  this.vault!.folders.add(`Areas/${title}`);
+  // Each Area note has its folder, as the owner keeps them, so GTD has none to make.
+  for (const name of ['Home', 'Work']) this.vault!.folders.add(`Areas/${name}`);
   this.vault!.entries.set(`Areas/${title}/plan.png`, { file: 'image' });
   const first = await this.settle();
   assert.deepEqual([first.failed, first.changed], [0, 0]);
@@ -225,6 +226,8 @@ Given('GTD has imported the Areas and the folder-only Area {string} with the nes
     this.areaCatalog!.importAreas(() => [...rows, child].map((row, i) => ({ area: { id: ids[i] ?? 'area-' + randomUUID(), title: row.title,
       parentId: row.parentId, folder: row.folder }, path: row.path, generation: randomUUID(), aliases: [] })), toId => this.catalog!.rewriteAreas(toId));
     this.vault!.folders.add(folder);
+    // Each Area note has its folder, as the owner keeps them, so the landing note is all GTD makes.
+    for (const path of ['Areas/Home', 'Areas/Work', nested.replace(/\.md$/u, '')]) this.vault!.folders.add(path);
     this.vault!.entries.set(nested, { properties: {}, body: '## TODO\n\n- [ ] Edge the beds\n' });
     this.vault!.entries.set(`${folder}/plan.png`, { file: 'image' });
     this.vaultBefore = this.vault!.snapshot();
@@ -322,10 +325,63 @@ When('I file {string} in the nested note {string} without letting the projection
 Then('the Area {string} waits to be projected', function (this: GtdWorld, title: string) {
   assert.ok(this.areaCatalog!.pending(32).some(row => row.area.id === this.area(title).id));
 });
-Then('nothing was written to the vault for the Area {string} and nothing waits', function (this: GtdWorld, title: string) {
+Then('nothing was written to the vault for the Area {string} but its folder {string}, and nothing waits', function (this: GtdWorld, title: string, folder: string) {
   assert.ok(!this.areaCatalog!.pending(32).some(row => row.area.id === this.area(title).id));
   assert.deepEqual(this.areaCatalog!.failures(), []);
+  assert.deepEqual(this.areaCatalog!.companions(32), []);
   const others = (snapshot: string) => JSON.stringify((JSON.parse(snapshot) as [[string, Note][], string[]])[0]
     .map(([path, entry]) => [path, path.startsWith('Projects/') ? { ...entry, properties: { ...entry.properties, area: undefined } } : entry]));
   assert.equal(others(this.vault!.snapshot()), others(this.vaultBefore!));
+  const folders = (snapshot: string) => (JSON.parse(snapshot) as [unknown, string[]])[1];
+  assert.deepEqual(folders(this.vault!.snapshot()).filter(path => !folders(this.vaultBefore!).includes(path)), [folder]);
+});
+
+// 056 (18b): every Area with a note has its companion folder.
+/** Why GTD has not made each Area's folder, as its out-of-step view reads it. */
+const folderHolds = (world: GtdWorld) => (world.db!.prepare('SELECT id, companion_failure AS reason FROM gtd_areas WHERE companion_failure IS NOT NULL AND companion = 0')
+  .all() as { id: string; reason: string }[]);
+const newFolders = (world: GtdWorld) => {
+  const [entries, folders] = JSON.parse(world.vault!.snapshot()) as [unknown, string[]];
+  const [before, beforeFolders] = JSON.parse(world.vaultBefore!) as [unknown, string[]];
+  assert.deepEqual(entries, before);
+  return folders.filter(path => !beforeFolders.includes(path));
+};
+Given('GTD has imported the Areas, whose notes have no folders', function (this: GtdWorld) {
+  this.importAreas(['Home', 'Work']);
+  this.vaultBefore = this.vault!.snapshot();
+});
+Given('someone adds the folder {string} in Obsidian', function (this: GtdWorld, folder: string) {
+  this.vault!.folders.add(folder);
+  this.vaultBefore = this.vault!.snapshot();
+});
+Given('someone adds a file {string} in Obsidian', function (this: GtdWorld, path: string) {
+  this.vault!.entries.set(path, { file: 'image' });
+  this.vaultBefore = this.vault!.snapshot();
+});
+Given('Obsidian cannot make folders', function (this: GtdWorld) {
+  this.vault!.lacksFolderCreate = true;
+});
+When('Obsidian can make folders again', function (this: GtdWorld) {
+  this.vault!.lacksFolderCreate = false;
+  this.vaultBefore = this.vault!.snapshot();
+});
+Then('the vault has gained only the empty folders {}', function (this: GtdWorld, list: string) {
+  const expected = list.split(/, | and /).map(folder => JSON.parse(folder) as string).sort();
+  assert.deepEqual(newFolders(this).sort(), expected);
+  for (const folder of expected) assert.ok(![...this.vault!.entries.keys()].some(path => path.startsWith(folder + '/')));
+  this.vaultBefore = this.vault!.snapshot();
+});
+Then('GTD has every Area\'s folder and nothing waits', function (this: GtdWorld) {
+  assert.deepEqual([this.areaCatalog!.companions(32), this.areaCatalog!.pendingCount(), this.areaCatalog!.failures()], [[], 0, []]);
+  assert.deepEqual(folderHolds(this), []);
+});
+Then('GTD shows that the folder of the Area {string} waits because {word}, and the Area itself holds nothing', function (this: GtdWorld, title: string, reason: string) {
+  assert.deepEqual(folderHolds(this).filter(hold => hold.id === this.area(title).id), [{ id: this.area(title).id, reason }]);
+  // The Area page is as before: the Area's own note holds nothing.
+  assert.equal(this.areaCatalog!.listed().find(area => area.title === title)?.obsidian, undefined);
+});
+Then('the Area {string} has its note at {string} and no folder', function (this: GtdWorld, title: string, path: string) {
+  assert.equal(this.areaCatalog!.pathOf(this.area(title).id), path);
+  assert.ok(this.vault!.entries.has(path));
+  assert.ok(![...this.vault!.folders].some(folder => folder.toLowerCase() === path.slice(0, -3).toLowerCase()));
 });

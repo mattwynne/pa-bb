@@ -5,7 +5,7 @@ Feature: An existing installation upgrades itself
     Given an installation whose Projects live in Obsidian, in every status
     When GTD starts on the new version
     Then every Project is served from GTD with its previous ID, status, deferral date, Areas, Actions and linked threads
-    And the first projection changes nothing in the vault but each People note's ID
+    And the first projection makes the folders "Areas/Work" and "Areas/Home" and changes nothing else in the vault but each People note's ID
 
   Scenario: The import happens once
     Given an installation that has already imported
@@ -83,14 +83,14 @@ Feature: An existing installation upgrades itself
     When GTD starts on the new version
     Then every Area is served from GTD with an Area ID, the nested note as a child of its Area, and each Area's Actions
     And Projects are filed by Area ID
-    And the first projection makes only the landing note "Areas/Hobbies.md", with 0 Actions, and each People note's ID
+    And the first projection makes only the landing note "Areas/Hobbies.md", with 0 Actions, the folders "Areas/Work" and "Areas/Home/Garden", and each People note's ID
 
   Scenario: An Area whose Actions GTD held keeps them
     Given an installation where GTD holds Actions for "Areas/Garden.md" and Obsidian now has "Garden" only as a folder
     When GTD starts on the new version
     Then the Area "Garden" lists the Actions GTD held
     And "Areas/Garden.md" refers to the Area "Garden"
-    And the first projection makes only the landing note "Areas/Garden.md", with 2 Actions, and each People note's ID
+    And the first projection makes only the landing note "Areas/Garden.md", with 2 Actions, the folders "Areas/Work" and "Areas/Home", and each People note's ID
 
   Scenario: An old Area link opens the Area; an unknown one stays unavailable
     Given an installation that has already imported
@@ -116,7 +116,7 @@ Feature: An existing installation upgrades itself
     Given an installation with an unfinished legacy rename of "Areas/Home.md" to "Areas/House.md"
     When GTD starts on the new version
     Then the Area "Home" is imported with the name its note has
-    And the first projection changes nothing in the vault but each People note's ID
+    And the first projection makes the folders "Areas/Work" and "Areas/Home" and changes nothing else in the vault but each People note's ID
 
   Scenario: The first start after the People release imports every Person and role once, then writes only their IDs
     Given an installation with People notes and Relationships tables whose Projects and Areas are already imported

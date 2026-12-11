@@ -64,6 +64,11 @@ export function noteConflict(error: unknown) {
   return refusal?.code === 'conflict' || refusal?.code === 'handler_error' &&
     refusal.message === 'Inspect and resolve the note conflict before retrying.';
 }
+/** Whether the Obsidian plugin answered that it has no such call, as an older build does. */
+export function unknownMethod(error: unknown) {
+  return z.object({ code: z.literal('unknown_method') }).safeParse(error).success ||
+    z.object({ body: z.object({ error: z.object({ code: z.literal('unknown_method') }) }) }).safeParse(error).success;
+}
 export function vaultRpc(sdk: BbPluginApi['sdk'], method: string, input: RpcInput, signal: AbortSignal) {
   return sdk.plugins.callRpc<unknown>({ pluginId: 'obsidian', method, input, outputSchema: z.unknown(), signal });
 }
@@ -380,9 +385,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSourc
       if (signal.aborted) throw new GtdError('cancelled');
       if (error instanceof GtdError) throw error;
       if (error instanceof z.ZodError) throw new GtdError('invalid_source');
-      const refusal = z.object({ code: z.literal('unknown_method') }).safeParse(error);
-      const envelope = z.object({ body: z.object({ error: z.object({ code: z.literal('unknown_method') }) }) }).safeParse(error);
-      throw new GtdError(refusal.success || envelope.success ? 'incompatible' : 'source_unavailable');
+      throw new GtdError(unknownMethod(error) ? 'incompatible' : 'source_unavailable');
     }
   }
 }

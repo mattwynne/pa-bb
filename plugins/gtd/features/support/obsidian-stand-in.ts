@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 
 /**
  * The one stand-in for the Obsidian plugin: how it answers each RPC GTD calls, over a synthetic vault. The in-process
@@ -31,6 +32,10 @@ export type StandInVault = {
   refuseNotes?: boolean;
   /** Paths with an unresolved sync conflict: Obsidian lists no note there and refuses to create one. */
   conflictedNotes?: Set<string>;
+  /** An Obsidian plugin from before folders could be made: it has no folder create. */
+  lacksFolderCreate?: boolean;
+  /** Each folder GTD asked Obsidian to make, in order. */
+  folderAttempts?: string[];
   /** Each path GTD asked Obsidian to create a note at, in order. */
   createAttempts?: string[];
   /** Runs before each note evidence read, to stop GTD part-way through an import. */
@@ -94,6 +99,19 @@ export async function answer(vault: StandInVault, method: string, input: any): P
     vault.folders = vault.folders.map(folder => folder === input.path ? input.destination : inside(folder));
     vault.notes = new Map([...vault.notes].map(([path, text]) => [inside(path), text]));
     return { operationId: input.operationId, outcome: 'moved_locally_pending_sync' };
+  }
+  if (method === 'createFolder') {
+    vault.folderAttempts?.push(input.path);
+    if (vault.lacksFolderCreate) throw new experimental_PluginRpcCallError({ code: 'unknown_method', message: 'Synthetic older Obsidian plugin' });
+    // As the Obsidian plugin does: one folder in a folder that exists, never over anything with the name in any letter case.
+    const key = (path: string) => path.normalize('NFC').toLocaleLowerCase('und');
+    const parent = input.path.includes('/') ? input.path.slice(0, input.path.lastIndexOf('/')) : '';
+    if (parent && !vault.folders.includes(parent)) return { operationId: input.operationId, outcome: 'not_created' };
+    const same = [...vault.folders, ...vault.notes.keys()].find(path => key(path) === key(input.path));
+    if (same) return { operationId: input.operationId, outcome: same === input.path && vault.folders.includes(same) ? 'exists' : 'occupied' };
+    vault.writes.push(method);
+    vault.folders.push(input.path);
+    return { operationId: input.operationId, outcome: 'created' };
   }
   if (method === 'createNote') {
     vault.createAttempts?.push(input.path);

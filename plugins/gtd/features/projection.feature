@@ -392,10 +392,58 @@ Feature: Obsidian shows what GTD decided
     Then no note is created for it
     And GTD shows that Obsidian is not yet updated for the Area "Garden" because folder_missing
 
-  Scenario: A child Area recorded by filing is projected once and changes nothing
+  Scenario: A child Area recorded by filing is projected once and gets its folder beside its note
     Given GTD has imported the Areas and "Home" has a companion folder
     And the nested note "Areas/Home/Garden.md"
     When I file "Paint the fence" in the nested note "Areas/Home/Garden.md" without letting the projection run
     Then the Area "Garden" waits to be projected
     When the projection runs
-    Then nothing was written to the vault for the Area "Garden" and nothing waits
+    Then nothing was written to the vault for the Area "Garden" but its folder "Areas/Home/Garden", and nothing waits
+
+  Scenario: An Area that is only a note gets its folder beside the note, once
+    Given GTD has imported the Areas, whose notes have no folders
+    When the projection runs
+    Then the vault has gained only the empty folders "Areas/Home" and "Areas/Work"
+    And GTD has every Area's folder and nothing waits
+    When the projection runs again
+    Then nothing in the vault changes
+
+  Scenario: A folder the owner deletes is not made again, even when the Area is renamed
+    Given GTD has imported the Areas, whose notes have no folders
+    And the projection has brought the vault up to date
+    And someone deletes the folder "Areas/Home" in Obsidian
+    When I rename the Area "Home" to "House"
+    Then the Area "House" has its note at "Areas/House.md" and no folder
+    And GTD has every Area's folder and nothing waits
+
+  Scenario: A folder already there in another letter case is the Area's own
+    Given GTD has imported the Areas, whose notes have no folders
+    And someone adds the folder "Areas/home" in Obsidian
+    When the projection runs
+    Then the vault has gained only the empty folders "Areas/Work"
+    And GTD has every Area's folder and nothing waits
+
+  Scenario Outline: A folder GTD would give an Area is never made over something else
+    Given GTD has imported the Areas, whose notes have no folders
+    And <taken>
+    When the projection runs
+    Then the vault has gained only the empty folders "Areas/Work"
+    And GTD shows that the folder of the Area "Home" waits because folder_occupied, and the Area itself holds nothing
+
+    Examples:
+      | taken                                          |
+      | someone adds a file "Areas/Home" in Obsidian   |
+      | the Area "Work" was once at "Areas/Home/"      |
+
+  Scenario: Where Obsidian cannot make folders, the folder waits in words and the Area's note still follows it
+    Given GTD has imported the Areas, whose notes have no folders
+    And Obsidian cannot make folders
+    When the projection runs
+    Then the vault is as it was
+    And GTD shows that the folder of the Area "Home" waits because folder_unsupported, and the Area itself holds nothing
+    When I rename the Area "Home" to "House"
+    Then the Area "House" has its note at "Areas/House.md" and no folder
+    When Obsidian can make folders again
+    And the projection runs
+    Then the vault has gained only the empty folders "Areas/House" and "Areas/Work"
+    And GTD has every Area's folder and nothing waits

@@ -86,6 +86,8 @@ const noteBody = (world: GtdWorld, title: string) => {
 Given('GTD has imported the Areas, and {string} has the Standard {string}', async function (this: StandardWorld, title: string, standard: string) {
   this.vault!.entries.set(areaId(title), { properties: {}, body: `\n## Standard\n\n${standard}\n\n## TODO\n\n- [ ] Fix the gate\n` });
   this.importAreas(['Home', 'Work']);
+  // Each Area note has its folder, as the owner keeps them, so GTD has none to make.
+  for (const name of ['Home', 'Work']) this.vault!.folders.add(`Areas/${name}`);
   assert.deepEqual(await this.importStandards(areaNotes(this)), { state: 'imported', standards: 1 });
   const first = await this.settle();
   assert.deepEqual([first.failed, first.changed], [0, 0]);
@@ -272,7 +274,8 @@ Given('an installation whose Area notes have Standards and whose nested note a P
   } });
   installation.notes.set('Areas/Home.md', homeNote().replace('| [[People/Alex Example]] | Owner |\n', ''));
   installation.notes.set('Areas/Work.md', '## Standard\n\n### Weekly\n\nClear the desk.\n\n## TODO\n\n- [ ] Review the Area\n');
-  installation.folders.push('Areas/Home');
+  // Each Area note has its folder, as the owner keeps them, so GTD has none to make.
+  installation.folders.push('Areas/Home', 'Areas/Work', 'Areas/Home/Garden');
   installation.notes.set('Areas/Home/Garden.md', '## TODO\n\n- [ ] Water the beds\n');
   installation.project('Projects/Active/Paint the fence.md', '## TODO\n\n', { area: 'Areas/Home/Garden.md' });
   this.before = snapshot(installation);

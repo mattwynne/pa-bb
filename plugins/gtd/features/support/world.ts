@@ -112,6 +112,25 @@ export class FakeVault implements ProjectVault {
     this.created.push(path);
     if (this.unconfirmedCreates > 0 && this.unconfirmedCreates--) throw new ProjectionHold('uncertain');
   }
+  /** Each folder made, by path. */
+  madeFolders: string[] = [];
+  /** Obsidian answers as a build from before folders could be made. */
+  lacksFolderCreate = false;
+  async createFolder(path: string) {
+    this.reachable();
+    if (this.lacksFolderCreate) throw new ProjectionHold('folder_unsupported');
+    const key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
+    if (!this.folders.has(posix.dirname(path))) throw new ProjectionHold('folder_refused');
+    const same = [...this.folders, ...this.entries.keys()].find(entry => key(entry) === key(path));
+    if (same) {
+      if (same === path && this.folders.has(same)) return 'exists' as const;
+      throw new ProjectionHold('folder_occupied');
+    }
+    this.writes++;
+    this.folders.add(path);
+    this.madeFolders.push(path);
+    return 'created' as const;
+  }
   async setProperties(path: string, expectedHash: string, set: Record<string, unknown>, remove: string[]) {
     this.reachable();
     const entry = this.entries.get(path);
@@ -385,7 +404,7 @@ export class GtdWorld extends World {
   async settle() {
     for (let pass = 0; pass < 5; pass++) {
       const result = await this.project();
-      if (!result.projects && !result.areas && !result.roles && !result.people && !result.standards && !result.conversations || result.failed) return result;
+      if (!result.projects && !result.areas && !result.folders && !result.roles && !result.people && !result.standards && !result.conversations || result.failed) return result;
     }
     throw new Error('Projection did not settle');
   }

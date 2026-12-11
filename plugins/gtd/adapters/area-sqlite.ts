@@ -8,7 +8,7 @@ type Db = ReturnType<BbPluginApi['storage']['database']>;
 /** One Area as the import found it. `paths` are the earlier paths that refer to it. */
 export type ImportedArea = { area: AreaState; generation: string; path: string; aliases: string[] };
 type Row = { id: string; generation: string; title: string; parent_id: string | null; folder: number; path: string;
-  revision: number; pending: number; failure: string | null };
+  revision: number; pending: number; failure: string | null; companion: number; companion_failure: string | null };
 
 const state = (row: Row): AreaState => ({ id: row.id, title: row.title, parentId: row.parent_id, folder: row.folder === 1 });
 /** The listing shape. `notePath` is where Obsidian has the Area. */
@@ -37,6 +37,11 @@ export function sqliteAreaStore(db: Db) {
     ) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_area_standards_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
   `);
+  // An Area with a note has its companion folder once GTD has made it or found it there, and GTD never makes it again.
+  // Why GTD could not make it is kept apart from the note's own hold, so a waiting folder holds nothing else up.
+  const columns = new Set(db.prepare<[], { name: string }>('PRAGMA table_info(gtd_areas)').all().map(column => column.name));
+  if (!columns.has('companion')) db.exec('ALTER TABLE gtd_areas ADD COLUMN companion INTEGER NOT NULL DEFAULT 0');
+  if (!columns.has('companion_failure')) db.exec('ALTER TABLE gtd_areas ADD COLUMN companion_failure TEXT');
   // A top-level Area that is only a folder waits for the projection until GTD has made its landing note.
   db.prepare('UPDATE gtd_areas SET pending = 1 WHERE folder = 1 AND parent_id IS NULL AND pending = 0').run();
   type StandardRow = { area_id: string; text: string; revision: number; baseline: string; version: string | null; pending: number; failure: string | null };
@@ -180,6 +185,17 @@ export function sqliteAreaStore(db: Db) {
         }
       }).immediate();
     },
+    /**
+     * Areas whose note is in place and whose companion folder GTD has neither made nor found. One GTD could not make
+     * waits for the Areas listing to change, or the hourly look, as a held landing does.
+     */
+    companions: (limit: number, held = true) => db.prepare<[number, number], Row>(
+      `SELECT * FROM gtd_areas WHERE folder = 0 AND companion = 0 AND pending = 0 AND failure IS NULL
+       AND (? OR companion_failure IS NULL) ORDER BY companion_failure IS NOT NULL, id LIMIT ?`).all(Number(held), limit)
+      .map(row => ({ id: row.id, path: row.path })),
+    /** The Area has its companion folder: GTD made it or found it. A folder the owner later removes is not made again. */
+    companionMade(id: string) { db.prepare('UPDATE gtd_areas SET companion = 1, companion_failure = NULL WHERE id = ?').run(id); },
+    companionHeld(id: string, reason: string) { db.prepare('UPDATE gtd_areas SET companion_failure = ? WHERE id = ?').run(reason, id); },
     reproject(generation: string) { db.prepare('UPDATE gtd_areas SET pending = 1 WHERE generation = ?').run(generation); },
     failed(id: string, reason: string) { db.prepare('UPDATE gtd_areas SET failure = ? WHERE id = ?').run(reason, id); },
     failures: () => db.prepare<[], { reason: string; count: number }>(

@@ -13,7 +13,7 @@ import { standardText } from '../core/standard-section.ts';
 import type { SqliteAreas } from './area-sqlite.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import { noteSection } from '../contract.ts';
-import { areaLookup, noteConflict, noteEvidence, projectFromNote, readVaultInventory, vaultRpc } from './obsidian.ts';
+import { areaLookup, noteConflict, noteEvidence, projectFromNote, readVaultInventory, unknownMethod, vaultRpc } from './obsidian.ts';
 
 /** The vault operations the projection needs. Paths are vault-relative. */
 export interface ProjectVault {
@@ -23,6 +23,8 @@ export interface ProjectVault {
   /** Throws unless the move was made. */
   move(path: string, destination: string, kind: 'note' | 'folder', expectedHash: string | undefined, signal: AbortSignal): Promise<void>;
   create(path: string, text: string, signal: AbortSignal): Promise<void>;
+  /** One empty folder in an existing folder. Throws unless the folder was made or is already there. */
+  createFolder(path: string, signal: AbortSignal): Promise<'created' | 'exists'>;
   setProperties(path: string, expectedHash: string, set: Record<string, unknown>, remove: string[], signal: AbortSignal): Promise<void>;
   /** A section's text and the note's version, or `null` when the note is missing. */
   section(path: string, heading: string, signal: AbortSignal): Promise<{ hash: string; text: string } | null>;
@@ -47,6 +49,8 @@ export type Layout = { root: string; projectsFolder: string; areasFolder: string
 export type ProjectionItem = { project: ProjectState; generation: string; path: string | null; body?: string | null; areasRead?: boolean };
 export type AreaProjectionItem = { area: AreaState; generation: string; path: string };
 export type ProjectionResult = { id: string; path: string; changed: number } | { id: string; failure: string };
+/** An Area whose companion folder GTD has still to make, beside its note. */
+export type FolderProjectionItem = { id: string; path: string };
 /** A Project or Area whose roles changed: the table GTD last wrote or imported, and its rows now. */
 export type RoleProjectionItem = { ownerId: string; generation: string; path: string | null; baseline: string; revision: number;
   rows: { path: string; role: string; cell: string | null; line: string | null }[] };
@@ -128,7 +132,7 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       }
     }
     return results;
-  }, { check, areas: projectAreas, roles: projectRoles, people: projectPeople, standards: projectStandards,
+  }, { check, areas: projectAreas, folders: projectFolders, roles: projectRoles, people: projectPeople, standards: projectStandards,
     conversations: projectConversations });
 
   /**
@@ -252,6 +256,32 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
           : await owners.hold(item.generation, () => item.area.folder ? land(item, signal) : projectArea(item, signal)) });
       } catch (error) {
         results.push({ id: item.area.id, failure: error instanceof ProjectionHold ? error.reason : 'unavailable' });
+      }
+    }
+    return results;
+  }
+  /**
+   * Make each Area's companion folder beside its note, once. A folder already there under the name, in any letter case,
+   * is the Area's. Nothing is made over anything else, or at a name another Area has held, or for a note that has gone.
+   */
+  async function projectFolders(items: FolderProjectionItem[], signal: AbortSignal) {
+    const results: Array<{ id: string; changed: number } | { id: string; failure: string }> = [];
+    let scan: Scan | undefined;
+    for (const { id, path } of items) {
+      if (signal.aborted) break;
+      try {
+        scan ??= await vault.inventory([areaRoot], signal);
+        const folder = stem(path);
+        if (scan.folders.some(listed => pathKey(listed) === pathKey(folder))) { results.push({ id, changed: 0 }); continue; }
+        if (!scan.notes.some(note => note.path === path)) throw new ProjectionHold('note_missing');
+        if ([folder, folder + '/'].some(name => (areas?.aliasOwner(name) ?? id) !== id)) throw new ProjectionHold('folder_occupied');
+        const made = await vault.createFolder(folder, signal);
+        scan.folders.push(folder);
+        results.push({ id, changed: made === 'created' ? 1 : 0 });
+      } catch (error) {
+        const reason = error instanceof ProjectionHold ? error.reason : 'unavailable';
+        results.push({ id, failure: ['note_missing', 'folder_occupied', 'folder_unsupported', 'folder_uncertain'].includes(reason)
+          ? reason : 'folder_refused' });
       }
     }
     return results;
@@ -467,7 +497,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
   }
 }
 
-type AreaMarks = Pick<SqliteAreas, 'pending' | 'projected' | 'failed'>;
+type AreaMarks = Pick<SqliteAreas, 'pending' | 'projected' | 'failed'> &
+  Partial<Pick<SqliteAreas, 'companions' | 'companionMade' | 'companionHeld'>>;
 type SectionResult<W> = { id: string; revision: number; written: W; version: string | null; changed: number } | { id: string; failure: string };
 /** A group of sections GTD writes: what is pending, and marks for what the note shows now or why it waits. */
 type SectionMarks<W, I> = { pending(limit: number): I[]; delivered(id: string, revision: number, written: W, version: string | null): void;
@@ -498,6 +529,19 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
       areaMarks!.failed(result.id, result.failure);
       areaReasons.add(result.failure);
       areaHolds.push(`${result.id}:${result.failure}`);
+      areasFailed++;
+    }
+  }
+  // Then each Area's companion folder, beside the note the Area now has.
+  const folderItems = areaMarks?.companions?.(limit) ?? [];
+  for (const result of folderItems.length ? await project.folders(folderItems, signal) : []) {
+    if ('changed' in result) {
+      areaMarks!.companionMade!(result.id);
+      areasChanged += result.changed;
+    } else {
+      areaMarks!.companionHeld!(result.id, result.failure);
+      areaReasons.add(result.failure);
+      areaHolds.push(`${result.id}:folder:${result.failure}`);
       areasFailed++;
     }
   }
@@ -554,10 +598,10 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
   const standardItems = standardMarks?.pending(limit) ?? [], conversationItems = conversationMarks?.pending(limit) ?? [];
   if (standardItems.length) mark(standardMarks!, await project.standards(standardItems, signal));
   if (conversationItems.length) mark(conversationMarks!, await project.conversations(conversationItems, signal));
-  return { areas: areaItems.length, projects: results.length, roles: roleItems.length, people: peopleItems.length,
+  return { areas: areaItems.length, folders: folderItems.length, projects: results.length, roles: roleItems.length, people: peopleItems.length,
     standards: standardItems.length, conversations: conversationItems.length, changed: changed + areasChanged,
     failed: failed + areasFailed, reasons: [...reasons].sort(), areaHolds: areaHolds.sort(),
-    more: [items, areaItems, roleItems, peopleItems, standardItems, conversationItems].some(rows => rows.length === limit) &&
+    more: [items, areaItems, folderItems, roleItems, peopleItems, standardItems, conversationItems].some(rows => rows.length === limit) &&
       failed + areasFailed === 0 };
 }
 
@@ -592,6 +636,19 @@ export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: str
         throw new ProjectionHold('destination_occupied');
       if (reply.outcome === 'not_saved') throw new ProjectionHold(reply.reason === 'conflict' ? 'conflict' : 'create_refused');
       if (reply.outcome !== 'saved_locally_pending_sync') throw new ProjectionHold('uncertain');
+    },
+    async createFolder(path, signal) {
+      let reply;
+      try {
+        reply = z.object({ outcome: z.enum(['created', 'exists', 'occupied', 'not_created', 'uncertain']) })
+          .parse(await vaultRpc(sdk, 'createFolder', { vaultId: source, path, operationId: noteOperationId() }, signal));
+      } catch (error) {
+        signal.throwIfAborted();
+        // An Obsidian plugin from before folders could be made does not have the call.
+        throw new ProjectionHold(unknownMethod(error) ? 'folder_unsupported' : 'folder_refused');
+      }
+      if (reply.outcome === 'created' || reply.outcome === 'exists') return reply.outcome;
+      throw new ProjectionHold(reply.outcome === 'occupied' ? 'folder_occupied' : reply.outcome === 'uncertain' ? 'folder_uncertain' : 'folder_refused');
     },
     async setProperties(path, expectedHash, set, remove, signal) {
       const reply = moveReply.parse(await rpc('writeProperties', { vaultId: source, path, expectedHash, operationId: noteOperationId(),

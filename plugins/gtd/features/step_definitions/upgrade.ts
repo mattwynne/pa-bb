@@ -108,26 +108,30 @@ Then('every Project is served from GTD with its previous ID, status, deferral da
   const links = await this.installation.rpcCall('readThreadLinks', { threadIds: ['thread-1'] }) as Record<string, any>;
   assert.deepEqual(links['thread-1'].project, { source: 'vault', id: this.expected[0].id });
 });
-Then('the first projection makes only the landing note {string}, with {int} Actions, and each People note\'s ID',
-  async function (this: UpgradeWorld, path: string, actions: number) {
+/** The folders for Area notes that had none, in path order. */
+const folderList = (folders: string) => folders.split(/, | and /).map(folder => JSON.parse(folder) as string).sort();
+Then('the first projection makes only the landing note {string}, with {int} Actions, the folders {}, and each People note\'s ID',
+  async function (this: UpgradeWorld, path: string, actions: number, folders: string) {
     await areasProjected(this);
     const status = await this.installation.projected();
     assert.deepEqual([status.notUpdated, status.areas.notUpdated], [[], []]);
     const people = [...this.installation.notes.keys()].filter(note => /^People\/[^/]+\.md$/.test(note)).sort();
     // The note GTD made, then its TODO section when it has Actions; each People note's ID.
-    assert.deepEqual([[...this.installation.writes].sort(), this.installation.propertyWrites.sort()],
-      [['createNote', ...people.map(() => 'writeProperties'), ...actions ? ['writeNoteSection'] : []].sort(), people]);
+    assert.deepEqual([[...this.installation.writes].sort(), this.installation.propertyWrites.sort(), [...this.installation.folderAttempts].sort()],
+      [['createNote', ...folderList(folders).map(() => 'createFolder'), ...people.map(() => 'writeProperties'),
+        ...actions ? ['writeNoteSection'] : []].sort(), people, folderList(folders)]);
     const text = this.installation.notes.get(path)!;
     assert.match(text, /^---\nid: area-[0-9a-f-]+\n---\n/);
     assert.equal([...text.matchAll(/^- \[ \] /gm)].length, actions);
   });
-Then('the first projection changes nothing in the vault but each People note\'s ID', async function (this: UpgradeWorld) {
+Then('the first projection makes the folders {} and changes nothing else in the vault but each People note\'s ID', async function (this: UpgradeWorld, folders: string) {
   // The first scheduled pass projects the catalog and checks every Action list against its note.
   await this.installation.host.harness.behavior.runSchedule('production-action-delivery');
   const status = await this.installation.projected();
   assert.deepEqual(status.notUpdated, []);
   const people = [...this.installation.notes.keys()].filter(path => /^People\/[^/]+\.md$/.test(path)).sort();
-  assert.deepEqual([this.installation.writes, this.installation.propertyWrites.sort()], [people.map(() => 'writeProperties'), people]);
+  assert.deepEqual([this.installation.writes, this.installation.propertyWrites.sort(), [...this.installation.folderAttempts].sort()],
+    [[...folderList(folders).map(() => 'createFolder'), ...people.map(() => 'writeProperties')], people, folderList(folders)]);
 });
 Then('no import runs and later GTD changes are kept', async function (this: UpgradeWorld) {
   assert.equal(this.status.state, 'imported');

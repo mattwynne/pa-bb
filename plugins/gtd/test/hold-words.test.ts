@@ -54,4 +54,11 @@ test('a Project filed in an Area that Obsidian has neither as a note nor as a fo
   assert.equal(holdWords('area', 'note', 'create_refused'), 'Obsidian did not create the Area note. GTD tries again shortly.');
   assert.equal(holdWords('area', 'note', 'folder_missing'),
     'The Area\'s folder is missing in Obsidian. GTD keeps the Area and makes its note beside the folder if the folder returns.');
+  // A companion folder GTD could not make (056, 18b).
+  assert.equal(holdWords('area', 'note', 'folder_unsupported'),
+    'The Obsidian plugin cannot make the Area\'s folder yet. GTD keeps the Area and makes its folder beside the note once Obsidian can.');
+  assert.equal(holdWords('area', 'note', 'folder_occupied'), 'Something else in Obsidian already has the name GTD would give the Area\'s ' +
+    'folder. GTD makes nothing over it and looks again within the hour.');
+  assert.equal(holdWords('area', 'note', 'folder_refused'), 'Obsidian did not make the Area\'s folder. GTD tries again within the hour.');
+  assert.equal(holdWords('area', 'note', 'folder_uncertain'), 'GTD could not confirm Obsidian made the Area\'s folder. GTD looks again within the hour.');
 });

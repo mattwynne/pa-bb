@@ -48,6 +48,8 @@ export class Installation implements StandInVault {
   conflictedNotes = new Set<string>();
   /** Each path GTD asked Obsidian to create a note at, in order. */
   createAttempts: string[] = [];
+  folderAttempts: string[] = [];
+  lacksFolderCreate = false;
   /** The mail status Fastmail reports for each conversation URL. */
   mailbox = new Map<string, unknown>();
   /** Obsidian is not running: every call to it fails. */

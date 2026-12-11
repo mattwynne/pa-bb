@@ -330,9 +330,9 @@ Then('GTD logged that it took in the note\'s lines: {string}', function (this: A
 });
 
 // What a run of minute checks logged about the projection, and the notes GTD asked Obsidian to create.
-type Checks = { logs: number; creates: number };
+type Checks = { logs: number; creates: number; folders: number };
 const checksFrom = (world: AreaWorld): Checks => ({ logs: world.installation!.host.harness.inspection.logEntries.length,
-  creates: world.installation!.createAttempts.length });
+  creates: world.installation!.createAttempts.length, folders: world.installation!.folderAttempts.length });
 const since = (world: AreaWorld) => {
   const { logs, creates } = (world as AreaWorld & { checks: Checks }).checks;
   return { projection: (world.installation!.host.harness.inspection.logEntries.slice(logs) as { message: string }[])
@@ -376,4 +376,33 @@ When('an hour passes and GTD runs its minute checks {int} more times', async fun
     for (let pass = 0; pass < times; pass++) await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
     await this.installation!.projected();
   } finally { Date.now = now; }
+});
+
+// 056 (18b): every Area with a note has its companion folder.
+Given('an installation whose Areas {string} and {string} are notes without folders, and Obsidian cannot make folders',
+  async function (this: AreaWorld, first: string, second: string) {
+    const installation = this.installation = new Installation();
+    for (const title of [first, second]) installation.notes.set(`Areas/${title}.md`, '## TODO\n\n');
+    installation.lacksFolderCreate = true;
+    await installation.imported();
+    this.before = JSON.stringify([[...installation.notes].sort(), [...installation.folders].sort()]);
+  });
+Then('in those checks GTD logged nothing about the projection and asked Obsidian to make no folder', function (this: AreaWorld) {
+  const { folders } = (this as AreaWorld & { checks: Checks }).checks;
+  assert.deepEqual([since(this).projection, this.installation!.folderAttempts.slice(folders)], [[], []]);
+});
+When('Obsidian can make folders', function (this: AreaWorld) {
+  this.installation!.lacksFolderCreate = false;
+});
+Then('in those checks GTD logged one projection line, that it was complete with {int} folders made', function (this: AreaWorld, made: number) {
+  const { projection } = since(this);
+  assert.equal(projection.length, 1, projection.join('\n'));
+  assert.match(projection[0]!, new RegExp(`^GTD projection outcome=complete areas=0 folders=${made} .* vault_changes=${made} failed=0$`));
+});
+Then('only the empty folders {} were added to the vault, and nothing else in it changed', function (this: AreaWorld, list: string) {
+  const installation = this.installation!;
+  const [notes, folders] = JSON.parse(this.before!) as [[string, string][], string[]];
+  const expected = list.split(/, | and /).map(folder => JSON.parse(folder) as string);
+  assert.deepEqual([...installation.notes].sort(), notes);
+  assert.deepEqual([...installation.folders].sort(), [...folders, ...expected].sort());
 });
