@@ -65,7 +65,7 @@ function InStep({ view }: { view: View }) {
   </ul></details>;
   // Information, not a difference: listed whether or not GTD and Obsidian agree.
   const replaced = <Rows id="gtd-in-step-dropped" title="Edits GTD replaced"
-    note="GTD's own later change replaced what was typed in these notes. Each is listed for seven days."
+    note="GTD's own later change replaced what these notes showed. Each is listed for seven days."
     rows={view.dropped.map(item => ({ key: `${item.id}:${item.field}`, name: item.name, href: item.href,
       detail: `Project · ${droppedLabel(item.field)} · ${time.format(item.at)}`, words: item.words }))} />;
   if (view.agree) return <><p role="status" className="gtd-in-step-state">GTD and Obsidian agree. {checked}</p>{replaced}{jobs}</>;
