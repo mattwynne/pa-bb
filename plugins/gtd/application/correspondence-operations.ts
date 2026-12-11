@@ -1,4 +1,4 @@
-import { GtdError } from '../domain/errors.ts';
+import { GtdError, refusedWhileStopping } from '../domain/errors.ts';
 import { correspondenceDate, mailProvider } from '../domain/mail-links.ts';
 import type { Conversation, ConversationOutcome, ConversationState, ProjectConversations } from './correspondence.ts';
 
@@ -192,11 +192,14 @@ export function correspondenceOperations<P extends { id: string; status: string 
     if (!found?.row) return { state: found === null ? 'not_read' : 'not_listed' };
     return app.archive(request(input, found.row.url));
   }
-  /** Search the mail archive for conversations to add. A caller who cancelled is answered unavailable, with no line. */
+  /**
+   * Search the mail archive for conversations to add. A caller who cancelled, or a search GTD did not make because it is
+   * shutting down, is answered unavailable, with no line.
+   */
   async function findArchived(query: string, signal: AbortSignal): Promise<ArchiveMatches> {
     try { return await ports.archive.search({ query, limit: 15 }, signal); }
-    catch {
-      if (!signal.aborted) ports.warn('correspondence_archive_search');
+    catch (error) {
+      if (!signal.aborted && !refusedWhileStopping(error)) ports.warn('correspondence_archive_search');
       return { status: 'unavailable' };
     }
   }
@@ -205,8 +208,8 @@ export function correspondenceOperations<P extends { id: string; status: string 
     try {
       const result = await ports.archive.resolve(selection, signal);
       return result.status === 'verified' && !mailProvider(result.url) ? { status: 'unresolved' } : result;
-    } catch {
-      if (!signal.aborted) ports.warn('correspondence_archive_verify');
+    } catch (error) {
+      if (!signal.aborted && !refusedWhileStopping(error)) ports.warn('correspondence_archive_verify');
       return { status: 'unavailable' };
     }
   }

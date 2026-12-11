@@ -741,7 +741,7 @@ test('after shutdown begins, each Mail door answers as it does today, and no mai
     // Changes that ask no provider are not refused: GTD saves them while it drains.
     'changeCorrespondenceSnooze (unsnooze)': { state: 'unsnoozed' },
     addCorrespondence: aborted,
-    // MsgVault is asked with the aborted signal, so no line is written.
+    // MsgVault is not asked once GTD is shutting down, and no line is written.
     findArchivedMail: { status: 'unavailable' }, verifyArchivedMail: { status: 'unavailable' },
     readAreaMailStatus: aborted,
     // A tool call carries its own signal: every mail lookup is answered unavailable without a call.
@@ -755,7 +755,7 @@ test('after shutdown begins, each Mail door answers as it does today, and no mai
     gtd_unsnooze_correspondence: { state: 'unchanged' },
     gtd_archive_correspondence: { state: 'archived' },
   });
-  assert.deepEqual(made, [['msgvault', 'searchArchivedMail', 'paint'], ['msgvault', 'resolveArchivedConversation', 7]]);
+  assert.deepEqual(made, []);
 });
 
 // Pins the review asked for. Each passes on the code before the move.
