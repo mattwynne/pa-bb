@@ -561,9 +561,6 @@ test('folder counts use exact names, system roles and read rights while preservi
 test('related mail search returns exact metadata in other conversations without archiving', async () => {
   const f = await fixture();
   try {
-    await assert.rejects(f.call('inboxZeroCalendarFind', {
-      accountId, emailId, query: 'concert', window: { after: '2026-12-01T07:00:00Z', before: '2026-12-02T07:00:00Z' },
-    }, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
     const result = await f.call('inboxZeroRelated', { accountId, emailId, query: 'school concert' });
     assert.deepEqual(result, {
       incomplete: false, matches: [{

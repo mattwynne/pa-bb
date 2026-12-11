@@ -1,7 +1,7 @@
+import { isDeepStrictEqual } from 'node:util';
 import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
 import { archiveContract, inboxZeroMail, inboxZeroMailContract, mailReadContract } from './inbox-zero.js';
-import { calendarPayload, inboxZeroCalendarContract, inboxZeroCalendarSearch } from './inbox-zero-calendar.js';
 import { inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
 import * as sdk from '@get-bb/plugin-sdk';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -18,6 +18,23 @@ import { fastmailCorrespondence, fastmailCorrespondenceContract } from './corres
 import { AttachmentError, attachmentFail, attachmentDownloadSchema, attachmentStatus, downloadAttachment, MAX_ATTACHMENT_BYTES } from './attachment-download.js';
 import { fastmailExportContract, fastmailExportOriginal } from './attachment-download.js';
 import { archiveDateFailure, archiveSaveDates, imapAppPassword, imapUsername, scanArchiveSaveDates } from './archive-savedate.js';
+
+function readMcpList(result: unknown) {
+  const response = z.object({ isError: z.boolean().optional(), structuredContent: z.unknown().optional(),
+    content: z.array(z.object({ type: z.string(), text: z.string().optional() })).max(8) }).parse(result);
+  if (response.isError) throw new Error('Fastmail provider refused the read.');
+  const candidates = [];
+  if (response.structuredContent !== undefined) candidates.push(response.structuredContent);
+  for (const part of response.content) {
+    if (part.type !== 'text' || !part.text || part.text.length > 1024 * 1024) continue;
+    try { candidates.push(JSON.parse(part.text)); } catch { /* Provider notices do not establish a result. */ }
+  }
+  // The provider advertises a structured items wrapper alongside text arrays.
+  const values = candidates.map(item => item && typeof item === 'object' && 'items' in item ? item.items : item);
+  if (!values.length || values.some(value => !isDeepStrictEqual(value, values[0])))
+    throw new Error('Fastmail returned inconsistent list results.');
+  return values[0];
+}
 
 // Optional fake transport keeps host-level tests off the real Fastmail endpoint.
 export async function plugin(bb: BbPluginApi, connect?: () => { client: any; transport: any }, jmapFetch?: typeof fetch,
@@ -301,29 +318,8 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     const verified = await resolveEmailUrl(token, { emailId: input.emailId }, local.get(input.emailId, revision),
       { fetch: jmapFetch, signal, ensureCurrent });
     if (verified.accountId !== input.accountId) throw new EmailUrlError('mail_mcp', 'account_mismatch');
-    return { verified, ensureCurrent };
+    return ensureCurrent;
   }
-  async function calendarBinding(context: ArchiveContext, input: { accountId: string; emailId: string },
-    read: (call: Parameters<typeof inboxZeroCalendarSearch>[0]) => ReturnType<typeof inboxZeroCalendarSearch>) {
-    return inboxZeroAccess(context, 'inbox_zero_calendar', async (_mail, token, signal) => {
-      const { verified, ensureCurrent } = await verifyMcpAnchor(token, input, signal);
-      const result = await read(async (operation, args) => {
-        ensureCurrent();
-        const reply = await connection.callByName(operation, args, signal);
-        ensureCurrent();
-        return reply;
-      });
-      return { invitationUrl: verified.url, ...result };
-    });
-  }
-  bb.rpc.register(inboxZeroCalendarContract, {
-    inboxZeroCalendarFind: (input, context) => calendarBinding(context, input, call => inboxZeroCalendarSearch(call, input.query, [input.window])),
-    async inboxZeroCalendarRead(input, context) {
-      const { events, ...result } = await calendarBinding(context, input, call =>
-        inboxZeroCalendarSearch(call, input.query, input.windows, { eventId: input.eventId, calendarId: input.calendarId }));
-      return { ...result, event: events.length === 1 ? events[0] : null };
-    },
-  }, { experimental_discoverable: false });
   bb.rpc.register(inboxZeroReplyContract, {
     inboxZeroReplySource: (input, context) => inboxZeroAccess(context, 'inbox_zero_reply_source', async (_mail, token, signal) => {
       const { source } = await inboxZeroReply(token, jmapFetch ?? fetch, signal, input);
@@ -603,13 +599,13 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     unsubscribeMessage: (input, context) => unsubscribeAccess(context, 'read', (token, options) => fastmailUnsubscribeMessage(token, {
       ...options, diagnose,
       verifyMcpAlias: connection.ready ? async ({ accountId, emailId, inboxId, alias }, signal) => {
-        const { ensureCurrent } = await verifyMcpAnchor(token, { accountId, emailId }, signal).catch(error =>
+        const ensureCurrent = await verifyMcpAnchor(token, { accountId, emailId }, signal).catch(error =>
           attachmentFail('unsubscribe_mcp_identity', error instanceof EmailUrlError ? error.category : 'message_unavailable'));
         const call = async (method: 'list_labels' | 'list_identities') => {
           ensureCurrent();
           const response = await connection.callByName(method, {}, signal);
           ensureCurrent();
-          return calendarPayload(response);
+          return readMcpList(response);
         };
         // Message visibility can be shared. Require the same unique system
         // Inbox in both views before applying the MCP user's verified identity.
