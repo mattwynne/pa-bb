@@ -19,9 +19,10 @@ Each is made once and never forced back. Nothing is written over anything, the f
 5. **On adoption, the note's Standard is taken in.** GTD holds no Standard for a folder-only Area; the note's Standard becomes the Area's through the existing Standards take-in. GTD never writes an empty Standard or removes the section.
 6. **An unresolved sync conflict holds, in words the owner can act on.** When Obsidian has an unresolved sync conflict on the reserved name, GTD makes nothing and holds `conflict`: "Obsidian has an unresolved sync conflict on the Area note. GTD keeps its own copy and leaves the note alone until the conflict is resolved in Obsidian." GTD reads the name first, so no refused create is sent each pass. Obsidian also refuses a create where a file already is, with the same reason; GTD reads the name again after such a refusal and holds `destination_occupied` when a note is there.
 7. **An Area whose folder has gone gets no note.** It holds `folder_missing`: "The Area's folder is missing in Obsidian. GTD keeps the Area and makes its note beside the folder if the folder returns."
-8. **Another note declaring the Area's ID holds `duplicate_id`.** GTD does not make a second note with that ID.
-9. **An Area note keeps a name that differs only in letter case.** As for a Project, GTD does not rename an Area note whose name differs from the Area's title only in letter case. An adopted note named in another case keeps its name, and so does a note whose Area is renamed by letter case only.
-10. **Obsidian-created Areas are not adopted, and nothing is renamed, moved, merged or deleted.** This slice only creates.
+8. **A standing hold is looked at again only when the Areas folder changes, or hourly.** A landing held for something only the owner can change in Obsidian (`conflict`, `destination_occupied`, `duplicate_id`, `folder_missing`) is looked at after a start, whenever GTD's listing of the Areas folder changes, and once an hour for a change the listing does not show, not each minute. The same Areas held for the same reasons are logged once, when the hold starts, and the pass that clears it logs as any other. Obsidian is asked about the name only on those looks; it logs its own two warnings for each. Resolving a sync conflict puts the note at the name, which changes the listing, so the note is taken on the next pass.
+9. **Another note declaring the Area's ID holds `duplicate_id`.** GTD does not make a second note with that ID.
+10. **An Area note keeps a name that differs only in letter case.** As for a Project, GTD does not rename an Area note whose name differs from the Area's title only in letter case. An adopted note named in another case keeps its name, and so does a note whose Area is renamed by letter case only.
+11. **Obsidian-created Areas are not adopted, and nothing is renamed, moved, merged or deleted.** This slice only creates.
 
 ## 18a — the landing note
 
@@ -50,7 +51,9 @@ Written first and failing, then passing:
 - The note is made once Obsidian is back; a create Obsidian could not confirm is found by its ID and not made twice; a note GTD made and the owner then deleted is not made again; an Area whose folder has gone gets no note.
 - In an installation: the Actions appear in GTD's order once Obsidian takes new notes, with the out-of-step words while it refuses; the owner's TODO edits in the new note are taken in and a saved Standard reaches it.
 - In an installation: an Area whose note is held in a sync conflict shows the conflict words; once the conflict is resolved the note is adopted unchanged, nothing is created and its Standard is taken in.
-- In an installation: a task line GTD does not hold is taken in as a new Action, and GTD writes its own Actions as it holds them.
+- In an installation: a task line GTD does not hold is taken in as a new Action, and GTD writes its own Actions as it holds them. GTD logs the counts.
+- In an installation: an Area note held because another note has its name is taken within the hour once the owner adds the Area's ID to that note, which the Areas listing does not show. Without the hourly look, this scenario fails.
+- In an installation: an Area note held by a sync conflict is not looked at again for five minute checks, with nothing logged about the projection and no create asked for; once the conflict is resolved, the next check takes the note and logs one `complete` line. With every check looking again, this scenario fails.
 
 ### Expectations changed, and why
 
@@ -71,7 +74,8 @@ Compared with the build before the slice, by capturing every registration in a f
 
 Each build was tried on fresh copies of the owner's database and the vault's Areas, Projects, People and Contexts folders, with the real Obsidian plugin writing only into the copy, through one full audit rotation and then a second.
 
-- **The vault as it is.** The owner's folder-only Area's note exists only as two sync-conflict copies. The final build created nothing, changed no file and sent no create; the Area holds `conflict` and the out-of-step view shows that one hold. A second rotation changed nothing. While the hold lasts, each projection pass logs one `held` warning and lists the Areas folder once.
+- **The vault as it is.** The owner's folder-only Area's note exists only as two sync-conflict copies. The final build created nothing, changed no file and sent no create; the Area holds `conflict` and the out-of-step view shows that one hold. A second rotation changed nothing. With the follow-up below, a full rotation of 13 passes logged one `held` warning and asked Obsidian about the name once.
+- **The conflict resolved after a rotation, in the copy only.** The next pass saw the Areas listing change, adopted the note, logged the binding and one `complete` line, and wrote nothing; the out-of-step view then agreed.
 - **The conflict resolved, in the copy only.** Standing in for the owner, the later conflict copy was copied to the note's name and both copies were removed. The final build created 0 notes and adopted 1. No file or folder changed and nothing was written. The note has 55 lines and six headings including TODO. Its 8 task lines equal GTD's 8 Actions in order and in done state, and it has no task line GTD does not hold. Its one-line Standard was taken in. A second rotation changed nothing, and the out-of-step view agrees with no holds.
 
 ## Inbox Zero
@@ -80,9 +84,9 @@ Inbox Zero's own tests were run unedited against this build and the build before
 
 ## Size
 
-Non-test GTD source is 15,558 lines, against 15,483 at the slice's base (+75), counted as `.ts` and `.tsx` under `plugins/gtd` outside `test/` and `features/`:
+Non-test GTD source is 15,588 lines, against 15,483 at the slice's base (+105), counted as `.ts` and `.tsx` under `plugins/gtd` outside `test/` and `features/`:
 
-- **New behaviour: +73.** Landing and adoption in the Area projection, the store's landing record and one-time pending mark, binding that takes in a note's task lines, telling a sync conflict from an existing note on a refused create, keeping a name that differs only in letter case, and the words for `folder_missing`.
+- **New behaviour: +103.** Landing and adoption in the Area projection, the store's landing record and one-time pending mark, binding that takes in a note's task lines and logs its counts, telling a sync conflict from an existing note on a refused create, keeping a name that differs only in letter case, the words for `folder_missing`, and looking at a held landing again only when the Areas listing changes or hourly, logging a standing hold once.
 - **Port declarations and wiring: +2.** The `attach` declaration on the projector's owners port; the wiring in `server/sync.ts` is the same line.
 - **Everything else: 0.**
 
@@ -110,7 +114,7 @@ Not yet built. Agreed:
 
 - **A note that had gone before the Area import is made again, by choice.** Plan 037 kept an Area's Actions when its note had gone before GTD held Areas; 18a makes that note, with its Actions, because every Area has a note. A note the owner removes after GTD made it is not made again.
 - **A line that differs from one of GTD's Actions only in letter case becomes a second Action** on adoption, and GTD then writes its own line too, so the note shows both.
-- **An Area held `folder_missing` is checked each pass,** with a listing of the Areas folder each time, until its folder returns.
+- **A held landing can wait up to an hour.** A change Obsidian's listing of the Areas folder does not show, such as an ID added to an existing note, is looked at within the hour. Each hourly look at a sync conflict leaves two warnings in Obsidian's log.
 - **A note without an ID at the reserved name is not adopted.** It holds `destination_occupied`; the owner can add the Area's ID or rename it.
 - **A child Area that is only a folder** (from the import, where a Project linked to a nested folder) and whose parent Area is then renamed is held each pass. None exists on the owner's installation.
 - **A restart between creating the note and recording it,** with the owner deleting the note in between, makes it once more.
@@ -123,13 +127,20 @@ An independent read-only review read the change twice: the landing note, then ad
 
 - **Task lines typed into a new note before GTD bound to it stopped delivery** as "a fault in GTD". Binding now takes them in (decision 4).
 - **A folder that had gone was reported as a missing note.** It now holds `folder_missing` with its own words.
-- **A note with the Area's ID in another letter case was not adopted,** and the advice told the owner to give up their own note. It is now adopted, and keeps its name when the Area is projected again (decision 9).
+- **A note with the Area's ID in another letter case was not adopted,** and the advice told the owner to give up their own note. It is now adopted, and keeps its name when the Area is projected again (decision 10).
 - **Paths were compared exactly in two checks,** so a Unicode or letter-case difference could hold GTD's own note. They are compared as GTD compares paths.
 - **Another note declaring the Area's ID was reported as an occupied name.** It holds `duplicate_id`.
 - **Adoption skipped the check that another Area once held the name.** It no longer does.
 - **A create Obsidian refused because a file was there would have read as a sync conflict.** GTD reads the name again first.
 - **On adoption, a matched line's tick and contexts take GTD's values, and a line with the words of an Action deleted in GTD becomes a new Action.** Both are chosen behaviour (decision 4), now logged as counts.
 - **A note that had gone before the Area import is made again,** and the rest of the [known gaps](#known-gaps) are recorded there.
+
+A third, short review read the follow-up that looks at a held landing again only when the Areas folder changes:
+
+- **A fix the listing does not show** (an ID added to or removed from a note, a conflict resolved without a path changing) would have waited until GTD restarted. A held landing is now also looked at hourly.
+- **A pass cut short by its time limit** could have counted as having looked. It no longer does.
+- **A listing change during a running pass** waited for the next minute. It now runs another pass straight after.
+- **A new hold on another Area with the same reason** would not have been logged. A standing hold is now the same Areas held for the same reasons.
 
 ## Rendered review
 
@@ -139,4 +150,6 @@ The out-of-step view's new words are pinned by the hold-words test and the insta
 
 ## Go-live
 
-Waits for the owner's word.
+**18a** went live on the owner's word in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data. GTD had written nothing for 15 minutes before; the database and checksums of the Areas, Projects, People and Contexts folders were backed up. After the reload, reads only: no vault file or folder changed, nothing was written or created, the out-of-step view showed the one expected hold (`conflict`) on the folder-only Area, all 323 Project, Area and person pages were identical, and every job ran with none overdue.
+
+The live logs showed one difference from before: while the hold stood, GTD logged a `held` warning each minute and Obsidian two warnings for GTD's read of the name. A follow-up the same day looks at a held landing again only when the Areas folder changes, or hourly, and logs a standing hold once (decision 8).
