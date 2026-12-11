@@ -36,6 +36,8 @@ const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unw
 const digest = (input: unknown) => createHash('sha256').update(JSON.stringify(input)).digest('hex');
 type Selection = { vaultId: string; projectsFolder: string; areasFolder: string };
 class Hold extends Error { constructor(readonly reason: HoldReason) { super(reason); } }
+/** The note changed between the minute's look and GTD's read of it: left, with no hold, for the next look. */
+class Later extends Error {}
 type Request = { id: string; generation: string; fingerprint: string; state: 'pending' | 'applied' | 'unchanged' | 'needs_attention' | 'local';
   action_id: string; effect: string; save_id: string | null };
 type Status = 'todo' | 'in_progress' | 'done';
@@ -61,6 +63,10 @@ const counterTime = 5_000;
 const sweepTime = 10_000;
 /** How long a changed TODO section must stay the same, across two looks, before the minute's look takes it in. */
 const settleTime = 45_000;
+/** How many owners' notes the minute writes GTD's own Action changes to ahead of the rotation (Plan 062). */
+export const ownWriteLimit = 8;
+/** Holds that do not stop GTD writing its own change at the next look: a note that changed while GTD wrote it, or no answer. */
+const retriedHolds = new Set<HoldReason>(['observation', 'unavailable']);
 const inventoryLimit = 2000;
 const inventoryMaxAge = 5 * 60_000;
 const scopeOf = ({ source, root, projectsFolder, areasFolder }: Selected) => ({ source, root, projectsFolder, areasFolder });
@@ -446,7 +452,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   }
   /** The version of each note the scheduled audit read, for the other sections GTD keeps in it. */
   let seen: { generation: string; version: string }[] | undefined;
-  async function syncDelivery(row: Registry, signal: AbortSignal, areaReceipt?: ReceiptCheck | Hold) {
+  async function syncDelivery(row: Registry, signal: AbortSignal, areaReceipt?: ReceiptCheck | Hold, expected?: string) {
     if (row.identityHeld) throw new Hold('binding');
     if (row.attempt) {
       if (areaReceipt instanceof Hold) throw areaReceipt;
@@ -456,6 +462,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     }
     row = registry.generation(row.generation)!;
     const observed = await checkedSnapshot(row, signal);
+    if (expected !== undefined && observed.hash !== expected) throw new Later();
     seen?.push({ generation: row.generation, version: observed.hash });
     // The scheduled look takes in the note's Area and defer date under this owner's lock. It never holds up the actions.
     if (seen && noteEdits && row.kind !== 'area' && catalog?.imported(row.generation))
@@ -501,18 +508,18 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (row.hold !== hold) bb.log.warn(`GTD ownership stage=sync outcome=held reason=${hold}`);
   }
   async function syncOrHold(row: Registry, signal: AbortSignal,
-    checkInventory?: (row: Registry) => { incomplete: boolean; evidence?: Inventory }) {
+    checkInventory?: (row: Registry) => { incomplete: boolean; evidence?: Inventory }, expected?: string) {
     try {
       const areaReceipt = row.kind === 'area' && row.attempt
         ? await recoverAreaReceipt(row, row.attempt, signal).catch(error => new Hold(reason(error))) : undefined;
       const audit = checkInventory?.(registry.generation(row.generation)!);
-      await syncDelivery(registry.generation(row.generation)!, signal, areaReceipt);
+      await syncDelivery(registry.generation(row.generation)!, signal, areaReceipt, expected);
       const next = registry.generation(row.generation)!;
       if (audit?.incomplete) recordHold(next, 'inventory');
       else if (next.hold && next.hold !== 'inventory') put({ ...next, hold: undefined });
       return true;
     } catch (error) {
-      recordHold(registry.generation(row.generation)!, reason(error));
+      if (!(error instanceof Later)) recordHold(registry.generation(row.generation)!, reason(error));
       return false;
     }
   }
@@ -962,6 +969,10 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     look: 0,
     /** The TODO section a held note had when GTD last read it for a change, by generation. */
     held: new Map<string, string>(),
+    /** Owners with Action changes GTD has still to write to their note, in the order GTD first found each waiting (Plan 062). */
+    unwritten: new Set<string>(),
+    /** What GTD held for an owner when writing its change at the look could not succeed: not tried again until it differs. */
+    tried: new Map<string, string>(),
     misses: 0, unavailable: false, reported: false, failing: false,
   };
   async function readCounter(selected: Selected, signal: AbortSignal) {
@@ -997,15 +1008,48 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     // A note in a sync conflict waits for the rotation, which holds it with words.
     const note = await snapshot(row, signal).catch(error => { if (rpcDeclined(error)) return undefined; throw error; });
     if (!note) { changes.examined.set(generation, hash); return forget(); }
-    const section = digest([note.section, note.sectionNewline, note.sectionMissing]);
-    const same = row.hold ? changes.held.get(generation) === section :
-      note.section === row.baseline.text && note.sectionNewline === row.baseline.newline && note.sectionMissing === row.baseline.missing;
+    const section = sectionDigest(note);
+    const same = row.hold ? changes.held.get(generation) === section : asRead(row, note);
     if (same) { changes.examined.set(generation, note.hash); return forget(); }
     // Typing elsewhere in the note leaves a settled or settling TODO section as it is.
     if (waiting?.section === section) return void changes.queued.set(generation, { version: note.hash, section });
     if (first?.section === section) return settleSection(generation, { ...first, version: note.hash });
     changes.queued.delete(generation);
     changes.settling.set(generation, { version: note.hash, section, look: changes.look, at: now() });
+  }
+  const sectionDigest = (note: z.infer<typeof noteSnapshot>) => digest([note.section, note.sectionNewline, note.sectionMissing]);
+  /** Whether a note's TODO section is the one GTD last read or wrote. */
+  const asRead = (row: Registry, note: z.infer<typeof noteSnapshot>) => note.section === row.baseline.text &&
+    note.sectionNewline === row.baseline.newline && note.sectionMissing === row.baseline.missing;
+  /**
+   * Whether GTD may write its own Action change to an owner's note at this look (Plan 062): the note's version when its
+   * TODO section is the one GTD last read or wrote; null when the note has gone or Obsidian declines to show it; undefined
+   * when the section changed, which then settles as any edit does and is read with GTD's change in one pass. A change
+   * elsewhere in the note does not wait. Throws when Obsidian did not answer.
+   */
+  async function writable(row: Registry, signal: AbortSignal) {
+    const evidence = await rpc('noteEvidence', { vaultId: row.source, path: row.path, reportMissing: true }, signal)
+      .catch(error => { if (rpcDeclined(error)) return null; throw error; });
+    if (evidence === null) return null;
+    const { hash } = noteEvidence.parse(evidence);
+    if (hash === row.baseline.hash || changes.examined.get(row.generation) === hash) return hash;
+    const note = await snapshot(row, signal).catch(error => { if (rpcDeclined(error)) return undefined; throw error; });
+    if (!note) return null;
+    if (asRead(row, note)) { changes.examined.set(row.generation, note.hash); return note.hash; }
+    changes.settling.set(row.generation, { version: note.hash, section: sectionDigest(note), look: changes.look, at: now() });
+  }
+  const triedKey = (row: Registry) => digest([current(row), row.baseline.hash, row.hold ?? null]);
+  /** The owners whose Action changes GTD may write at this look, oldest first. Reads GTD only. */
+  function unwrittenOwners(selected: Selected, access: string) {
+    const waiting = new Set(undelivered());
+    for (const generation of changes.unwritten)
+      if (!waiting.has(generation)) { changes.unwritten.delete(generation); changes.tried.delete(generation); }
+    for (const generation of waiting) changes.unwritten.add(generation);
+    // A held note waits for the rotation, or for the owner's next change to its TODO section. A note settling or
+    // settled is read, and GTD's change written with it, through the settle step.
+    return [...changes.unwritten].map(generation => registry.generation(generation)).filter((row): row is Registry =>
+      ready(row, selected, access) && !row.identityHeld && (!row.hold || retriedHolds.has(row.hold)) &&
+      !changes.settling.has(row.generation) && !changes.queued.has(row.generation) && changes.tried.get(row.generation) !== triedKey(row));
   }
   function settleSection(generation: string, entry: { version: string; section: string; look: number; at: number }) {
     if (entry.look === changes.look || now() - entry.at < settleTime) return void changes.settling.set(generation, entry);
@@ -1018,7 +1062,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   async function changedNotes(signal: AbortSignal) {
     const selected = await selection().catch(() => undefined);
     const access = selected && await refreshAccess(selected, false);
-    if (!selected || !access) return { rows: [], swept: 0 };
+    const own = new Map<string, string>();
+    if (!selected || !access) return { rows: [], swept: 0, own };
     const counter = await readCounter(selected, signal);
     changes.look++;
     let swept = 0;
@@ -1034,6 +1079,20 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     }).filter(row => ready(row, selected, access));
     for (let i = 0; i < again.length && !time.aborted; i += 4)
       swept += (await Promise.all(again.slice(i, i + 4).map(look))).filter(outcome => outcome === 'compared').length;
+    // Then the owners with Action changes GTD has still to write, oldest first, up to `ownWriteLimit` (Plan 062).
+    const waiting = unwrittenOwners(selected, access);
+    for (let i = 0; i < waiting.length && own.size < ownWriteLimit && !time.aborted; i += 4) {
+      const batch = waiting.slice(i, i + 4);
+      const versions = await Promise.all(batch.map(row => writable(row, time).catch(() => 'failed' as const)));
+      for (const [index, version] of versions.entries()) {
+        const row = batch[index]!;
+        if (version === 'failed') continue;
+        swept++;
+        compared.add(row.generation);
+        if (version === null) changes.tried.set(row.generation, triedKey(row));
+        else if (version !== undefined && own.size < ownWriteLimit) own.set(row.generation, version);
+      }
+    }
     if (changes.check || counter === null || counter !== changes.checkedAt) {
       const check = changes.check ??= { counter, offset: 0, failed: false };
       const page = registry.page(sweepLimit + 1, check.offset, true);
@@ -1060,9 +1119,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     }
     for (const generation of changes.queued.keys())
       if (!ready(registry.generation(generation), selected, access)) changes.queued.delete(generation);
-    return { rows: [...changes.queued.keys()].map(generation => registry.generation(generation)!), swept };
+    return { rows: [...changes.queued.keys()].map(generation => registry.generation(generation)!), swept, own };
   }
-  async function syncRows(rows: Registry[], signal: AbortSignal, fresh: boolean) {
+  async function syncRows(rows: Registry[], signal: AbortSignal, fresh: boolean, expected?: Map<string, string>) {
     const selected = await selection().catch(() => undefined);
     const selectedScope = selected && digest(selected);
     const inScope = (row: Registry) => selectedScope === digest(scopeOf(row));
@@ -1103,7 +1162,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
               }
             }
             return { incomplete: selected && !inventoryForScope, evidence: inventoryForScope?.evidence };
-          });
+          }, expected?.get(row.generation));
           return statusRow(registry.generation(row.generation)!);
         });
       })));
@@ -1129,12 +1188,16 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const page = registry.page(ownershipBatchLimit + 1, observationOffset, true);
       seen = [];
       try {
-        // Notes whose listed Area or defer date changed go first, then notes whose TODO section changed; the rotation's
-        // page follows.
+        // Notes whose listed Area or defer date changed go first, then notes whose TODO section changed, then notes GTD
+        // has its own Action changes to write to; the rotation's page follows.
         const edited = await editedNotes(signal);
         const changed = await changedNotes(signal);
-        const urgent = [...edited, ...changed.rows.filter(row => !edited.some(other => other.generation === row.generation))]
-          .slice(0, ownershipBatchLimit);
+        const first = [...edited, ...changed.rows.filter(row => !edited.some(other => other.generation === row.generation))];
+        const own = [...changed.own.keys()].filter(generation => !first.some(row => row.generation === generation))
+          .map(generation => registry.generation(generation)!);
+        const urgent = [...first, ...own].slice(0, ownershipBatchLimit);
+        // GTD's own change is written only to the note version the look found, so an edit begun since waits to settle.
+        const writing = new Map(own.filter(row => urgent.includes(row)).map(({ generation }) => [generation, changed.own.get(generation)!]));
         // Once picked, a version is not picked again, whether the read takes it in or holds it. A note this minute
         // never reached waits for the next.
         const fast = new Map(urgent.flatMap(({ generation }) => {
@@ -1147,7 +1210,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         const rows = [...urgent, ...rest];
         let inspected: Awaited<ReturnType<typeof syncRows>> = [];
         try {
-          inspected = rows.length ? await syncRows(rows, signal, false) : [];
+          inspected = rows.length ? await syncRows(rows, signal, false, writing) : [];
         } finally {
           for (const [generation, found] of fast) {
             const version = [...seen].reverse().find(entry => entry.generation === generation)?.version;
@@ -1161,6 +1224,17 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
             if (hold) changes.held.set(generation, found.section);
             else changes.held.delete(generation);
           }
+        }
+        if (writing.size) {
+          const left = new Set(undelivered());
+          for (const generation of writing.keys()) {
+            const row = registry.generation(generation);
+            // Not written, for a reason the next look would only meet again: not tried again until GTD's record differs.
+            if (left.has(generation) && row?.hold && row.hold !== 'observation' && inspected.some(other => other.generation === generation))
+              changes.tried.set(generation, triedKey(row));
+          }
+          const written = [...writing.keys()].filter(generation => !left.has(generation)).length;
+          if (written) bb.log.info(`GTD todo_changes stage=write outcome=written notes=${written} waiting=${left.size}`);
         }
         const read = inspected.filter(row => fast.has(row.generation));
         if (read.length) bb.log.info(`GTD todo_changes stage=look outcome=taken_in notes=${read.filter(row => row.state === 'owned').length} ` +

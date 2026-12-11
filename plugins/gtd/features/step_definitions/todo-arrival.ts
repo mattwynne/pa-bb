@@ -6,7 +6,7 @@ import { Installation } from '../support/installation.ts';
 
 /** One call GTD made to the Obsidian plugin: its method, the note it named, and whether it asked for a section. */
 type Call = { method: string; path?: string; section: boolean };
-type Action = { text: string; status: string; id: string };
+type Action = { text: string; status: string; id: string; line: number };
 type ArrivalWorld = GtdWorld & { installation?: Installation; calls: Call[]; paths: Map<string, string>;
   /** Each action's ID by owner and text, as the last edit found them. */
   actionIds: Map<string, Map<string, string>>; loggedAt: number; perLook: Call[][];
@@ -320,7 +320,7 @@ async function addInGtd(world: ArrivalWorld, path: string, title: string) {
   assert.equal(added.outcome, 'saved_in_gtd', JSON.stringify(added));
 }
 async function editInGtd(world: ArrivalWorld, path: string, title: string, change: { status?: string; text?: string }) {
-  const { version, actions } = await read(world, path) as Awaited<ReturnType<typeof read>> & { actions: (Action & { line: number })[] };
+  const { version, actions } = await read(world, path);
   const saved = await world.installation!.tool('gtd_edit_action', { kind: kindOf(path), source: 'vault', id: path,
     line: actions.find(action => action.text === title)!.line, version, ...change });
   assert.equal(saved.outcome, 'saved_in_gtd', JSON.stringify(saved));
@@ -342,7 +342,7 @@ When('{string} is reworded as {string} in {string} in GTD', async function (this
 });
 When('{string} is deleted from {string} in GTD', async function (this: ArrivalWorld, title: string, name: string) {
   const path = pathOf(this, name);
-  const { version, actions } = await read(this, path) as Awaited<ReturnType<typeof read>> & { actions: (Action & { line: number })[] };
+  const { version, actions } = await read(this, path);
   const deleted = await this.installation!.tool('gtd_delete_action', { kind: kindOf(path), source: 'vault', id: path,
     line: actions.find(action => action.text === title)!.line, version });
   assert.equal(deleted.outcome, 'saved_in_gtd', JSON.stringify(deleted));
