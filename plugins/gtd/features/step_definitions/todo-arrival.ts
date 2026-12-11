@@ -459,3 +459,28 @@ Then('the out-of-step view counts nothing waiting to be written', async function
   const view = await this.installation!.rpcCall('readInStep', {}) as { writing: { count: number } };
   assert.equal(view.writing.count, 0);
 });
+Given('Obsidian fails every write to the note for {string}', function (this: ArrivalWorld, name: string) {
+  const path = pathOf(this, name);
+  this.onCall = call => { if (call.path === path && ['writeNoteSection', 'replayLocalMutation'].includes(call.method)) throw new Error('Obsidian did not answer'); };
+});
+Given('Obsidian will fail the next write to the note for {string}', function (this: ArrivalWorld, name: string) {
+  const path = pathOf(this, name);
+  this.onCall = call => {
+    if (call.path !== path || call.method !== 'writeNoteSection') return;
+    this.onCall = undefined;
+    throw new Error('Obsidian did not answer');
+  };
+});
+When('{string} is added in GTD to {string} to {string}', async function (this: ArrivalWorld, title: string, from: string, to: string) {
+  for (const name of range(from, to)) await addInGtd(this, pathOf(this, name), title);
+});
+Then('GTD tried to write the note for {string} at the first {int} of those {int} looks only',
+  function (this: ArrivalWorld, name: string, tried: number, count: number) {
+    const path = pathOf(this, name);
+    assert.equal(this.perLook.length, count);
+    assert.deepEqual(this.perLook.map(calls => calls.filter(call => call.path === path && ['writeNoteSection', 'replayLocalMutation'].includes(call.method)).length),
+      this.perLook.map((_, i) => i < tried ? 1 : 0));
+  });
+Then('the TODO sections of {string} to {string} list {string}', function (this: ArrivalWorld, from: string, to: string, title: string) {
+  for (const name of range(from, to)) assert.ok(listing(this, pathOf(this, name), title), name);
+});

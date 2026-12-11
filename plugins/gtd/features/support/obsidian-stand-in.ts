@@ -220,6 +220,10 @@ export async function answer(vault: StandInVault, method: string, input: any): P
       vault.notes.set(input.path, section(note, 'Bio').put(input.bio));
       return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
     }
+    // A save whose reply was lost is replayed with the same operation and expected version, as Obsidian does.
+    case 'replayLocalMutation':
+      if (input.type !== 'section') throw new Error(`Synthetic vault does not replay ${input.type}`);
+    // falls through
     case 'writeNoteSection': {
       if (vault.refuseSections) return { operationId: input.operationId, outcome: 'not_saved', reason: 'invalid_section' };
       if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };

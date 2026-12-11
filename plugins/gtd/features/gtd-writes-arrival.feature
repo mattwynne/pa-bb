@@ -150,6 +150,16 @@ Feature: An action changed in GTD shows in its note at the next look
       When GTD takes its next 2 looks
       Then GTD did not check the note for "Errand 7" again
 
+    Scenario: A note whose write Obsidian keeps failing is tried twice, then left to the rotation, and holds back no other note
+      Given the rotation has just read the note of "Errand 7"
+      And Obsidian fails every write to the note for "Errand 7"
+      When "Sand the boards" is added to "Errand 7" in GTD
+      And GTD takes its next look
+      And "Sand the boards" is added in GTD to "Errand 11" to "Errand 18"
+      And GTD takes 2 more looks
+      Then GTD tried to write the note for "Errand 7" at the first 2 of those 3 looks only
+      And the TODO sections of "Errand 11" to "Errand 18" list "Sand the boards"
+
     Scenario: A held note is not written by this path, and is written once the hold clears
       Given the rotation has just read the note of "Errand 7"
       When the owner adds a second "Call Alex" line under TODO in the note of "Errand 7"
@@ -164,6 +174,16 @@ Feature: An action changed in GTD shows in its note at the next look
       And nothing is held for "Errand 7"
 
   Rule: With Obsidian not answering, GTD's change waits and is written when it answers
+
+    Scenario: A write Obsidian does not answer is tried again at the next look
+      Given the rotation has just read the note of "Errand 7"
+      And Obsidian will fail the next write to the note for "Errand 7"
+      When "Sand the boards" is added to "Errand 7" in GTD
+      And GTD takes its next look
+      Then the TODO section of "Errand 7" lists "Buy paint" and "Call Alex"
+      When GTD takes its next look
+      Then the TODO section of "Errand 7" lists "Sand the boards", "Buy paint" and "Call Alex"
+      And nothing is held for "Errand 7"
 
     Scenario: The change is counted as waiting while Obsidian does not answer, and is in the note at the first look after it answers
       Given the rotation has just read the note of "Errand 7"
