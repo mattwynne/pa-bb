@@ -39,6 +39,13 @@ const words: Record<string, string> = {
   todo_pending: `GTD is saving the actions in {note} first. ${later}`, move_pending: `GTD is moving {note}. ${later}`,
   changed: `{Note} changed while GTD was updating it. ${later}`,
   move_refused: refused('move'), create_refused: refused('create'), save_refused: refused('save'),
+  // An Area or defer date typed into a project note that GTD did not take in (Plan 058).
+  area_unmatched: 'The project note names an Area GTD does not have. GTD keeps the project filed where it is and leaves the note\'s Areas as they are until the Area is corrected in Obsidian or the project is filed in GTD.',
+  defer_unreadable: 'GTD cannot read the defer date in the project note as a date. GTD keeps its own and leaves the note\'s date as it is until the date is corrected in Obsidian or the project is deferred in GTD.',
+  defer_passed: 'The defer date in the project note has already passed, so GTD leaves the project Active. GTD leaves the note\'s date as it is until the date is changed in Obsidian or the project is deferred in GTD.',
+  defer_status: 'The project note has a defer date, but the project is Someday or Done in GTD, and a date does not change that. GTD leaves the note\'s date as it is until it is removed in Obsidian or the project\'s status is changed in GTD.',
+  note_differs_area: 'The Areas in the project note differed from GTD\'s before GTD took in edits from Obsidian. GTD keeps its own and leaves the note\'s Areas as they are until they are changed in Obsidian or the project is filed in GTD.',
+  note_differs_defer: 'The defer date in the project note differed from GTD\'s before GTD took in edits from Obsidian. GTD keeps its own and leaves the note\'s date as it is until it is changed in Obsidian or the project is deferred in GTD.',
 };
 words.receipt = words.uncertain!;
 words.observation = words.changed!;
@@ -48,6 +55,8 @@ words.observation = words.changed!;
  * the TODO audit record. A hold that waits for the owner says what clears it; any other is tried again each pass.
  */
 export function holdWords(owner: HoldOwner, part: HoldPart, reason: string): string {
+  // A project note can hold for its note and for one or both of its fields at once: each says what clears it.
+  if (reason.includes(',')) return reason.split(',').map(one => holdWords(owner, part, one)).join(' ');
   const note = notes[owner];
   // A missing note keeps what GTD holds; the TODO audit's binding hold waits for the note's ID and place, or for a move.
   const sentence = reason === 'note_missing' ? `{Note} is missing in Obsidian. ${owner === 'person' ? 'GTD keeps this person and their roles until the note returns.'

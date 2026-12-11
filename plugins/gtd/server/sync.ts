@@ -12,6 +12,7 @@ import type { AreaStandards, StandardSource } from '../application/areas.ts';
 import type { Checks } from '../application/checks.ts';
 import type { ProjectConversations } from '../application/correspondence.ts';
 import type { inStep } from '../application/in-step.ts';
+import type { ProjectionEdits } from '../application/note-edits.ts';
 import { keepingPeople, type ListingCopies } from '../application/listings.ts';
 import { PROFILE_CHECK_MS, type PeopleProfiles } from '../application/people.ts';
 import type { Readiness } from './imports.ts';
@@ -23,6 +24,8 @@ export type SyncSources = {
   catalog: ReturnType<typeof sqliteProjectStore>; areaCatalog: ReturnType<typeof sqliteAreaStore>; peopleCatalog: ReturnType<typeof sqlitePeopleStore>;
   conversationCatalog: ReturnType<typeof sqliteConversationStore>; production: ReturnType<typeof projectActionOwnership>;
   standards: AreaStandards; conversations: ProjectConversations; profiles: PeopleProfiles; listings: ListingCopies; inStepView: ReturnType<typeof inStep>;
+  /** Keeps the projection from overwriting an Area or defer date typed into a note that GTD has not taken in. */
+  edits?: ProjectionEdits;
 };
 
 /**
@@ -35,11 +38,11 @@ const LANDING_CHECK_MS = 60 * 60_000;
 const UNLISTED_LIMIT = 32;
 
 export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, catalog, areaCatalog, peopleCatalog, conversationCatalog,
-  production, standards, conversations, profiles, listings, inStepView }: SyncSources) {
+  production, standards, conversations, profiles, listings, inStepView, edits }: SyncSources) {
   /** What the projection writes a Project's note with. Before the Area import, a Project's Area references are still paths. */
   const projector = (scope: NonNullable<ReturnType<typeof catalog.scope>>, areas?: typeof areaCatalog) =>
     obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
-      { hold: production.holdOwner, rebind: production.rebind, follow: production.follow, attach: production.attach }, catalog.aliasOwner, areas);
+      { hold: production.holdOwner, rebind: production.rebind, follow: production.follow, attach: production.attach }, catalog.aliasOwner, areas, edits);
   // Obsidian catches up with committed Project state. A failure leaves the Project marked for the next pass.
   let projecting: Promise<void> | undefined;
   let projectAgain = false;

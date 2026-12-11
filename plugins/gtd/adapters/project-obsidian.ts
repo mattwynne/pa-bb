@@ -6,6 +6,7 @@ import { ConversationsUnreadable, LIMIT, sections, type Conversation, type Conve
 import { correspondenceSections, renderSection, sectionEntries } from '../core/correspondence.ts';
 import { shownInNote } from '../domain/conversation-note.ts';
 import type { ProjectState } from '../application/projects.ts';
+import { noteKey, type NoteField, type ProjectionEdits } from '../application/note-edits.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { relationshipTable, relationshipsHeading, renderRelationships, sameRelationships } from '../core/relationships.ts';
 import { pathKey } from '../core/path-key.ts';
@@ -13,7 +14,7 @@ import { standardText } from '../core/standard-section.ts';
 import type { SqliteAreas } from './area-sqlite.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import { noteSection } from '../contract.ts';
-import { areaLookup, noteConflict, noteEvidence, projectFromNote, readVaultInventory, unknownMethod, vaultRpc } from './obsidian.ts';
+import { areaLookup, areaNames, noteConflict, noteEvidence, projectFromNote, readVaultInventory, unknownMethod, vaultRpc } from './obsidian.ts';
 
 /** The vault operations the projection needs. Paths are vault-relative. */
 export interface ProjectVault {
@@ -133,7 +134,8 @@ const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.l
  * `areaPath` gives the note path a Project's Area reference is written as.
  */
 export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: ProjectOwners,
-  aliasOwner: (path: string) => string | undefined, areas?: Pick<SqliteAreas, 'pathOf' | 'aliasOwner' | 'claim' | 'landed'>) {
+  aliasOwner: (path: string) => string | undefined,
+  areas?: Pick<SqliteAreas, 'pathOf' | 'aliasOwner' | 'claim' | 'landed' | 'areaAt' | 'formerPaths' | 'isArea'>, edits?: ProjectionEdits) {
   const projectRoot = posix.join(layout.root, layout.projectsFolder);
   const areaRoot = posix.join(layout.root, layout.areasFolder);
   return Object.assign(async function project(items: ProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
@@ -366,6 +368,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       if (!note || note.properties.id !== notes.get(current)!.properties.id) throw new ProjectionHold('changed');
       if (areas && !areas.claim(destination, area.id)) throw new ProjectionHold('destination_occupied');
       await vault.move(current, destination, 'note', note.hash, signal);
+      // The name the owner gave the note in Obsidian, which Obsidian may have written into links, still names this Area.
+      if (areas && current === moved[0]?.path) areas.claim(current, area.id);
       changed++;
     }
     const folders = new Set(scan.folders);
@@ -404,7 +408,9 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     if (current !== destination && (occupied(destination) || occupied(stem(destination))))
       throw new ProjectionHold('destination_occupied');
     if (!current) {
+      const mark = edits?.mark();
       await vault.create(destination, noteText(project, body), signal);
+      if (edits && areas) edits.written(project, { area: areaField(project), defer: project.deferUntil ?? undefined }, mark!);
       await owners.rebind(generation, destination, signal);
       return { path: destination, changed: 1 };
     }
@@ -441,10 +447,15 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     if (status === 'active') return projectRoot;
     throw new ProjectionHold('status_folder_missing');
   }
-  function noteText(project: ProjectState, body?: string | null) {
+  /** The `area` value GTD writes for a Project, or undefined for none. */
+  function areaField(project: ProjectState) {
     const paths = project.areaIds.map(id => areas ? areas.pathOf(id) : id);
     if (paths.some(path => path === undefined)) throw new ProjectionHold('area_unresolved');
-    const area = paths.length ? `area: ${JSON.stringify(areaValue(paths as string[]))}\n` : '';
+    return paths.length ? areaValue(paths as string[]) : undefined;
+  }
+  function noteText(project: ProjectState, body?: string | null) {
+    const value = areaField(project);
+    const area = value !== undefined ? `area: ${JSON.stringify(value)}\n` : '';
     const defer = project.deferUntil ? `defer-until: ${project.deferUntil}\n` : '';
     // Supplied Markdown keeps its content. GTD owns the frontmatter fields it writes.
     const content = body?.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
@@ -471,19 +482,39 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
   function areaResolver(scan: Scan) {
     return areaLookup(layout.root, areaRoot, new Set(scan.notes.map(row => row.path)), new Set(scan.folders));
   }
+  /** How the scan's Area references name GTD's Areas, the IDs Area notes declare included. */
+  function scanNames(scan: Scan, areas: NonNullable<Parameters<typeof obsidianProjection>[4]>) {
+    const ids = new Map(scan.notes.map(note => [note.path, note.properties.id]));
+    return areaNames(layout.root, areaRoot, new Set(scan.notes.map(row => row.path)), new Set(scan.folders), areas,
+      async path => { const id = ids.get(path); return typeof id === 'string' ? id : undefined; });
+  }
+  /** The note fields a change writes. */
+  function touched(change: { set: Record<string, unknown>; remove: string[] }) {
+    return (['area', 'defer'] as NoteField[]).filter(field => noteKey[field] in change.set || change.remove.includes(noteKey[field]));
+  }
   async function fields(project: ProjectState, path: string, scanned: Record<string, unknown>, scan: Scan, areasRead: boolean,
     signal: AbortSignal) {
     const resolve = areaResolver(scan);
     if (!differences(project, path, scanned, resolve, areasRead)) return 0;
+    const mark = edits?.mark();
     const note = await vault.note(path, signal);
     if (note?.properties.id !== project.id) throw new ProjectionHold('changed');
     const change = differences(project, path, note.properties, resolve, areasRead);
     if (!change) return 0;
+    // An Area or defer date the owner typed that GTD has not taken in is left as it is, unless GTD changed it since.
+    if (edits && areas) {
+      const allowed = await edits.allowed(project, path, note.properties, touched(change), scanNames(scan, areas));
+      if (!allowed.includes('area')) { delete change.set.area; change.remove = change.remove.filter(key => key !== 'area'); }
+      if (!allowed.includes('defer')) { delete change.set['defer-until']; change.remove = change.remove.filter(key => key !== 'defer-until'); }
+      if (!Object.keys(change.set).length && !change.remove.length) return 0;
+    }
     await vault.setProperties(path, note.hash, change.set, change.remove, signal);
+    if (edits && areas) edits.written(project, Object.fromEntries(touched(change).map(field =>
+      [field, change.set[noteKey[field]]])), mark!);
     return 1;
   }
   /** Why projecting each just-read Project would change its note. Import refuses rather than coercing a GTD-owned field. */
-  async function check(projects: { project: ProjectState; path: string }[], signal: AbortSignal) {
+  async function check(projects: { project: ProjectState; path: string; areasRead?: boolean }[], signal: AbortSignal) {
     const scan = await vault.inventory([projectRoot, areaRoot], signal);
     const notes = new Map(scan.notes.map(note => [note.path, note]));
     const resolve = areaResolver(scan);
@@ -498,7 +529,10 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     const companions = new Set(scan.folders.filter(folder => levels.has(posix.dirname(folder))).map(folder => pathKey(posix.basename(folder))));
     const folders = new Set(scan.folders);
     const problems: { id: string; reason: string }[] = [];
-    for (const { project, path } of projects) {
+    // Once GTD takes in note edits, a note's Area or defer date that differs from GTD's is an edit: taken in on the next
+    // look, or held for a reason the out-of-step view shows. It is reported only by that reason.
+    const held = edits && areas ? edits.holds() : undefined;
+    for (const { project, path, areasRead } of projects) {
       const note = notes.get(path);
       const add = (reason: string) => problems.push({ id: project.id, reason });
       if (!note) { add('note_missing'); continue; }
@@ -510,6 +544,11 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       const raw = note.properties['defer-until'];
       if (project.status === 'deferred' && !project.deferUntil) add(raw === undefined ? 'defer_date_missing' : 'defer_date_invalid');
       const change = differences(project, path, note.properties, resolve);
+      // Areas GTD never read are still reported as information, as before.
+      if (held && areasRead !== false) {
+        for (const reason of Object.values(held.get(project.id) ?? {})) add(reason);
+        continue;
+      }
       if (change?.remove.includes('defer-until') && project.status !== 'deferred') add('defer_date_outside_deferred');
       if (change && ('area' in change.set || change.remove.includes('area')))
         add([note.properties.area ?? []].flat().some(ref => resolve(ref, path) === undefined) ? 'area_unresolved' : 'area_mismatch');

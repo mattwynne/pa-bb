@@ -9,6 +9,8 @@ import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
 import type { PeopleSource, Profile } from '../application/people.ts';
 import type { ListingSource } from '../application/listings.ts';
+import type { AreaNames } from '../application/note-edits.ts';
+import { pathKey } from '../core/path-key.ts';
 import { personSummary } from '../core/person-summary.ts';
 import { pageUrl, personAvatar } from '../person-contract.ts';
 
@@ -132,6 +134,14 @@ export function areaFromNote(folder: string, path: string): Area | 'invalid' | n
   return text(title) ? { id: path, title } : 'invalid';
 }
 
+/** The note or folder a link or path names, without brackets, display text or outer slashes. */
+function linkTarget(ref: string) {
+  let target: string;
+  try { target = decodeURIComponent(ref.trim().replace(/^\[\[/, '').replace(/\]\]$/, '').split('|')[0]); }
+  catch { return; }
+  if (!target || target.includes('#') || /[\\\x00-\x1f\x7f]/.test(target) || /^[A-Za-z][\w+.-]*:/.test(target) || target.startsWith('//')) return;
+  return target.replace(/^\//, '').replace(/\/$/, '') || undefined;
+}
 export function areaLookup(root: string, areaFolder: string, notes: Set<string>, folders: Set<string>) {
   const names = new Map<string, string | null>();
   const add = (path: string) => {
@@ -147,11 +157,8 @@ export function areaLookup(root: string, areaFolder: string, notes: Set<string>,
         (ref.endsWith('/') && folders.has(directory) && !notes.has(directory + '.md')))) {
       return ref;
     }
-    let target: string;
-    try { target = decodeURIComponent(ref.trim().replace(/^\[\[/, '').replace(/\]\]$/, '').split('|')[0]); }
-    catch { return; }
-    if (!target || target.includes('#') || /[\\\x00-\x1f\x7f]/.test(target) || /^[A-Za-z][\w+.-]*:/.test(target) || target.startsWith('//')) return;
-    target = target.replace(/^\//, '').replace(/\/$/, '');
+    const target = linkTarget(ref);
+    if (!target) return;
     let match: string | null | undefined;
     if (target.includes('/')) {
       const relative = target.startsWith('./') || target.startsWith('../');
@@ -162,6 +169,36 @@ export function areaLookup(root: string, areaFolder: string, notes: Set<string>,
     } else match = names.get(target.replace(/\.md$/, '').toLocaleLowerCase('und'));
     if (!match || !within(match, areaFolder)) return;
     return match;
+  };
+}
+
+/**
+ * How GTD reads a Project note's Area references (Plan 058): `areaLookup` over the live notes and folders, then GTD's own
+ * Areas and the paths they once had. `declared` reads the ID a live note declares.
+ */
+export function areaNames(root: string, areaFolder: string, notes: Set<string>, folders: Set<string>,
+  areas: { areaAt(path: string): string | undefined; formerPaths(): { path: string; id: string }[]; isArea(id: string): boolean },
+  declared: (path: string) => Promise<string | undefined>): AreaNames {
+  const lookup = areaLookup(root, areaFolder, notes, folders);
+  const live = new Map<string, number>();
+  const count = (path: string) => live.set(basenameKey(path), (live.get(basenameKey(path)) ?? 0) + 1);
+  for (const path of notes) if (within(path, areaFolder)) count(path);
+  for (const path of folders) if (immediate(path, areaFolder) && !notes.has(path + '.md')) count(path + '/');
+  const target = (ref: unknown) => typeof ref === 'string' && ref.length <= 1024 ? linkTarget(ref) : undefined;
+  const pathOf = (target: string) => posix.normalize(root && !target.startsWith(root + '/') ? root + '/' + target : target);
+  return {
+    lookup, declared, areaAt: areas.areaAt, isArea: areas.isArea,
+    live(ref) {
+      const name = target(ref);
+      return !!name && !name.includes('/') && !!live.get(name.replace(/\.md$/, '').toLocaleLowerCase('und'));
+    },
+    former(ref) {
+      const name = target(ref);
+      if (!name || name.startsWith('./') || name.startsWith('../')) return [];
+      const keys = name.includes('/') ? [pathOf(name), pathOf(name) + '.md', pathOf(name) + '/'].map(pathKey) : undefined;
+      const wanted = name.replace(/\.md$/, '').toLocaleLowerCase('und');
+      return areas.formerPaths().filter(row => keys ? keys.includes(pathKey(row.path)) : basenameKey(row.path) === wanted).map(row => row.id);
+    },
   };
 }
 

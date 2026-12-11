@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { Before, Given, Then, When } from '@cucumber/cucumber';
+import { Given, Then, When } from '@cucumber/cucumber';
 import type { GtdWorld } from '../support/world.ts';
 import { Installation } from '../support/installation.ts';
 import { props } from '../support/obsidian-stand-in.ts';
@@ -10,8 +10,6 @@ type NoteWorld = GtdWorld & { installation?: Installation; now: number; table: R
   current: string; projectIds: Map<string, string>;
   /** How many property writes Obsidian had taken, and how many log lines GTD had written, at the owner's last edit. */
   writesAt: number; loggedAt: number };
-// Written before GTD takes these edits in: skipped until it does.
-Before({ tags: '@wip' }, () => process.env.GTD_WIP ? undefined : 'skipped');
 const day = (date: string) => Date.parse(`${date}T20:00:00Z`);
 const folderOf = { Active: 'Projects/Active', Deferred: 'Projects/Deferred', Someday: 'Projects/Someday', Done: 'Projects/Done' } as const;
 const db = (world: NoteWorld) => world.installation!.host.bb.storage.database();
@@ -42,16 +40,17 @@ const typed = (value: string) => {
   const quoted = [...value.matchAll(/"([^"]+)"/g)].map(([, text]) => text!);
   return value.startsWith('the list of') || quoted.length > 1 ? JSON.stringify(quoted) : quoted[0]!;
 };
-/** One pass of GTD's minute job, then the projection it wakes. */
+/** One pass of GTD's minute job, then the projection it wakes. While Obsidian refuses to save, the change stays marked. */
 async function pass(world: NoteWorld) {
   await world.installation!.host.harness.behavior.runSchedule('production-action-delivery');
-  await world.installation!.projected();
+  if (!world.installation!.refuseProperties) await world.installation!.projected();
 }
 async function looked(world: NoteWorld) { for (let i = 0; i < 3; i++) await pass(world); }
 const tool = async (world: NoteWorld, name: string, input: Record<string, unknown>) => {
   const answer = await world.installation!.tool(name, { source: 'vault', requestId: randomUUID(), ...input });
-  assert.ok(['applied', 'unchanged', 'renamed'].includes(answer.state ?? answer.outcome), JSON.stringify(answer));
-  await world.installation!.projected();
+  assert.ok(['applied', 'unchanged', 'renamed', 'deferred'].includes(answer.state ?? answer.outcome), JSON.stringify(answer));
+  if (world.installation!.refuseProperties) await pass(world);
+  else await world.installation!.projected();
 };
 const holds = async (world: NoteWorld, id: string) =>
   ((await world.installation!.rpcCall('readInStep', {})) as { holds: { id: string; reason: string; words: string }[] }).holds.filter(hold => hold.id === id);
@@ -64,7 +63,8 @@ Given('GTD keeps these Projects, each with its note:', function (this: NoteWorld
 });
 Given('GTD also keeps the Area {string}', async function (this: NoteWorld, extra: string) {
   const installation = this.installation = new Installation({ sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } },
-    dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } }, clock: () => this.now });
+    dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } }, clock: () => this.now,
+    settings: { automaticReactivation: true } });
   // Every Area has its note, which declares its ID, and its folder.
   for (const area of [...this.areaNames, extra]) {
     installation.notes.set(`Areas/${area}.md`, `---\nid: area-${randomUUID()}\n---\n\n## TODO\n\n`);
@@ -80,6 +80,14 @@ Given('GTD also keeps the Area {string}', async function (this: NoteWorld, extra
   await looked(this);
 });
 
+Given('GTD keeps {int} more Projects, each with its note', async function (this: NoteWorld, count: number) {
+  for (let i = 1; i <= count; i++) {
+    const answer = await this.installation!.tool('gtd_create_project', { source: 'vault', name: `Errand ${i}` });
+    assert.equal(answer.state, 'created', JSON.stringify(answer));
+  }
+  await looked(this);
+});
+When('GTD looks once', async function (this: NoteWorld) { await pass(this); });
 Given('the Area {string} has the child Area {string}', async function (this: NoteWorld, parent: string, child: string) {
   const path = `Areas/${parent}/${child}.md`;
   this.installation!.notes.set(path, `# ${child}\n`);

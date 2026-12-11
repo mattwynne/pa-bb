@@ -47,7 +47,20 @@ export function sqliteProjectStore(db: Db) {
       sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL, project_id TEXT NOT NULL, command TEXT NOT NULL,
       before_value TEXT, after_value TEXT NOT NULL, at INTEGER NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_project_fields (
+      project_id TEXT NOT NULL, field TEXT NOT NULL, note TEXT, value TEXT NOT NULL, seen INTEGER NOT NULL, hold TEXT, held TEXT,
+      PRIMARY KEY (project_id, field)
+    ) STRICT;
   `);
+  // Each Project's Area and defer date as its note had them when GTD last wrote or took them in (Plan 058). A Project
+  // with none yet starts from what GTD holds, from the latest GTD change on: its first look adopts a note that means
+  // the same and holds one that differs, until one side changes it.
+  const seedFields = (id: string | null) => db.prepare(`INSERT OR IGNORE INTO gtd_project_fields (project_id, field, note, value, seen)
+    SELECT p.id, f.field, NULL, CASE f.field WHEN 'area' THEN
+      (SELECT json_group_array(value) FROM (SELECT value FROM json_each(p.area_ids) ORDER BY value)) ELSE coalesce(p.defer_until, '') END,
+      (SELECT coalesce(max(sequence), 0) FROM gtd_project_journal)
+    FROM gtd_projects p, (SELECT 'area' AS field UNION ALL SELECT 'defer') f WHERE ? IS NULL OR p.id = ?`).run(id, id);
+  seedFields(null);
   const rowById = db.prepare<[string], Row>('SELECT * FROM gtd_projects WHERE id = ?');
   const allRows = db.prepare<[], Row>('SELECT * FROM gtd_projects ORDER BY id');
   const insert = db.prepare(`INSERT INTO gtd_projects (id, generation, title, status, area_ids, defer_until, path, revision, pending)
@@ -164,6 +177,7 @@ export function sqliteProjectStore(db: Db) {
         else if (!taken) { addAlias.run(from, pathKey(from), owner); aliased++; }
       }
       db.prepare('INSERT INTO gtd_project_catalog VALUES (1, ?, ?)').run(JSON.stringify(selected), Date.now());
+      seedFields(null);
       return { aliased, skipped };
     }).immediate(),
     journal: (limit = 20) => db.prepare<[number], { request_id: string; project_id: string; command: string;

@@ -2,6 +2,11 @@ import { projectRules } from '../core/project-rules.ts';
 import { sqliteConversationStore } from '../adapters/conversation-sqlite.ts';
 import { projectConversations } from '../application/correspondence.ts';
 import { sqliteProjectStore } from '../adapters/project-sqlite.ts';
+import { sqliteNoteFields } from '../adapters/note-field-sqlite.ts';
+import { ListingBehind, noteEdits, type NoteEdits } from '../application/note-edits.ts';
+import { areaNames } from '../adapters/obsidian.ts';
+import { obsidianVault } from '../adapters/project-obsidian.ts';
+import { pacificCalendar } from '../core/project-changes.ts';
 import { sqliteAreaStore } from '../adapters/area-sqlite.ts';
 import { sqlitePeopleStore } from '../adapters/people-sqlite.ts';
 import { peopleCommands, peopleProfiles } from '../application/people.ts';
@@ -66,6 +71,8 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   };
   // GTD's own stores. Until its first start imports a dataset, GTD serves none of it and changes nothing in the vault.
   const catalog = sqliteProjectStore(db);
+  // Each Project's Area and defer date as its note had them when GTD last wrote or took them in (Plan 058).
+  const noteFieldStore = sqliteNoteFields(db);
   const areaCatalog = sqliteAreaStore(db);
   const peopleCatalog = sqlitePeopleStore(db);
   const localProject = (ref: z.infer<typeof reference>) => catalog.resolve(ref);
@@ -80,8 +87,26 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const profiles = peopleProfiles(peopleCatalog.store, people);
   // Cycle: the import waits for accepted plugin requests (legacyOwnershipEvidence), and the request queue delivers
   // through this adapter. The queue registers its schedule after flow's, so it is built later.
+  // Cycle: the TODO audit's scheduled look takes in a note's Area and defer date through the Project commands built below.
+  let edits: NoteEdits | undefined;
   const production = projectActionOwnership(bb, () => settings.get(), late.ownershipEvidence, writes.withWrite, catalog, areaCatalog,
-    (kind, copy) => kind === 'project' && listings.copyNotes('projects', copy));
+    (kind, copy) => kind === 'project' && listings.copyNotes('projects', copy), {
+      async look(owner, properties, signal) {
+        // The Area references are read against GTD's copy of the Areas folder, and an Area note's own ID when needed.
+        const copy = listings.areas();
+        if (!edits || !areaCatalog.imported() || copy?.source !== owner.source) return;
+        const vault = obsidianVault(bb.sdk, owner.source, owner.root);
+        const names = areaNames(owner.root, copy.folder, new Set(copy.items.filter(item => item.kind === 'note').map(item => item.path)),
+          new Set(copy.items.filter(item => item.kind === 'folder').map(item => item.path)), areaCatalog, async path => {
+            const note = await vault.note(path, signal);
+            if (!note) throw new ListingBehind();
+            return typeof note.properties.id === 'string' ? note.properties.id : undefined;
+          });
+        await edits.look(owner, properties, names);
+      },
+      urgent: (notes, limit) => edits && areaCatalog.imported() ? edits.urgent(notes, limit) : [],
+      passed: () => edits?.passed(),
+    });
   const projectActions = {
     create(id: string) {
       const scope = catalog.scope()!;
@@ -100,6 +125,9 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const areaCmds = areaCommands(areaCatalog.store, catalog.store, projects,
     { create: (id, path) => production.initializeLocalActions(catalog.scope()!, id, id, 'area', path) },
     projectRules, () => 'area-' + randomUUID(), wakeProjection);
+  edits = noteEdits({ fields: noteFieldStore, project: id => catalog.store.get(id), transaction: catalog.store.transaction,
+    defer: projects.defer, wake: projects.setStatus, file: areaCmds.fileProject, reproject: generation => { catalog.reproject(generation); wakeProjection(); }, areaPath: areaCatalog.pathOf,
+    today: () => pacificCalendar.format(reactivationClock()), date: projectRules.date, newId: randomUUID, log: bb.log });
   // Each Area's Standard and each Project's saved email conversations are GTD's. Obsidian's notes show them once the
   // projection has written them.
   const standards = areaStandards(areaCatalog.store, standardRules, wakeProjection);
@@ -153,7 +181,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const view: BbPluginApi = Object.create(guarded, { agents: { value: Object.create(guarded.agents, {
     registerTool: { value: (tool: AgentTool) => tools.set(tool.name, tool) } }) } });
   const sync = obsidianSync({ log: bb.log, projectionSdk, run: jobs.run, writes, sources, ready, catalog, areaCatalog, peopleCatalog,
-    conversationCatalog, production, standards, conversations, profiles, listings, inStepView });
+    conversationCatalog, production, standards, conversations, profiles, listings, inStepView, edits: edits.projection });
   const imports = oneTimeImports({ log: bb.log, db, projectionSdk, settings, writes, sources, ready, sync, peopleFolder, catalog, areaCatalog,
     peopleCatalog, conversationCatalog, production, profiles, standards, conversations, threadRecord });
   const schedule = jobSchedule(view, jobs, { writes, imports, ready, sync, production, threadRecord });

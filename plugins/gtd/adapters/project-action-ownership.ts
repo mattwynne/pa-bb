@@ -84,11 +84,19 @@ function bindingOf(row: Registry): Binding {
     : { ...target, projectId: row.projectId, fingerprint };
 }
 
+/** Taking in an Area or defer date typed into a Project note (Plan 058), which the scheduled look drives. */
+export type NoteEditLook = {
+  look(owner: { projectId: string; generation: string; source: string; root: string; path: string }, properties: Record<string, unknown>,
+    signal: AbortSignal): Promise<void>;
+  urgent(notes: { properties: Record<string, unknown> }[], limit: number): string[];
+  passed(): void;
+};
+
 export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Selection>,
   legacyEvidence: (binding: Binding) => LegacyEvidence,
   dispatch: <T>(run: () => Promise<T>) => Promise<T>,
   catalog?: SqliteProjects, areas?: SqliteAreas,
-  listed?: (kind: OwnerKind, copy: { source: string; folder: string; items: string[] }) => void) {
+  listed?: (kind: OwnerKind, copy: { source: string; folder: string; items: string[] }) => void, noteEdits?: NoteEditLook) {
   const db = bb.storage.database();
   const registry = productionActionRegistry(db);
   const { put } = registry;
@@ -431,6 +439,10 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     row = registry.generation(row.generation)!;
     const observed = await checkedSnapshot(row, signal);
     seen?.push({ generation: row.generation, version: observed.hash });
+    // The scheduled look takes in the note's Area and defer date under this owner's lock. It never holds up the actions.
+    if (seen && noteEdits && row.kind !== 'area' && catalog?.imported(row.generation))
+      await noteEdits.look({ projectId: row.projectId, generation: row.generation, source: row.source, root: row.root, path: row.path },
+        observed.properties, signal).catch(() => bb.log.warn('GTD note_fields stage=take_in outcome=failed'));
     row = await observe(row, observed, signal);
     const request = pending(row.generation);
     const values = current(row);
@@ -873,16 +885,17 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     plugins: { value: Object.create(bb.sdk.plugins, { callRpc: { value: guardedCall } }) },
   });
 
-  async function audit(selected: Selected, fingerprint: string, signal: AbortSignal, fresh: boolean, kind: OwnerKind) {
+  async function audit(selected: Selected, fingerprint: string, signal: AbortSignal, fresh: boolean, kind: OwnerKind, maxAge = inventoryMaxAge) {
     const key = digest([selected, fingerprint]);
     const startedAt = performance.now();
     const previous = lastInventory.get(kind);
-    if (!fresh && previous?.key === key && startedAt - previous.checkedAt < inventoryMaxAge) return previous;
+    if (!fresh && previous?.key === key && startedAt - previous.checkedAt < maxAge) return previous;
     lastInventory.delete(kind);
     try {
       // Leave time for checked delivery even when the catalog stalls.
       const auditSignal = AbortSignal.any([signal, AbortSignal.timeout(fresh ? 60_000 : 12_000)]);
-      const evidence = await inventory(selected, auditSignal, kind);
+      // A Project note's Area and defer date come with the listing, so an edit is looked at within the minute.
+      const evidence = await inventory(selected, auditSignal, kind, kind === 'project' && noteEdits ? ['id', 'area', 'defer-until'] : ['id']);
       auditSignal.throwIfAborted();
       const audited = { key, checkedAt: startedAt, evidence };
       lastInventory.set(kind, audited);
@@ -892,6 +905,19 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     } catch {
       return undefined;
     }
+  }
+  /** The Project owners whose notes the minute's fresh listing shows with an Area or defer date GTD has not looked at. */
+  async function editedNotes(signal: AbortSignal) {
+    if (!noteEdits || !catalog) return [];
+    const selected = await selection().catch(() => undefined);
+    const access = selected && await refreshAccess(selected, true);
+    const audited = selected && access ? await audit(selected, access, signal, false, 'project', 0) : undefined;
+    if (!audited) return [];
+    return noteEdits.urgent(audited.evidence.notes, ownershipBatchLimit).flatMap(id => {
+      const generation = catalog.generation(id);
+      const row = generation ? registry.generation(generation) : undefined;
+      return row && row.active && !row.localOnly && ownerKind(row) === 'project' ? [row] : [];
+    });
   }
   async function syncRows(rows: Registry[], signal: AbortSignal, fresh: boolean) {
     const selected = await selection().catch(() => undefined);
@@ -960,11 +986,21 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const page = registry.page(ownershipBatchLimit + 1, observationOffset, true);
       seen = [];
       try {
-        const inspected = page.length ? await syncRows(page.slice(0, ownershipBatchLimit), signal, false) : [];
-        const more = page.length > inspected.length && inspected.length > 0;
-        observationOffset = more ? observationOffset + inspected.length : 0;
+        // Notes whose listed Area or defer date changed go first; the rotation's page follows.
+        const urgent = await editedNotes(signal);
+        const pageRows = page.slice(0, ownershipBatchLimit);
+        const rest = pageRows.filter(row => !urgent.some(other => other.generation === row.generation));
+        const rows = [...urgent, ...rest];
+        const inspected = rows.length ? await syncRows(rows, signal, false) : [];
+        const done = Math.max(0, inspected.length - urgent.length);
+        const advanced = done === rest.length ? pageRows.length : pageRows.indexOf(rest[done]!);
+        const more = page.length > advanced && advanced > 0;
+        observationOffset = more ? observationOffset + advanced : 0;
         return seen;
-      } finally { seen = undefined; }
+      } finally {
+        seen = undefined;
+        noteEdits?.passed();
+      }
     }),
   };
 }

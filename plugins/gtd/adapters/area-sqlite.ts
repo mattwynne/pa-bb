@@ -123,6 +123,11 @@ export function sqliteAreaStore(db: Db) {
     pathOf: (id: string) => record(id)?.path,
     /** The Area a path refers to, if any. */
     aliasOwner: ownerOf,
+    /** The Area whose note or folder GTD last had at exactly this path. */
+    areaAt: (path: string) => db.prepare<[string], { id: string }>('SELECT id FROM gtd_areas WHERE path = ?').get(path)?.id,
+    /** Every path any Area has held, its current one included. */
+    formerPaths: () => db.prepare<[], { path: string; id: string }>('SELECT path, area_id AS id FROM gtd_area_aliases').all(),
+    isArea: (id: string) => !!record(id),
     /** Reserve a path for an Area before its note moves there. False if another Area has it. */
     claim: alias,
     /**

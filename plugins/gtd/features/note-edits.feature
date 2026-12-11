@@ -1,4 +1,4 @@
-@installation @wip
+@installation
 Feature: An Area or defer date typed into a Project note is taken in
   When the owner changes a Project's Area or defer date in its note, GTD takes the change in on its next look at the
   note, so he can reorganise from either place. GTD never guesses an Area, never overwrites a note edit it has not taken
@@ -151,6 +151,23 @@ Feature: An Area or defer date typed into a Project note is taken in
         | Project           | Status  |
         | Learn the ukulele | Someday |
         | Paint the shed    | Done    |
+
+  Rule: GTD takes an edit in within the minute after Obsidian lists it
+
+    Scenario: Edits to notes anywhere in a long list are each taken in at the next minute's look
+      Given GTD keeps 40 more Projects, each with its note
+      When the owner changes the Area in "Replace the dishwasher"'s note to "[[Budget]]"
+      And GTD looks once
+      Then "Replace the dishwasher" is filed under "Budget"
+      When the owner changes the defer date in "Book summer camp"'s note to 2027-02-01
+      And GTD looks once
+      Then "Book summer camp" is Deferred until 2027-02-01
+      When the owner changes the Area in "Paint the shed"'s note to "[[Kitchen]]"
+      And GTD looks once
+      Then "Paint the shed" is filed under "Kitchen"
+      When the owner changes the Area in "Learn the ukulele"'s note to "[[Family]]"
+      And GTD looks once
+      Then "Learn the ukulele" is filed under "Family"
 
   Rule: GTD never overwrites a note edit it has not taken in
 

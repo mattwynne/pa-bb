@@ -1,0 +1,254 @@
+import type { ProjectOutcome, ProjectState } from './projects.ts';
+
+/** The two Project fields the owner can change in the note: its Areas and its defer date. */
+export type NoteField = 'area' | 'defer';
+export const noteFields: NoteField[] = ['area', 'defer'];
+export const noteKey: Record<NoteField, string> = { area: 'area', defer: 'defer-until' };
+/**
+ * A field as GTD last wrote it to the note or took it in: the note's text for it (`null` before GTD first looked) and
+ * what it meant. `seen` is the last GTD change GTD knew of when it last found the note unedited. A hold names why an
+ * edit was not taken in, and `held` the note's text it is about.
+ */
+export type Baseline = { note: string | null; value: string; seen: number; hold: string | null; held: string | null };
+export interface NoteFieldStore {
+  /** The latest GTD change, as a number that only grows. */
+  sequence(): number;
+  get(id: string, field: NoteField): Baseline;
+  put(id: string, field: NoteField, baseline: Baseline): void;
+  /** The last GTD change to this field of the Project, other than a take-in. 0 for none. */
+  changed(id: string, field: NoteField): number;
+  holds(): { id: string; field: NoteField; hold: string }[];
+}
+/** How a field's references name Areas: by the notes and folders Obsidian has now, and by paths Areas once had. */
+export type AreaNames = {
+  /** The live note or folder a reference names, if exactly one. */
+  lookup(ref: unknown, from: string): string | undefined;
+  /** Whether a reference's name or path matches any live note or folder, even ambiguously. */
+  live(ref: unknown): boolean;
+  /** The Area whose note or folder is at this path now. */
+  areaAt(path: string): string | undefined;
+  /** The Area ID a live note declares. Throws `ListingBehind` when the note is no longer there. */
+  declared(path: string): Promise<string | undefined>;
+  /** The Areas that once had a path or name the reference names. */
+  former(ref: unknown): string[];
+  isArea(id: string): boolean;
+};
+
+/** GTD's copy of the Areas folder lists a note Obsidian no longer has: the note is looked at again once the copy catches up. */
+export class ListingBehind extends Error { constructor() { super('listing_behind'); } }
+
+/** The note's text for a field, in one form: Areas as a list, a date as written. */
+export const canonical = (field: NoteField, raw: unknown) => JSON.stringify(field === 'area' ? [raw ?? []].flat() : raw ?? null);
+export const gtdMeaning = (field: NoteField, project: Pick<ProjectState, 'areaIds' | 'deferUntil'>) =>
+  field === 'area' ? JSON.stringify([...new Set(project.areaIds)].sort()) : project.deferUntil ?? '';
+/** A defer date's meaning: the date, '' for none, or 'unreadable'. */
+export function deferMeaning(raw: unknown, valid: (date: string) => boolean) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  return typeof raw === 'string' && valid(raw.trim()) ? raw.trim() : 'unreadable';
+}
+/**
+ * The Areas a field names: by the live note or folder it links to, an Area's own note under another name, or, for a
+ * link nothing live has, a path an Area once had, when that Area is one the Project is already filed in. `plain` is
+ * false when GTD would write the link differently to name the same Areas. Never guessed: anything else is 'unmatched'.
+ */
+export async function areaMeaning(raw: unknown, from: string, names: AreaNames, confirmed: readonly string[]) {
+  const ids: string[] = [];
+  let plain = true;
+  for (const ref of [raw ?? []].flat()) {
+    const path = names.lookup(ref, from);
+    let id: string | undefined;
+    if (path) {
+      id = names.areaAt(path);
+      if (!id && path.endsWith('.md')) {
+        const declared = await names.declared(path);
+        id = declared && names.isArea(declared) ? declared : undefined;
+        plain = false;
+      }
+    } else if (!names.live(ref)) {
+      const former = [...new Set(names.former(ref))];
+      // An earlier name confirms an Area the Project is filed in; it never files the Project anywhere else.
+      if (former.length === 1 && confirmed.includes(former[0]!)) id = former[0];
+      plain = false;
+    }
+    if (!id) return { value: 'unmatched', plain: false };
+    ids.push(id);
+  }
+  return { value: JSON.stringify([...new Set(ids)].sort()), plain };
+}
+
+type Decision = { kind: 'same' | 'clear' | 'adopt' | 'gtd' | 'standing' } | { kind: 'hold'; reason: string }
+  | { kind: 'file'; areaIds: string[] } | { kind: 'defer'; date: string } | { kind: 'wake' };
+const hold = (reason: string): Decision => ({ kind: 'hold', reason });
+type Look = { field: NoteField; text: string; meaning: string; baseline: Baseline; gtd: string; changed: number; status: ProjectState['status']; today: string };
+
+/** What to do with one field of a note GTD has just read under its lock. */
+export function decide({ field, text, meaning, baseline, gtd, changed, status, today }: Look): Decision {
+  if (baseline.note !== null && text === baseline.note) return baseline.hold ? { kind: 'clear' } : { kind: 'same' };
+  // Another way of writing what GTD has, or already holds, is no edit.
+  if (meaning === baseline.value || meaning === gtd) return { kind: 'adopt' };
+  // Both changed it: the change that reached GTD later wins.
+  if (changed > baseline.seen) return { kind: 'gtd' };
+  if (baseline.hold && baseline.held === text) return { kind: 'standing' };
+  if (baseline.note === null && baseline.held === null) return field === 'area' ? hold('note_differs_area') : hold('note_differs_defer');
+  if (field === 'area') return meaning !== 'unmatched' ? { kind: 'file', areaIds: JSON.parse(meaning) as string[] } : hold('area_unmatched');
+  if (meaning === 'unreadable') return hold('defer_unreadable');
+  if (status === 'someday' || status === 'done') return !meaning ? { kind: 'adopt' } : hold('defer_status');
+  if (status === 'active') return !meaning ? { kind: 'adopt' } : meaning > today ? { kind: 'defer', date: meaning } : hold('defer_passed');
+  return !meaning || meaning <= today ? { kind: 'wake' } : { kind: 'defer', date: meaning };
+}
+
+export type NoteEditPorts = {
+  fields: NoteFieldStore;
+  project(id: string): ProjectState | undefined;
+  transaction<T>(run: () => T): T;
+  defer(input: { requestId: string; id: string; date: string }): ProjectOutcome;
+  wake(input: { requestId: string; id: string; status: 'active' }): ProjectOutcome;
+  file(input: { requestId: string; projectId: string; areaIds: string[] }): ProjectOutcome;
+  reproject(generation: string): void;
+  /** Where GTD writes links to an Area. */
+  areaPath(id: string): string | undefined;
+  today(): string;
+  date(date: string): boolean;
+  newId(): string;
+  log: { info(message: string): void; warn(message: string): void };
+};
+export type NoteOwner = { projectId: string; generation: string; path: string };
+
+/**
+ * Taking in an Area or defer date the owner typed into a Project note, and keeping the projector from overwriting one
+ * GTD has not taken in (Plan 058). The note is read under the owner's lock; each decision and its command commit together.
+ */
+export function noteEdits(ports: NoteEditPorts) {
+  const { fields } = ports;
+  const counts = { taken_in: 0, held: 0, gtd_won: 0, stale: 0 };
+  // The listed text each Project was last looked at for, so a difference that stands is not read every minute.
+  const examined = new Map<string, string>();
+  const confirmed = (baseline: Baseline) => baseline.value.startsWith('[') ? JSON.parse(baseline.value) as string[] : [];
+  const meanings = async (properties: Record<string, unknown>, path: string, names: AreaNames, area: Baseline) => ({
+    area: await areaMeaning(properties.area, path, names, confirmed(area)),
+    defer: { value: deferMeaning(properties['defer-until'], ports.date), plain: true },
+  });
+
+  /** Take in one note's fields, as the scheduled look read it. Returns whether GTD changed anything. */
+  async function look(owner: NoteOwner, properties: Record<string, unknown>, names: AreaNames) {
+    if (!ports.project(owner.projectId)) return;
+    let meaning: Awaited<ReturnType<typeof meanings>>;
+    try { meaning = await meanings(properties, owner.path, names, fields.get(owner.projectId, 'area')); }
+    catch (error) {
+      if (!(error instanceof ListingBehind)) throw error;
+      examined.delete(owner.projectId);
+      return;
+    }
+    let stale = false;
+    ports.transaction(() => {
+      for (const field of noteFields) {
+        const project = ports.project(owner.projectId)!;
+        const baseline = fields.get(project.id, field), text = canonical(field, properties[noteKey[field]]);
+        const decision = decide({ field, text, meaning: meaning[field].value, baseline, gtd: gtdMeaning(field, project),
+          changed: fields.changed(project.id, field), status: project.status, today: ports.today() });
+        const settled = (value = meaning[field].value) => fields.put(project.id, field, { note: text, value, seen: fields.sequence(), hold: null, held: null });
+        switch (decision.kind) {
+          case 'same': fields.put(project.id, field, { ...baseline, seen: fields.sequence() }); break;
+          case 'clear': case 'adopt': settled(); break;
+          case 'standing': break;
+          case 'gtd': ports.reproject(owner.generation); counts.gtd_won++; break;
+          case 'hold':
+            fields.put(project.id, field, { ...baseline, hold: decision.reason, held: text });
+            // A hold that stands is logged once.
+            if (baseline.hold !== decision.reason) {
+              counts.held++;
+              ports.log.warn(`GTD note_fields stage=take_in outcome=held field=${field} reason=${decision.reason}`);
+            }
+            break;
+          default: {
+            const requestId = `obsidian:${ports.newId()}`;
+            const outcome = decision.kind === 'file' ? ports.file({ requestId, projectId: project.id, areaIds: decision.areaIds })
+              : decision.kind === 'defer' ? ports.defer({ requestId, id: project.id, date: decision.date })
+                : ports.wake({ requestId, id: project.id, status: 'active' });
+            if (outcome.state !== 'applied' && outcome.state !== 'unchanged') {
+              ports.log.warn(`GTD note_fields stage=take_in outcome=refused field=${field} reason=${outcome.state}`);
+              break;
+            }
+            settled();
+            counts.taken_in++;
+          }
+        }
+        // A link GTD would write differently, to the same Areas, is rewritten once in GTD's form.
+        if (field === 'area' && ['same', 'clear', 'adopt', 'file'].includes(decision.kind) && !meaning.area.plain) {
+          const paths = ports.project(project.id)!.areaIds.map(ports.areaPath);
+          stale = paths.every(path => path !== undefined) && text !== canonical('area', paths);
+        }
+      }
+    });
+    if (stale) {
+      ports.reproject(owner.generation);
+      counts.stale++;
+    }
+  }
+
+  return {
+    look,
+    /**
+     * The Projects whose listed fields differ from what GTD last wrote, took in or held, and that GTD has not looked at
+     * for these values yet, up to `limit`. The listing only says where to look: the decision is made on the note itself.
+     */
+    urgent(notes: { properties: Record<string, unknown> }[], limit: number) {
+      const found: string[] = [];
+      for (const { properties } of notes) {
+        const id = properties.id;
+        if (typeof id !== 'string' || !ports.project(id) || found.length >= limit) continue;
+        const texts = noteFields.map(field => canonical(field, properties[noteKey[field]]));
+        const key = texts.join('|');
+        const differs = noteFields.some((field, i) => {
+          const baseline = fields.get(id, field);
+          // A note GTD has never looked at is the rotation's.
+          return (baseline.note !== null || baseline.held !== null) && texts[i] !== baseline.note && texts[i] !== baseline.held;
+        });
+        if (!differs) { examined.delete(id); continue; }
+        if (examined.get(id) === key) continue;
+        examined.set(id, key);
+        found.push(id);
+      }
+      return found;
+    },
+    /** One line for the pass, with counts only, when anything happened. */
+    passed() {
+      if (Object.values(counts).some(Boolean))
+        ports.log.info(`GTD note_fields stage=take_in ${Object.entries(counts).map(([key, value]) => `${key}=${value}`).join(' ')}`);
+      for (const key of Object.keys(counts) as (keyof typeof counts)[]) counts[key] = 0;
+    },
+    /** The projector's side: which fields it may write, and the baseline once it has. */
+    projection: {
+      mark: () => fields.sequence(),
+      /**
+       * Of the fields the projector would change, those it may: a field the note still means as GTD last wrote or took
+       * in, one already meaning what GTD has, and one GTD changed after GTD last found the note unedited.
+       */
+      async allowed(project: ProjectState, path: string, properties: Record<string, unknown>, touched: NoteField[], names: AreaNames) {
+        const area = fields.get(project.id, 'area');
+        const meaning = await meanings(properties, path, names, area);
+        return touched.filter(field => {
+          const baseline = fields.get(project.id, field), text = canonical(field, properties[noteKey[field]]);
+          const value = meaning[field].value;
+          const edited = (baseline.note === null || text !== baseline.note) && value !== baseline.value && value !== gtdMeaning(field, project);
+          if (!edited) return true;
+          if (fields.changed(project.id, field) <= baseline.seen) return false;
+          ports.log.info(`GTD note_fields stage=projection outcome=dropped field=${field}`);
+          return true;
+        });
+      },
+      written(project: ProjectState, written: Partial<Record<NoteField, unknown>>, mark: number) {
+        for (const field of noteFields) if (field in written)
+          fields.put(project.id, field, { note: canonical(field, written[field]), value: gtdMeaning(field, project), seen: mark, hold: null, held: null });
+      },
+      /** Each held field's reason, by Project. */
+      holds() {
+        const held = new Map<string, Partial<Record<NoteField, string>>>();
+        for (const { id, field, hold } of fields.holds()) held.set(id, { ...held.get(id), [field]: hold });
+        return held;
+      },
+    },
+  };
+}
+export type NoteEdits = ReturnType<typeof noteEdits>;
+export type ProjectionEdits = NoteEdits['projection'];
