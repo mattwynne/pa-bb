@@ -71,6 +71,8 @@ export class Installation implements StandInVault {
   folderCounter?: StandInVault['folderCounter'];
   /** Obsidian refuses every check of a note's version. */
   versionsRefused = false;
+  /** Notes whose version Obsidian declines to show. */
+  declinedNotes = new Set<string>();
   host: ReturnType<Installation['start']>;
   ready: Promise<unknown>;
 

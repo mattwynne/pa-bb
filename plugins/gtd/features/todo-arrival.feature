@@ -75,9 +75,20 @@ Feature: An action ticked or typed in a note reaches GTD at the next minute's lo
       Then the actions of "Errand 7" are held
       When GTD takes its next 2 looks
       Then GTD did not look at the TODO section of "Errand 7"
+      When the owner writes under another heading in the note of "Errand 7"
+      And GTD takes its next look
+      Then GTD did not read "Errand 7" again
       When the owner deletes the second "Call Alex" line in the note of "Errand 7"
       And GTD takes its next look
       Then nothing is held for "Errand 7"
+
+    Scenario: A note Obsidian declines to show does not keep GTD checking every note each minute
+      Given Obsidian declines to show the version of the note of "Errand 3"
+      When the owner ticks "Buy paint" in the note of "Errand 7"
+      And GTD takes its next look
+      Then "Buy paint" is done in "Errand 7"
+      When GTD takes its next look
+      Then GTD asked Obsidian once whether its folders changed, and checked no note's version
 
   Rule: The rotation is the backstop
 
@@ -106,6 +117,7 @@ Feature: An action ticked or typed in a note reaches GTD at the next minute's lo
       And GTD has taken one rotation of looks
       Then "Buy paint" is done in "Errand 7"
       And GTD logged once that the folder counter is unavailable
+      And GTD logged once that it could not check the notes
 
   Rule: Checking notes takes a bounded time each minute
 

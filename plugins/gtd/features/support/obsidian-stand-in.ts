@@ -54,6 +54,8 @@ export type StandInVault = {
   folderCounter?: 'unanswered' | 'refused' | 'frozen';
   /** Obsidian refuses every note evidence read that asks for no section, such as a check of a note's version. */
   versionsRefused?: boolean;
+  /** Notes whose version Obsidian declines to show, answering with a refusal. */
+  declinedNotes?: Set<string>;
 };
 export type PersonWrite = { method: 'savePersonAvatar' | 'savePersonBio'; path: string; expectedHash: string;
   outcome: 'saved_locally_pending_sync' | 'not_saved'; photoSha?: string; sourceSha?: string | null; bioSha?: string };
@@ -85,6 +87,7 @@ const imageMime = (bytes: Uint8Array) => bytes[0] === 0x47 && bytes[1] === 0x49 
   : bytes[0] === 0x89 && bytes[1] === 0x50 ? 'image/png' : bytes[0] === 0xff && bytes[1] === 0xd8 ? 'image/jpeg' : undefined;
 
 const counterEpoch = '00000000-0000-4000-8000-000000000000';
+const counters = new WeakMap<StandInVault, Map<string, { digest: string; count: number }>>();
 export async function answer(vault: StandInVault, method: string, input: any): Promise<unknown> {
   const fingerprint = sha('synthetic vault');
   switch (method) {
@@ -96,10 +99,14 @@ export async function answer(vault: StandInVault, method: string, input: any): P
       if (vault.folderCounter === 'refused') throw new experimental_PluginRpcCallError({ code: 'transport_error', message: 'Synthetic counter refused' });
       if (vault.folderCounter === 'unanswered') return null;
       if (vault.folderCounter === 'frozen') return `${counterEpoch}:0`;
-      // The stand-in derives the count from what the folders hold, so it moves whenever anything under them changes.
+      // The stand-in counts each change it sees in what the folders hold, as Obsidian counts the changes it is told of.
       const under = (path: string) => input.folders.some((folder: string) => path === folder || path.startsWith(folder + '/'));
       const digest = sha(JSON.stringify([[...vault.notes].filter(([path]) => under(path)), vault.folders.filter(under)]));
-      return `${counterEpoch}:${Number.parseInt(digest.slice(0, 12), 16)}`;
+      const key = JSON.stringify(input.folders);
+      const last = counters.get(vault)?.get(key);
+      const count = !last ? 1 : last.digest === digest ? last.count : last.count + 1;
+      counters.set(vault, (counters.get(vault) ?? new Map()).set(key, { digest, count }));
+      return `${counterEpoch}:${count}`;
     }
     case 'vaultInventory': {
       const keep = (path: string) => !input.folders || input.folders.some((folder: string) => path === folder || path.startsWith(folder + '/'));
@@ -146,6 +153,8 @@ export async function answer(vault: StandInVault, method: string, input: any): P
     return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
   }
   if (method === 'noteEvidence') await vault.gate?.();
+  if (method === 'noteEvidence' && vault.declinedNotes?.has(input.path) && !input.requiredSection)
+    throw new experimental_PluginRpcCallError({ code: 'invalid', message: 'Synthetic version declined' });
   if (method === 'noteEvidence' && vault.versionsRefused && !input.requiredSection)
     throw new experimental_PluginRpcCallError({ code: 'transport_error', message: 'Synthetic version refused' });
   // Obsidian answers a checked read of a path with an unresolved sync conflict with a refusal, not as missing.

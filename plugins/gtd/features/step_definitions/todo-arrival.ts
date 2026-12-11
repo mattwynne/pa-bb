@@ -125,6 +125,9 @@ Given("Obsidian's folder counter does not move", async function (this: ArrivalWo
   // The first look sees the counter it has not seen before, and checks every note once.
   await looks(this, 2);
 });
+Given('Obsidian declines to show the version of the note of {string}', function (this: ArrivalWorld, name: string) {
+  this.installation!.declinedNotes.add(pathOf(this, name));
+});
 Given("Obsidian answers neither its folder counter nor a note's version", function (this: ArrivalWorld) {
   this.installation!.folderCounter = 'refused';
   this.installation!.versionsRefused = true;
@@ -148,6 +151,9 @@ When('the owner adds a second {string} line under TODO in the note of {string}',
 });
 When('the owner deletes the second {string} line in the note of {string}', function (this: ArrivalWorld, title: string, name: string) {
   setNote(this, pathOf(this, name), text => text.slice(0, text.lastIndexOf(`- [ ] ${title}\n`)));
+});
+When('the owner writes under another heading in the note of {string}', function (this: ArrivalWorld, name: string) {
+  setNote(this, pathOf(this, name), text => text.replace('## TODO\n', '## Notes\n\nThe shop shuts at six.\n\n## TODO\n'));
 });
 When('the owner rewords {string} as {string} in the note of {string}', function (this: ArrivalWorld, from: string, to: string, name: string) {
   setNote(this, pathOf(this, name), text => text.replace(`] ${from}\n`, `] ${to}\n`));
@@ -250,4 +256,8 @@ Then('GTD logged that it took in {int} note at once, with counts only', function
 Then('GTD logged once that the folder counter is unavailable', function (this: ArrivalWorld) {
   const lines = messages(this).slice(this.loggedAt).filter(entry => entry.message.startsWith('GTD todo_changes stage=counter'));
   assert.deepEqual(lines.map(entry => [entry.level, entry.message]), [['warn', 'GTD todo_changes stage=counter outcome=unavailable']]);
+});
+Then('GTD logged once that it could not check the notes', function (this: ArrivalWorld) {
+  const lines = messages(this).slice(this.loggedAt).filter(entry => entry.message.startsWith('GTD todo_changes stage=check'));
+  assert.deepEqual(lines.map(entry => [entry.level, entry.message]), [['warn', 'GTD todo_changes stage=check outcome=failed']]);
 });
