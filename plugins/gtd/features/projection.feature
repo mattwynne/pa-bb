@@ -51,7 +51,7 @@ Feature: Obsidian shows what GTD decided
     Then the Project is Done in GTD
     And GTD shows that Obsidian is not yet updated for it because of the sync conflict
 
-  Scenario: A change made in Obsidian is not read back
+  Scenario: The projection alone never reads a change back from Obsidian
     When someone moves the note into the Done folder in Obsidian
     Then "Paint the fence" is still Active in GTD
 

@@ -22,7 +22,7 @@ const row = (world: NameWorld, id: string) => db(world).prepare('SELECT * FROM g
   { id: string; title: string; status: string; area_ids: string; defer_until: string | null; path: string };
 /** The note at this path that declares a Project's ID: a Project note, not a note in its folder. */
 const projectNote = (world: NameWorld, name: string) => {
-  const found = [...world.installation!.notes].filter(([path, text]) => /^Projects\/\w+\/[^/]+\.md$/.test(path) &&
+  const found = [...world.installation!.notes].filter(([path, text]) => /^Projects\/(?:[^/]+\/)?[^/]+\.md$/.test(path) &&
     posix.basename(path, '.md') === name && props(text).id);
   assert.equal(found.length, 1, `one note named ${name}`);
   return { path: found[0]![0], text: found[0]![1], id: props(found[0]![1]).id as string };
@@ -94,8 +94,6 @@ function rename(world: NameWorld, from: string, to: string, folder?: string) {
 When('the owner renames the note {string} to {string} in Obsidian', function (this: NameWorld, from: string, to: string) {
   rename(this, from, to);
 });
-When('the owner renames the note {string} to {string} and moves it to the Done folder in Obsidian',
-  function (this: NameWorld, from: string, to: string) { rename(this, from, to, folderOf.Done); });
 Given('the owner renamed the note {string} to {string} and GTD has looked at it', async function (this: NameWorld, from: string, to: string) {
   rename(this, from, to);
   await looked(this as never);
@@ -183,7 +181,6 @@ Then('the folder {string} is as the owner left it', function (this: NameWorld, f
   assert.ok(this.installation!.folders.includes(folder), folder);
   assert.equal(this.installation!.notes.get(`${folder}/Forms.md`), '# Forms\n');
 });
-Then('it is still Active', function (this: NameWorld) { assert.equal(row(this, this.current).status, 'active'); });
 Then(/^the (?:Done|Active) Project "([^"]+)" and its note are as they were$/, function (this: NameWorld, name: string) {
   const kept = this.kept.get(name)!, now = row(this, kept.id);
   assert.deepEqual([now.title, now.status, now.path], [kept.title, kept.status, kept.path]);

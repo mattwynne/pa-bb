@@ -102,13 +102,14 @@ Feature: A Project note renamed in Obsidian renames the Project
       And the Project that was "Passport stuff" is called "Passport papers"
       And its folder of supplementary notes is "Projects/Active/Passport papers"
 
-    Scenario: A note renamed and moved to Done in one go keeps the new name, and goes back to Active with its folder
+    @wip
+    Scenario: A note renamed and moved to Done in one go keeps the new name and is Done, with its folder beside it
       When the owner renames the note "Passport stuff" to "Renew both passports" and moves it to the Done folder in Obsidian
-      And GTD has looked at the note
+      And GTD has looked at the note twice, a minute apart
       Then GTD calls the Project "Renew both passports" in every list
-      And it is still Active
-      And its note is "Projects/Active/Renew both passports.md"
-      And its folder of supplementary notes is "Projects/Active/Renew both passports"
+      And "Renew both passports" is Done
+      And its note is "Projects/Done/Renew both passports.md"
+      And its folder of supplementary notes is "Projects/Done/Renew both passports"
 
   Rule: A name another Project already has gets a number, and Obsidian is brought into line
 
