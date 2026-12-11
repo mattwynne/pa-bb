@@ -1,0 +1,119 @@
+# 058 — An Area or defer date typed into a Project note is taken in
+
+**Status** · Built, tried on copies and reviewed; going live.
+
+GTD keeps its own Projects, and Obsidian shows them. Before this slice, an Area or defer date the owner changed in a Project's note was not taken in, and the projector silently overwrote it the next time GTD changed anything else about the Project. Now GTD takes the edit in, through the same operations GTD's own pages and tools use, and never overwrites an edit it has not taken in. What GTD cannot take in, it says in the out-of-step view, with what clears it.
+
+Not in this slice: renamed notes, notes moved between status folders, new Project notes, the Relationships table and new Area notes are not taken in. Tools, RPC, CLI and pages are unchanged; the out-of-step view has new words.
+
+## Decisions
+
+1. **The note's Area files the Project.** A second Area files it under both, deleting the Area leaves it under none, and a child Area is named like any other. A note's Area is matched by link or exact name only, as GTD already reads Area links. A nested note that is not an Area is not one, and a note edit never creates a child Area.
+2. **An Area GTD cannot match is never guessed.** The Project stays where it is, the note is not rewritten, and the out-of-step view says so (`area_unmatched`).
+3. **The note's defer date is the wake date,** through the same operations as GTD's Defer and status change:
+   - A future date on an Active Project defers it, and its note moves to the Deferred folder.
+   - Deleting the date from a Deferred Project, or giving it today or a passed date, makes it Active now.
+   - A date today or already passed on an Active Project leaves it Active, with a notice (`defer_passed`).
+   - On a Someday or Done Project, a date never changes the status; a notice shows instead (`defer_status`).
+   - A date GTD cannot read keeps GTD's date, with a notice (`defer_unreadable`).
+4. **What is an edit.** For each Project, GTD keeps each field as the note had it when GTD last wrote it or took it in, and what that meant. The note's field is an edit only when its text and its meaning both differ. Another way of writing the same Areas, or the same date, is adopted silently. So is a note that already says what GTD has. GTD's own writes are never taken back.
+5. **GTD never overwrites an edit it has not taken in.** The projector writes `area` or `defer-until` only when the note still means what GTD last wrote or took in, or already means what GTD has. Otherwise it leaves that field as it is and makes every other change: a rename, a move, the other field.
+6. **When both sides changed the same field, the later one wins, in GTD and in the note, with no hold.** GTD cannot see when a note was edited, so "later" is the order in which the changes reached GTD. GTD's change wins when it came after the last time GTD found the note unedited; the note's edit wins otherwise. GTD's changes are counted by its journal, never by file times. Two gaps follow from this order (see [Known gaps](#known-gaps)). When GTD's change wins, GTD logs that it dropped an edit, with the field and no names: `GTD note_fields stage=projection outcome=dropped field=area`.
+7. **A difference from before this slice waits until one side changes it.** At its first start on this build GTD records, for every Project, its own values and no note text. A note that means the same is adopted on its first look. One that differs is held (`note_differs_area` or `note_differs_defer`), and the note is left as it is. Then a later edit in the note is taken in, and a later change in GTD wins.
+8. **A link to an Area note renamed in Obsidian still names that Area.** When the owner renames an Area note in Obsidian, Obsidian rewrites the links to it in Project notes, and GTD's Area check later moves the note back to the Area's name.
+   - A link to a live note that declares an Area's ID names that Area.
+   - When GTD moves an Area's note back to its name, after finding it by its ID, it records the name the owner gave it as a name the Area once had.
+   - A link nothing live has names the Area that once had that name, only when that is an Area the Project is already filed under. An earlier name never files a Project anywhere else.
+   - An Area's current note or name comes before any earlier name. A name two Areas once had, or one a live note has now, is never resolved by an earlier name.
+   - A link that names the same Areas GTD holds, but that GTD would write differently, is rewritten once, to GTD's path, and logged as a count (`stale=`).
+9. **An edit is taken in within the minute after Obsidian lists it.** GTD lists the Projects folder every minute and asks for each note's `area` and `defer-until` with its ID. A note whose listed values differ from what GTD last wrote, took in or held is read that minute, up to 16 a minute. The listing only says where to look: the decision is made on the note itself, read under its owner's lock, as the TODO audit reads it, and each decision and its command commit in one transaction. A listed value GTD has already looked at is not read again each minute, so a hold that stands costs nothing. The TODO audit's rotation of every note, about 12 minutes, stays as the backstop.
+10. **Nothing is silent.** Each field GTD could not take in is held with words that say what clears it, beside any other hold on the note. GTD logs each pass's counts (`taken_in=`, `held=`, `gtd_won=`, `stale=`), a hold once when it starts, and a dropped edit. No names, paths or note text are logged. After the import, `bb gtd catalog check` reports a note's Area or defer date only by the reason the out-of-step view shows. Areas GTD never read are still reported as information, as before.
+
+### Words
+
+- `area_unmatched`: "The project note names an Area GTD does not have. GTD keeps the project filed where it is and leaves the note's Areas as they are until the Area is corrected in Obsidian or the project is filed in GTD."
+- `defer_unreadable`: "GTD cannot read the defer date in the project note as a date. GTD keeps its own and leaves the note's date as it is until the date is corrected in Obsidian or the project is deferred in GTD."
+- `defer_passed`: "The defer date in the project note has already passed, so GTD leaves the project Active. GTD leaves the note's date as it is until the date is changed in Obsidian or the project is deferred in GTD."
+- `defer_status`: "The project note has a defer date, but the project is Someday or Done in GTD, and a date does not change that. GTD leaves the note's date as it is until it is removed in Obsidian or the project's status is changed in GTD."
+- `note_differs_area`: "The Areas in the project note differed from GTD's before GTD took in edits from Obsidian. GTD keeps its own and leaves the note's Areas as they are until they are changed in Obsidian or the project is filed in GTD."
+- `note_differs_defer`: "The defer date in the project note differed from GTD's before GTD took in edits from Obsidian. GTD keeps its own and leaves the note's date as it is until it is changed in Obsidian or the project is deferred in GTD."
+
+A note held for more than one reason shows each sentence, in one entry.
+
+## How it works
+
+- **Baseline.** A new table holds, per Project and field, the note's text as GTD last wrote or took it in, its meaning, the last GTD change GTD knew of when it last found the note unedited, and any hold with the text it is about. It is filled at start and at import from GTD's own values.
+- **Take-in.** The TODO audit's read of a Project note, under its owner's lock, decides each field and runs the command (`fileProject`, `defer`, or a status change to Active) in the same transaction. The Project is then projected as after any GTD change.
+- **Projector.** Before writing `area` or `defer-until`, it reads the baseline and GTD's latest change to that field, and drops the field from the write unless decision 5 or 6 allows it. After a write it records the new baseline.
+- **Out-of-step view.** A Project note's entry joins its projection hold and its field holds.
+- **One operation for every front door ([ADR 0014](../adrs/0014-one-operation-every-front-door.md)).** The take-in calls the same Project and Area commands as the page's Defer, status change and filing. Besides admission and the command, those front doors check that the catalog is imported and resolve the Project from a reference. The take-in runs only on an imported catalog and already holds the Project's ID. Queuing the projection, the journal entry and the request record are inside the commands, so the take-in gets them too. Waking a Project whose date has come is the reactivation job's, and the take-in wakes such a Project itself.
+
+## Scenarios
+
+`features/note-edits.feature`, written first and failing, then passing, one `Rule:` per rule:
+
+- **The Area in the note files the Project:** changing it files the Project there and the note stays as typed; a second Area; deleting it; a child Area; the same Area written another way is not an edit.
+- **An Area GTD cannot match is never guessed:** a misspelt Area holds with its words; correcting it, or putting it back, clears the notice; a name that matches only a note in an Area's folder, or only part of a name, is not matched.
+- **The defer date in the note is the date GTD wakes the Project:** moving it; a date on an Active Project defers it into the Deferred folder; deleting it, or moving it to today, wakes it now; an unreadable date; a passed date; a date on a Someday or Done Project.
+- **GTD takes an edit in within the minute after Obsidian lists it:** with 44 Projects, four edits, each taken in at the next minute's look. Without the per-minute listing, this scenario fails.
+- **GTD never overwrites a note edit it has not taken in:** an Area edit survives a rename, a move to Someday and a deferral made in GTD before GTD looks; a defer date edit survives a rename and a filing; what GTD itself writes is not taken back.
+- **When the note and GTD both change the same thing, the change that reached GTD later wins:** a filing in GTD after the note's edit stands in both, and logs one dropped edit; a note edited after a GTD change that Obsidian refused to save stands in both.
+- **A difference from before GTD took in note edits waits until one side changes it:** it is shown and kept through other changes; a later note edit is taken in; a later filing in GTD is written.
+- **A link to an Area note renamed in Obsidian still names that Area:** in both orders of reading, with no notice and one stale link rewritten; the owner's added Area is kept; a name another Area has now names that Area; a name only another Area once had is not matched.
+
+The scenarios that check GTD's log lines also check that no line holds a Project or Area name or a path. Unit tests pin the decision table, the earlier-name rule, the per-minute listing's memory of values already looked at, and the words.
+
+### Expectations changed, and why
+
+None. The test stand-in for Obsidian can now refuse to save note properties, and the rendered review gains a state with each new notice.
+
+## What stayed the same
+
+Compared with the build before the slice, by capturing every registration in a fake host: the agent tools (48: names, schemas, descriptions, order), the RPC methods and contract (48), the CLI's 17 commands and every help text, schedules, services and the offline classification table (98 lines) are byte-identical.
+
+## Trial on copies
+
+The final build's take-in ran over fresh copies of the owner's GTD database and the vault's Areas and Projects folders, every Project note, twice:
+
+- **156 Project notes:** none differs from GTD in `area` or `defer-until`. 0 are taken in, 0 held, 0 existing differences, 0 stale Area links; none has Areas GTD never read. The first look records the baseline of every note and changes nothing else.
+- **A second rotation** changes nothing, and the per-minute listing then sends no note to be read.
+
+## Speed
+
+An edit is looked at within about 2 minutes of reaching the server's copy of the vault and Obsidian's metadata cache: up to a minute for the next listing, then the take-in in that same minute. More than 16 edited notes spill into the following minutes. The rotation of every note, about 12 minutes, is the backstop.
+
+Before this slice the TODO audit listed the Projects folder at most every 5 minutes; it now lists it every minute, with the same 12-second limit, as it already listed the Areas folder. On copies of the owner's Projects folder (268 notes), a listing that reads and parses each note took a median 1.26 s for the ID alone and 0.95 s with the two fields as well: the number of fields makes no measurable difference. Live listings use Obsidian's metadata cache, where the fields are only a filter.
+
+## Inbox Zero
+
+Inbox Zero's own tests, run unedited against this build and the build before: 6 scenarios and 37 steps, and 72 node tests, passed in both.
+
+## Size
+
+Non-test GTD source is 16,864 lines, against 16,389 at the slice's base (+475), counted as `.ts`, `.tsx`, `.css`, `.mjs` and `.js` under `plugins/gtd` outside `test/`, `features/`, `docs/` and `skills/`:
+
+- **New behaviour: +390.** The decisions, meanings and take-in, the projector's guard and baselines, the baseline store and its seeding, the per-minute listing's look at edited notes, the earlier-name rule and its record, the out-of-step join, the catalog check's reasons and six sets of words.
+- **Port declarations and wiring: +82.** The take-in's, baseline store's and Area names' ports, the ownership adapter's take-in port, and their wiring in `server/compose.ts` and `server/sync.ts`.
+- **Everything else: +3.** One helper that reads a link's target, now shared by both Area lookups.
+
+## Known gaps
+
+- **"Later" is the order in which changes reached GTD.** An edit from a device that syncs late wins over a GTD change actually made after it. An edit made after a GTD change, while GTD could neither write nor read the note, loses to it, and GTD logs that it dropped an edit.
+- **A dropped edit is only logged.** No page, tool or CLI shows the Project journal, so the owner sees a dropped edit only as the note showing GTD's value again.
+- **GTD still moves an Area note the owner renamed in Obsidian back to the Area's name**, undoing that rename. A later story.
+- **A held field is decided again only when its text changes.** A misspelt Area that later becomes a real Area's name, without the note changing, stays held until the note or the Project's filing changes, as its words say.
+- **A note GTD has never looked at is left to the rotation** for its first look, so edits in the first rotation after this build starts may take up to about 12 minutes.
+- **A recorded earlier name blocks that name for another Area,** as every earlier path an Area has held already does.
+- **Obsidian's metadata cache can lag** the file; the rotation covers a listing that shows an old value.
+
+## Candidates
+
+- **Ticked Actions arriving faster.** A ticked task in a note reaches GTD through the TODO audit's rotation, about 12 minutes. Bringing it to within the minute needs a cheap per-note change signal in the minute's listing, as People notes already have with their version check: a content hash or modification counter per note from Obsidian's listing, so only changed notes are read.
+
+## Review
+
+To follow.
+
+## Go-live
+
+To follow.
