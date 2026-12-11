@@ -19,6 +19,7 @@ import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from 
 import type { ImportedArea, SqliteAreas } from './area-sqlite.ts';
 import type { AreaState } from '../application/areas.ts';
 import { ProjectionHold } from './project-obsidian.ts';
+import { ownWrites } from '../application/own-writes.ts';
 import { todoLook, type LookOwner } from '../application/todo-look.ts';
 import { changeCheck, counterTime, sweepLimit, sweepTime } from '../application/change-check.ts';
 import { normalizedTodo, observeTodo, plainTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
@@ -56,10 +57,6 @@ type Review = { binding: Binding; note: z.infer<typeof noteSnapshot>; values: Ac
 export const ownershipBatchLimit = 16;
 /** Obsidian's count of changes under the Projects and Areas folders, kept by its desktop watch; null when it cannot say. */
 const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
-/** How many owners' notes the minute writes GTD's own Action changes to ahead of the rotation (Plan 062). */
-export const ownWriteLimit = 8;
-/** Holds that do not stop GTD writing its own change at the next look: a note that changed while GTD wrote it, or no answer. */
-const retriedHolds = new Set<HoldReason>(['observation', 'unavailable']);
 const inventoryLimit = 2000;
 const inventoryMaxAge = 5 * 60_000;
 const scopeOf = ({ source, root, projectsFolder, areasFolder }: Selected) => ({ source, root, projectsFolder, areasFolder });
@@ -955,14 +952,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
    */
   const check = changeCheck();
   const look = todoLook();
-  const changes = {
-    /** Owners with Action changes GTD has still to write to their note, in the order GTD first found each waiting (Plan 062). */
-    unwritten: new Set<string>(),
-    /** What GTD held for an owner when writing its change at the look could not succeed: not tried again until it differs. */
-    tried: new Map<string, string>(),
-    /** Owners whose write at the last look met a note that changed or did not answer: tried once more, then left. */
-    retry: new Set<string>(),
-  };
+  const gtdWrites = ownWrites();
   async function readCounter(selected: Selected, signal: AbortSignal) {
     const folders = [...new Set([selected.projectsFolder, selected.areasFolder].map(folder => posix.join(selected.root, folder)))];
     const counter = await rpc('inventoryRevision', { vaultId: selected.source, folders }, AbortSignal.any([signal, AbortSignal.timeout(counterTime)]))
@@ -1015,18 +1005,11 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const triedKey = (row: Registry) => digest([current(row), row.baseline.hash, row.hold ?? null]);
   /** The owners whose Action changes GTD may write at this look, oldest first. Reads GTD only. */
   function unwrittenOwners(selected: Selected, access: string) {
-    const waiting = new Set(undelivered());
-    for (const generation of changes.unwritten) if (!waiting.has(generation)) {
-      changes.unwritten.delete(generation);
-      changes.tried.delete(generation);
-      changes.retry.delete(generation);
-    }
-    for (const generation of waiting) changes.unwritten.add(generation);
     // A held note waits for the rotation, or for the owner's next change to its TODO section. A note settling or
     // settled is read, and GTD's change written with it, through the settle step.
-    return [...changes.unwritten].map(generation => registry.generation(generation)).filter((row): row is Registry =>
-      ready(row, selected, access) && ownsProject(row) && !row.identityHeld && (!row.hold || retriedHolds.has(row.hold)) &&
-      !look.waiting(row.generation) && changes.tried.get(row.generation) !== triedKey(row));
+    return gtdWrites.waiting(undelivered()).map(generation => registry.generation(generation)).filter((row): row is Registry =>
+      ready(row, selected, access) && ownsProject(row) && gtdWrites.mayWrite({ generation: row.generation, identityHeld: !!row.identityHeld,
+        hold: row.hold, settling: look.waiting(row.generation) }, () => triedKey(row)));
   }
   const ready = (row: Registry | undefined, selected: Selected, access: string): row is Registry => !!row && row.active &&
     !row.localOnly && !row.move && digest(scopeOf(row)) === digest(selected) && row.fingerprint === access;
@@ -1051,9 +1034,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     }).filter(row => ready(row, selected, access));
     for (let i = 0; i < again.length && !time.aborted; i += 4)
       swept += (await Promise.all(again.slice(i, i + 4).map(compareOne))).filter(outcome => outcome === 'compared').length;
-    // Then the owners with Action changes GTD has still to write, oldest first, up to `ownWriteLimit` (Plan 062).
+    // Then the owners with Action changes GTD has still to write, oldest first, as many as own-writes allows (Plan 062).
     const waiting = unwrittenOwners(selected, access);
-    for (let i = 0; i < waiting.length && own.size < ownWriteLimit && !time.aborted; i += 4) {
+    for (let i = 0; i < waiting.length && !gtdWrites.full(own) && !time.aborted; i += 4) {
       const batch = waiting.slice(i, i + 4);
       const versions = await Promise.all(batch.map(row => writable(row, time).catch(() => 'failed' as const)));
       for (const [index, version] of versions.entries()) {
@@ -1061,8 +1044,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         if (version === 'failed') continue;
         swept++;
         compared.add(row.generation);
-        if (version === null) changes.tried.set(row.generation, triedKey(row));
-        else if (version !== undefined && own.size < ownWriteLimit) own.set(row.generation, version);
+        gtdWrites.found(own, row.generation, version, () => triedKey(row));
       }
     }
     const offset = check.due(counter);
@@ -1184,12 +1166,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           const left = new Set(undelivered());
           for (const generation of writing.keys()) {
             const row = registry.generation(generation);
-            if (!left.has(generation)) { changes.retry.delete(generation); continue; }
-            if (!row || later.has(generation) || !inspected.some(other => other.generation === generation)) continue;
-            // A note that changed while GTD wrote it, or did not answer, is tried once more at the next look. Any other
-            // reason, or a second failure, waits for the rotation or for GTD's record to differ.
-            if (row.hold && retriedHolds.has(row.hold) && !changes.retry.has(generation)) changes.retry.add(generation);
-            else { changes.tried.set(generation, triedKey(row)); changes.retry.delete(generation); }
+            const reached = !!row && !later.has(generation) && inspected.some(other => other.generation === generation);
+            gtdWrites.afterWrite(generation, { written: !left.has(generation), reached, hold: row?.hold }, () => triedKey(row!));
           }
           const written = [...writing.keys()].filter(generation => !left.has(generation)).length;
           if (written) bb.log.info(`GTD todo_changes stage=write outcome=written notes=${written} waiting=${left.size}`);
