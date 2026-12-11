@@ -263,10 +263,14 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
   });
   /** Drafts this GTD made, by ID, for the note version they were researched from; each is valid for 15 minutes and saved once. */
   const bioDrafts = new Map<string, { source: string; id: string; version: string; vault: string | undefined; expires: number }>();
-  /** Research a bio from the note's public details. Only public links leave GTD, and a draft citing any other page is refused. */
-  const draftBio = async (ref: Ref, signal: AbortSignal) => {
+  /**
+   * Research a bio from the note's public details. Only public links leave GTD, and a draft citing any other page is refused.
+   * Once GTD is shutting down nothing is asked, and the answer says so.
+   */
+  const drafting = async (ref: Ref, signal: AbortSignal) => {
     const request = AbortSignal.any([signal, ports.writes.lifetime]);
     try {
+      if (ports.writes.closing()) return { outcome: 'shutting_down' as const };
       const config = await ports.settings();
       const { profile, photoContext, references } = await readNote(ref, config, request);
       const affiliation = photoContext?.match(/^[\p{L}\p{M} &'’.,()-]+$/u)?.[0];
@@ -279,9 +283,15 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       bioDrafts.set(draftId, { ...ref, version: profile.version, vault: config.vaultId, expires: ports.now() + 15 * 60_000 });
       return { ...result, draftId };
     } catch {
+      if (ports.writes.closing() || ports.writes.lifetime.aborted) return { outcome: 'shutting_down' as const };
       if (!request.aborted) ports.warn('GTD person_bio_draft unavailable');
       return { outcome: 'unavailable' as const };
     }
+  };
+  /** The panel's draft: one stopped because GTD is shutting down is unavailable, as the contract has it. */
+  const draftBio = async (ref: Ref, signal: AbortSignal) => {
+    const draft = await drafting(ref, signal);
+    return draft.outcome === 'shutting_down' ? { outcome: 'unavailable' as const } : draft;
   };
   /** Save a reviewed draft into the note it was researched from, then copy the note. Uncertain once Obsidian was asked and did not confirm. */
   const saveBio = (input: BioSave, signal: AbortSignal) => ports.writes.withWrite(async () => {
@@ -313,7 +323,7 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
    */
   const reviewBio = async (ref: Ref, signal: AbortSignal, review: (draft: { text: string; sources: { title: string; url: string }[] }) => Promise<string | undefined>,
     operationId: () => string) => {
-    const draft = await draftBio(ref, signal);
+    const draft = await drafting(ref, signal);
     if (draft.outcome !== 'draft') return draft;
     try {
       const text = await review({ text: draft.text, sources: draft.sources });

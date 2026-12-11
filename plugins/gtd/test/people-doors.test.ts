@@ -928,8 +928,9 @@ test('every People door after GTD has begun to shut down', held, async t => {
     resolvePeople: quiet({ source, people: [{ link: 'People/Jo Example', id: id(jo), name: 'Jo Example', href: href(id(jo)) }] }),
     listPersonRelationships: quiet({ relationships: [] }),
     gtd_list_person_relationships: quiet({ relationships: [] }),
+    // The panel's draft keeps its answer; the tool says why there is no draft. Neither asks anything.
     draftPersonBio: quiet({ outcome: 'unavailable' }),
-    gtd_draft_person_bio: quiet({ outcome: 'unavailable' }),
+    gtd_draft_person_bio: quiet({ isError: true, answer: 'GTD is shutting down, so no bio was drafted. Try again once GTD is running.' }),
     savePersonBio: quiet({ thrown: 'GTD cancelled.' }),
     lookupPersonAvatar: quiet({ thrown: 'Could not start a photo search for this People note.' }),
     // The tool's lookup is refused before it asks anything, in words.
@@ -940,8 +941,8 @@ test('every People door after GTD has begun to shut down', held, async t => {
     gtd_list_relationships: quiet({ state: 'ready', peopleFolder: 'People', relationships: [{ person: id(jo), name: 'Jo Example', notePath: jo, role: 'Builder' }] }),
     gtd_update_relationships: quiet({ isError: true, answer: 'GTD is shutting down, so the relationships were not changed. Repeat the request with the same request ID once GTD is running.' }),
   });
-  // The drafts call Obsidian with a signal already aborted, which BB refuses. Neither photo search asks anything.
-  assert.deepEqual(lookupCalls, { made: [['readPerson', true, true], ['readPerson', true, true]], fetched: [], pages: 0, seeds: 0 });
+  // No draft and no photo search asks Obsidian or any outside service.
+  assert.deepEqual(lookupCalls, { made: [], fetched: [], pages: 0, seeds: 0 });
 });
 
 test('a photo search running when GTD begins to shut down sends nothing more and answers in words', held, async t => {

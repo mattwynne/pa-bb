@@ -37,11 +37,13 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     description: 'On request, draft a short public bio for one exact GTD People note. Opens an editable review form with source links. Saves only after the user selects Save bio. Inspect the Obsidian receipt before retrying an unconfirmed save.',
     async execute(input, context) {
       try {
-        return { content: [toolText(await operations.reviewBio(input, context.signal, async payload => {
+        const result = await operations.reviewBio(input, context.signal, async payload => {
           const review = await guarded.ui.requestInput({ threadId: context.threadId, rendererId: 'person-bio',
             title: `Bio for ${posix.basename(input.id, '.md').slice(0, 120)}`, payload }, { signal: context.signal });
           return review.outcome === 'submitted' ? bioText.safeParse(review.value).data : undefined;
-        }, noteOperationId))] };
+        }, noteOperationId);
+        if (result.outcome === 'shutting_down') return { isError: true, content: [toolText(shuttingDown('no bio was drafted'))] };
+        return { content: [toolText(result)] };
       } catch { return { isError: true, content: [toolText('The bio review did not complete. Open the People note before trying again.')] }; }
     },
   });
