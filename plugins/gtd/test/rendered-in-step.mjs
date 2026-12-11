@@ -115,7 +115,7 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
   const summary = nav.getByText('Scheduled checks', { exact: true });
   await summary.focus();
   await page.keyboard.press('Enter');
-  await nav.getByText(/^Saving requests from other plugins: ran; GTD does not record how it ended, /).waitFor();
+  await nav.getByText(/^Reactivating deferred projects: ran; GTD does not record how it ended, /).waitFor();
   await nav.getByText(/^Listing the Contexts and Areas folders: finished, /).waitFor();
   await fits();
   await capture('agree');
