@@ -978,6 +978,8 @@ try {
       assert.deepEqual(widths, Array.from({ length: sectionCount }, (_, i) => [i ? '1px' : '0px', '0px']));
     };
     const link = name => nav.getByRole('link', { name, exact: typeof name === 'string' });
+    // An archived thread's row is named with BB's archive glyph when it is GTD's copy.
+    const archivedLink = title => link(new RegExp(`^(Archived thread )?${title}$`));
     const breadcrumbs = nav.getByRole('navigation', { name: 'Breadcrumb' });
     const areasCrumb = breadcrumbs.getByRole('link', { name: 'Areas', exact: true });
     const filter = nav.getByLabel('Filter by project status', { exact: true });
@@ -1404,7 +1406,7 @@ try {
       await link('Learn woodworking').waitFor();
       await link('Practice plan').waitFor();
       // The Area lists every thread GTD records for it, archived ones included, without asking for more.
-      await link('Past practice plan').waitFor();
+      await archivedLink('Past practice plan').waitFor();
       assert.equal(await link('Choose tools').isVisible(), false);
       await threadFilter.press('Enter');
       const active = nav.getByRole('checkbox', { name: 'Active' });
@@ -1414,11 +1416,11 @@ try {
       await page.keyboard.press('Tab');
       assert.equal(await archived.evaluate(el => el.matches(':focus-visible')), true);
       await page.keyboard.press('Space');
-      await link('Past practice plan').waitFor({ state: 'hidden' });
+      await archivedLink('Past practice plan').waitFor({ state: 'hidden' });
       await link('Practice plan').waitFor();
       assert.equal(await active.isDisabled(), true);
       await page.keyboard.press('Space');
-      await link('Past practice plan').waitFor();
+      await archivedLink('Past practice plan').waitFor();
       await link('Practice plan').waitFor();
       await page.screenshot({ path: join(artifacts, `area-thread-filter-${width}.png`) });
       await active.click();
@@ -1458,12 +1460,12 @@ try {
       await heading('Learn woodworking').waitFor();
       // Open threads first, then archived, each newest first; one BB's sidebar has not loaded shows GTD's copy and date.
       const projectThreads = nav.getByRole('region', { name: 'Threads', exact: true }).getByRole('list');
-      await link('Earlier rehearsal').waitFor();
+      await archivedLink('Earlier rehearsal').waitFor();
       assert.deepEqual(await projectThreads.getByRole('link').allTextContents(),
         ['Practice joints', 'Choose tools', 'Archived rehearsal', 'Earlier rehearsal']);
       assert.equal(await projectThreads.getByRole('listitem').last().textContent(), 'Earlier rehearsalArchivedMay 6, 2025');
       assert.equal(await nav.getByRole('button', { name: /Show more archived threads/ }).count(), 0);
-      const copyRow = link('Earlier rehearsal');
+      const copyRow = archivedLink('Earlier rehearsal');
       const copyBounds = await copyRow.locator('..').boundingBox();
       assert.ok(copyBounds && copyBounds.x >= 0 && copyBounds.x + copyBounds.width <= width);
       await page.screenshot({ path: join(artifacts, `project-archived-${width}.png`) });
@@ -1473,8 +1475,8 @@ try {
       await page.keyboard.press('Tab');
       assert.equal(await archived.evaluate(el => el.matches(':focus-visible')), true);
       await page.keyboard.press('Space');
-      await link('Archived rehearsal').waitFor({ state: 'hidden' });
-      assert.equal(await link('Earlier rehearsal').count(), 0);
+      await archivedLink('Archived rehearsal').waitFor({ state: 'hidden' });
+      assert.equal(await archivedLink('Earlier rehearsal').count(), 0);
       await link('Choose tools').waitFor();
       assert.equal(await active.isDisabled(), true);
       await page.screenshot({ path: join(artifacts, `thread-filter-${width}.png`) });
@@ -1483,7 +1485,7 @@ try {
       await page.keyboard.press('Space');
       assert.equal(await archived.isDisabled(), true);
       assert.equal(await link('Choose tools').isVisible(), false);
-      await link('Earlier rehearsal').waitFor();
+      await archivedLink('Earlier rehearsal').waitFor();
       await page.keyboard.press('Escape');
       assert.equal(await threadFilter.evaluate(el => el.matches(':focus')), true);
       // The copy row opens the thread in BB from the keyboard.
