@@ -102,7 +102,7 @@ A read-only survey found where GTD still shows a sync conflict on a note as a no
 
 ## 18b — folders
 
-Built; not yet live. The Obsidian plugin is reloaded only on the owner's word.
+Live; see [Go-live](#go-live).
 
 ### Decisions
 
@@ -208,10 +208,12 @@ No page changed in this slice: no panel source changed. The default rendered run
 
 The out-of-step view's new words are pinned by the hold-words test and the installation scenarios, not by the rendered run, which answers the view from fixtures. `person-avatar` and `flow-history` show no screen this slice touches and were not run. `native-refresh` needs Obsidian Desktop and cannot run here.
 
-**18b** changes one line of panel words: the import's waiting message names a note with an unresolved sync conflict, pinned by a panel test. The default rendered run of 18b passed, with the same 54 check lines and the same 213 screenshots as 18a's run of the live panel. The review fixes changed no panel source. Two later runs, one of each build in a single disposable BB, stopped while BB was still starting, before any GTD page loaded, and are not counted. The run of the live build stopped the same way an hour earlier, on an Areas page that 18a's run had passed.
+**18b** changes one line of panel words: the import's waiting message names a note with an unresolved sync conflict, pinned by a panel test. The default rendered run of 18b passed, with the same 54 check lines and the same 213 screenshots as 18a's run of the live panel. The review fixes changed no panel source. Two later runs, one of each build in a single disposable BB, stopped while BB was still starting, before any GTD page loaded, and are not counted. The run of the live build stopped the same way an hour earlier, on an Areas page that 18a's run had passed. After rebasing on 17b, one full default run of the final build, with its own review script and no other rendered review running, passed: 54 of 54 pages checked at 1280 and 390 px, 217 screenshots, the four more being 17b's thread lists.
 
 ## Go-live
 
 **18a** went live on the owner's word in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data. GTD had written nothing for 15 minutes before; the database and checksums of the Areas, Projects, People and Contexts folders were backed up. After the reload, reads only: no vault file or folder changed, nothing was written or created, the out-of-step view showed the one expected hold (`conflict`) on the folder-only Area, all 323 Project, Area and person pages were identical, and every job ran with none overdue.
 
 The live logs showed one difference from before: while the hold stood, GTD logged a `held` warning each minute and Obsidian two warnings for GTD's read of the name. A follow-up the same day looks at a held landing again only when the Areas folder changes, or hourly, and logs a standing hold once (decision 8).
+
+**18b** went live on the owner's word, after the conflicted Area note had been resolved in Obsidian and GTD had adopted it, with no holds left. The six commits were rebased on 17b. Every suite was run again, and the trial was run again on fresh copies, giving the same 9 folders and no holds. The GTD and Obsidian databases and the folders' checksums were backed up. Obsidian was reloaded first, and a refused folder call from a caller other than GTD proved its new build without making anything. GTD was reloaded next. Within the first pass, 9 empty folders appeared, 7 beside top-level Area notes and 2 beside child Area notes. No file was added, changed or removed. The out-of-step view showed no holds, all 323 pages were identical, and every job ran with none overdue. Each log line appeared once, and there were no warnings in either log.
