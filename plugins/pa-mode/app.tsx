@@ -93,6 +93,12 @@ export default definePluginApp(app => {
   app.contentScripts.register({
     id: 'window-mode',
     mount({ pluginId, signal }) {
+      const sidebarMode = 'data-pa-mode-personal-sidebar';
+      const applySidebarMode = () => {
+        document.documentElement.toggleAttribute(sidebarMode, state.get() !== 'builder');
+      };
+      const unsubscribeSidebar = state.subscribe(applySidebarMode);
+      applySidebarMode();
       let onReportChange = () => {};
       const hiding = mountHiding(document, {
         isSimple: () => state.get() === 'simple',
@@ -100,7 +106,12 @@ export default definePluginApp(app => {
       }, signal, () => onReportChange());
       const sync = state.start(window, pluginId, signal, hiding.report);
       onReportChange = sync.refreshReport;
-      return () => { sync.stop(); hiding.stop(); };
+      return () => {
+        unsubscribeSidebar();
+        document.documentElement.removeAttribute(sidebarMode);
+        sync.stop();
+        hiding.stop();
+      };
     },
   });
 });

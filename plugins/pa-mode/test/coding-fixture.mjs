@@ -43,7 +43,7 @@ export async function withCodingFixture({ base, cli, root, app, env }, review) {
     const storage = join(env.BB_DATA_DIR, 'thread-storage', thread.id);
     await mkdir(storage, { recursive: true });
     await writeFile(join(storage, 'synthetic-notes.txt'), 'Synthetic review attachment\n');
-    await review({ project, thread: { ...thread, ...ready } });
+    await review({ project, thread: { ...thread, ...ready }, child });
   } finally {
     daemon.kill('SIGTERM');
   }

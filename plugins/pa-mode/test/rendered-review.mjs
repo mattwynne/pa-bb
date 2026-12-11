@@ -76,7 +76,114 @@ async function reviewRecents({ browser, base, cli }, { project, thread }) {
     assert.deepEqual(errors, []);
     console.log('390px: empty and mixed Recent, native order and opening, live switching and older Personal rows verified');
   } finally {
+    await page.goto('about:blank');
     await page.close();
+  }
+}
+
+async function reviewSidebar({ browser, base, cli }, { project, thread, child }) {
+  const personal = JSON.parse(await cli('thread', 'spawn', '--project', 'proj_personal',
+    '--provider', 'acp-pa-mode-review', '--title', 'Synthetic pinned Personal', '--pinned',
+    '--prompt', 'Synthetic review', '--json'));
+  const grouped = JSON.parse(await cli('thread', 'spawn', '--project', project.id,
+    '--provider', 'acp-pa-mode-review', '--title', 'Personal', '--prompt', 'Synthetic review', '--json'));
+  await cli('thread', 'wait', personal.id, '--status', 'idle', '--timeout', '20s');
+  await cli('thread', 'wait', grouped.id, '--status', 'idle', '--timeout', '20s');
+  await cli('thread', 'pin', thread.id);
+  const preference = (key, value) => cli('thread-list', 'prefs', 'set', key, value);
+  const readPreferences = async () => JSON.parse(await cli('thread-list', 'prefs', 'list', '--json'));
+  await cli('settings', 'ui', 'set', 'sidebar.threadListProvider', 'thread-list/thread-list');
+  await preference('environmentGrouping', 'false');
+  await preference('chronologicalSort', 'alpha');
+  await preference('sortDirection', 'descending');
+
+  for (const [width, organization] of [[1280, 'chronological'], [1280, 'project'], [390, 'machine']]) {
+    await preference('organizationMode', organization);
+    const preferences = await readPreferences();
+    await cli('pa-mode', 'set', 'builder');
+    const page = await browser.newPage({
+      viewport: { width, height: 800 }, isMobile: width < 500, hasTouch: width < 500,
+    });
+    page.setDefaultTimeout(12000);
+    try {
+      await page.goto(base);
+      if (width < 500) await page.getByRole('button', { name: /Toggle sidebar/i }).first().click();
+      const list = page.locator('[data-sidebar="content"] > [data-bb-plugin="thread-list"]');
+      const row = id => list.locator(`a[data-sidebar-thread-id="${id}"]`);
+      const pinned = list.locator('[data-sidebar-sticky-group]').filter({
+        has: page.getByText('Pinned', { exact: true }),
+      });
+      const pinnedRow = id => pinned.locator(`a[data-sidebar-thread-id="${id}"]`);
+      const mode = name => page.locator('.pa-mode-header:visible').getByRole('radio', { name });
+      const visibleRows = () => list.locator('a[data-sidebar-thread-id]:visible')
+        .evaluateAll(rows => rows.map(row => row.getAttribute('href')));
+      await pinnedRow(thread.id).waitFor();
+      await pinnedRow(personal.id).waitFor();
+      await row(child.id).waitFor();
+      await row(grouped.id).waitFor();
+      const group = await row(grouped.id).evaluate(row =>
+        row.closest('[data-sidebar-visibility-group]')?.getAttribute('data-sidebar-visibility-group'));
+      if (organization === 'machine') assert.match(group, /^machine:/);
+      else assert.equal(group, organization === 'project' ? `project:${project.id}` : 'threads');
+      const builderRows = await visibleRows();
+      await mode('Simple').click();
+      await row(child.id).waitFor({ state: 'hidden' });
+      assert.ok(await pinnedRow(thread.id).count(), 'Pinned coding row is present in native list');
+      const simpleRows = await visibleRows();
+      assert.ok(simpleRows.includes(`/threads/${personal.id}`));
+      assert.deepEqual(simpleRows, builderRows.filter(href => href.startsWith('/threads/')));
+      await page.screenshot({ path: join(artifacts, `sidebar-simple-${organization}-${width}.png`) });
+      await mode('Builder').click();
+      await row(child.id).waitFor();
+      assert.deepEqual(await visibleRows(), builderRows);
+      await page.screenshot({ path: join(artifacts, `sidebar-builder-${organization}-${width}.png`) });
+      await mode('Simple').click();
+      await row(child.id).waitFor({ state: 'hidden' });
+      if (width >= 500) {
+        await pinnedRow(personal.id).focus();
+        await page.keyboard.press('Enter');
+      } else {
+        await pinnedRow(personal.id).tap();
+      }
+      await page.waitForURL(`**/threads/${personal.id}`);
+      if (width < 500) await page.locator('[data-sidebar="panel"][data-state="open"]').waitFor({ state: 'hidden' });
+      assert.deepEqual(await readPreferences(), preferences);
+      console.log(`${width}px ${organization}: Pinned, nested and grouped filtering, Builder order and Personal navigation verified`);
+    } catch (error) {
+      await page.screenshot({ path: join(artifacts, `sidebar-failure-${organization}-${width}.png`) });
+      throw error;
+    } finally {
+      await page.goto('about:blank');
+      await page.close();
+    }
+  }
+  await preference('organizationMode', 'project');
+  await preference('hiddenGroups', JSON.stringify([`project:${project.id}`]));
+  await cli('thread', 'unpin', thread.id);
+  await cli('pa-mode', 'set', 'builder');
+  const page = await browser.newPage({
+    viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce',
+  });
+  page.setDefaultTimeout(12000);
+  try {
+    await page.goto(base);
+    await page.locator('.pa-mode-header').getByRole('radio', { name: 'Builder', checked: true }).waitFor();
+    await page.locator('[data-sidebar="content"] a[data-sidebar-thread-id]').first().waitFor();
+    await page.getByTestId('sidebar-thread-list-more-trigger').press('Enter');
+    await page.locator(`[data-sidebar-overflow-item="project:${project.id}"]`).press('ArrowRight');
+    const row = page.locator(`[data-sidebar-overflow] a[data-sidebar-thread-id="${thread.id}"]`);
+    await row.waitFor();
+    await cli('pa-mode', 'set', 'simple');
+    await row.waitFor({ state: 'hidden' });
+    assert.ok(await row.count(), 'Coding row is still mounted in More');
+    await cli('pa-mode', 'set', 'builder');
+    await row.waitFor();
+    console.log('1280px: coding rows filtered in the portaled More group and restored in Builder');
+  } finally {
+    await page.goto('about:blank');
+    await page.close();
+    await preference('hiddenGroups', '[]');
+    await cli('pa-mode', 'set', 'simple');
   }
 }
 
@@ -87,6 +194,7 @@ await withPreview(async setup => {
   await withCodingFixture(setup, async fixture => {
     const { thread } = fixture;
     await reviewRecents(setup, fixture);
+    await reviewSidebar(setup, fixture);
     for (const width of process.env.BB_REVIEW_WIDTH ? [Number(process.env.BB_REVIEW_WIDTH)] : [1280, 390]) {
       const page = await browser.newPage({
         viewport: { width, height: 800 }, hasTouch: width < 500, isMobile: width < 500,

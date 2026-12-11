@@ -16,6 +16,10 @@ is unsupported. Existing-thread composers hide it with their current
 selection intact. Each failed selector check leaves its control visible
 while recognized controls still hide.
 
+In BB's bundled Thread List, Simple shows only native Personal thread
+rows, including in Pinned, expanded groups and More. Builder restores the
+normal list with your saved organization, sort and visibility preferences.
+
 On the compact New thread homepage, Simple keeps only Personal threads
 in Recent and hides the section when it has no eligible rows. Builder
 shows the full native Recent list. Both modes use BB's native thread links

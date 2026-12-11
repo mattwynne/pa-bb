@@ -2,6 +2,15 @@
   display: none !important;
 }
 
+/* BB builds /threads/:id from its canonical Personal project. Pinned,
+   nested and grouped entries all use ThreadRow. More can portal those same
+   rows outside the sidebar, so include the Thread List overflow surface. */
+[data-pa-mode-personal-sidebar]
+  :is([data-sidebar="content"] > [data-bb-plugin="thread-list"], [data-sidebar-overflow="true"])
+  [data-sidebar-rename-row]:has(> span > a[data-sidebar-thread-id]:not([href^="/threads/"])) {
+  display: none !important;
+}
+
 .pa-mode-header {
   display: flex;
   align-items: center;
