@@ -14,7 +14,8 @@ export type ImportedProject = { project: ProjectState; generation: string; path:
 /** An earlier move recorded by the legacy Obsidian workflow, newest first. */
 export type MoveHistory = { from: string; to: string }[];
 type Row = { id: string; generation: string; title: string; status: ProjectState['status']; area_ids: string;
-  defer_until: string | null; path: string | null; revision: number; pending: number; failure: string | null; body: string | null };
+  defer_until: string | null; path: string | null; revision: number; pending: number; failure: string | null; body: string | null;
+  found?: string | null };
 
 const state = (row: Row): ProjectState => ({ id: row.id, title: row.title, status: row.status,
   areaIds: JSON.parse(row.area_ids), deferUntil: row.defer_until });
@@ -197,7 +198,7 @@ export function sqliteProjectStore(db: Db) {
     // Projection bookkeeping. A revision guards against clearing a mark for a later change.
     pending: (limit: number) => db.prepare<[number], Row>(
       'SELECT * FROM gtd_projects WHERE pending = 1 ORDER BY failure IS NOT NULL, revision LIMIT ?').all(limit)
-      .map(row => ({ project: state(row), generation: row.generation, path: row.path, revision: row.revision, body: row.body,
+      .map(row => ({ project: state(row), generation: row.generation, path: row.path, found: row.found ?? null, revision: row.revision, body: row.body,
         areasRead: !db.prepare('SELECT 1 FROM gtd_project_unread_areas WHERE project_id = ?').get(row.id) })),
     /** The other Project an earlier reference to this path belongs to. */
     aliasOwner: ownerOf,

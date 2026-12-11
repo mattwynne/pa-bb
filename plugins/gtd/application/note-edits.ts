@@ -587,9 +587,10 @@ export function noteEdits(ports: NoteEditPorts) {
         const baseline = fields.get(project.id, 'status'), text = JSON.stringify(place);
         if (baseline.note === text && !baseline.hold && replaced === undefined) return;
         if (replaced === undefined) fields.undrop(project.id, droppedField.status);
-        // GTD moved the note out of Done, reopening the Project: a note found in Done again may be an old copy come back.
-        // Any other change of folder ends that.
-        const left = from === 'done' && text !== doneText ? doneText : baseline.note === text ? baseline.replaced : null;
+        // The note left Done, where GTD found it this pass or last recorded it, reopening the Project: a note found in Done
+        // again may be an old copy come back. Any other change of folder ends that.
+        const left = (from === 'done' || baseline.note === doneText) && text !== doneText ? doneText
+          : baseline.note === text ? baseline.replaced : null;
         fields.put(project.id, 'status', { note: text, value: project.status, seen: Math.max(mark, baseline.note === text ? baseline.seen : 0),
           hold: null, held: null, replaced: left });
       },

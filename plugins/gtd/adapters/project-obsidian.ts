@@ -47,7 +47,9 @@ export interface ProjectOwners {
   attach(generation: string, path: string, signal: AbortSignal): Promise<void>;
 }
 export type Layout = { root: string; projectsFolder: string; areasFolder: string };
-export type ProjectionItem = { project: ProjectState; generation: string; path: string | null; body?: string | null; areasRead?: boolean };
+/** `found` is where the projector last found a held Project's note, when the owner had moved it from `path`. */
+export type ProjectionItem = { project: ProjectState; generation: string; path: string | null; body?: string | null; areasRead?: boolean;
+  found?: string | null };
 export type AreaProjectionItem = { area: AreaState; generation: string; path: string };
 /** A held Project's `found` is where the projector found its note when that is not where GTD last knew it. */
 export type ProjectionResult = { id: string; path: string; changed: number } | { id: string; failure: string; found?: string };
@@ -396,7 +398,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     return { path: destination, changed };
   }
 
-  async function projectOne({ project: item, generation, path: lastPath, body, areasRead = true }: ProjectionItem, scan: Scanned, signal: AbortSignal) {
+  async function projectOne({ project: item, generation, path: lastPath, body, areasRead = true, found: heldAt }: ProjectionItem, scan: Scanned,
+    signal: AbortSignal) {
     let changed = 0, project = item;
     const notes = new Map(scan.notes.map(note => [note.path, note]));
     const entries = new Set([...scan.folders, ...scan.notes.map(note => note.path)]);
@@ -425,7 +428,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     let keepFolder: string | undefined, replacedStatus: Place | undefined, settled = true;
     const place = current && edits ? placeOf(current) : null;
     if (current && edits && place) {
-      const folder = lastPath && posix.dirname(lastPath);
+      // The folder GTD last saw the note in: where a held pass found it, or else where GTD last projected it.
+      const known = heldAt ?? lastPath, folder = known && posix.dirname(known);
       const folderKept = !folder || folder === projectRoot || scan.folders.some(path => pathKey(path) === pathKey(folder));
       const decision = edits.status(project, place, folderKept);
       if (decision.kind === 'take_in') {

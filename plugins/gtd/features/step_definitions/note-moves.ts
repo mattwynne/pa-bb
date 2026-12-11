@@ -106,8 +106,8 @@ When('the owner renames the folder {string} to {string} in Obsidian', function (
 });
 
 // A note GTD holds keeps its Project waiting for Obsidian: the look ends when nothing but held Projects waits.
-When('GTD has looked at the note, which it holds', async function (this: MoveWorld) {
-  const installation = this.installation!;
+async function heldLook(world: MoveWorld) {
+  const installation = world.installation!;
   for (let i = 0; i < 3; i++) await installation.host.harness.behavior.runSchedule('production-action-delivery');
   for (let attempt = 0; attempt < 400; attempt++) {
     const status = await installation.cli('catalog', 'status') as { awaitingObsidian: number; notUpdated: unknown[] };
@@ -115,6 +115,12 @@ When('GTD has looked at the note, which it holds', async function (this: MoveWor
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   throw new Error('GTD did not hold the note');
+}
+When('GTD has looked at the note, which it holds', async function (this: MoveWorld) { await heldLook(this); });
+When('GTD has looked at the note twice, a minute apart, which it holds', async function (this: MoveWorld) {
+  await heldLook(this);
+  this.now += 60_000;
+  await heldLook(this);
 });
 When('GTD has looked at the note twice, a minute apart', async function (this: MoveWorld) {
   await looked(this as never);

@@ -294,6 +294,17 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       Then "Paint the fence" is Active
       And the out-of-step view shows nothing for "Paint the fence"
 
+    Scenario: Held because its folder could not follow, then his folder renamed to "Completed", it marks nothing Done
+      Given "Paint the fence" has a folder of supplementary notes
+      And "Paint the fence" has a linked thread "Fence quotes"
+      And the owner keeps a folder "Projects/Work stuff/Paint the fence" of his own
+      When the owner moves the note "Paint the fence" into "Projects/Work stuff" in Obsidian
+      And GTD has looked at the note, which it holds
+      And the owner renames the folder "Projects/Work stuff" to "Projects/Completed" in Obsidian
+      And GTD has looked at the note twice, a minute apart, which it holds
+      Then "Paint the fence" is Active
+      And the thread "Fence quotes" is open
+
     Scenario: A note dragged into another Project's folder of supplementary notes is shown as missing, as before
       Given "Learn the ukulele" has a folder of supplementary notes
       When the owner moves the note "Paint the fence" into "Projects/Someday/Learn the ukulele" in Obsidian
@@ -354,6 +365,17 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
 
     Scenario: Dragged out of Done and back again, "Renew passport" stays open and nothing is archived
       When the owner moves the note "Renew passport" to the Active folder in Obsidian
+      And GTD has looked at the note
+      And the owner moves the note "Renew passport" to the Done folder in Obsidian
+      And GTD has looked at the note twice, a minute apart
+      Then "Renew passport" is Active
+      And the thread "Passport photos" is open
+
+    Scenario: Reopened in GTD and dragged out of Done before GTD moved it, then found in Done again, "Renew passport" stays open
+      Given Obsidian refuses to move notes
+      And an agent marks "Renew passport" Active
+      When the owner moves the note "Renew passport" to the Active folder in Obsidian
+      And Obsidian moves notes again
       And GTD has looked at the note
       And the owner moves the note "Renew passport" to the Done folder in Obsidian
       And GTD has looked at the note twice, a minute apart
