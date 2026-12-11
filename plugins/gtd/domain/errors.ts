@@ -40,3 +40,5 @@ export function safeError(error: unknown, signal?: AbortSignal): GtdError {
 }
 /** The Action a thread start was asked for is no longer the one at that line and version. */
 export class ActionChangedError extends Error {}
+/** Another plugin did not answer within GTD's own time limit for the call; the line naming the call is already written. */
+export class TimeLimitReached extends Error {}

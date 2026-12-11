@@ -16,7 +16,7 @@ export function correspondenceSurface(guarded: BbPluginApi, gtd: Gtd) {
   const lookupMail = mailStatusLookup(guarded.sdk, writes.closing, diagnose);
   const areaMail = late<AreaMailPorts<Inventoried['projects']['projects'][number], NonNullable<Inventoried['areas']>['areas'][number]>>('area mail');
   const mailActions = correspondenceOperations({ areas: areaMail.get, conversations, project: ref => localProject(ref)?.project.id, mail: lookupMail,
-    waiting: imports.conversationWaiting, archive: msgvaultArchive(guarded.sdk, writes.closing), warn: stage => guarded.log.warn(`GTD ${stage} unavailable`),
+    waiting: imports.conversationWaiting, archive: msgvaultArchive(guarded.sdk, writes.closing, guarded.log), warn: stage => guarded.log.warn(`GTD ${stage} unavailable`),
     conversationId, clock: reactivationClock });
   registerCorrespondenceTools(guarded, mailActions);
   return { areaMail, areaMailStatus: mailActions.areaMailStatus, rpc: {

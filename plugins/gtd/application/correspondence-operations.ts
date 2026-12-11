@@ -1,4 +1,4 @@
-import { GtdError, refusedWhileStopping } from '../domain/errors.ts';
+import { GtdError, refusedWhileStopping, TimeLimitReached } from '../domain/errors.ts';
 import { correspondenceDate, mailProvider } from '../domain/mail-links.ts';
 import type { Conversation, ConversationOutcome, ConversationState, ProjectConversations } from './correspondence.ts';
 
@@ -199,7 +199,7 @@ export function correspondenceOperations<P extends { id: string; status: string 
   async function findArchived(query: string, signal: AbortSignal): Promise<ArchiveMatches> {
     try { return await ports.archive.search({ query, limit: 15 }, signal); }
     catch (error) {
-      if (!signal.aborted && !refusedWhileStopping(error)) ports.warn('correspondence_archive_search');
+      if (!signal.aborted && !refusedWhileStopping(error) && !(error instanceof TimeLimitReached)) ports.warn('correspondence_archive_search');
       return { status: 'unavailable' };
     }
   }
@@ -209,7 +209,7 @@ export function correspondenceOperations<P extends { id: string; status: string 
       const result = await ports.archive.resolve(selection, signal);
       return result.status === 'verified' && !mailProvider(result.url) ? { status: 'unresolved' } : result;
     } catch (error) {
-      if (!signal.aborted && !refusedWhileStopping(error)) ports.warn('correspondence_archive_verify');
+      if (!signal.aborted && !refusedWhileStopping(error) && !(error instanceof TimeLimitReached)) ports.warn('correspondence_archive_verify');
       return { status: 'unavailable' };
     }
   }

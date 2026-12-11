@@ -1,6 +1,7 @@
 // Calls GTD's registered front doors in the fake host and returns each answer as the caller sees it, for tests that pin
 // every answer a door can give: its value, its refusal words and the log lines it wrote.
 import { randomUUID } from 'node:crypto';
+import type { TestContext } from 'node:test';
 import { Installation } from '../features/support/installation.ts';
 
 export const source = 'vault';
@@ -207,3 +208,24 @@ export async function doors(setup: (installation: Installation) => void = () => 
 
 /** An aborted signal. */
 export const aborted = () => { const controller = new AbortController(); controller.abort(); return controller.signal; };
+
+/**
+ * GTD's own limits on a call, driven by the test: `AbortSignal.timeout` for these figures answers a signal the test fires,
+ * so no real seconds pass. Every other figure keeps its real timer.
+ */
+export function limitClock(t: TestContext, figures: number[]) {
+  const fired: { ms: number; limit: AbortController }[] = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    if (!figures.includes(ms)) return timeout(ms);
+    const limit = new AbortController();
+    fired.push({ ms, limit });
+    return limit.signal;
+  });
+  return {
+    set: () => fired.map(({ ms }) => ms),
+    /** The limit of the call made `n`th with this figure runs out. */
+    run: (ms: number, n = 0) => fired.filter(row => row.ms === ms)[n]!.limit.abort(new DOMException('The operation timed out.', 'TimeoutError')),
+  };
+}
+

@@ -7,7 +7,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
-import { aborted, doors, source, type Doors } from './doors.ts';
+import { aborted, doors, limitClock, source, type Doors } from './doors.ts';
 
 type Schema = { safeParse(value: unknown): { success: boolean } };
 type Call = { pluginId: string; method: string; input: any; outputSchema: Schema; signal: AbortSignal };
@@ -586,7 +586,7 @@ test('one lookup serves both doors: one call per conversation in flight, and at 
   assert.equal(mail.calls.length, 5);
 });
 
-test('each provider call carries the output schema, a 20-second timeout and no caller signal; MsgVault calls carry the caller\'s', held, async t => {
+test('each provider call carries the output schema, a 20-second timeout and no caller signal; MsgVault calls carry the caller\'s and 20 seconds of their own', held, async t => {
   const { d, mail, porch } = await lookupDoors(t);
   const timeouts: number[] = [];
   const timeout = AbortSignal.timeout.bind(AbortSignal);
@@ -616,7 +616,8 @@ test('each provider call carries the output schema, a 20-second timeout and no c
   await d.rpc('findArchivedMail', { query: 'paint' }, aborted());
   await d.rpc('verifyArchivedMail', { account: 'a'.repeat(64), id: 7 }, aborted());
   assert.deepEqual(mail.calls.map(call => call.signal.aborted), [false, false, true, true]);
-  assert.deepEqual(timeouts, [20_000]);
+  // Each MsgVault call also has 20 seconds of its own.
+  assert.deepEqual(timeouts, [20_000, 20_000, 20_000, 20_000, 20_000]);
   const [search, resolve] = mail.calls;
   assert.equal(search!.outputSchema.safeParse({ status: 'ok', matches: [{ account: 'a'.repeat(64), id: 1, email: 'x', subject: 'y', from: null, sentAt: null }],
     partial: false, hasMore: false }).success, true);
@@ -825,4 +826,26 @@ test('an Area mail read answers cancelled when shutdown begins or its 25 seconds
   await disposing;
   assert.equal(limits.length, 2);
   assert.equal(limits[1]!.signal.aborted, false);
+});
+
+test('a MsgVault search or check whose 20 seconds pass answers that the archive is unavailable, with one line, and is not repeated', async t => {
+  const { d, mail } = await mailDoors(t);
+  const clock = limitClock(t, [20_000]);
+  mail.archive = () => ({ status: 'unconfigured' });
+  // MsgVault never answers.
+  mail.hold();
+  t.after(() => mail.release());
+  // The start-up copy may finish while MsgVault is awaited; only warnings are this call's.
+  const warned = async (call: Promise<any>) => { const { answer: value, logs } = await answer(d, call); return { answer: value, logs: logs.filter(l => l.startsWith('warn')) }; };
+  const search = warned(d.rpc('findArchivedMail', { query: 'paint' }));
+  await calls(mail, 1);
+  clock.run(20_000, 0);
+  assert.deepEqual(await search, { answer: { status: 'unavailable' }, logs: ['warn GTD time_limit service=msgvault operation=searchArchivedMail'] });
+  const verify = warned(d.rpc('verifyArchivedMail', { account: 'a'.repeat(64), id: 7 }));
+  await calls(mail, 2);
+  clock.run(20_000, 1);
+  assert.deepEqual(await verify, { answer: { status: 'unavailable' }, logs: ['warn GTD time_limit service=msgvault operation=resolveArchivedConversation'] });
+  // Each was asked once, with its own 20 seconds.
+  assert.deepEqual(mail.made(), [['msgvault', 'searchArchivedMail', 'paint'], ['msgvault', 'resolveArchivedConversation', 7]]);
+  assert.deepEqual(clock.set(), [20_000, 20_000]);
 });
