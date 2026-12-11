@@ -45,7 +45,7 @@ export interface ProjectBackend {
   checkAccess(signal: AbortSignal): Promise<void>;
 }
 export type BackendSelection = { key: string; backend: ProjectBackend };
-export { errorCodes, GtdError, safeError, type ErrorCode } from '../domain/errors.ts';
+export { errorCodes, GtdError, GtdStopping, refusedWhileStopping, safeError, shuttingDown, type ErrorCode } from '../domain/errors.ts';
 export const listInput = z.object({ status: z.enum(['all', ...statuses]).optional(), limit: z.number().int().min(1).max(200).optional(), cursor: z.string().uuid().optional() }).strict();
 export type ListInput = z.infer<typeof listInput>;
 export const countsSchema = z.object({ active: z.number().int().nonnegative(), deferred: z.number().int().nonnegative(), someday: z.number().int().nonnegative(), done: z.number().int().nonnegative() }).strict();

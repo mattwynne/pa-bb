@@ -1380,7 +1380,7 @@
   "prefix-project-emoji": {
    "exitCode": 1,
    "stdout": "",
-   "stderr": "bb gtd failed: GTD cancelled.",
+   "stderr": "GTD is shutting down, so the Project was not renamed. List the project again once GTD is running before any repeat.\n",
    "logs": []
   },
   "prefix-active-projects": {

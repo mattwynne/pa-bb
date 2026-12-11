@@ -5,7 +5,7 @@ import { browseInput, safeChangeError } from '../core/project-changes.ts';
 import { reference } from '../contract.ts';
 import { areaListInput } from '../core/model.ts';
 import type { AreaPage } from '../core/model.ts';
-import { listInput, safeError, statuses } from '../core/model.ts';
+import { listInput, refusedWhileStopping, safeError, shuttingDown, statuses } from '../core/model.ts';
 import type { ProjectPage } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import type { ProjectSurface } from './projects.ts';
@@ -39,7 +39,7 @@ export function formatAreas(page: AreaPage): string {
   out.push(page.consistency);
   return out.join('\n') + '\n';
 }
-export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPrefix, prefixActive, browseAreaTargets }: ProjectSurface,
+export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPrefix, prefixActive, browseAreaTargets, notRenamed }: ProjectSurface,
   { actionPorts }: ActionSurface, { actionBrowseCommands, catalogOps, syncOwners }: InventorySurface) {
   const { diagnose, production } = gtd;
   const ownershipSelection = {
@@ -83,7 +83,10 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
       async run({ options }, context) {
         const input = reference.safeParse({ source: options.source, id: options.id });
         if (!input.success) throw new PluginCliError('Invalid GTD source or project ID.', { code: 'invalid_input' });
-        const result = await runPrefix(input.data, context.signal ?? AbortSignal.timeout(30_000));
+        const result = await runPrefix(input.data, context.signal ?? AbortSignal.timeout(30_000)).catch(error => {
+          if (!refusedWhileStopping(error)) throw error;
+          throw new PluginCliError(shuttingDown(notRenamed[0], notRenamed[1]), { code: 'cancelled' });
+        });
         const success = result.state === 'renamed' || result.state === 'skipped';
         return { exitCode: success ? 0 : 2,
           stdout: options.json ? JSON.stringify(result) : `${result.state}: ${JSON.stringify(result.id)}${'message' in result ? `\n${result.message}` : ''}` };

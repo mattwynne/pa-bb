@@ -20,6 +20,17 @@ export class GtdError extends Error {
     this.hint = reason ? `${hints[code]} Reason: ${reason}.` : hints[code];
   }
 }
+/**
+ * GTD refused a call because it is shutting down, before doing anything. Its message is a cancellation's, so the doors
+ * that answer a cancellation are unchanged; a door that answers in words says that nothing was done.
+ */
+export class GtdStopping extends GtdError {
+  constructor() { super('cancelled'); }
+}
+/** Whether a call was refused because GTD is shutting down, before anything was done. */
+export const refusedWhileStopping = (error: unknown) => error instanceof GtdStopping;
+/** The one wording every door uses when GTD refused a call because it is shutting down: what was not done, and what next. */
+export const shuttingDown = (notDone: string, next = 'Try again once GTD is running.') => `GTD is shutting down, so ${notDone}. ${next}`;
 export function safeError(error: unknown, signal?: AbortSignal): GtdError {
   return signal?.aborted ? new GtdError('cancelled') : error instanceof GtdError ? error : new GtdError('source_unavailable');
 }

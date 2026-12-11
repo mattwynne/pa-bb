@@ -75,7 +75,7 @@ async function shutdownAnswers() {
   await tool('gtd_defer_project', { source, id: fence, deferUntil: '2027-03-01' });
   await tool('gtd_create_project', { source, name: 'Wash the bus', operationId: '0190c9a8-1b2c-7d3e-8f40-123456789abc' });
   await tool('gtd_create_project_in_area', { source, id: home, name: 'Wash the van', operationId: '0190c9a8-1b2c-7d3e-8f40-123456789abd' });
-  await tool('gtd_create_project_note', { source, id: 'Projects/Plant bulbs.md', text: '', operationId: randomUUID() });
+  await tool('gtd_create_project_note', { source, id: 'Projects/Plant bulbs.md', text: '', operationId: noteOperation });
   await tool('gtd_prefix_project_emoji', { source, id: fence });
   await tool('gtd_rename_area', { source, id: home, newFilename: 'House.md' });
   await tool('gtd_browse_area_targets', {});
@@ -105,6 +105,8 @@ async function shutdownAnswers() {
 }
 
 const cancelled = { thrown: 'GTD cancelled.' };
+const stopping = (what: string, next: string) => `GTD is shutting down, so ${what}. ${next}`;
+const noteOperation = '6f1e3a2b-2f8f-4b8e-9d42-8b0c7a521c05';
 const evidence = 'Evidence unavailable or changed. Inspect the Project and its notes before any further write.';
 const toolWrite = 'Could not prepare the action change. Check the GTD reference and the TODO section in Obsidian.';
 const workflow = 'Action workflow did not complete. Check the current state before retrying.';
@@ -138,8 +140,11 @@ test('after shutdown begins, each door answers as it does today', async () => {
     resolveProjectReference: fence, resolveAreaReference: home, browseInventory: cancelled,
     gtd_change_project: { answer: { isError: true, answer: evidence }, logs: ['warn GTD project_change not_confirmed'] },
     gtd_defer_project: { answer: { isError: true, answer: evidence }, logs: ['warn GTD project_defer not_confirmed'] },
-    // These four tools throw instead of answering their refusal: the caller sees the error itself.
-    gtd_create_project: cancelled, gtd_create_project_in_area: cancelled, gtd_create_project_note: cancelled, gtd_prefix_project_emoji: cancelled,
+    // Refused before anything was done: nothing was created or renamed, and the words say so.
+    gtd_create_project: { isError: true, answer: stopping('no Project was created', 'Try again once GTD is running, with the same operation ID 0190c9a8-1b2c-7d3e-8f40-123456789abc.') },
+    gtd_create_project_in_area: { isError: true, answer: stopping('no Project was created', 'Try again once GTD is running, with the same operation ID 0190c9a8-1b2c-7d3e-8f40-123456789abd.') },
+    gtd_create_project_note: { isError: true, answer: stopping('no Project was created from the note', `Try again once GTD is running, with the same operation ID ${noteOperation}.`) },
+    gtd_prefix_project_emoji: { isError: true, answer: stopping('the Project was not renamed', 'List the project again once GTD is running before any repeat.') },
     gtd_rename_area: { answer: { isError: true, answer: 'The Area rename was not confirmed. List Areas before trying again with the same request ID.' },
       logs: ['warn GTD area_rename write_boundary refused'] },
     gtd_browse_area_targets: { answer: { isError: true, answer: evidence }, logs: ['warn GTD project_change not_confirmed'] },
@@ -158,4 +163,66 @@ test('after shutdown begins, each door answers as it does today', async () => {
   });
   assert.equal(spawned, 0);
   assert.match(finished.threadId, /^thread-/);
+});
+
+type Ids = { fence: string; home: string; version: string };
+/**
+ * A call admitted before shutdown began, then cut short by it, answers as it did before plan 066: it has done something,
+ * so it never says that nothing was done. `start` makes the call and says when it is waiting mid-way, on the emoji helper
+ * (which waits until GTD's lifetime ends, as a model call does) or on BB.
+ */
+async function admittedThenStopped(start: (d: Awaited<ReturnType<typeof doors>>, ids: Ids, helper: Promise<void>) =>
+  { answer: Promise<unknown>; midway: Promise<void> }) {
+  let reached!: () => void;
+  const helper = new Promise<void>(resolve => { reached = resolve; });
+  const chooseEmoji = (_title: string, signal: AbortSignal) => new Promise<string>((_, reject) => {
+    reached();
+    signal.addEventListener('abort', () => reject(new Error('PRIVATE_HELPER_SENTINEL')), { once: true });
+  });
+  const d = await doors(i => {
+    i.notes.set('Areas/Home.md', '## TODO\n\n');
+    i.project('Projects/Fence.md', '## TODO\n\n- [ ] Paint the fence\n', { area: 'Areas/Home.md' });
+  }, { dependencies: { chooseEmoji } });
+  const fence = (await d.tool('gtd_list_projects', { status: 'all' })).projects[0].id as string;
+  const home = (await d.tool('gtd_list_areas', {})).areas[0].id as string;
+  const { version } = await d.rpc('readNoteActions', { kind: 'project', source, id: fence });
+  d.threads.add({ id: 'thr_linked', project: { source, id: fence } });
+  await d.importLinks();
+  const { answer, midway } = start(d, { fence, home, version }, helper);
+  await midway;
+  const disposing = d.dispose();
+  const value = await answer;
+  await disposing;
+  return { value, logs: d.logs() };
+}
+
+test('a call admitted before shutdown began and cut short by it keeps the answer it gave before', async () => {
+  const operationId = '0190c9a8-1b2c-7d3e-8f40-123456789abe';
+  const masked = ({ value, logs }: { value: unknown; logs: string[] }) => ({ value: { ...value as object, id: 'ID' }, logs });
+  // Create: the Project is in GTD; only its emoji is cut short.
+  const create = await admittedThenStopped((d, _, helper) => ({ answer: d.tool('gtd_create_project', { source, name: 'Wash the bus', operationId }), midway: helper }));
+  assert.match((create.value as { id: string }).id, /^project-/);
+  assert.deepEqual(masked(create), { value: { state: 'created', id: 'ID', operationId }, logs: ['warn GTD project_emoji model unavailable'] });
+  // Rename by emoji: the helper is cut short and nothing is renamed, as when the helper fails.
+  const prefix = await admittedThenStopped((d, { fence }, helper) => ({ answer: d.tool('gtd_prefix_project_emoji', { source, id: fence }), midway: helper }));
+  assert.deepEqual(masked(prefix), { value: { state: 'unavailable', id: 'ID', message: 'The Haiku helper is unavailable.' },
+    logs: ['warn GTD project_emoji model unavailable'] });
+  // An Action made a Project: converted, with its undo, its emoji cut short.
+  const convert = await admittedThenStopped((d, { fence, version }, helper) => ({ answer: d.tool('gtd_create_project_from_action',
+    { kind: 'project', source, id: fence, line: 1, version, name: 'Fence painting' }), midway: helper }));
+  assert.deepEqual({ ...masked(convert), value: { ...masked(convert).value, undoToken: (convert.value as { undoToken: string }).undoToken } },
+    { value: { state: 'converted', id: 'ID', undoToken: (convert.value as { undoToken: string }).undoToken }, logs: ['warn GTD project_emoji model unavailable'] });
+  // Change: a Project marked Done whose thread archive BB does not confirm once shutdown begins: the archive is unconfirmed.
+  const change = await admittedThenStopped((d, { fence }) => {
+    let reached!: () => void, release!: () => void;
+    const midway = new Promise<void>(resolve => { reached = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    d.threads.beforeArchive = async () => { reached(); await held; d.threads.failArchive = true; };
+    // BB answers once shutdown has begun, without confirming the archive.
+    void midway.then(() => setImmediate()).then(release);
+    return { answer: d.tool('gtd_change_project', { source, id: fence, status: 'done' }), midway };
+  });
+  const { project, ...changed } = change.value as { project: { status: string } };
+  assert.deepEqual([changed, project.status, change.logs], [{ state: 'applied', threadArchive: 'unconfirmed' }, 'done',
+    ['warn GTD project_done thread_archive_unconfirmed']]);
 });

@@ -24,6 +24,8 @@ export class ThreadHost {
   threads = new Map<string, Thread>();
   /** The next archive call throws. */
   failArchive = false;
+  /** Runs as each archive call reaches BB, before BB archives anything. */
+  beforeArchive?: () => Promise<void>;
   /** Link writes throw. */
   failLink = false;
   /** Spawning throws. */
@@ -104,6 +106,7 @@ export class ThreadHost {
         async archive({ threadId }: { threadId: string }) {
           host.archiveCalls.push(threadId);
           host.calls.push(`archive ${threadId}`);
+          await host.beforeArchive?.();
           if (host.failArchive) throw new Error('PRIVATE_ARCHIVE_SENTINEL');
           if (host.threads.get(threadId)?.deleted) throw new Error('PRIVATE_NOT_FOUND_SENTINEL');
           const archivedThreadIds = host.tree(threadId).filter(id => host.repeatArchived || !host.threads.get(id)!.archived);

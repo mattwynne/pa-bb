@@ -13,13 +13,20 @@ export const safeRefusal = (error: unknown, context: PluginAgentToolContext) => 
   const safe = safeError(error, context.signal);
   return toolText({ code: safe.code, nextAction: safe.hint });
 };
-/** Registers a tool that answers its operation's result as JSON. Without a refusal an error propagates to BB. */
+/** A tool's refusal in its own words, whatever refusal the tool otherwise has. */
+export class ToolRefusal extends Error {
+  constructor(readonly words: string) { super(words); }
+}
+/** Registers a tool that answers its operation's result as JSON. Without a refusal an error propagates to BB, except a `ToolRefusal`. */
 export function answerTool<S extends z.ZodType>(bb: BbPluginApi, tool: PluginAgentToolRegistrationBase & { parameters: S },
   run: (input: z.output<S>, context: PluginAgentToolContext) => unknown,
   refusal?: PluginAgentToolContentPart | ((error: unknown, context: PluginAgentToolContext) => PluginAgentToolContentPart)) {
   bb.agents.registerTool({ ...tool, async execute(input, context) {
-    if (!refusal) return { content: [toolText(await run(input, context))] };
     try { return { content: [toolText(await run(input, context))] }; }
-    catch (error) { return { isError: true, content: [typeof refusal === 'function' ? refusal(error, context) : { ...refusal }] }; }
+    catch (error) {
+      if (error instanceof ToolRefusal) return { isError: true, content: [plainText(error.words)] };
+      if (!refusal) throw error;
+      return { isError: true, content: [typeof refusal === 'function' ? refusal(error, context) : { ...refusal }] };
+    }
   } });
 }

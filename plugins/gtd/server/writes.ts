@@ -1,9 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { GtdError } from '../core/model.ts';
+import { GtdError, GtdStopping } from '../core/model.ts';
 
 /**
  * GTD's writes and its shutdown. A write runs once earlier one-time imports have finished; a nested write joins the
- * one it runs in. Closing refuses new writes, and `drain` waits for those already admitted.
+ * one it runs in. Closing refuses new writes, before they do anything (`GtdStopping`), and `drain` waits for those
+ * already admitted.
  */
 export function writeAdmission() {
   const enteredWrites = new Set<Promise<unknown>>();
@@ -14,10 +15,10 @@ export function writeAdmission() {
   const lifetime = new AbortController();
   async function withWrite<T>(action: () => Promise<T>): Promise<T> {
     if (writeContext.getStore()?.active) return action();
-    if (closing) throw new GtdError('cancelled');
+    if (closing) throw new GtdStopping();
     while (transition) {
       await transition.catch(() => {});
-      if (closing) throw new GtdError('cancelled');
+      if (closing) throw new GtdStopping();
     }
     const admission = { active: true };
     const task = writeContext.run(admission, () => Promise.resolve().then(action));
@@ -37,7 +38,10 @@ export function writeAdmission() {
     withWrite, withOwnershipTransition, lifetime: lifetime.signal,
     closing: () => closing,
     /** Refuse a call made while GTD is closing or after its caller gave up. */
-    admit(signal: AbortSignal) { if (closing || signal.aborted) throw new GtdError('cancelled'); },
+    admit(signal: AbortSignal) {
+      if (closing) throw new GtdStopping();
+      if (signal.aborted) throw new GtdError('cancelled');
+    },
     /** Refuse new writes. */
     stop() { closing = true; },
     /** Refuse new writes and abort what GTD's lifetime started. */
