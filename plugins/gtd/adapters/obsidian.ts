@@ -66,6 +66,10 @@ export function noteConflict(error: unknown) {
   return refusal?.code === 'conflict' || refusal?.code === 'handler_error' &&
     refusal.message === 'Inspect and resolve the note conflict before retrying.';
 }
+/** Whether Obsidian answered with a refusal of this request, rather than failing to answer. */
+export function rpcDeclined(error: unknown) {
+  return ['forbidden', 'not_found', 'conflict', 'invalid', 'invalid_input', 'handler_error'].includes(rpcRefusal(error)?.code ?? '');
+}
 /** Whether the Obsidian plugin answered that it has no such call, as an older build does. */
 export function unknownMethod(error: unknown) {
   return z.object({ code: z.literal('unknown_method') }).safeParse(error).success ||

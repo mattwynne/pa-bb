@@ -14,7 +14,7 @@ import type { ProjectState } from '../application/projects.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
 import { bindingId, productionActionRegistry, sameIdentity, projectIdKey, type Attempt, type Binding, type HoldReason, type Registry } from './project-action-registry.ts';
 import { pathKey } from '../core/path-key.ts';
-import { areaFromNote, noteConflict, noteEvidence, projectFromNote, projectPlace, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
+import { areaFromNote, noteConflict, noteEvidence, rpcDeclined, projectFromNote, projectPlace, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
 import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from './project-sqlite.ts';
 import type { ImportedArea, SqliteAreas } from './area-sqlite.ts';
 import type { AreaState } from '../application/areas.ts';
@@ -56,6 +56,9 @@ export const sweepLimit = 200;
 const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
 /** Minutes without a counter before GTD says, once, that it is unavailable. */
 const counterPatience = 3;
+/** How long the folder counter, and each minute's check, may take before GTD moves on. */
+const counterTime = 5_000;
+const sweepTime = 10_000;
 const inventoryLimit = 2000;
 const inventoryMaxAge = 5 * 60_000;
 const scopeOf = ({ source, root, projectsFolder, areasFolder }: Selected) => ({ source, root, projectsFolder, areasFolder });
@@ -936,8 +939,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   /**
    * Which owner notes' TODO sections changed since GTD last read them (Plan 061). Obsidian's folder counter only says
    * whether to look: when it has moved since the last complete check, is null or fails, GTD compares each note's version
-   * with the one it last read, up to `sweepLimit` a minute, and reads the TODO section of a note whose version differs.
-   * Only a section that differs from GTD's record is queued. Kept in memory: a restart checks every note once.
+   * with the one it last read, up to `sweepLimit` notes and `sweepTime` a minute, and reads the TODO section of a note
+   * whose version differs. Only a section that differs from GTD's record is queued. Kept in memory: a restart checks
+   * every note once.
    */
   const changes = {
     /** The counter when the last complete check began, while nothing in it failed. */
@@ -945,38 +949,45 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     check: undefined as { counter: string | null; offset: number; failed: boolean } | undefined,
     /** Versions already looked at, by generation: GTD's own other writes, edits outside TODO, notes that held. */
     examined: new Map<string, string>(),
-    /** Changed notes waiting to be read, in the order found, with the version found. */
-    queued: new Map<string, string>(),
-    misses: 0, unavailable: false,
+    /** Changed notes waiting to be read, in the order found, with the version found and its TODO section's digest. */
+    queued: new Map<string, { version: string; section: string }>(),
+    /** The TODO section a held note had when GTD last read it for a change, by generation. */
+    held: new Map<string, string>(),
+    misses: 0, unavailable: false, reported: false, failing: false,
   };
   async function readCounter(selected: Selected, signal: AbortSignal) {
     const folders = [...new Set([selected.projectsFolder, selected.areasFolder].map(folder => posix.join(selected.root, folder)))];
-    const counter = await rpc('inventoryRevision', { vaultId: selected.source, folders }, signal)
+    const counter = await rpc('inventoryRevision', { vaultId: selected.source, folders }, AbortSignal.any([signal, AbortSignal.timeout(counterTime)]))
       .then(raw => folderCounter.parse(raw), () => null);
-    if (counter !== null && changes.unavailable) bb.log.info('GTD todo_changes stage=counter outcome=available');
+    if (!changes.reported) bb.log.info(`GTD todo_changes stage=counter outcome=${counter === null ? 'unanswered' : 'available'}`);
+    else if (counter !== null && changes.unavailable) bb.log.info('GTD todo_changes stage=counter outcome=available');
+    changes.reported = true;
     changes.misses = counter === null ? changes.misses + 1 : 0;
     if (changes.misses === counterPatience) bb.log.warn('GTD todo_changes stage=counter outcome=unavailable');
     changes.unavailable = changes.misses >= counterPatience;
     return counter;
   }
-  /** Compare one owner note with GTD's record; queue it when its TODO section changed. Throws when Obsidian did not answer. */
+  /**
+   * Compare one owner note with GTD's record; queue it when its TODO section changed. A note Obsidian declines to show
+   * is left to the rotation. Throws when Obsidian did not answer.
+   */
   async function compare(row: Registry, signal: AbortSignal) {
-    const evidence = await rpc('noteEvidence', { vaultId: row.source, path: row.path, reportMissing: true }, signal);
+    const evidence = await rpc('noteEvidence', { vaultId: row.source, path: row.path, reportMissing: true }, signal)
+      .catch(error => { if (rpcDeclined(error)) return null; throw error; });
     // A note that has gone is the rotation's, which knows what to do with it.
     if (evidence === null) return;
-    const { hash: version } = noteEvidence.parse(evidence);
-    if (changes.examined.get(row.generation) === version || changes.queued.has(row.generation)) return;
+    const { hash } = noteEvidence.parse(evidence);
+    if (changes.examined.get(row.generation) === hash || changes.queued.has(row.generation)) return;
     // A held note that changes is read even when it changes back to what GTD last took in: the read clears the hold.
-    if (!row.hold && version === row.baseline.hash) return;
-    const note = await snapshot(row, signal).catch(error => {
-      // A note in a sync conflict waits for the rotation, which holds it with words.
-      if (noteConflict(error)) return undefined;
-      throw error;
-    });
-    const same = note && !row.hold && note.section === row.baseline.text && note.sectionNewline === row.baseline.newline &&
-      note.sectionMissing === row.baseline.missing;
-    if (note && !same) changes.queued.set(row.generation, version);
-    else changes.examined.set(row.generation, version);
+    if (!row.hold && hash === row.baseline.hash) return;
+    // A note in a sync conflict waits for the rotation, which holds it with words.
+    const note = await snapshot(row, signal).catch(error => { if (rpcDeclined(error)) return undefined; throw error; });
+    if (!note) return void changes.examined.set(row.generation, hash);
+    const section = digest([note.section, note.sectionNewline, note.sectionMissing]);
+    const same = row.hold ? changes.held.get(row.generation) === section :
+      note.section === row.baseline.text && note.sectionNewline === row.baseline.newline && note.sectionMissing === row.baseline.missing;
+    if (same) changes.examined.set(row.generation, note.hash);
+    else changes.queued.set(row.generation, { version: note.hash, section });
   }
   const ready = (row: Registry | undefined, selected: Selected, access: string): row is Registry => !!row && row.active &&
     !row.localOnly && !row.move && digest(scopeOf(row)) === digest(selected) && row.fingerprint === access;
@@ -990,20 +1001,32 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (changes.check || counter === null || counter !== changes.checkedAt) {
       const check = changes.check ??= { counter, offset: 0, failed: false };
       const page = registry.page(sweepLimit + 1, check.offset, true);
-      const rows = page.slice(0, sweepLimit).filter(row => ready(row, selected, access));
-      for (let i = 0; i < rows.length && !signal.aborted; i += 4)
-        await Promise.all(rows.slice(i, i + 4).map(row => compare(row, signal).then(() => { swept++; }, () => { check.failed = true; })));
-      if (signal.aborted) check.failed = true;
-      if (page.length > sweepLimit) check.offset += sweepLimit;
+      const limit = Math.min(page.length, sweepLimit);
+      const time = AbortSignal.any([signal, AbortSignal.timeout(sweepTime)]);
+      let done = 0;
+      for (let i = 0; i < limit && !time.aborted; i += 4) {
+        const batch = page.slice(i, Math.min(i + 4, limit));
+        const outcomes = await Promise.all(batch.map(row => !ready(row, selected, access) ? 'skipped' :
+          compare(row, time).then(() => 'compared', () => time.aborted ? 'stopped' : 'failed')));
+        // A batch the time limit cut short is compared again next minute.
+        if (outcomes.includes('stopped')) break;
+        swept += outcomes.filter(outcome => outcome === 'compared').length;
+        if (outcomes.includes('failed')) check.failed = true;
+        done = i + batch.length;
+      }
+      if (done < limit) check.offset += done;
+      else if (page.length > sweepLimit) check.offset += sweepLimit;
       else {
         changes.checkedAt = check.failed || check.counter === null ? undefined : check.counter;
         changes.check = undefined;
+        if (check.failed !== changes.failing)
+          bb.log[check.failed ? 'warn' : 'info'](`GTD todo_changes stage=check outcome=${check.failed ? 'failed' : 'recovered'}`);
+        changes.failing = check.failed;
       }
     }
-    const rows = [...changes.queued.keys()].map(generation => registry.generation(generation));
     for (const generation of changes.queued.keys())
       if (!ready(registry.generation(generation), selected, access)) changes.queued.delete(generation);
-    return { rows: rows.filter(row => ready(row, selected, access)), swept };
+    return { rows: [...changes.queued.keys()].map(generation => registry.generation(generation)!), swept };
   }
   async function syncRows(rows: Registry[], signal: AbortSignal, fresh: boolean) {
     const selected = await selection().catch(() => undefined);
@@ -1078,27 +1101,42 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         const changed = await changedNotes(signal);
         const urgent = [...edited, ...changed.rows.filter(row => !edited.some(other => other.generation === row.generation))]
           .slice(0, ownershipBatchLimit);
-        const fast = new Set<string>();
-        for (const { generation } of urgent) {
-          const version = changes.queued.get(generation);
-          if (version === undefined) continue;
-          // Once picked, this version is not picked again, whether the read takes it in or holds it.
-          changes.examined.set(generation, version);
-          changes.queued.delete(generation);
-          fast.add(generation);
-        }
+        // Once picked, a version is not picked again, whether the read takes it in or holds it. A note this minute
+        // never reached waits for the next.
+        const fast = new Map(urgent.flatMap(({ generation }) => {
+          const found = changes.queued.get(generation);
+          return found ? [[generation, found] as const] : [];
+        }));
+        for (const generation of fast.keys()) changes.queued.delete(generation);
         const pageRows = page.slice(0, ownershipBatchLimit);
         const rest = pageRows.filter(row => !urgent.some(other => other.generation === row.generation));
         const rows = [...urgent, ...rest];
-        const inspected = rows.length ? await syncRows(rows, signal, false) : [];
+        let inspected: Awaited<ReturnType<typeof syncRows>> = [];
+        try {
+          inspected = rows.length ? await syncRows(rows, signal, false) : [];
+        } finally {
+          for (const [generation, found] of fast) {
+            const version = [...seen].reverse().find(entry => entry.generation === generation)?.version;
+            const hold = registry.generation(generation)?.hold;
+            // Not reached, or Obsidian did not answer before GTD read it: the next minute tries again.
+            if (!version && (hold === 'unavailable' || !inspected.some(row => row.generation === generation))) {
+              changes.queued.set(generation, found);
+              continue;
+            }
+            changes.examined.set(generation, version ?? found.version);
+            if (hold) changes.held.set(generation, found.section);
+            else changes.held.delete(generation);
+          }
+        }
         const read = inspected.filter(row => fast.has(row.generation));
         if (read.length) bb.log.info(`GTD todo_changes stage=look outcome=taken_in notes=${read.filter(row => row.state === 'owned').length} ` +
           `held=${read.filter(row => row.state !== 'owned').length} swept=${changed.swept}`);
         const done = Math.max(0, inspected.length - urgent.length);
         const advanced = done === rest.length ? pageRows.length : pageRows.indexOf(rest[done]!);
         // A minute the edited notes used up resumes where it stopped; the rotation starts again only after its last page.
+        // A minute cut short before anything was read resumes too.
         const more = page.length > advanced && (advanced > 0 || urgent.length > 0);
-        observationOffset = more ? observationOffset + advanced : 0;
+        observationOffset = more ? observationOffset + advanced : signal.aborted ? observationOffset : 0;
         return seen;
       } finally {
         seen = undefined;
