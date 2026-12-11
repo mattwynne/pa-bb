@@ -41,6 +41,20 @@ export function inStepView(state, now = Date.now()) {
     return { ...view, agree: false, attention: holds.length + gone.length + unfollowed.length + 1 + overdue.length, holds, gone, unfollowed,
       writing: { count: 2, waiting: 1 }, overdue };
   }
+  // An Area or defer date typed into a Project note that GTD could not take in (Plan 058): one of each, and one note held
+  // for a projection failure and a field at once.
+  if (state === 'note-edits') {
+    const holds = [
+      hold('project', 'project-dishwasher', 'Replace the dishwasher', 'note', 'area_unmatched'),
+      hold('project', 'project-camp', 'Book summer camp', 'note', 'defer_unreadable'),
+      hold('project', 'project-fence', 'Fix the fence', 'note', 'defer_passed'),
+      hold('project', 'project-ukulele', 'Learn the ukulele', 'note', 'defer_status'),
+      hold('project', 'project-hallway', 'Paint the hallway', 'note', 'note_differs_area'),
+      hold('project', 'project-trip', 'Plan the trip', 'note', 'note_differs_defer'),
+      hold('project', 'project-garage', 'Tidy the garage', 'note', 'save_refused,area_unmatched'),
+    ];
+    return { ...view, agree: false, attention: holds.length, holds };
+  }
   // A long list: many holds with long names, as after a vault-wide edit.
   const holds = Array.from({ length: 60 }, (_, index) => hold('project', `project-${index}`,
     `Compare custom window treatments for the living room and both upstairs bedrooms, option ${index + 1}`,
@@ -114,6 +128,16 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
   await fits();
   await capture('long');
 
+  state.value = 'note-edits';
+  await refresh.click();
+  await nav.getByRole('heading', { name: 'Not shown in Obsidian (7)' }).waitFor();
+  await named('7 to check');
+  for (const reason of ['area_unmatched', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer',
+    'save_refused,area_unmatched']) await nav.getByText(holdWords('project', 'note', reason), { exact: true }).waitFor();
+  assert.equal(await nav.locator('code').count(), 0, 'No category code is shown');
+  await fits();
+  await capture('note-edits');
+
   state.value = 'error';
   await refresh.click();
   const alert = nav.getByRole('alert');
@@ -135,5 +159,5 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
   await capture('project-page');
   state.value = 'agree';
   console.log(`in-step ${width}: tab text as read: ${JSON.stringify(names)}`);
-  console.log(`in-step ${width}: tab by keyboard, heading focus, agree with job outcomes, a hold of each kind with links, a long list, error with Retry, page status lines`);
+  console.log(`in-step ${width}: tab by keyboard, heading focus, agree with job outcomes, a hold of each kind with links, a long list, each note-edit notice, error with Retry, page status lines`);
 }
