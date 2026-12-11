@@ -44,6 +44,8 @@ export class Installation implements StandInVault {
   refuseSections = false;
   /** Obsidian refuses to create any note. */
   refuseNotes = false;
+  /** Obsidian refuses every property write. */
+  refuseProperties = false;
   /** Paths with an unresolved sync conflict in Obsidian. */
   conflictedNotes = new Set<string>();
   /** Each checked read Obsidian refused for a sync conflict, by path. */

@@ -30,6 +30,8 @@ export type StandInVault = {
   refuseSections: boolean;
   /** Obsidian refuses to create any note. */
   refuseNotes?: boolean;
+  /** Obsidian refuses every property write, as it does one whose note changed. */
+  refuseProperties?: boolean;
   /** Paths with an unresolved sync conflict: Obsidian lists no note there, refuses a checked read and refuses to create one. */
   conflictedNotes?: Set<string>;
   /** Each checked read Obsidian refused for a sync conflict, by path. */
@@ -205,7 +207,7 @@ export async function answer(vault: StandInVault, method: string, input: any): P
       return { operationId: input.operationId, outcome: 'moved_locally_pending_sync' };
     }
     case 'writeProperties': {
-      if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved' };
+      if (sha(note) !== input.expectedHash || vault.refuseProperties) return { operationId: input.operationId, outcome: 'not_saved' };
       vault.writes.push(method);
       vault.propertyWrites.push(input.path);
       // As the Obsidian plugin does: change only the named properties' lines, adding new ones last.
