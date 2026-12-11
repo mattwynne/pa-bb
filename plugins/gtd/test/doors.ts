@@ -210,14 +210,14 @@ export async function doors(setup: (installation: Installation) => void = () => 
 export const aborted = () => { const controller = new AbortController(); controller.abort(); return controller.signal; };
 
 /**
- * GTD's own limits on a call, driven by the test: `AbortSignal.timeout` for these figures answers a signal the test fires,
- * so no real seconds pass. Every other figure keeps its real timer.
+ * GTD's own limits on a call, driven by the test: `AbortSignal.timeout` for these figures, set by GTD's time-limit helper,
+ * answers a signal the test fires, so no real seconds pass. Every other timer, including a job's with the same figure, is real.
  */
 export function limitClock(t: TestContext, figures: number[]) {
   const fired: { ms: number; limit: AbortController }[] = [];
   const timeout = AbortSignal.timeout.bind(AbortSignal);
   t.mock.method(AbortSignal, 'timeout', (ms: number) => {
-    if (!figures.includes(ms)) return timeout(ms);
+    if (!figures.includes(ms) || !new Error().stack?.includes('withinLimit')) return timeout(ms);
     const limit = new AbortController();
     fired.push({ ms, limit });
     return limit.signal;

@@ -479,7 +479,7 @@ test('saving a bio: saved, changed underneath, expired, refused, uncertain, and 
   const caller = new AbortController();
   const saved = await timeouts(t, () => save(draftId, 1, 'A synthetic bio.', caller.signal));
   assert.deepEqual(saved.value, quiet({ operationId: op(1), outcome: 'saved_locally_pending_sync' }));
-  assert.deepEqual(saved.timeouts, [30_000, 15_000]);
+  assert.deepEqual(saved.timeouts, [45_000, 15_000]);
   assert.deepEqual(out.made(), [
     ['savePersonBio', { vaultId: source, root: '', path: avery, expectedHash: sha(current), operationId: op(1), bio: 'A synthetic bio.' }],
     ['readPerson', { vaultId: source, root: '', path: avery }]]);
@@ -720,7 +720,7 @@ test('saving a photo: each accepted type, a candidate, and every refusal, throug
       const caller = new AbortController();
       const saved = await timeouts(t, () => answer(d, save({ ...A, ...op, expectedHash, selection: { kind: 'image', base64, source: 'https://example.org/chosen' } }, caller.signal)));
       assert.deepEqual(saved.value, quiet({ ...op, attachmentPath: 'People/' + file, outcome: 'saved_locally_pending_sync' }), `${door} ${mime}`);
-      assert.deepEqual(saved.timeouts, [30_000, 15_000]);
+      assert.deepEqual(saved.timeouts, [45_000, 15_000]);
       assert.deepEqual(out.made(), [
         ['savePersonAvatar', { vaultId: source, root: '', path: avery, ...op, expectedHash, base64, source: 'https://example.org/chosen' }],
         ['readPerson', { vaultId: source, root: '', path: avery }]]);
@@ -737,7 +737,7 @@ test('saving a photo: each accepted type, a candidate, and every refusal, throug
     out.clear();
     const fetched = await timeouts(t, () => answer(d, save({ ...A, ...op, expectedHash: found.version, selection: { kind: 'candidate', candidateId: brave(0) } })));
     assert.deepEqual(fetched.value, quiet({ ...op, attachmentPath: `People/avatar-${sha(Buffer.from(gif, 'base64'))}.gif`, outcome: 'saved_locally_pending_sync' }));
-    assert.deepEqual(fetched.timeouts, [6500, 30_000, 15_000]);
+    assert.deepEqual(fetched.timeouts, [6500, 45_000, 15_000]);
     assert.deepEqual(out.fetched, [{ url: 'https://imgs.search.brave.com/synthetic/1', headers: {}, redirect: 'error' }]);
     assert.deepEqual(out.made()[0], ['savePersonAvatar', { vaultId: source, root: '', path: avery, ...op, expectedHash: found.version, base64: gif, source: 'https://example.com/result/1' }]);
     // The candidate's image cannot be fetched: unavailable, with the provider's line, and Obsidian is not asked.
@@ -1169,10 +1169,10 @@ test('a photo search or bio draft whose note read passes 15 seconds answers in w
   assert.deepEqual([out.fetched, out.pages, out.seeds], [[], [], []]);
 });
 
-test('a bio save whose 30 seconds pass is uncertain and sent once; the next People check shows whether it landed', held, async t => {
+test('a bio save whose 45 seconds pass is uncertain, not cancelled and sent once; the next People check shows whether it landed', held, async t => {
   const { d, out, id } = await people(t);
   const A = { source, id: id(avery) };
-  const clock = limitClock(t, [30_000]);
+  const clock = limitClock(t, [45_000]);
   out.research = async () => ({ outcome: 'draft', text: 'A synthetic draft.', sources: [{ title: 'Board', url: 'https://example.org/profile/avery' }] });
   const reached = 'warn GTD time_limit service=obsidian operation=savePersonBio';
   const shown = (page: { bio?: string; version: string }) => [page.bio, page.version];
@@ -1183,18 +1183,22 @@ test('a bio save whose 30 seconds pass is uncertain and sent once; the next Peop
     const { draftId } = await d.rpc('draftPersonBio', A);
     d.logs();
     out.clear();
-    // Obsidian does not answer within 30 seconds; the save lands afterwards, or never.
+    // Obsidian does not answer within 45 seconds; the save lands afterwards, or fails.
     out.hold('savePersonBio');
-    out.answerAfterAbort = lands;
     const operationId = `00000000-0000-4000-8000-00000000030${n}`;
     const save = answer(d, d.rpc('savePersonBio', { ...A, draftId, text: 'A synthetic bio.', operationId }));
     await until(() => out.calls.length === 1);
-    clock.run(30_000, n);
+    clock.run(45_000, n);
     assert.deepEqual(await save, logged({ operationId, outcome: 'uncertain' }, reached));
+    // GTD stops waiting; the save itself is not cancelled.
+    assert.equal(out.calls[0]!.signal!.aborted, false);
     // Until the People check, the page shows GTD's copy as it was.
     assert.deepEqual(shown(await d.rpc('readPerson', A)), before);
+    if (!lands) out.obsidian = call => call.method === 'savePersonBio' ? new Error('Synthetic failure') : undefined;
     out.release();
     if (lands) await until(() => d.installation.notes.get(avery)!.includes('A synthetic bio.'));
+    else await setImmediate();
+    out.obsidian = undefined;
     await peopleCheck(t, d);
     assert.deepEqual(shown(await d.rpc('readPerson', A)), lands ? ['A synthetic bio.', sha(d.installation.notes.get(avery)!)] : before);
     // Sent once; and a new draft is not held back by the uncertain save.
@@ -1203,10 +1207,10 @@ test('a bio save whose 30 seconds pass is uncertain and sent once; the next Peop
   }
 });
 
-test('a photo save whose 30 seconds pass is uncertain and sent once, before or after its attachment lands, or landing late', held, async t => {
+test('a photo save whose 45 seconds pass is uncertain, not cancelled and sent once, before or after its attachment lands, or landing late', held, async t => {
   const { d, out, id } = await people(t);
   const A = { source, id: id(avery) };
-  const clock = limitClock(t, [30_000]);
+  const clock = limitClock(t, [45_000]);
   const reached = 'warn GTD time_limit service=obsidian operation=savePersonAvatar';
   const shown = async () => { const page = await d.rpc('readPerson', A); return [page.avatar?.path, page.version]; };
   await peopleCheck(t, d);
@@ -1215,12 +1219,11 @@ test('a photo save whose 30 seconds pass is uncertain and sent once, before or a
   const kept = attachments();
   const landed = `People/avatar-${sha(Buffer.from(jpeg, 'base64'))}.jpeg`;
   const alone = `People/avatar-${sha(Buffer.from(png, 'base64'))}.png`;
-  // 1. Nothing is written: the limit runs out before the attachment. 2. The attachment lands, and the limit runs out at the
+  // 1. Nothing is written: the limit runs out before the attachment, and the save then fails. 2. The attachment lands, and the limit runs out at the
   // note write, which never happens. 3. Both land after the limit has run out.
   for (const [n, order] of [[0, 'before_attachment'], [1, 'after_attachment'], [2, 'late']] as const) {
     d.logs();
     out.clear();
-    out.answerAfterAbort = order === 'late';
     if (order === 'after_attachment') out.obsidian = call => {
       if (call.method !== 'savePersonAvatar') return undefined;
       d.installation.attachments.set(alone, Buffer.from(png, 'base64'));
@@ -1231,11 +1234,14 @@ test('a photo save whose 30 seconds pass is uncertain and sent once, before or a
     const save = answer(d, d.rpc('savePersonAvatar', { ...A, ...ids, expectedHash: before[1],
       selection: { kind: 'image', base64: order === 'late' ? jpeg : png } }));
     await until(() => out.calls.length === 1);
-    clock.run(30_000, n);
-    // Unconfirmed, with both of Obsidian's receipts to inspect, and one line.
+    clock.run(45_000, n);
+    // Unconfirmed, with both of Obsidian's receipts to inspect, and one line. GTD stops waiting; the save is not cancelled.
     assert.deepEqual(await save, logged({ ...ids, outcome: 'uncertain' }, reached));
+    assert.equal(out.calls[0]!.signal!.aborted, false);
     assert.deepEqual(await shown(), before);
+    if (order === 'before_attachment') out.obsidian = call => call.method === 'savePersonAvatar' ? new Error('Synthetic failure') : undefined;
     out.release();
+    await setImmediate();
     out.obsidian = undefined;
     if (order === 'late') await until(() => d.installation.attachments.has(landed));
     await peopleCheck(t, d);

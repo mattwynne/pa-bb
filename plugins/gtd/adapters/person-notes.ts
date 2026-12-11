@@ -8,8 +8,12 @@ import { ObsidianBackend, relativeFolder, vaultRpc } from './obsidian.ts';
 import { scopeFor, type Config } from './settings.ts';
 import { withinLimit } from './time-limit.ts';
 
-/** A command's read of a People note has 15 seconds; a save has 30, after which it is uncertain; a role change's People listing 30. */
-const readLimit = 15_000, saveLimit = 30_000, listLimit = 30_000;
+/**
+ * A command's read of a People note has 15 seconds and a role change's People listing 30. A save has 45, above Obsidian's
+ * worst case of two writes each waiting up to 16 seconds for the vault; after that GTD answers it uncertain without
+ * cancelling it, and the next People check shows whether it landed.
+ */
+const readLimit = 15_000, saveLimit = 45_000, listLimit = 30_000;
 
 /** People notes in Obsidian, in the vault the settings name, as commands read them; each command's call within its own limit. */
 export function personNotes(sdk: BbPluginApi['sdk'], log: Pick<BbPluginApi['log'], 'warn'>) {
@@ -23,10 +27,10 @@ export function personNotes(sdk: BbPluginApi['sdk'], log: Pick<BbPluginApi['log'
     /** Obsidian's receipt for a photo save, checked against the contract; throws when it cannot be read. */
     saveAvatar: async (input: { vaultId: string; root: string; path: string; operationId: string; attachmentOperationId: string; expectedHash: string;
       base64: string; source?: string }, signal: AbortSignal) => avatarSaved.parse(await withinLimit(log,
-      { service: 'obsidian', operation: 'savePersonAvatar', ms: saveLimit }, signal, limited => vaultRpc(sdk, 'savePersonAvatar', input, limited))),
+      { service: 'obsidian', operation: 'savePersonAvatar', ms: saveLimit, cancels: false }, signal, limited => vaultRpc(sdk, 'savePersonAvatar', input, limited))),
     /** Obsidian's receipt for a bio save, checked against the contract; throws when it cannot be read. */
     saveBio: async (input: { vaultId: string; root: string; path: string; expectedHash: string; operationId: string; bio: string }, signal: AbortSignal) =>
-      bioSaved.parse(await withinLimit(log, { service: 'obsidian', operation: 'savePersonBio', ms: saveLimit }, signal,
+      bioSaved.parse(await withinLimit(log, { service: 'obsidian', operation: 'savePersonBio', ms: saveLimit, cancels: false }, signal,
         limited => vaultRpc(sdk, 'savePersonBio', input, limited))),
   };
 }
