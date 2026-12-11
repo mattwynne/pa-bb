@@ -1,6 +1,6 @@
 # 065 — GTD: remove what nothing can reach in the request queue
 
-**Status** · Built and checked; going live.
+**Status** · Delivered and running on local-path BB (2026-12-11).
 
 GTD kept a queue for requests from another plugin (Inbox Zero's Review) to create a Project, add an Action or change one, and delivered them in order once a minute. [Plan 057](057-gtd-retire-inbox-zero-rpcs.md) removed the doors those requests came through; Inbox Zero now does that work through GTD's agent tools. Since then nothing could put a request in the queue. This slice removes what nothing can reach, and the leftovers [plan 050](050-gtd-remove-obsidian-owned-list-code.md#known-gaps) listed.
 
@@ -77,6 +77,16 @@ An independent read-only review of the whole range found:
 - **Fixed:** the rendered in-step review still waited for the removed job's words, so it would have failed. It now waits for project reactivation, another job GTD does not record. The reviewer re-read the fix.
 - **Recorded, not changed:** the import's undo-window hold can no longer hold anything; the `legacy_pending` hold words describe the old source; plan 064 and the iCloud fixture name removed things; another database's pending request would be stranded. See Found and left.
 - **Nothing found** in other plugins' callers, schedules and start-up, stored rows, the RPC contract, the CLI pins, the removed tests, plans 061 to 064, or logs.
+
+## Go-live
+
+GTD was reloaded on 2026-12-11 at 21:25 UTC from the shared checkout, through BB's build and reload, after 15 quiet minutes with no Inbox Zero review in progress and no owner with an Action change still to write. Reads only afterwards, over a full rotation:
+- No Project, Area or Action changed, and no file in the vault's Areas, Projects, People or Contexts folders changed.
+- The stored request rows (7 queue rows, 31 Action requests) and the old job's last run are byte-identical to just before the reload.
+- GTD and Obsidian agree, with nothing held or waiting. Every job ran and none is overdue.
+- The same three start-up log lines as the previous reload, and nothing else.
+- A fresh agent session sees the same 48 GTD tools. `mutationCommitState` and `bb gtd mutations needing-attention` answer as unknown.
+- Each minute's run start was recorded from 15 minutes before to 20 minutes after: none skipped. The reload added one start-up run, and the first reactivation after it started 4 s late; the rest were on time. The every-minute jobs took the same time before and after (TODO audit median 1,341 ms before, 1,275 ms after, 15 runs each).
 
 ## Found and left
 
