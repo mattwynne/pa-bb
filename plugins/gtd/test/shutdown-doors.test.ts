@@ -107,7 +107,6 @@ async function shutdownAnswers() {
 const cancelled = { thrown: 'GTD cancelled.' };
 const stopping = (what: string, next: string) => `GTD is shutting down, so ${what}. ${next}`;
 const noteOperation = '6f1e3a2b-2f8f-4b8e-9d42-8b0c7a521c05';
-const evidence = 'Evidence unavailable or changed. Inspect the Project and its notes before any further write.';
 const toolWrite = 'Could not prepare the action change. Check the GTD reference and the TODO section in Obsidian.';
 const workflow = 'Action workflow did not complete. Check the current state before retrying.';
 const threadNotConfirmed = 'Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically or use a new requestId to bypass uncertainty.';
@@ -138,8 +137,9 @@ test('after shutdown begins, each door answers as it does today', async () => {
     listProjects: { answer: cancelled, logs: ['warn GTD list cancelled'] },
     listAreas: { answer: cancelled, logs: ['warn GTD areas cancelled'] },
     resolveProjectReference: fence, resolveAreaReference: home, browseInventory: cancelled,
-    gtd_change_project: { answer: { isError: true, answer: evidence }, logs: ['warn GTD project_change not_confirmed'] },
-    gtd_defer_project: { answer: { isError: true, answer: evidence }, logs: ['warn GTD project_defer not_confirmed'] },
+    // Refused before anything was done: the words say so, with no line.
+    gtd_change_project: { isError: true, answer: stopping('the Project was not changed', 'Try again once GTD is running.') },
+    gtd_defer_project: { isError: true, answer: stopping('the Project was not changed', 'Try again once GTD is running.') },
     // Refused before anything was done: nothing was created or renamed, and the words say so.
     gtd_create_project: { isError: true, answer: stopping('no Project was created', 'Try again once GTD is running, with the same operation ID 0190c9a8-1b2c-7d3e-8f40-123456789abc.') },
     gtd_create_project_in_area: { isError: true, answer: stopping('no Project was created', 'Try again once GTD is running, with the same operation ID 0190c9a8-1b2c-7d3e-8f40-123456789abd.') },
@@ -147,7 +147,7 @@ test('after shutdown begins, each door answers as it does today', async () => {
     gtd_prefix_project_emoji: { isError: true, answer: stopping('the Project was not renamed', 'List the project again once GTD is running before any repeat.') },
     gtd_rename_area: { answer: { isError: true, answer: 'The Area rename was not confirmed. List Areas before trying again with the same request ID.' },
       logs: ['warn GTD area_rename write_boundary refused'] },
-    gtd_browse_area_targets: { answer: { isError: true, answer: evidence }, logs: ['warn GTD project_change not_confirmed'] },
+    gtd_browse_area_targets: { isError: true, answer: stopping('nothing was browsed', 'Browse again once GTD is running.') },
     gtd_resolve_detail_link: { title: 'Fence', href: `/plugins/gtd/projects/${Buffer.from(JSON.stringify([source, fence])).toString('base64url')}` },
     // Thread links and thread starts.
     readThreadLinks: { thr_one: { project: { source, id: fence } } },

@@ -73,9 +73,15 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
     return reactivation;
   };
   /** A change tool's refusal: its log line and the words for what failed. */
-  const changeRefusal = (line: string) => (error: unknown) => { guarded.log.warn(line); return plainText(safeChangeError(error)); };
+  const changeRefusal = (line: string, notDone = 'the Project was not changed', next?: string) => (error: unknown) => {
+    // Refused before anything was done because GTD is shutting down: no line, and words that say so.
+    if (refusedWhileStopping(error)) return plainText(shuttingDown(notDone, next));
+    guarded.log.warn(line);
+    return plainText(safeChangeError(error));
+  };
   answerTool(guarded, { name: changeNames[0], parameters: browseInput, description: 'Browse the selected Areas folder one level at a time. Pass an exact returned folder path to discover nested Area note targets. Distinguish identical names by full path. Read only.' },
-    (input, context) => { writes.admit(context.signal); return browseAreaTargets(input); }, changeRefusal('GTD project_change not_confirmed'));
+    (input, context) => { writes.admit(context.signal); return browseAreaTargets(input); },
+    changeRefusal('GTD project_change not_confirmed', 'nothing was browsed', 'Browse again once GTD is running.'));
   answerTool(guarded, { name: changeNames[1], parameters: deferToolInput, description: 'Explicitly defer one project to a local calendar date (YYYY-MM-DD). Use the stable ID and source, and reuse any supplied requestId for the same save. This saves the date in GTD.' },
     async (input, context) => {
       const result = await operations.defer(input, context.signal);
