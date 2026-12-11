@@ -20,8 +20,6 @@ export function mutations(bb: BbPluginApi, run: (command: Command, scope: string
   );
   CREATE INDEX IF NOT EXISTS gtd_mutations_pending ON gtd_mutations (target, sequence) WHERE state = 'pending'`);
   const find = db.prepare('SELECT * FROM gtd_mutations WHERE request_id = ?');
-  const insert = db.prepare(`INSERT INTO gtd_mutations (request_id, caller, command, scope, target, dependency, state)
-    VALUES (?, ?, ?, ?, ?, ?, 'pending')`);
   const next = db.prepare(`SELECT work.* FROM gtd_mutations work
     LEFT JOIN gtd_mutations prerequisite ON prerequisite.request_id = work.dependency
     WHERE work.state = 'pending' AND work.retry_at <= ?
@@ -89,28 +87,9 @@ export function mutations(bb: BbPluginApi, run: (command: Command, scope: string
   });
 
   return {
-    prior(caller: string, command: Command) {
-      const row = find.get(command.requestId) as Row | undefined;
-      return row ? row.caller === caller && row.command === JSON.stringify(command) ? 'accepted' as const : 'rejected' as const : undefined;
-    },
-    accept(caller: string, command: Command, scope: string, target: string, dependency?: string) {
-      const prior = this.prior(caller, command);
-      if (prior) return prior;
-      if (controller.signal.aborted) return 'rejected' as const;
-      insert.run(command.requestId, caller, JSON.stringify(command), scope, target, dependency ?? null);
-      wake();
-      return 'accepted' as const;
-    },
     request(caller: string, id: string) {
       const row = read(caller, id);
       return row ? { scope: row.scope, command: mutationCommand.parse(JSON.parse(row.command)) } : undefined;
-    },
-    outcome(caller: string, id: string): State | 'not_found' {
-      let row = read(caller, id);
-      if (!row) return 'not_found';
-      const state = row.state;
-      while (row?.state === 'pending' && row.dependency) row = read(caller, row.dependency);
-      return row?.state === 'needs_attention' ? 'needs_attention' : state;
     },
     ownershipEvidence(vault: string, touches: (path: unknown) => boolean) {
       const rows = db.prepare(`SELECT sequence, request_id, target, state, prepared FROM gtd_mutations

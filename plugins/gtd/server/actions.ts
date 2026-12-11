@@ -37,11 +37,11 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
   registerActionTools(guarded, actionPorts, observeAction);
   const queue = late<ReturnType<typeof mutations>>('plugin request queue');
   const requests = pluginRequestOperations({ queue: queue.get, scope: catalog.scope, areasImported: areaCatalog.imported,
-    project: ref => localProject(ref)?.project.id, area: ref => localArea(ref)?.area.id,
+    area: ref => localArea(ref)?.area.id,
     createProject: projects.create, alias: catalog.alias,
     lists: { owner: production.localRow, request: production.request, change: production.changeLocal },
     undoOpen: actions.undoOpen, withContexts: (text, contexts) => withActionContexts(text, '', contexts),
-    withWrite: writes.withWrite, closing: writes.closing, digest: value => createHash('sha256').update(value).digest('hex') });
+    withWrite: writes.withWrite, digest: value => createHash('sha256').update(value).digest('hex') });
   const mutationQueue = mutations(schedule.recorded, requests.deliver);
   queue.bind(mutationQueue);
   /** The panel's and Inbox Zero's list reads, in words for the kind of note when GTD cannot read it. */

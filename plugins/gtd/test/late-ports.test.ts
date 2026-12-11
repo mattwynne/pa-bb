@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { late } from '../application/late.ts';
 import { actionOperations, type ActionChangeInput, type ActionPorts } from '../application/action-operations.ts';
-import { pluginRequestOperations, type PluginRequestPorts } from '../application/plugin-requests.ts';
 
 const signal = new AbortController().signal;
 const target = { kind: 'project' as const, source: 'vault', id: 'project-fence' };
@@ -34,17 +33,6 @@ test('starting an Action thread before BB thread starts are bound fails loudly a
   threads.bind({ start: async () => { started++; return { threadId: 'thr_1' }; } });
   assert.deepEqual(await operations.startThread({ ...target, requestId: 'r1', version: 'v1', line: 1 }, signal), { threadId: 'thr_1' });
   assert.equal(started, 1);
-});
-
-test('a plugin request before the queue is bound fails loudly and accepts nothing', async () => {
-  const queue = late<ReturnType<PluginRequestPorts['queue']>>('plugin request queue');
-  let created = 0;
-  const requests = pluginRequestOperations({ ...admitted, queue: queue.get, closing: () => false,
-    createProject: () => { created++; return { state: 'applied' }; } } as unknown as PluginRequestPorts);
-  const request = { requestId: 'r1', kind: 'add_action' as const, target, text: 'Paint the fence' };
-  await assert.rejects(requests.submit('inbox-zero', request, signal), { message: 'GTD plugin request queue was used before it was bound.' });
-  assert.throws(() => requests.outcome('inbox-zero', 'r1'), { message: 'GTD plugin request queue was used before it was bound.' });
-  assert.equal(created, 0);
 });
 
 test('a conversion undo restores just inside its 60 seconds and is unavailable from then on, by the clock port', async () => {

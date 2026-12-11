@@ -17,15 +17,12 @@ type ListChange = (Target & { operation: 'add'; text: string; contexts?: string[
 export type PluginRequestPorts = {
   /** The request queue, which is built with these operations' delivery and bound once it is. */
   queue(): {
-    prior(caller: string, request: PluginRequest): 'accepted' | 'rejected' | undefined;
-    accept(caller: string, request: PluginRequest, scope: string, target: string, dependency?: string): 'accepted' | 'rejected';
     request(caller: string, id: string): { scope: string; command: PluginRequest } | undefined;
-    outcome(caller: string, id: string): 'pending' | 'applied' | 'needs_attention' | 'not_found';
     ownershipEvidence(vault: string, touches: (path: unknown) => boolean): { held: boolean; rows: unknown[] };
   };
   scope(): { source: string } | undefined; areasImported(): boolean;
-  /** The ID GTD has for a Project or Area reference. */
-  project(ref: Ref): string | undefined; area(ref: Ref): string | undefined;
+  /** The ID GTD has for an Area reference. */
+  area(ref: Ref): string | undefined;
   createProject: ProjectCommands['create']; alias(path: string, id: string): boolean;
   /** The Action lists GTD keeps: a list's owner, a request recorded against one, and a change to one. */
   lists: { owner(target: Target): { generation: string } | undefined; request(id: string): { generation: string; action_id: string } | undefined;
@@ -34,7 +31,7 @@ export type PluginRequestPorts = {
   undoOpen(source: string, touches: (path: unknown) => boolean): boolean;
   /** An Action's words with these Contexts linked, as GTD writes them; the parser is the one Inbox Zero also uses. */
   withContexts(text: string, contexts?: string[]): string;
-  withWrite<T>(run: () => Promise<T>): Promise<T>; closing(): boolean; digest(value: string): string;
+  withWrite<T>(run: () => Promise<T>): Promise<T>; digest(value: string): string;
 };
 
 /** Each operation another BB plugin can ask of GTD's request queue, and the delivery the queue runs. */
@@ -48,32 +45,6 @@ export function pluginRequestOperations(ports: PluginRequestPorts) {
     return { target: addition.command.target, text: ports.withContexts(addition.command.text, addition.command.contexts) };
   }
   return {
-    /** Accept a request, or answer what a request with its ID was answered. */
-    submit: (caller: string, command: PluginRequest, signal: AbortSignal) => ports.withWrite(async () => {
-      const prior = queue().prior(caller, command);
-      if (prior) return prior;
-      const dependency = command.kind === 'add_action' ? command.afterProject
-        : command.kind === 'change_action' && 'addedBy' in command.action ? command.action.addedBy : undefined;
-      const prerequisite = dependency ? queue().request(caller, dependency) : undefined;
-      const originalTarget = command.kind === 'project' ? { kind: 'project' as const, source: command.area.source, id: command.projectId }
-        : command.kind === 'add_action' ? command.target : 'target' in command.action ? command.action.target
-          : prerequisite?.command.kind === 'add_action' ? prerequisite.command.target : undefined;
-      if (!originalTarget || dependency && !prerequisite) return 'rejected' as const;
-      if (command.kind === 'add_action' && prerequisite && (prerequisite.command.kind !== 'project' ||
-          originalTarget.kind !== 'project' || prerequisite.command.projectId !== originalTarget.id || prerequisite.command.area.source !== originalTarget.source))
-        return 'rejected' as const;
-      const local = ports.scope();
-      if (!local || signal.aborted || ports.closing() || originalTarget.source !== local.source) return 'rejected' as const;
-      // Area Actions, and Projects filed in an Area, need the Areas imported.
-      if ((originalTarget.kind === 'area' || command.kind === 'project') && !ports.areasImported()) return 'rejected' as const;
-      if (command.kind === 'project' && !ports.area(command.area)) return 'rejected' as const;
-      // An Action, or an edit of the Action a request added, may follow a Project request GTD has accepted but not yet created.
-      const bound = originalTarget.kind === 'project' ? ports.project(originalTarget) : ports.area(originalTarget);
-      const afterProject = prerequisite?.command.kind === 'project' || prerequisite?.command.kind === 'add_action' &&
-        !!prerequisite.command.afterProject && queue().request(caller, prerequisite.command.afterProject)?.command.kind === 'project';
-      if (command.kind !== 'project' && !bound && !afterProject) return 'rejected' as const;
-      return queue().accept(caller, command, 'gtd-catalog', JSON.stringify([originalTarget.source, bound ?? originalTarget.id]), dependency);
-    }),
     /**
      * Deliver one accepted request; the queue calls this and records what it answers. Every request still pending was
      * accepted for GTD's catalog, unprepared, so the scope and an earlier version's prepared change no longer matter.
@@ -82,7 +53,7 @@ export function pluginRequestOperations(ports: PluginRequestPorts) {
       ports.withWrite(async (): Promise<Delivery> => {
         const actionTarget = command.kind === 'add_action' ? command.target
           : command.kind === 'change_action' ? namedAction(caller, command.action)?.target : undefined;
-        // Requests wait for the one-time import; submit accepts none before it.
+        // Requests wait for the one-time import.
         if (!ports.scope() || actionTarget?.kind === 'area' && !ports.areasImported()) return 'retry';
         if (command.kind === 'project') {
           // A Project request from Inbox Zero is applied once GTD commits it. Its proposed path stays a reference.
@@ -110,8 +81,6 @@ export function pluginRequestOperations(ports: PluginRequestPorts) {
         // ADR 0010: a GTD-owned Action is applied at commit.
         return state === 'local' || state === 'unchanged' ? 'applied' : 'needs_attention';
       }),
-    /** Where a caller's request is: pending, applied, needing attention (its own or a request it waits on), or not found. */
-    outcome: (caller: string, requestId: string) => queue().outcome(caller, requestId),
     /** Accepted plugin requests and undo windows that touch a note, which make the one-time import wait. */
     ownershipEvidence({ source, path }: { source: string; path: string }) {
       const key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
