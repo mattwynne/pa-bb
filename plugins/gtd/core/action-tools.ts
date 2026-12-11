@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { actionInputs, actionMarkers, actionToolNames, type ActionChange, type ActionTarget, type listActions } from './actions.ts';
 import { contextFilters, contextName, matchesActionContexts, splitActionContexts } from './contexts.ts';
 import { actionStatus, openActionStatus, type rpcContract } from '../contract.ts';
+import { refusedWhileStopping, shuttingDown } from '../domain/errors.ts';
 
 type WriteResult = {
   outcome: 'unchanged' | 'not_saved' | 'saved_in_gtd';
@@ -126,6 +127,8 @@ const messages = {
 };
 const readError = 'Could not read the TODO section. Check the GTD reference and the note in Obsidian.';
 const writeError = 'Could not prepare the action change. Check the GTD reference and the TODO section in Obsidian.';
+/** A change GTD refused before doing anything, because it is shutting down. */
+const stopped = shuttingDown('the action was not changed');
 
 export function registerActionTools(bb: BbPluginApi, ports: Ports, observe: (context: PluginAgentToolContext,
   tool: string, target: ActionTarget) => ((receipt?: string, uncertain?: boolean) => void) | undefined) {
@@ -134,8 +137,8 @@ export function registerActionTools(bb: BbPluginApi, ports: Ports, observe: (con
     bb.agents.registerTool({ name, parameters, description, async execute(input, context) {
       try {
         return { content: [{ type: 'text', text: JSON.stringify(await execute(input, context)) }] };
-      } catch {
-        return { isError: true, content: [{ type: 'text', text: failure }] };
+      } catch (error) {
+        return { isError: true, content: [{ type: 'text', text: refusedWhileStopping(error) ? stopped : failure }] };
       }
     } });
   }
@@ -189,7 +192,9 @@ export function actionCommands(ports: Ports) {
   const write = async (input: ActionChange, json: boolean | undefined, signal: AbortSignal) => {
     let result: WriteResult;
     try { result = await ports.change(input, signal); }
-    catch { throw new PluginCliError(writeError, { code: 'source_unavailable' }); }
+    catch (error) {
+      throw refusedWhileStopping(error) ? new PluginCliError(stopped, { code: 'cancelled' }) : new PluginCliError(writeError, { code: 'source_unavailable' });
+    }
     const { outcome, reason } = result;
     const operation = 'operationId' in result ? ` Operation ID: ${result.operationId}` : '';
     // The CLI never passes an operation ID, so each change is new: saved, unchanged or not saved.

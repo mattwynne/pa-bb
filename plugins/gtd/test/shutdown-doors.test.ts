@@ -107,7 +107,7 @@ async function shutdownAnswers() {
 const cancelled = { thrown: 'GTD cancelled.' };
 const stopping = (what: string, next: string) => `GTD is shutting down, so ${what}. ${next}`;
 const noteOperation = '6f1e3a2b-2f8f-4b8e-9d42-8b0c7a521c05';
-const toolWrite = 'Could not prepare the action change. Check the GTD reference and the TODO section in Obsidian.';
+const actionStopped = 'GTD is shutting down, so the action was not changed. Try again once GTD is running.';
 const workflow = 'Action workflow did not complete. Check the current state before retrying.';
 const threadNotConfirmed = 'Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically or use a new requestId to bypass uncertainty.';
 
@@ -126,8 +126,9 @@ test('after shutdown begins, each door answers as it does today', async () => {
     changeNoteAction: { outcome: 'not_saved', reason: 'unavailable' },
     suggestActionProjectName: { state: 'blocked' },
     createProjectFromAction: cancelled, undoActionProjectRemoval: cancelled, startActionThread: cancelled,
-    gtd_add_action: { isError: true, answer: toolWrite }, gtd_edit_action: { isError: true, answer: toolWrite },
-    gtd_delete_action: { isError: true, answer: toolWrite },
+    // Refused before anything was done: the words say so.
+    gtd_add_action: { isError: true, answer: actionStopped }, gtd_edit_action: { isError: true, answer: actionStopped },
+    gtd_delete_action: { isError: true, answer: actionStopped },
     gtd_suggest_action_project_name: { state: 'blocked' },
     gtd_create_project_from_action: { isError: true, answer: workflow },
     gtd_restore_converted_action: { isError: true, answer: workflow },

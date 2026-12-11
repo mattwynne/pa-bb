@@ -1350,19 +1350,19 @@
   "actions add": {
    "exitCode": 1,
    "stdout": "",
-   "stderr": "Could not prepare the action change. Check the GTD reference and the TODO section in Obsidian.\n",
+   "stderr": "GTD is shutting down, so the action was not changed. Try again once GTD is running.\n",
    "logs": []
   },
   "actions edit": {
    "exitCode": 1,
    "stdout": "",
-   "stderr": "Could not prepare the action change. Check the GTD reference and the TODO section in Obsidian.\n",
+   "stderr": "GTD is shutting down, so the action was not changed. Try again once GTD is running.\n",
    "logs": []
   },
   "actions delete": {
    "exitCode": 1,
    "stdout": "",
-   "stderr": "Could not prepare the action change. Check the GTD reference and the TODO section in Obsidian.\n",
+   "stderr": "GTD is shutting down, so the action was not changed. Try again once GTD is running.\n",
    "logs": []
   },
   "contexts": {
