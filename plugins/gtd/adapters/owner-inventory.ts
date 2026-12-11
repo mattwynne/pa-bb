@@ -23,10 +23,10 @@ const inventoryLimit = 2000;
 const inventoryMaxAge = 5 * 60_000;
 const guardEvidence = z.object({ fingerprint: noteEvidence.shape.hash, pending: z.boolean() });
 const areaGuardEvidence = guardEvidence.extend({ areaIdentityExclusions: z.literal(true) });
-type LegacyEvidence = { held: boolean; revision: string };
+type LegacyEvidence = { held: boolean };
 /** A note found fit to become an owner's: its binding, its TODO section and the Actions in it. */
 export type Review = { binding: Binding; note: NoteSnapshot; values: ActionValues[];
-  legacyRevision: string; identityRevision: string };
+  identityRevision: string };
 
 export function ownerInventory({ readInventory, rpc, snapshot, legacyEvidence, listed, notesTakenIn }: {
   /** Obsidian's listing of vault folders. */
@@ -106,7 +106,7 @@ export function ownerInventory({ readInventory, rpc, snapshot, legacyEvidence, l
     const note = await snapshot(binding, signal);
     if (note.properties.id !== id) throw new Hold('binding');
     const values = observeTodo(note.section, note.sectionNewline).map(row => row.value);
-    return { binding, note, values, legacyRevision: legacy.revision, identityRevision };
+    return { binding, note, values, identityRevision };
   }
   /** The latest complete listing of each kind, with when it began and for which folder and grant. */
   const lastInventory = new Map<OwnerKind, { key: string; checkedAt: number; evidence: Inventory }>();

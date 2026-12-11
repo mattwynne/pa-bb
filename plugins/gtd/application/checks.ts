@@ -3,7 +3,7 @@ import { rotationPage } from './minute-batch.ts';
 const minute = 60_000;
 /**
  * The scheduled work GTD does: how often each job is due, and what starts it, a BB schedule or the job it runs inside.
- * Four BB schedules start them all (server/schedule.ts).
+ * Three BB schedules start them all (server/schedule.ts).
  */
 export const jobTable = {
   listings:        { every: minute,      starts: 'production-action-delivery' },
@@ -15,7 +15,6 @@ export const jobTable = {
   conversations:   { every: minute,      starts: 'production-action-delivery' },
   thread_links:    { every: minute,      starts: 'production-action-delivery' },
   imports:         { every: minute,      starts: 'production-action-delivery' },
-  plugin_requests: { every: minute,      starts: 'deliver-mutations' },
   reactivation:    { every: minute,      starts: 'project-reactivation' },
   history:         { every: 60 * minute, starts: 'flow-history' },
 } as const;

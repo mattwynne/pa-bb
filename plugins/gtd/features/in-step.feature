@@ -115,6 +115,15 @@ Feature: GTD shows whether it and Obsidian agree
     And catalog status reports that the TODO audit reads 2 owner notes, 16 a minute, every 1 minute
     And catalog status names no Project, Area or person
 
+  Scenario: A stored run of a job GTD no longer has is not reported
+    Given GTD's record still holds the last run of the request queue job an earlier version had, a day ago
+    When the GTD plugin restarts
+    And GTD's scheduled checks have run
+    Then the view says GTD and Obsidian agree, with the time of the last check
+    And the Obsidian tab counts nothing
+    And neither the view, the agent tool nor catalog status names that job, and nothing is overdue
+    And GTD's record still holds that run, unchanged
+
   Scenario: The record survives a restart
     When the GTD plugin restarts
     Then catalog status still reports each job's last run

@@ -1,15 +1,13 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { noteOperationId } from '../core/operation-id.ts';
 import { nameActionProject } from '../core/action-project-name.ts';
 import { registerActionTools } from '../core/action-tools.ts';
 import { listActions, prepareActionProject, type ActionChange, type ActionTarget } from '../core/actions.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { mutations } from '../core/mutations.ts';
-import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
+import { splitActionContexts } from '../core/contexts.ts';
 import { rpcContract } from '../contract.ts';
 import { actionOperations, type ActionChangeInput, type ActionPorts } from '../application/action-operations.ts';
-import { pluginRequestOperations } from '../application/plugin-requests.ts';
 import { late } from '../application/late.ts';
 import type { Gtd } from './compose.ts';
 import type { ProjectSurface } from './projects.ts';
@@ -19,9 +17,9 @@ type UndoCompletion = Extract<NoteActionChange, { operation: 'undoCompletion' }>
 type ThreadStarts = ReturnType<ActionPorts<ActionChangeInput>['threads']>;
 
 type Observe = Parameters<typeof registerActionTools>[2];
-/** Registers the Actions and plugin-request front doors. Each parses, calls one operation and formats its answer. */
+/** Registers the Actions front doors. Each parses, calls one operation and formats its answer. */
 export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmoji }: Pick<ProjectSurface, 'prefixCatalogEmoji'>, observeAction: Observe) {
-  const { writes, diagnose, catalog, areaCatalog, ready, localProject, localArea, production, projects, inStepView, schedule, imports } = gtd;
+  const { writes, diagnose, catalog, ready, localProject, localArea, production, projects, inStepView, imports } = gtd;
   const threads = late<ThreadStarts>('action thread start');
   const actions = actionOperations<ActionChange | (ActionTarget & UndoCompletion)>({
     view: (target, signal) => production.localActions(target, signal), change: production.changeLocal,
@@ -35,15 +33,6 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
   });
   const actionPorts = { list: actions.list, change: actions.change };
   registerActionTools(guarded, actionPorts, observeAction);
-  const queue = late<ReturnType<typeof mutations>>('plugin request queue');
-  const requests = pluginRequestOperations({ queue: queue.get, scope: catalog.scope, areasImported: areaCatalog.imported,
-    area: ref => localArea(ref)?.area.id,
-    createProject: projects.create, alias: catalog.alias,
-    lists: { owner: production.localRow, request: production.request, change: production.changeLocal },
-    undoOpen: actions.undoOpen, withContexts: (text, contexts) => withActionContexts(text, '', contexts),
-    withWrite: writes.withWrite, digest: value => createHash('sha256').update(value).digest('hex') });
-  const mutationQueue = mutations(schedule.recorded, requests.deliver);
-  queue.bind(mutationQueue);
   /** The panel's and Inbox Zero's list reads, in words for the kind of note when GTD cannot read it. */
   async function noteRead<T>(kind: ActionTarget['kind'], read: () => Promise<T>) {
     try { return await read(); }
@@ -69,7 +58,7 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
       return { outcome: 'not_saved', reason: 'unavailable' };
     }
   }
-  return { readActions: actions.read, ownershipEvidence: requests.ownershipEvidence, actionPorts, actions: { ...actions, threads }, mutationQueue, rpc: {
+  return { readActions: actions.read, ownershipEvidence: actions.ownershipEvidence, actionPorts, actions: { ...actions, threads }, rpc: {
       async listActions(input, context) {
         const result = await noteRead(input.kind, () => actions.readNote(input, context.experimental_signal));
         return result.actions.map(({ text, status }) => ({ text, status }));

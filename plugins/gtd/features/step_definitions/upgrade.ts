@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { After, Given, Then, When } from '@cucumber/cucumber';
 import { obsidianNoteHref, panelHref, recordDestination } from '../../app-routes.ts';
-import { Installation } from '../support/installation.ts';
+import { Installation, type InstallationOptions } from '../support/installation.ts';
+import { answer } from '../support/obsidian-stand-in.ts';
 import type { GtdWorld } from '../support/world.ts';
 
 type Expected = { path: string; id: string; title: string; status: string; deferUntil?: string; areaIds?: string[] };
@@ -17,8 +18,8 @@ const projects: Omit<Expected, 'id'>[] = [
   { path: 'Projects/Done/Clean the gutters.md', title: 'Clean the gutters', status: 'done', areaIds: ['Areas/Home.md'] },
 ];
 
-function installation(world: UpgradeWorld) {
-  const vault = world.installation = new Installation();
+function installation(world: UpgradeWorld, options?: InstallationOptions) {
+  const vault = world.installation = new Installation(options);
   world.expected = projects.map(project => ({ ...project, id: 'project-' + randomUUID() }));
   for (const area of ['Areas/Home.md', 'Areas/Work.md']) vault.notes.set(area, '## TODO\n\n- [ ] Review the Area\n');
   for (const { path, id, areaIds, deferUntil } of world.expected) {
@@ -337,9 +338,15 @@ Given('an installation where the companion folder of {string} is in the Done fol
   this.installation.notes.delete(`Projects/Active/${title}/Sketch.md`);
   this.installation.notes.set(`Projects/Done/${title}/Sketch.md`, sketch);
 });
-Then('the import waits because {string} has a note_layout problem', function (this: UpgradeWorld, title: string) {
+Given('an installation where Obsidian is still saving a change to {string}', function (this: UpgradeWorld, title: string) {
+  const path = projects.find(project => project.title === title)!.path;
+  // Obsidian's own evidence for the note says a change to it has not settled.
+  installation(this, { rpc: async call => call.method === 'gtdOwnershipEvidence' && call.input.path === path
+    ? { ...await answer(this.installation, call.method, call.input) as object, pending: true } : undefined });
+});
+Then('the import waits because {string} has a {word} problem', function (this: UpgradeWorld, title: string, category: string) {
   assert.equal(this.status.state, 'waiting', JSON.stringify(this.status));
-  assert.deepEqual(reasons(this.status.problems), { [title]: ['note_layout'] });
+  assert.deepEqual(reasons(this.status.problems), { [title]: [category] });
 });
 
 When('the vault can be read completely again', async function (this: UpgradeWorld) {
@@ -483,15 +490,6 @@ Given('an installation where GTD holds an Area\'s Actions under another Area\'s 
 Given('an installation where GTD holds Actions for an Area note that has gone', async function (this: UpgradeWorld) {
   installation(this);
   await heldOwner(this, 'Areas/Gone.md', 'area-' + randomUUID(), ['Sweep the porch']);
-});
-Given('an installation where an Action for an Area is still waiting to be saved', async function (this: UpgradeWorld) {
-  installation(this);
-  await this.installation.ready;
-  const command = { kind: 'add_action', requestId: randomUUID(), target: { kind: 'area', source: 'vault', id: 'Areas/Home.md' },
-    text: 'Sweep the porch', contexts: [] };
-  this.installation.host.bb.storage.database().prepare(`INSERT INTO gtd_mutations (request_id, caller, command, scope, target, state, retry_at)
-    VALUES (?, 'inbox-zero', ?, '["obsidian","vault","Projects","Areas",true]', '["vault","Areas/Home.md"]', 'pending', 0)`)
-    .run(command.requestId, JSON.stringify(command));
 });
 Then('the Projects are imported, the Area import waits naming {string}, and the vault is unchanged',
   async function (this: UpgradeWorld, category: string) {

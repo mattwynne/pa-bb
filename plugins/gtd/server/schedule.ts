@@ -8,7 +8,7 @@ import type { ThreadLinkRecord } from '../application/thread-links.ts';
 type Starts = (typeof jobTable)[Job]['starts'];
 const everyMinute = '* * * * *';
 /** BB schedules another module registers, through `recorded`. */
-const registeredElsewhere: Starts[] = ['flow-history', 'deliver-mutations'];
+const registeredElsewhere: Starts[] = ['flow-history'];
 type Seen = { generation: string; version: string }[];
 type Work = { writes: Writes; imports: Imports; ready: Readiness; sync: ObsidianSync; production: { syncScheduledPage(signal: AbortSignal): Promise<Seen> };
   threadRecord: Pick<ThreadLinkRecord, 'refresh'> };
@@ -19,7 +19,7 @@ type Work = { writes: Writes; imports: Imports; ready: Readiness; sync: Obsidian
  */
 export function jobSchedule(bb: BbPluginApi, record: Checks, { writes, imports, ready, sync, production, threadRecord }: Work) {
   return {
-    /** The plugin API core/flow.ts and core/mutations.ts schedule through: their runs are recorded as their jobs. */
+    /** The plugin API core/flow.ts schedules through: its runs are recorded as its job. */
     recorded: recording(bb, record, Object.fromEntries((Object.entries(jobTable) as [Job, (typeof jobTable)[Job]][])
       .filter(([, { starts }]) => registeredElsewhere.includes(starts)).map(([job, { starts }]) => [starts, job]))),
     /** Each minute, and once at start, reactivate deferred Projects that are due. */

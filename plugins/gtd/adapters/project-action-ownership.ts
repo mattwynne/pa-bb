@@ -14,7 +14,7 @@ import { readVaultInventory, vaultRpc } from './obsidian.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import type { SqliteAreas } from './area-sqlite.ts';
 
-type LegacyEvidence = { held: boolean; revision: string };
+type LegacyEvidence = { held: boolean };
 
 /**
  * GTD's ownership of the Actions in Project and Area notes, put together from its parts. This is the one place that
@@ -30,7 +30,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const db = bb.storage.database();
   const registry = productionActionRegistry(db);
   const { put } = registry;
-  const { actions, requests: { find, pending, settle, recordSave }, ownsProject, owner, current, undelivered, localRow, initializeLocalActions,
+  const { actions, requests: { pending, settle, recordSave }, ownsProject, owner, current, undelivered, localRow, initializeLocalActions,
     localActions, changeLocal, takeAction } = ownerActions({ db, registry: { put, page: registry.page, generation: registry.generation }, catalog, areas });
   const tails = new Map<string, Promise<unknown>>();
   function serial<T>(generation: string, run: () => Promise<T>) {
@@ -72,7 +72,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     delivery: { forgetLeftForLater: delivery.forgetLeftForLater, leftForLater: delivery.leftForLater },
     owners: { undelivered, ownsProject, current }, catalog, noteEdits,
     log: { info: message => bb.log.info(message), warn: message => bb.log.warn(message) }, now });
-  return { request: find, status, guardedSdk, undelivered,
+  return { status, guardedSdk, undelivered,
     importCatalog, importAreas, holdOwner, rebind, follow, attach, takeAction, localRow, localActions, changeLocal, initializeLocalActions,
     sync, syncScheduledPage,
   };

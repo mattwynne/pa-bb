@@ -72,6 +72,11 @@ Feature: An existing installation upgrades itself
     When GTD starts on the new version
     Then the import waits because "Paint the fence" has a note_layout problem
 
+  Scenario: A Project note with a change Obsidian has still to save waits
+    Given an installation where Obsidian is still saving a change to "Paint the fence"
+    When GTD starts on the new version
+    Then the import waits because "Paint the fence" has a pending_change problem
+
   Scenario: An import that waited for Obsidian completes once Obsidian is ready
     Given the vault cannot be read completely
     And GTD starts on the new version
@@ -110,7 +115,6 @@ Feature: An existing installation upgrades itself
       | an Area's TODO section cannot be read exactly           | todo_unreadable   |
       | GTD holds an Area's Actions under another Area's ID     | owner_mismatch    |
       | GTD holds Actions for an Area note that has gone        | owner_unmatched   |
-      | an Action for an Area is still waiting to be saved      | pending_change    |
 
   Scenario: An unfinished Area rename is history
     Given an installation with an unfinished legacy rename of "Areas/Home.md" to "Areas/House.md"

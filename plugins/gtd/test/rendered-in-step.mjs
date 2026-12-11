@@ -7,8 +7,8 @@ const minute = 60_000;
 const page64 = (panel, id) => `/plugins/gtd/${panel}/${Buffer.from(JSON.stringify(['one', id])).toString('base64url')}`;
 const panels = { project: 'projects', area: 'areas', person: 'people' };
 const intervals = { listings: minute, projection: minute, people_follow: minute, people_versions: 5 * minute, standards: 5 * minute,
-  todo_audit: minute, conversations: minute, imports: minute, plugin_requests: minute, reactivation: minute, history: 60 * minute };
-const unrecorded = ['plugin_requests', 'reactivation', 'history'];
+  todo_audit: minute, conversations: minute, imports: minute, reactivation: minute, history: 60 * minute };
+const unrecorded = ['reactivation', 'history'];
 
 /** The view GTD returns in each state the review covers. */
 export function inStepView(state, now = Date.now()) {

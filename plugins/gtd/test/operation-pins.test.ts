@@ -1,10 +1,9 @@
-// Answers of the Action and plugin-request operations that are hard to reach through a front door: a thread start whose
-// in-progress write fails, a conversion GTD had already made, the undo cap, an undo whose restore is not confirmed, a
-// change naming an addition from another generation of the list, and the import's ownership evidence.
+// Answers of the Action operations that are hard to reach through a front door: a thread start whose in-progress write
+// fails, a conversion GTD had already made, the undo cap, an undo whose restore is not confirmed, and the import's
+// ownership evidence.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { actionOperations, type ActionChangeInput, type ActionPorts } from '../application/action-operations.ts';
-import { pluginRequestOperations, type PluginRequest, type PluginRequestPorts } from '../application/plugin-requests.ts';
 
 const signal = new AbortController().signal;
 const target = { kind: 'project' as const, source: 'vault', id: 'project-fence' };
@@ -68,57 +67,20 @@ test('an undo whose restore is not confirmed answers unavailable, and its token 
   }
 });
 
-function requests(options: { listState?: string; addedGeneration?: string } = {}) {
-  const changes: unknown[] = [];
-  const addition: PluginRequest = { requestId: 'add-1', kind: 'add_action', target, text: 'Paint the fence' };
-  const ports = {
-    ...admitted, closing: () => false, scope: () => ({ source: 'vault' }), areasImported: () => true,
-    queue: () => ({ request: (_caller: string, id: string) => id === 'add-1' ? { scope: 'gtd-catalog', command: addition } : undefined }),
-    withContexts: (text: string) => text,
-    lists: { owner: () => ({ generation: 'g1' }), request: () => ({ generation: options.addedGeneration ?? 'g1', action_id: 'action-1' }),
-      change: (_id: string, _target: unknown, change: unknown) => { changes.push(change); return options.listState ?? 'local'; } },
-  } as unknown as PluginRequestPorts;
-  return { operations: pluginRequestOperations(ports), changes };
-}
-
-test('a delivery whose adding request belongs to another generation of the list needs attention and changes nothing', async () => {
-  const add: PluginRequest = { requestId: 'r1', kind: 'add_action', target, text: 'Wash the brushes' };
-  const byAddition: PluginRequest = { requestId: 'r2', kind: 'change_action', action: { addedBy: 'add-1' }, status: 'done' };
-  for (const [command, scope, prepared, options, expected, changed] of [
-    [add, 'gtd-catalog', null, {}, 'applied', 1],
-    [byAddition, 'gtd-catalog', null, {}, 'applied', 1],
-    [byAddition, 'gtd-catalog', null, { addedGeneration: 'g0' }, 'needs_attention', 0],
-    [add, 'gtd-catalog', null, { listState: 'unchanged' }, 'applied', 1],
-    [add, 'gtd-catalog', null, { listState: 'needs_attention' }, 'needs_attention', 1],
-    [add, 'gtd-catalog', null, { listState: 'changed' }, 'needs_attention', 1],
-  ] as const) {
-    const { operations, changes } = requests(options);
-    assert.equal(await operations.deliver(command, scope, 'inbox-zero', prepared, signal), expected, JSON.stringify([command.kind, scope, prepared, options]));
-    assert.equal(changes.length, changed);
+test('ownership evidence: an open undo touching the note, its folder or a note inside it holds the import until it closes', async () => {
+  // An undo window is kept against the ID of the list's owner. IDs spelled as paths show how a note's path is matched.
+  const owners = ['Projects/Café.md', 'projects/cafe\u0301', 'Projects', 'Projects/Café/Notes.md', 'Projects/Cafés.md', 'Areas'];
+  const held = [];
+  for (const owner of owners) {
+    const { operations } = actions({ owner: () => owner } as Partial<ActionPorts<ActionChangeInput>>);
+    await operations.convertToProject({ ...target, line: 1, version: 'v1', name: 'Paint' }, signal);
+    held.push(operations.ownershipEvidence({ source: 'vault', path: 'Projects/Café.md' }).held);
+    assert.equal(operations.ownershipEvidence({ source: 'other', path: 'Projects/Café.md' }).held, false);
   }
-});
-
-test('ownership evidence: a request touching the note, its folder or a note inside it holds the import; an open undo does not', async () => {
-  const { operations: undo, at } = actions();
-  await undo.convertToProject({ ...target, line: 1, version: 'v1', name: 'Paint' }, signal);
-  for (const held of [false, true]) {
-    let touches: (path: unknown) => boolean = () => false;
-    const evidence = pluginRequestOperations({
-      queue: () => ({ ownershipEvidence: (_source: string, given: (path: unknown) => boolean) => {
-        touches = given;
-        return { held, rows: [{ id: 'r1' }] };
-      } }),
-      undoOpen: undo.undoOpen, digest: (value: string) => 'digest:' + value,
-    } as unknown as PluginRequestPorts).ownershipEvidence;
-    assert.deepEqual(evidence({ source: 'vault', path: 'Projects/Café.md' }), { revision: 'digest:[{"id":"r1"}]', held });
-    assert.deepEqual(['Projects/Café.md', 'projects/cafe\u0301', 'Projects', 'Projects/Café/Notes.md', 'Projects/Cafés.md', 'Areas', 42]
-      .map(touches), [true, true, true, true, false, false, false]);
-    // An undo window is kept against the Project's ID, so it holds only a path spelled as that ID.
-    assert.deepEqual(evidence({ source: 'vault', path: 'project-fence.md' }).held, true);
-    assert.deepEqual(evidence({ source: 'other', path: 'project-fence.md' }).held, held);
-  }
+  assert.deepEqual(held, [true, true, true, true, false, false]);
+  const { operations, at } = actions();
+  await operations.convertToProject({ ...target, line: 1, version: 'v1', name: 'Paint' }, signal);
+  assert.deepEqual(operations.ownershipEvidence({ source: 'vault', path: 'project-fence.md' }), { held: true });
   at(1_000 + 60_000);
-  const closed = pluginRequestOperations({ queue: () => ({ ownershipEvidence: () => ({ held: false, rows: [] }) }),
-    undoOpen: undo.undoOpen, digest: (value: string) => value } as unknown as PluginRequestPorts).ownershipEvidence;
-  assert.deepEqual(closed({ source: 'vault', path: 'project-fence.md' }), { revision: '[]', held: false });
+  assert.deepEqual(operations.ownershipEvidence({ source: 'vault', path: 'project-fence.md' }), { held: false });
 });

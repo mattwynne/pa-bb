@@ -84,7 +84,7 @@ export const jobWords: Record<string, string> = {
   standards: 'reading changed Standards', todo_audit: 'reading the actions in Project and Area notes',
   conversations: 'reading changed conversations', thread_links: 'refreshing GTD\'s copy of its linked BB threads',
   imports: 'the first import from Obsidian',
-  plugin_requests: 'saving requests from other plugins', reactivation: 'reactivating deferred projects',
+  reactivation: 'reactivating deferred projects',
   history: 'recording the hourly flow history',
 };
 /** How a check's last run ended, in the owner's words. */

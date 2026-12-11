@@ -143,9 +143,13 @@ export function actionOperations<C extends ActionChangeInput>(ports: ActionPorts
         const state = ports.change('direct:' + operationId, undo.target, { ...undo.target, operation: 'add', text: body, contexts: names }, signal);
         return { state: state === 'local' || state === 'applied' ? 'restored' as const : 'unavailable' as const };
       }),
-    /** Whether an undo window still open touches a note, which makes the one-time import wait. */
-    undoOpen: (source: string, touches: (path: unknown) => boolean) =>
-      [...removals.values()].some(row => row.expiresAt > ports.now() && row.target.source === source && touches(row.target.id)),
+    /** Whether an undo window still open touches a note, its folder or a note inside it, which makes the one-time import wait. */
+    ownershipEvidence({ source, path }: { source: string; path: string }) {
+      const key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
+      const touches = (value: string) => [path, path.slice(0, -3)].some(candidate =>
+        key(value) === key(candidate) || key(value).startsWith(key(candidate) + '/') || key(candidate).startsWith(key(value) + '/'));
+      return { held: [...removals.values()].some(row => row.expiresAt > ports.now() && row.target.source === source && touches(row.target.id)) };
+    },
     /** Start a personal thread working on an Action and mark the Action in progress. Each request starts at most one. */
     startThread: ({ kind, source, id, requestId, version, line }: Target & { requestId: string; version: string; line: number },
       signal: AbortSignal) => withWrite(async () => {

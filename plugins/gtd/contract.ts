@@ -82,22 +82,6 @@ export const actionTarget = reference.extend({ kind: z.enum(['project', 'area'])
 const versionedAction = actionTarget.extend({ line: actionLine, version: noteHash });
 export const openActionStatus = z.enum(openActionStatuses);
 export const actionStatus = z.enum(actionStatuses);
-const mutationRequest = z.strictObject({ requestId: z.uuid() });
-export const projectCommand = mutationRequest.extend({
-  area: reference, projectId: reference.shape.id, name: projectName,
-});
-export const addActionCommand = mutationRequest.extend({
-  target: actionTarget, text: actionText, contexts: actionContexts.optional(), afterProject: z.uuid().optional(),
-});
-export const changeActionCommand = mutationRequest.extend({
-  action: z.union([z.strictObject({ addedBy: z.uuid() }), z.strictObject({ target: actionTarget, text: standardText.min(1) })]),
-  status: actionStatus,
-});
-export const mutationCommand = z.discriminatedUnion('kind', [
-  projectCommand.extend({ kind: z.literal('project') }),
-  addActionCommand.extend({ kind: z.literal('add_action') }),
-  changeActionCommand.extend({ kind: z.literal('change_action') }),
-]);
 const actionEdit = z.strictObject({
   line: actionLine, version: noteHash, text: actionText.optional(), contexts: actionContexts.optional(),
   status: actionStatus.optional().describe('Set the action state. Supply status or complete.'),

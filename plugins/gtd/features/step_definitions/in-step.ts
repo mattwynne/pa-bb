@@ -9,10 +9,12 @@ type InStepWorld = GtdWorld & { installation?: Installation; now: number; logged
   /** Notes moved aside by a sync conflict, with their text. */
   moved?: [string, string][];
   /** How many checked reads Obsidian had refused for a sync conflict. */
-  asked?: number };
+  asked?: number;
+  /** A stored job run, as it was before GTD started. */
+  stored?: Record<string, unknown> };
 const view = (world: InStepWorld) => world.installation!.rpcCall('readInStep', {}) as Promise<any>;
 const minute = 60_000;
-const minuteJobs = ['listings', 'projection', 'people_follow', 'todo_audit', 'conversations', 'thread_links', 'plugin_requests', 'reactivation'];
+const minuteJobs = ['listings', 'projection', 'people_follow', 'todo_audit', 'conversations', 'thread_links', 'reactivation'];
 const edit = (world: InStepWorld, path: string, change: (note: string) => string) => {
   const notes = world.installation!.notes, before = notes.get(path)!, after = change(before);
   assert.notEqual(after, before, path);
@@ -22,7 +24,7 @@ const project = 'Projects/Paint the fence.md', home = 'Areas/Home.md';
 async function checks(world: InStepWorld) {
   const { behavior } = world.installation!.host.harness;
   // Two passes, as the minute's schedule gives a change written in one pass the next to settle.
-  for (const name of ['production-action-delivery', 'production-action-delivery', 'deliver-mutations', 'project-reactivation', 'flow-history'])
+  for (const name of ['production-action-delivery', 'production-action-delivery', 'project-reactivation', 'flow-history'])
     await behavior.runSchedule(name);
 }
 async function standard(world: InStepWorld, text: string) {
@@ -201,6 +203,26 @@ Then("catalog status still reports each job's last run", async function (this: I
   const { checks: status } = await this.installation!.cli('catalog', 'status');
   assert.deepEqual(status.jobs.filter((job: any) => job.intervalMs === minute && job.job !== 'imports' && job.finishedAt === null)
     .map((job: any) => job.job), []);
+});
+// A row an earlier version left in GTD's record of job runs, for a job it no longer has.
+const oldJob = 'plugin_requests';
+const oldRun = (world: InStepWorld) => world.installation!.host.bb.storage.database()
+  .prepare('SELECT * FROM gtd_job_runs WHERE job = ?').get(oldJob) as Record<string, unknown> | undefined;
+Given("GTD's record still holds the last run of the request queue job an earlier version had, a day ago", function (this: InStepWorld) {
+  const at = this.now - 24 * 60 * minute;
+  this.installation!.host.bb.storage.database().prepare('INSERT OR REPLACE INTO gtd_job_runs VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(oldJob, at, at + 400, null, 400, 'not_recorded', at + 400);
+  this.stored = oldRun(this);
+});
+Then('neither the view, the agent tool nor catalog status names that job, and nothing is overdue', async function (this: InStepWorld) {
+  const read = await view(this), tool = await this.installation!.tool('gtd_read_in_step', {});
+  const { checks: status } = await this.installation!.cli('catalog', 'status');
+  for (const jobs of [read.jobs, tool.jobs, status.jobs]) assert.deepEqual(jobs.filter((job: any) => job.job === oldJob || job.overdue), []);
+  assert.deepEqual([read.overdue, tool.overdue], [[], []]);
+  for (const text of [JSON.stringify(read), JSON.stringify(tool), JSON.stringify(status)]) assert.ok(!text.includes(oldJob));
+});
+Then("GTD's record still holds that run, unchanged", function (this: InStepWorld) {
+  assert.deepEqual(oldRun(this), this.stored);
 });
 Then('that pass logged nothing', function (this: InStepWorld) {
   assert.deepEqual(this.installation!.host.harness.inspection.logEntries.slice(this.logged), []);

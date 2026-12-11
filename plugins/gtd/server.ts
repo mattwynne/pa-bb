@@ -33,7 +33,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: Dependencies, react
   // Built in the order their schedules, events and shutdown steps register.
   const people = personSurface(view, gtd);
   const projects = projectSurface(view, gtd);
-  // Cycle: an action tool reports to thread suggestions, which are built after the action queue's schedule.
+  // Cycle: an action tool reports to thread suggestions, which are built after the actions module.
   const actions = actionSurface(view, gtd, projects, (...args) => threads.suggestions.observeAction(...args));
   const mail = correspondenceSurface(view, gtd);
   const threads = threadSurface(view, gtd, actions);

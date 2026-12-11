@@ -99,7 +99,7 @@ export function ownerImports({ catalog, areas, registry, access, snapshot, listi
         if (parent) await add(posix.basename(ref.replace(/\/$/u, ''), '.md'), ref, parent.area.id, undefined, []);
         else if (!within(ref)) problems.push({ title: posix.basename(ref, '.md'), reason: 'area_outside_areas' });
       }
-      // A request accepted before the import that touches an Area must settle first.
+      // An Area a conversion's open undo window touches waits for it to close.
       for (const { area, path } of candidates)
         if (legacyEvidence({ ...scopeOf(selected), path, kind: 'area', areaId: area.id, fingerprint: '' }).held)
           problems.push({ title: area.title, reason: 'pending_change' });
@@ -120,7 +120,7 @@ export function ownerImports({ catalog, areas, registry, access, snapshot, listi
         const generation = randomUUID();
         if (!note) initializeLocalActions(selected, area.id, generation, 'area', path);
         else activate({ binding: { ...scopeOf(selected), path, kind: 'area', areaId: area.id, ...(undeclared ? { undeclared: true as const } : {}),
-          fingerprint: access }, note, values, legacyRevision: '', identityRevision: '' }, generation);
+          fingerprint: access }, note, values, identityRevision: '' }, generation);
         return { area, path, aliases, generation };
       }), toId => catalog.rewriteAreas(toId));
       return { state: 'imported' as const, ...imported };
