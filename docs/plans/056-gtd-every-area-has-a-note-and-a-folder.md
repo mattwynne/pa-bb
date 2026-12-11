@@ -1,6 +1,6 @@
 # 056 — Every Area has a note and a folder
 
-**Status** · 18a built, reviewed and tried on copies; go-live waits for the owner's word. 18b (folders) to follow. Amends [037](037-gtd-areas-saved-in-gtd.md)'s decision that GTD never creates an Area note.
+**Status** · 18a built, reviewed and tried on copies; going live. 18b (folders) to follow. Amends [037](037-gtd-areas-saved-in-gtd.md)'s decision that GTD never creates an Area note.
 
 The owner's rule is that an Area has a note *and* a folder. GTD holds every Area in its own catalog ([037](037-gtd-areas-saved-in-gtd.md)), so GTD's projector is the one to make what is missing:
 
@@ -15,7 +15,7 @@ Each is made once and never forced back. Nothing is written over anything, the f
 1. **Created once.** GTD makes an Area's landing note once. A note the owner later removes is not made again; the Area waits as any Area whose note has gone does (`note_missing`).
 2. **Never over anything.** Where another note or folder already has the name, or another Area once held it, GTD makes nothing and holds `destination_occupied`.
 3. **A note already there with the Area's own ID is its note.** A folder-only Area that finds a note at its reserved name carrying its ID adopts it: GTD records the path, the Area is no longer only a folder, and its Actions are bound to the note. The name is compared as GTD compares paths, so a difference of letter case alone is the same name. Nothing is created.
-4. **On adoption, GTD's Actions are the truth.** A task line with the words of an Action GTD holds is that Action, and GTD writes it as it holds it. A task line GTD does not hold is taken in as a new Action, as an edit made in Obsidian is ([044](044-gtd-todo-edit-taken-in.md)). Nothing in the note is deleted.
+4. **On adoption, GTD's Actions are the truth, and the note keeps every line.** A task line with the words of an Action GTD holds is that Action, and takes GTD's tick and contexts: the note could not be edited while GTD held the Area without it, so GTD is the later record. A task line GTD does not hold today becomes a new Action, as an edit made in Obsidian is ([044](044-gtd-todo-edit-taken-in.md)), even one with the words of an Action deleted in GTD; the owner can delete it again. Adoption never holds for a line and never removes one. GTD logs the counts, never the text: `GTD ownership stage=bind outcome=taken_in matched=… rewritten=… new=…`.
 5. **On adoption, the note's Standard is taken in.** GTD holds no Standard for a folder-only Area; the note's Standard becomes the Area's through the existing Standards take-in. GTD never writes an empty Standard or removes the section.
 6. **An unresolved sync conflict holds, in words the owner can act on.** When Obsidian has an unresolved sync conflict on the reserved name, GTD makes nothing and holds `conflict`: "Obsidian has an unresolved sync conflict on the Area note. GTD keeps its own copy and leaves the note alone until the conflict is resolved in Obsidian." GTD reads the name first, so no refused create is sent each pass. Obsidian also refuses a create where a file already is, with the same reason; GTD reads the name again after such a refusal and holds `destination_occupied` when a note is there.
 7. **An Area whose folder has gone gets no note.** It holds `folder_missing`: "The Area's folder is missing in Obsidian. GTD keeps the Area and makes its note beside the folder if the folder returns."
@@ -71,7 +71,7 @@ Compared with the build before the slice, by capturing every registration in a f
 
 Each build was tried on fresh copies of the owner's database and the vault's Areas, Projects, People and Contexts folders, with the real Obsidian plugin writing only into the copy, through one full audit rotation and then a second.
 
-- **The vault as it is.** The owner's folder-only Area's note exists only as two sync-conflict copies. The final build created nothing, changed no file and sent no create; the Area holds `conflict` and the out-of-step view shows that one hold. A second rotation changed nothing.
+- **The vault as it is.** The owner's folder-only Area's note exists only as two sync-conflict copies. The final build created nothing, changed no file and sent no create; the Area holds `conflict` and the out-of-step view shows that one hold. A second rotation changed nothing. While the hold lasts, each projection pass logs one `held` warning and lists the Areas folder once.
 - **The conflict resolved, in the copy only.** Standing in for the owner, the later conflict copy was copied to the note's name and both copies were removed. The final build created 0 notes and adopted 1. No file or folder changed and nothing was written. The note has 55 lines and six headings including TODO. Its 8 task lines equal GTD's 8 Actions in order and in done state, and it has no task line GTD does not hold. Its one-line Standard was taken in. A second rotation changed nothing, and the out-of-step view agrees with no holds.
 
 ## Inbox Zero
@@ -94,7 +94,7 @@ A read-only survey found where GTD still shows a sync conflict on a note as a no
 - **People** reads do not ask Obsidian to check for a conflict, so the note's own file is taken in; a People note left only as conflict copies shows as missing.
 - **The out-of-step view's "gone"** and everything driven by the folder listing: Obsidian's listing does not show a note left only as conflict copies, so it shows as missing, and its `conflict` hold is hidden behind "gone".
 
-The take-ins could reuse the `conflict` words in a few lines each; People and the listing need Obsidian to report conflicted paths.
+These move to 18b, where the Obsidian plugin changes anyway: the two take-ins will hold with the `conflict` words, and Obsidian will report conflicted paths so the listing and the out-of-step view can tell a conflict from a missing note. People stays a known gap.
 
 ## 18b — folders
 
@@ -103,11 +103,13 @@ Not yet built. Agreed:
 - A note-only Area, and a new Area, get their companion folder beside the note, once; a new column records that it was made. A folder the owner deletes is never made again, even on a rename, and is not held.
 - A child Area gets its folder beside the child's note.
 - The Obsidian plugin gains a folder create that only GTD may call, with no tool or panel control and no names or paths in its logs. Where Obsidian lacks it, GTD holds in words and never fails.
+- The Standards and conversations take-ins hold an unresolved sync conflict as `conflict`, and Obsidian's listing reports conflicted paths so the out-of-step view can tell a conflict from a missing note ([Sync conflicts elsewhere in GTD](#sync-conflicts-elsewhere-in-gtd)).
 - The Obsidian plugin is reloaded only on the owner's word.
 
 ## Known gaps
 
-- **A note that had gone before the Area import is made again.** Plan 037 kept an Area's Actions when its note had gone before GTD held Areas; 18a makes that note, with its Actions. A note the owner removes after GTD made it is not made again.
+- **A note that had gone before the Area import is made again, by choice.** Plan 037 kept an Area's Actions when its note had gone before GTD held Areas; 18a makes that note, with its Actions, because every Area has a note. A note the owner removes after GTD made it is not made again.
+- **A line that differs from one of GTD's Actions only in letter case becomes a second Action** on adoption, and GTD then writes its own line too, so the note shows both.
 - **An Area held `folder_missing` is checked each pass,** with a listing of the Areas folder each time, until its folder returns.
 - **A note without an ID at the reserved name is not adopted.** It holds `destination_occupied`; the owner can add the Area's ID or rename it.
 - **A child Area that is only a folder** (from the import, where a Project linked to a nested folder) and whose parent Area is then renamed is held each pass. None exists on the owner's installation.
@@ -117,11 +119,23 @@ Not yet built. Agreed:
 
 ## Review
 
-To follow.
+An independent read-only review read the change twice: the landing note, then adoption, the binding and the conflict holds. It found no way for GTD to write over, move or merge into a note or folder, or to touch anything inside the folder. What it found, and what was done:
+
+- **Task lines typed into a new note before GTD bound to it stopped delivery** as "a fault in GTD". Binding now takes them in (decision 4).
+- **A folder that had gone was reported as a missing note.** It now holds `folder_missing` with its own words.
+- **A note with the Area's ID in another letter case was not adopted,** and the advice told the owner to give up their own note. It is now adopted, and keeps its name when the Area is projected again (decision 9).
+- **Paths were compared exactly in two checks,** so a Unicode or letter-case difference could hold GTD's own note. They are compared as GTD compares paths.
+- **Another note declaring the Area's ID was reported as an occupied name.** It holds `duplicate_id`.
+- **Adoption skipped the check that another Area once held the name.** It no longer does.
+- **A create Obsidian refused because a file was there would have read as a sync conflict.** GTD reads the name again first.
+- **On adoption, a matched line's tick and contexts take GTD's values, and a line with the words of an Action deleted in GTD becomes a new Action.** Both are chosen behaviour (decision 4), now logged as counts.
+- **A note that had gone before the Area import is made again,** and the rest of the [known gaps](#known-gaps) are recorded there.
 
 ## Rendered review
 
-To follow.
+No page changed in this slice: no panel source changed. The default rendered run was made in a disposable BB with synthetic data, at 1280 and 390 px, on the build before the slice and the build after, with the same review script, which now also captures the page of an Area that is only a folder. Both builds passed with the same check lines. The folder-only Area page reads the same on both builds at both widths; of 206 screenshots, 117 differ in pixels, as in earlier slices' paired runs, from toasts, fades and generated IDs.
+
+The out-of-step view's new words are pinned by the hold-words test and the installation scenarios, not by the rendered run, which answers the view from fixtures. `person-avatar` and `flow-history` show no screen this slice touches and were not run. `native-refresh` needs Obsidian Desktop and cannot run here.
 
 ## Go-live
 
