@@ -850,7 +850,7 @@ test('roles: reading them on a Project or Area, and every outcome of a change', 
   const caller = new AbortController();
   const listed = await timeouts(t, () => answer(d, d.tool('gtd_update_relationships', { ...P, requestId: randomUUID(),
     changes: [{ person: 'People/Kit Example.md', operation: 'set', role: 'Helper' }] }, 'thr_caller', caller.signal)));
-  assert.deepEqual(listed, { value: quiet({ outcome: 'not_saved', reason: 'person_missing' }), timeouts: [] });
+  assert.deepEqual(listed, { value: quiet({ outcome: 'not_saved', reason: 'person_missing' }), timeouts: [30_000] });
   // Obsidian is asked for the People folder's notes with their ID and contact reference only, under the caller's signal.
   assert.deepEqual(out.made(), [['vaultInventory', { vaultId: source, root: '', folders: ['People'], metadataFolders: ['People'], metadataDepth: 1,
     fields: ['id', 'contact_id'] }]]);
@@ -1245,4 +1245,21 @@ test('a photo save whose 30 seconds pass is uncertain and sent once, before or a
     if (order === 'after_attachment') assert.deepEqual([await shown(), attachments()], [before, [...kept, alone].sort()]);
     if (order === 'late') assert.deepEqual(await shown(), [landed, sha(d.installation.notes.get(avery)!)]);
   }
+});
+
+test('a role change whose People listing passes 30 seconds is not saved, with one line, and the listing is not repeated', held, async t => {
+  const { d, out, fence } = await people(t);
+  const clock = limitClock(t, [30_000]);
+  out.listings = true;
+  // Obsidian never answers the People listing.
+  out.hold('vaultInventory');
+  t.after(() => out.release());
+  const change = d.tool('gtd_update_relationships', { kind: 'project', source, id: fence, requestId: randomUUID(),
+    changes: [{ person: 'People/Kit Example.md', operation: 'set', role: 'Helper' }] });
+  await until(() => out.calls.length === 1);
+  clock.run(30_000, 0);
+  assert.deepEqual(await answer(d, change), logged({ outcome: 'not_saved', reason: 'unavailable' }, 'warn GTD time_limit service=obsidian operation=vaultInventory'));
+  assert.deepEqual([out.made().map(([method]) => method), clock.set()], [['vaultInventory'], [30_000]]);
+  // Nothing changed in GTD.
+  assert.deepEqual((await d.tool('gtd_list_relationships', { kind: 'project', source, id: fence })).relationships.map((row: { notePath: string }) => row.notePath), [jo]);
 });

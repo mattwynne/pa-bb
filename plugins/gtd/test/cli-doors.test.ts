@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
-import { doors, source, type Doors } from './doors.ts';
+import { doors, limitClock, source, type Doors } from './doors.ts';
 
 type Pin = { exitCode: number; stdout: string; stderr: string; logs: string[] };
 const pinsFile = new URL('./cli-doors.pins.json', import.meta.url);
@@ -482,4 +482,29 @@ test('every command after shutdown begins', async t => {
   await holding;
   await disposing;
   a.check('shutdown');
+});
+
+test('sources whose vault list passes 30 seconds answers that the source is unavailable, with one line, and is not repeated', async t => {
+  let holding = false;
+  const asked: string[] = [];
+  const d = await doors(vault, { rpc: call => {
+    if (!holding || call.pluginId !== 'obsidian' || call.method !== 'vaultLocations') return undefined;
+    asked.push(call.method);
+    // Obsidian never answers.
+    return new Promise(() => {});
+  } });
+  t.after(() => d.dispose());
+  const clock = limitClock(t, [30_000]);
+  holding = true;
+  for (const [n, argv] of [[0, ['sources']], [1, ['sources', '--json']]] as const) {
+    // With the caller's signal and without: 30 seconds either way.
+    const run = d.installation.host.harness.behavior.runCli([...argv], n ? { signal: new AbortController().signal } : {});
+    for (let turn = 0; asked.length <= n; turn++) { assert.ok(turn < 1000); await setImmediate(); }
+    clock.run(30_000, n);
+    const result = await run;
+    assert.deepEqual([result.exitCode, result.stderr, d.logs()], [1,
+      'GTD source unavailable. (Check the selected source in Obsidian settings. Keep its configuration; no project data was changed.)\n',
+      ['warn GTD time_limit service=obsidian operation=vaultLocations']]);
+  }
+  assert.deepEqual([asked, clock.set()], [['vaultLocations', 'vaultLocations'], [30_000, 30_000]]);
 });

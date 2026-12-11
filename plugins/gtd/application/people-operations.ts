@@ -386,7 +386,8 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
         : { outcome: 'not_saved', reason: outcome.state } as const;
     } catch (error) {
       const { code } = safeError(error, signal);
-      ports.diagnose('relationships_write', code);
+      // A People listing whose limit ran out has its own line.
+      if (!(error instanceof TimeLimitReached)) ports.diagnose('relationships_write', code);
       return { outcome: 'not_saved', reason: code === 'invalid_source' ? 'invalid' : 'unavailable' } as const;
     }
   });

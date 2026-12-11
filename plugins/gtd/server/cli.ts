@@ -1,6 +1,8 @@
 import { actionCommands } from '../core/action-tools.ts';
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { connectedVaults } from '../adapters/obsidian.ts';
+import { withinLimit } from '../adapters/time-limit.ts';
+import { TimeLimitReached } from '../domain/errors.ts';
 import { browseInput, safeChangeError } from '../core/project-changes.ts';
 import { reference } from '../contract.ts';
 import { areaListInput } from '../core/model.ts';
@@ -124,9 +126,15 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
     } }),
     sources: cliCommand({ summary: 'List connected Obsidian vault IDs for GTD setup (read-only)', options: { json: { type: 'boolean', description: 'Emit machine-readable sources' } }, async run(input, context) {
       try {
-        const vaults = await connectedVaults(guarded.sdk, context.signal ?? AbortSignal.timeout(30000));
+        // Obsidian's vault list has 30 seconds, with or without the caller's signal.
+        const vaults = await withinLimit(guarded.log, { service: 'obsidian', operation: 'vaultLocations', ms: 30_000 },
+          context.signal ?? new AbortController().signal, limited => connectedVaults(guarded.sdk, limited));
         return { exitCode: 0, stdout: input.options.json ? JSON.stringify({ backend: 'obsidian', sources: vaults }) : vaults.length ? vaults.map(vault => `${vault.id}\t${JSON.stringify(vault.name)}\t${vault.available ? 'locally available' : 'unavailable'}`).join('\n') + '\n' : 'No connected vaults. Connect a vault in Obsidian settings first.\n' };
-      } catch (error) { const safe = safeError(error, context.signal); diagnose('sources', safe.code); throw new PluginCliError(safe.message, { code: safe.code, hint: safe.hint }); }
+      } catch (error) {
+        const safe = safeError(error, context.signal);
+        if (!(error instanceof TimeLimitReached)) diagnose('sources', safe.code);
+        throw new PluginCliError(safe.message, { code: safe.code, hint: safe.hint });
+      }
     } }),
     projects: cliCommand({ summary: 'List projects, grouped by status; defaults to all statuses', options: {
       status: { type: 'enum', values: ['all', ...statuses], description: 'Filter by Project status' },

@@ -27,7 +27,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     research: bioResearcher(dependencies?.researchBio ?? researchPersonBio(guarded, dependencies?.publicRead)), publicLinks, citable,
     newId: () => randomUUID(), now: () => Date.now(), writes, noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
     roleTarget: roleTarget({ project: localProject, area: localArea }), hold: id => inStepView.hold(id, 'relationships'),
-    peopleNotes: peopleFolderNotes({ configured, backendFor }), diagnose,
+    peopleNotes: peopleFolderNotes({ configured, backendFor, log: guarded.log }), diagnose,
     roleOwner: roleOwnerTitle({ project: localProject, area: id => areaCatalog.resolve(id) }),
     links: { person: (source, id) => panelHref(recordDestination('people', source, id)),
       note: (path, selection) => obsidianNoteLink(choices.vaults, selection, path) },

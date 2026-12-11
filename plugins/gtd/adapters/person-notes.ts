@@ -8,8 +8,8 @@ import { ObsidianBackend, relativeFolder, vaultRpc } from './obsidian.ts';
 import { scopeFor, type Config } from './settings.ts';
 import { withinLimit } from './time-limit.ts';
 
-/** A command's read of a People note has 15 seconds; a save has 30, after which it is uncertain. */
-const readLimit = 15_000, saveLimit = 30_000;
+/** A command's read of a People note has 15 seconds; a save has 30, after which it is uncertain; a role change's People listing 30. */
+const readLimit = 15_000, saveLimit = 30_000, listLimit = 30_000;
 
 /** People notes in Obsidian, in the vault the settings name, as commands read them; each command's call within its own limit. */
 export function personNotes(sdk: BbPluginApi['sdk'], log: Pick<BbPluginApi['log'], 'warn'>) {
@@ -52,12 +52,15 @@ export function obsidianNoteLink(vaults: { selection: string; name: string; root
  * The notes in the People folder now, from the configured vault, with the key of the settings they were listed under;
  * and that key now, so a listing made under settings that have since changed can be refused.
  */
-export function peopleFolderNotes<S extends { key: string }>({ configured, backendFor }: { configured(folder: 'projectsFolder'): Promise<S>;
-  backendFor(selection: S): { readPeople(signal: AbortSignal): Promise<{ complete: boolean; notes: PersonEntry[] }> } }) {
+export function peopleFolderNotes<S extends { key: string }>({ configured, backendFor, log }: { configured(folder: 'projectsFolder'): Promise<S>;
+  backendFor(selection: S): { readPeople(signal: AbortSignal): Promise<{ complete: boolean; notes: PersonEntry[] }> };
+  log: Pick<BbPluginApi['log'], 'warn'> }) {
   return {
+    /** Within 30 seconds of its own. */
     list: async (signal: AbortSignal) => {
       const selection = await configured('projectsFolder');
-      const directory = await backendFor(selection).readPeople(signal);
+      const directory = await withinLimit(log, { service: 'obsidian', operation: 'vaultInventory', ms: listLimit }, signal,
+        limited => backendFor(selection).readPeople(limited));
       return { key: selection.key, complete: directory.complete, notes: directory.notes };
     },
     key: async () => (await configured('projectsFolder')).key,
