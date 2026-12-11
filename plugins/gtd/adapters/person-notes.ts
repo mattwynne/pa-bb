@@ -6,21 +6,28 @@ import type { PersonEntry } from '../application/people.ts';
 import { avatarSaved, bioSaved } from '../person-contract.ts';
 import { ObsidianBackend, relativeFolder, vaultRpc } from './obsidian.ts';
 import { scopeFor, type Config } from './settings.ts';
+import { withinLimit } from './time-limit.ts';
 
-/** People notes in Obsidian, in the vault the settings name, as commands read them. */
-export function personNotes(sdk: BbPluginApi['sdk']) {
+/** A command's read of a People note has 15 seconds; a save has 30, after which it is uncertain. */
+const readLimit = 15_000, saveLimit = 30_000;
+
+/** People notes in Obsidian, in the vault the settings name, as commands read them; each command's call within its own limit. */
+export function personNotes(sdk: BbPluginApi['sdk'], log: Pick<BbPluginApi['log'], 'warn'>) {
   const backend = (config: Config) => new ObsidianBackend(sdk, scopeFor(config));
   return {
     /** The note's profile, with the email and links a command may search with. */
-    read: (config: Config, path: string, signal: AbortSignal) => backend(config).readPerson(path, signal, true),
+    read: (config: Config, path: string, signal: AbortSignal) => withinLimit(log, { service: 'obsidian', operation: 'readPerson', ms: readLimit },
+      signal, limited => backend(config).readPerson(path, limited, true)),
     /** The note's profile now, as GTD copies it. */
     profile: (config: Config, path: string, signal: AbortSignal) => backend(config).readProfile(path, signal),
     /** Obsidian's receipt for a photo save, checked against the contract; throws when it cannot be read. */
     saveAvatar: async (input: { vaultId: string; root: string; path: string; operationId: string; attachmentOperationId: string; expectedHash: string;
-      base64: string; source?: string }, signal: AbortSignal) => avatarSaved.parse(await vaultRpc(sdk, 'savePersonAvatar', input, signal)),
+      base64: string; source?: string }, signal: AbortSignal) => avatarSaved.parse(await withinLimit(log,
+      { service: 'obsidian', operation: 'savePersonAvatar', ms: saveLimit }, signal, limited => vaultRpc(sdk, 'savePersonAvatar', input, limited))),
     /** Obsidian's receipt for a bio save, checked against the contract; throws when it cannot be read. */
     saveBio: async (input: { vaultId: string; root: string; path: string; expectedHash: string; operationId: string; bio: string }, signal: AbortSignal) =>
-      bioSaved.parse(await vaultRpc(sdk, 'savePersonBio', input, signal)),
+      bioSaved.parse(await withinLimit(log, { service: 'obsidian', operation: 'savePersonBio', ms: saveLimit }, signal,
+        limited => vaultRpc(sdk, 'savePersonBio', input, limited))),
   };
 }
 

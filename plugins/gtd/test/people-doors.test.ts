@@ -13,7 +13,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { setImmediate } from 'node:timers/promises';
 import { answer as standIn, sha } from '../features/support/obsidian-stand-in.ts';
 import { panelHref, recordDestination } from '../app-routes.ts';
-import { aborted, doors, source, type Doors } from './doors.ts';
+import { aborted, doors, limitClock, source, type Doors } from './doors.ts';
 
 type Schema = { safeParse(value: unknown): { success: boolean } };
 type Call = { pluginId: string; method: string; input: any; outputSchema: Schema; signal?: AbortSignal };
@@ -418,13 +418,13 @@ test('drafting a bio: what leaves GTD, the research unavailable, the call aborte
   const { d, out, id } = await people(t);
   const A = { source, id: id(avery) };
   const sources = [{ title: 'Board', url: 'https://example.org/profile/avery' }];
-  // The note is read with its links, under the caller's signal, and no timeout of its own.
+  // The note is read with its links, under the caller's signal, and 15 seconds of its own.
   const caller = new AbortController();
   out.research = async () => ({ outcome: 'draft', text: 'Avery Example chairs a synthetic society.', sources });
   const drafted = await timeouts(t, () => answer(d, d.rpc('draftPersonBio', A, caller.signal)));
   assert.match(drafted.value.answer.draftId, uuid);
   assert.deepEqual(drafted.value, quiet({ outcome: 'draft', text: 'Avery Example chairs a synthetic society.', sources, draftId: drafted.value.answer.draftId }));
-  assert.deepEqual(drafted.timeouts, []);
+  assert.deepEqual(drafted.timeouts, [15_000]);
   assert.deepEqual(out.made(), [['readPerson', { vaultId: source, root: '', path: avery, references: true }]]);
   assert.ok(anyAnswer(out.calls[0]!));
   assert.equal(out.calls[0]!.signal!.aborted, false);
@@ -479,7 +479,7 @@ test('saving a bio: saved, changed underneath, expired, refused, uncertain, and 
   const caller = new AbortController();
   const saved = await timeouts(t, () => save(draftId, 1, 'A synthetic bio.', caller.signal));
   assert.deepEqual(saved.value, quiet({ operationId: op(1), outcome: 'saved_locally_pending_sync' }));
-  assert.deepEqual(saved.timeouts, [15_000]);
+  assert.deepEqual(saved.timeouts, [30_000, 15_000]);
   assert.deepEqual(out.made(), [
     ['savePersonBio', { vaultId: source, root: '', path: avery, expectedHash: sha(current), operationId: op(1), bio: 'A synthetic bio.' }],
     ['readPerson', { vaultId: source, root: '', path: avery }]]);
@@ -633,7 +633,7 @@ test('looking up a photo: candidates from linked profiles, Gravatar and the imag
   assert.ok(anyAnswer(out.calls[0]!));
   caller.abort();
   assert.equal(out.calls[0]!.signal!.aborted, true);
-  assert.deepEqual(found.timeouts.sort(), [6500, 6500, 9500]);
+  assert.deepEqual(found.timeouts.sort((a, b) => b - a), [15_000, 9500, 6500, 6500]);
   // What leaves: the public links without their query, Gravatar a hash of the email, the image search the name and affiliation.
   assert.deepEqual(out.pages, [{ url: 'https://example.org/profile/avery', kind: 'html' }, { url: 'https://example.net/avery', kind: 'html' },
     { url: 'https://example.org/avery.png', kind: 'image' }]);
@@ -720,7 +720,7 @@ test('saving a photo: each accepted type, a candidate, and every refusal, throug
       const caller = new AbortController();
       const saved = await timeouts(t, () => answer(d, save({ ...A, ...op, expectedHash, selection: { kind: 'image', base64, source: 'https://example.org/chosen' } }, caller.signal)));
       assert.deepEqual(saved.value, quiet({ ...op, attachmentPath: 'People/' + file, outcome: 'saved_locally_pending_sync' }), `${door} ${mime}`);
-      assert.deepEqual(saved.timeouts, [15_000]);
+      assert.deepEqual(saved.timeouts, [30_000, 15_000]);
       assert.deepEqual(out.made(), [
         ['savePersonAvatar', { vaultId: source, root: '', path: avery, ...op, expectedHash, base64, source: 'https://example.org/chosen' }],
         ['readPerson', { vaultId: source, root: '', path: avery }]]);
@@ -737,7 +737,7 @@ test('saving a photo: each accepted type, a candidate, and every refusal, throug
     out.clear();
     const fetched = await timeouts(t, () => answer(d, save({ ...A, ...op, expectedHash: found.version, selection: { kind: 'candidate', candidateId: brave(0) } })));
     assert.deepEqual(fetched.value, quiet({ ...op, attachmentPath: `People/avatar-${sha(Buffer.from(gif, 'base64'))}.gif`, outcome: 'saved_locally_pending_sync' }));
-    assert.deepEqual(fetched.timeouts, [6500, 15_000]);
+    assert.deepEqual(fetched.timeouts, [6500, 30_000, 15_000]);
     assert.deepEqual(out.fetched, [{ url: 'https://imgs.search.brave.com/synthetic/1', headers: {}, redirect: 'error' }]);
     assert.deepEqual(out.made()[0], ['savePersonAvatar', { vaultId: source, root: '', path: avery, ...op, expectedHash: found.version, base64: gif, source: 'https://example.com/result/1' }]);
     // The candidate's image cannot be fetched: unavailable, with the provider's line, and Obsidian is not asked.
@@ -1049,7 +1049,7 @@ test('the bio research GTD runs: what its hidden thread is given, and each call\
   const drafted = await timeouts(t, () => answer(d, d.rpc('draftPersonBio', { source, id: personId })));
   assert.deepEqual({ ...drafted.value, answer: { ...drafted.value.answer, draftId: 'ID' } },
     quiet({ outcome: 'draft', text: 'A synthetic draft.', sources: [{ title: 'Board', url: 'https://example.org/profile/avery' }], draftId: 'ID' }));
-  assert.deepEqual(drafted.timeouts, [75_000, 5000, 5000]);
+  assert.deepEqual(drafted.timeouts, [15_000, 75_000, 5000, 5000]);
   // The hidden thread is given the name, the public affiliation, and each public link with what its page says of the person.
   assert.equal(d.threads.spawned.length, 1);
   const { title, pluginMetadata, prompt } = d.threads.spawned[0]!;
@@ -1125,4 +1125,124 @@ test('both role doors say when the Relationships table is not updated in Obsidia
   const expected = { state: 'ready', peopleFolder: 'People', relationships: rows, notUpdated: { id: fence, reason: 'relationships_edited' } };
   assert.deepEqual(await answer(d, d.rpc('readRelationships', P)), quiet(expected));
   assert.deepEqual(await answer(d, d.tool('gtd_list_relationships', P)), quiet(expected));
+});
+
+/** Waits until `ready` holds, as GTD's calls arrive at the stand-ins. */
+async function until(ready: () => boolean) {
+  for (let turn = 0; !ready(); turn++) { assert.ok(turn < 1000, 'the call did not arrive'); await setImmediate(); }
+}
+/** How far on the test's clock is, so each People check is five minutes after the last. */
+let later = 0;
+/** The minute's run five minutes on: its People check copies each People note whose version changed. */
+async function peopleCheck(t: TestContext, d: Doors) {
+  later += 6 * 60_000;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + later });
+  try { await d.installation.host.harness.behavior.runSchedule('production-action-delivery'); await d.installation.projected(); }
+  finally { t.mock.timers.reset(); }
+}
+
+test('a photo search or bio draft whose note read passes 15 seconds answers in words with one line, and asks nothing more', held, async t => {
+  const { d, out, id } = await people(t);
+  const A = { source, id: id(avery) };
+  const clock = limitClock(t, [15_000]);
+  out.research = async () => ({ outcome: 'draft', text: 'A synthetic draft.', sources: [] });
+  // Obsidian never answers the note read.
+  out.hold('readPerson');
+  t.after(() => out.release());
+  const reached = 'warn GTD time_limit service=obsidian operation=readPerson';
+  const search = answer(d, d.rpc('lookupPersonAvatar', A));
+  await until(() => out.calls.length === 1);
+  clock.run(15_000, 0);
+  assert.deepEqual(await search, logged({ thrown: 'Could not start a photo search for this People note.' }, reached));
+  const tool = toolParts(d, 'gtd_lookup_person_avatar', A);
+  await until(() => out.calls.length === 2);
+  clock.run(15_000, 1);
+  assert.deepEqual(await tool, { isError: true, parts: ['Could not start a photo search.'] });
+  assert.deepEqual(d.logs().map(line), [reached]);
+  const draft = answer(d, d.rpc('draftPersonBio', A));
+  await until(() => out.calls.length === 3);
+  clock.run(15_000, 2);
+  assert.deepEqual(await draft, logged({ outcome: 'unavailable' }, reached));
+  // Each note was read once, with its own 15 seconds, and nothing went to a photo service, a public page or the research.
+  assert.deepEqual(out.made().map(([method]) => method), ['readPerson', 'readPerson', 'readPerson']);
+  assert.deepEqual(clock.set(), [15_000, 15_000, 15_000]);
+  assert.deepEqual([out.fetched, out.pages, out.seeds], [[], [], []]);
+});
+
+test('a bio save whose 30 seconds pass is uncertain and sent once; the next People check shows whether it landed', held, async t => {
+  const { d, out, id } = await people(t);
+  const A = { source, id: id(avery) };
+  const clock = limitClock(t, [30_000]);
+  out.research = async () => ({ outcome: 'draft', text: 'A synthetic draft.', sources: [{ title: 'Board', url: 'https://example.org/profile/avery' }] });
+  const reached = 'warn GTD time_limit service=obsidian operation=savePersonBio';
+  const shown = (page: { bio?: string; version: string }) => [page.bio, page.version];
+  // GTD's copy as the People check leaves it.
+  await peopleCheck(t, d);
+  const before = shown(await d.rpc('readPerson', A));
+  for (const [n, lands] of [[0, false], [1, true]] as const) {
+    const { draftId } = await d.rpc('draftPersonBio', A);
+    d.logs();
+    out.clear();
+    // Obsidian does not answer within 30 seconds; the save lands afterwards, or never.
+    out.hold('savePersonBio');
+    out.answerAfterAbort = lands;
+    const operationId = `00000000-0000-4000-8000-00000000030${n}`;
+    const save = answer(d, d.rpc('savePersonBio', { ...A, draftId, text: 'A synthetic bio.', operationId }));
+    await until(() => out.calls.length === 1);
+    clock.run(30_000, n);
+    assert.deepEqual(await save, logged({ operationId, outcome: 'uncertain' }, reached));
+    // Until the People check, the page shows GTD's copy as it was.
+    assert.deepEqual(shown(await d.rpc('readPerson', A)), before);
+    out.release();
+    if (lands) await until(() => d.installation.notes.get(avery)!.includes('A synthetic bio.'));
+    await peopleCheck(t, d);
+    assert.deepEqual(shown(await d.rpc('readPerson', A)), lands ? ['A synthetic bio.', sha(d.installation.notes.get(avery)!)] : before);
+    // Sent once; and a new draft is not held back by the uncertain save.
+    assert.deepEqual(out.made().filter(([method]) => method === 'savePersonBio').length, 1);
+    assert.equal((await d.rpc('draftPersonBio', A)).outcome, 'draft');
+  }
+});
+
+test('a photo save whose 30 seconds pass is uncertain and sent once, before or after its attachment lands, or landing late', held, async t => {
+  const { d, out, id } = await people(t);
+  const A = { source, id: id(avery) };
+  const clock = limitClock(t, [30_000]);
+  const reached = 'warn GTD time_limit service=obsidian operation=savePersonAvatar';
+  const shown = async () => { const page = await d.rpc('readPerson', A); return [page.avatar?.path, page.version]; };
+  await peopleCheck(t, d);
+  const before = await shown();
+  const attachments = () => [...d.installation.attachments.keys()].sort();
+  const kept = attachments();
+  const landed = `People/avatar-${sha(Buffer.from(jpeg, 'base64'))}.jpeg`;
+  const alone = `People/avatar-${sha(Buffer.from(png, 'base64'))}.png`;
+  // 1. Nothing is written: the limit runs out before the attachment. 2. The attachment lands, and the limit runs out at the
+  // note write, which never happens. 3. Both land after the limit has run out.
+  for (const [n, order] of [[0, 'before_attachment'], [1, 'after_attachment'], [2, 'late']] as const) {
+    d.logs();
+    out.clear();
+    out.answerAfterAbort = order === 'late';
+    if (order === 'after_attachment') out.obsidian = call => {
+      if (call.method !== 'savePersonAvatar') return undefined;
+      d.installation.attachments.set(alone, Buffer.from(png, 'base64'));
+      return new Promise(() => {});
+    };
+    else out.hold('savePersonAvatar');
+    const ids = { operationId: `00000000-0000-4000-8000-00000000031${n}`, attachmentOperationId: `00000000-0000-4000-8000-00000000032${n}` };
+    const save = answer(d, d.rpc('savePersonAvatar', { ...A, ...ids, expectedHash: before[1],
+      selection: { kind: 'image', base64: order === 'late' ? jpeg : png } }));
+    await until(() => out.calls.length === 1);
+    clock.run(30_000, n);
+    // Unconfirmed, with both of Obsidian's receipts to inspect, and one line.
+    assert.deepEqual(await save, logged({ ...ids, outcome: 'uncertain' }, reached));
+    assert.deepEqual(await shown(), before);
+    out.release();
+    out.obsidian = undefined;
+    if (order === 'late') await until(() => d.installation.attachments.has(landed));
+    await peopleCheck(t, d);
+    assert.deepEqual(out.made().filter(([method]) => method === 'savePersonAvatar').length, 1);
+    // An attachment whose note write never happened is not the person's photo; it is left in the vault for the owner.
+    if (order === 'before_attachment') assert.deepEqual([await shown(), attachments()], [before, kept]);
+    if (order === 'after_attachment') assert.deepEqual([await shown(), attachments()], [before, [...kept, alone].sort()]);
+    if (order === 'late') assert.deepEqual(await shown(), [landed, sha(d.installation.notes.get(avery)!)]);
+  }
 });

@@ -18,7 +18,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   const { settings, choices, writes, diagnose, inStepView, catalog, areaCatalog, peopleCatalog, ready, localProject, localArea, peopleFolder, people, profiles, configured, backendFor, imports, dependencies } = gtd;
   const lookup = new PersonLookup(dependencies?.avatarFetch ?? fetch, (stage, category) => guarded.log.warn(`GTD avatar_${stage} ${category}`),
     Date.now, dependencies?.publicRead);
-  const notes = personNotes(guarded.sdk);
+  const notes = personNotes(guarded.sdk, guarded.log);
   const operations = peopleOperations({ ready, waiting: imports.waitingState, importWaiting: imports.importWaiting, people, profiles,
     scope: () => catalog.scope(), peopleFolder,
     areaOwners: areaRoleOwners({ areasReady: ready.areas, area: localArea, areas: () => areaCatalog.listed(), projects: () => catalog.store.list() }),

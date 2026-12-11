@@ -1,4 +1,4 @@
-import { GtdError, GtdStopping, safeError } from '../domain/errors.ts';
+import { GtdError, GtdStopping, safeError, TimeLimitReached } from '../domain/errors.ts';
 import { bioAffiliation } from '../domain/people.ts';
 import { photoMime, type PeopleCommands, type PeopleProfiles, type PersonEntry, type PhotoMime, type Profile, type RoleChange } from './people.ts';
 
@@ -228,9 +228,10 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       return await ports.photos.search({ source: input.source, id: input.id, version: profile.version, settings: ports.photoSettings(config) },
         { name: profile.name, organization: input.organization ?? photoContext, email, references },
         { gravatarEnabled: config.gravatarEnabled ?? true, braveImageKey: config.braveImageKey }, request);
-    } catch {
+    } catch (error) {
       if (ports.writes.closing() || ports.writes.lifetime.aborted) throw new GtdStopping(refusal);
-      if (!signal.aborted) ports.warn('GTD avatar_lookup unavailable');
+      // A note read whose limit ran out has its own line.
+      if (!signal.aborted && !(error instanceof TimeLimitReached)) ports.warn('GTD avatar_lookup unavailable');
       throw new Error(refusal);
     }
   };
@@ -260,8 +261,9 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
         ? { photo: { mime, base64: selection.base64, path: result.attachmentPath, source: selection.source ?? null }, photoUnavailable: false } : {});
       else if (result.reason === 'changed') await recopy(input, located.path, config);
       return result;
-    } catch {
-      ports.warn(`GTD avatar_save ${dispatched ? 'uncertain' : 'unavailable'}`);
+    } catch (error) {
+      // A save whose limit ran out has its own line, and is uncertain: it may still land.
+      if (!(error instanceof TimeLimitReached)) ports.warn(`GTD avatar_save ${dispatched ? 'uncertain' : 'unavailable'}`);
       return dispatched ? { ...ids, outcome: 'uncertain' as const }
         : { ...ids, outcome: 'not_saved' as const, reason: 'unavailable' as const };
     }
@@ -287,9 +289,9 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       if (bioDrafts.size >= 64) bioDrafts.delete(bioDrafts.keys().next().value!);
       bioDrafts.set(draftId, { ...ref, version: profile.version, vault: config.vaultId, expires: ports.now() + 15 * 60_000 });
       return { ...result, draftId };
-    } catch {
+    } catch (error) {
       if (ports.writes.closing() || ports.writes.lifetime.aborted) return { outcome: 'shutting_down' as const };
-      if (!request.aborted) ports.warn('GTD person_bio_draft unavailable');
+      if (!request.aborted && !(error instanceof TimeLimitReached)) ports.warn('GTD person_bio_draft unavailable');
       return { outcome: 'unavailable' as const };
     }
   };
@@ -316,8 +318,8 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       if (result.outcome === 'saved_locally_pending_sync') await recopy(input, located.path, config, { bio: input.text });
       else if (result.reason === 'changed') await recopy(input, located.path, config);
       return result;
-    } catch {
-      ports.warn(`GTD person_bio_save ${dispatched ? 'uncertain' : 'unavailable'}`);
+    } catch (error) {
+      if (!(error instanceof TimeLimitReached)) ports.warn(`GTD person_bio_save ${dispatched ? 'uncertain' : 'unavailable'}`);
       return dispatched ? { operationId, outcome: 'uncertain' as const } : notSaved('unavailable');
     }
   });
