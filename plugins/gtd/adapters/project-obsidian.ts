@@ -65,6 +65,7 @@ export type ConversationProjectionItem = { projectId: string; generation: string
 export type PersonProjectionItem = { personId: string; path: string };
 
 type Scan = Awaited<ReturnType<ProjectVault['inventory']>>;
+type Scanned = Scan & { mark?: number };
 const conversationStates = Object.keys(correspondenceSections) as ConversationState[];
 /**
  * The three conversation sections of a Project note, read exactly, with the note's version and the conversations they
@@ -141,12 +142,16 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
   return Object.assign(async function project(items: ProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
     const results: ProjectionResult[] = [];
     // One scan serves every Project that needs no change. Any write refreshes it.
-    let scan: Scan | undefined;
+    let scan: Scanned | undefined;
+    // The latest GTD change when the scan was read: a name the scan shows was on the note after GTD's changes up to it.
+    const scanned = async (): Promise<Scanned> => {
+      const mark = edits?.mark();
+      return Object.assign(await vault.inventory([projectRoot, areaRoot], signal), { mark });
+    };
     for (const item of items) {
       if (signal.aborted) break;
       try {
-        const result = await owners.hold(item.generation, async () =>
-          projectOne(item, scan ??= await vault.inventory([projectRoot, areaRoot], signal), signal));
+        const result = await owners.hold(item.generation, async () => projectOne(item, scan ??= await scanned(), signal));
         if (result.changed) scan = undefined;
         results.push({ id: item.project.id, ...result });
       } catch (error) {
@@ -385,7 +390,7 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     return { path: destination, changed };
   }
 
-  async function projectOne({ project: item, generation, path: lastPath, body, areasRead = true }: ProjectionItem, scan: Scan, signal: AbortSignal) {
+  async function projectOne({ project: item, generation, path: lastPath, body, areasRead = true }: ProjectionItem, scan: Scanned, signal: AbortSignal) {
     let changed = 0, project = item;
     const notes = new Map(scan.notes.map(note => [note.path, note]));
     const entries = new Set([...scan.folders, ...scan.notes.map(note => note.path)]);
@@ -413,12 +418,17 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
         const note = await vault.note(current, signal);
         if (note?.properties.id !== project.id) throw new ProjectionHold('changed');
         const folder = posix.dirname(target(project, current, scan.folders));
-        project = edits.takeName(project, name, title => !occupied(`${folder}/${title}.md`) && !occupied(`${folder}/${title}`)) ?? project;
+        const taken = edits.takeName(project, name, title => !occupied(`${folder}/${title}.md`) && !occupied(`${folder}/${title}`));
+        // GTD renamed the Project while the note was read: the next pass decides again, and the later change wins.
+        if (taken === 'changed') throw new ProjectionHold('changed');
+        project = taken ?? project;
         if (project === item) keep = current;
       } else if (decision.kind === 'hold') {
         edits.holdName(project, name, decision.reason);
         keep = current;
       } else if (decision.kind === 'standing') keep = current;
+      // The note still shows the name GTD wrote: GTD's renames up to the scan are seen, even if a move below is refused.
+      else if (decision.kind === 'same') edits.saw(project, scan.mark);
       else if (decision.kind === 'gtd' && decision.listed) replaced = name;
     }
     const destination = target(project, current, scan.folders, keep);
@@ -440,9 +450,12 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     // A companion folder follows its note, including after an interrupted earlier pass. One beside the note named only
     // in another letter case is its folder too, and moves only when the note's name changes. A folder renamed to
     // anything else is no longer the Project's.
-    const exact = [current, lastPath].find(path => path && entries.has(stem(path)) && (path === current || !notes.has(path)));
-    const companion = exact ? stem(exact) : scan.folders.find(folder => [current, lastPath].some(path => path &&
-      (path === current || !notes.has(path)) && pathKey(folder) === pathKey(stem(path))));
+    // The folder beside the path GTD last knew is the Project's; one beside the note's new name is only when no other
+    // Project has, or had, that name there.
+    const ownFolder = (path: string | null | undefined): path is string => !!path && (path === lastPath || (aliasOwner(path) ?? project.id) === project.id);
+    const exact = [current, lastPath].find(path => ownFolder(path) && entries.has(stem(path)));
+    const companion = exact ? stem(exact) : scan.folders.find(folder => [current, lastPath].some(path => ownFolder(path) &&
+      pathKey(folder) === pathKey(stem(path))));
     if (companion && (exact ? companion !== stem(destination) : pathKey(companion) !== pathKey(stem(destination)))) {
       if (occupied(stem(destination)) && pathKey(companion) !== pathKey(stem(destination))) throw new ProjectionHold('destination_occupied');
       await vault.move(companion, stem(destination), 'folder', undefined, signal);

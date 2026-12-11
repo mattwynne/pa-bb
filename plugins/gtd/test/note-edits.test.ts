@@ -75,7 +75,7 @@ test('the minute\'s listing sends a note to be looked at once for each new value
   const rows = new Map<string, Baseline>([['p1:area', baseline('["k"]', '["Areas/Kitchen.md"]')], ['p1:defer', baseline('', 'null')],
     ['p2:area', baseline('[]', null)], ['p2:defer', baseline('', null)], ['p1:name', baseline('t', '"t"')], ['p2:name', baseline('t', '"t"')]]);
   const project: ProjectState = { id: 'p1', title: 't', status: 'active', areaIds: ['k'], deferUntil: null };
-  const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: () => {}, changed: () => 0, holds: () => [], dropped: () => {}, undrop: () => {} },
+  const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: () => {}, changed: () => 0, gave: () => false, holds: () => [], dropped: () => {}, undrop: () => {} },
     project: id => ({ ...project, id }), transaction: run => run(), defer: () => ({ state: 'invalid' }), wake: () => ({ state: 'invalid' }),
     file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined, rename: () => ({ state: 'invalid' }), taken: () => false, areaPath: () => undefined, today: () => '2026-12-11', now: () => 0, date: () => true, newId: () => 'n',
     log: { info() {}, warn() {} } });
@@ -103,7 +103,7 @@ test('a take-in GTD refuses is held with words, once, and the note is left as ty
   const warned: string[] = [];
   const project: ProjectState = { id: 'p1', title: 't', status: 'active', areaIds: ['k'], deferUntil: null };
   const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: (id, field, row) => { rows.set(`${id}:${field}`, row); },
-    changed: () => 0, holds: () => [], dropped: () => {}, undrop: () => {} }, project: () => project, transaction: run => run(), defer: () => ({ state: 'invalid' }),
+    changed: () => 0, gave: () => false, holds: () => [], dropped: () => {}, undrop: () => {} }, project: () => project, transaction: run => run(), defer: () => ({ state: 'invalid' }),
     wake: () => ({ state: 'invalid' }), file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined, rename: () => ({ state: 'invalid' }), taken: () => false, areaPath: () => undefined, today: () => '2026-12-11',
     now: () => 0, date: () => true, newId: () => 'n', log: { info() {}, warn: line => { warned.push(line); } } });
   const many = Array.from({ length: 9 }, (_, i) => `[[A${i}]]`);
@@ -172,7 +172,34 @@ test('a name another Project has takes the lowest free number from 2, and a numb
 
 test('a held name and a replaced name each say what clears or keeps them', () => {
   assert.match(holdWords('project', 'note', 'note_differs_name'), /until the note is renamed in Obsidian or the project is renamed in GTD\.$/);
-  assert.match(holdWords('project', 'note', 'name_unusable'), /such as # or \[ \]\..* until the note is renamed in Obsidian or the project is renamed in GTD\.$/);
+  assert.match(holdWords('project', 'note', 'name_unusable'), /such as # or \[ \], or is too long once GTD adds a number\..* until the note is renamed in Obsidian or the project is renamed in GTD\.$/);
   assert.equal(droppedWords('name', 'Renew both passports'), 'GTD renamed the project note from Renew both passports back to the project\'s name, ' +
     'because its own rename came later. To keep that name, rename the project to it in GTD.');
+});
+
+test('the name projection decides again when it takes in, sees GTD\'s renames the note still lacks, and never lists a name GTD gave', () => {
+  const rows = new Map<string, Baseline>([['p1:name', baseline('A', '"A"', { seen: 3 })]]);
+  let stored: ProjectState = { id: 'p1', title: 'A', status: 'active', areaIds: [], deferUntil: null };
+  let changed = 0;
+  const renamed: string[] = [];
+  const edits = noteEdits({ fields: { sequence: () => 9, get: (id, field) => rows.get(`${id}:${field}`)!, put: (id, field, row) => { rows.set(`${id}:${field}`, row); },
+    changed: () => changed, gave: (_id, title) => title === 'C', holds: () => [], dropped: () => {}, undrop: () => {} }, project: () => stored, transaction: run => run(),
+    defer: () => ({ state: 'invalid' }), wake: () => ({ state: 'invalid' }), file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined,
+    rename: ({ title }) => { renamed.push(title); return { state: 'applied', project: { ...stored, title } }; }, taken: () => false, areaPath: () => undefined,
+    today: () => '2026-12-11', now: () => 0, date: () => true, newId: () => 'n', log: { info() {}, warn() {} } }).projection;
+  const seen = { ...stored };
+  assert.equal(edits.name(seen, 'B').kind, 'take_in');
+  // An agent renamed the Project while the note was read: nothing is taken in.
+  stored = { ...stored, title: 'C' }; changed = 5;
+  assert.equal(edits.takeName(seen, 'B', () => true), 'changed');
+  assert.deepEqual(renamed, []);
+  // The note still shows A after GTD's rename to C, which Obsidian refused: GTD's rename is seen, and a later B is the owner's.
+  assert.equal(edits.name(stored, 'A').kind, 'same');
+  edits.saw(stored, 7);
+  assert.equal(rows.get('p1:name')!.seen, 7);
+  assert.equal(edits.name(stored, 'B').kind, 'take_in');
+  // A name GTD itself gave, still on the note after a later GTD rename, is GTD's to replace and not listed.
+  changed = 8;
+  assert.deepEqual(edits.name({ ...stored, title: 'D' }, 'C'), { kind: 'gtd', listed: false });
+  assert.deepEqual(edits.name({ ...stored, title: 'D' }, 'B'), { kind: 'gtd', listed: true });
 });

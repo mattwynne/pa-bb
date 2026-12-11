@@ -51,7 +51,7 @@ const words: Record<string, string> = {
   note_differs_defer: 'The defer date in the project note differed from GTD\'s before GTD took in edits from Obsidian. GTD keeps its own and leaves the note\'s date as it is until it is changed in Obsidian or the project is deferred in GTD.',
   // A project note renamed in Obsidian whose name GTD did not take in (Plan 059).
   note_differs_name: 'The project note\'s name differed from the project\'s name in GTD before GTD took in renamed notes. GTD keeps its own name and leaves the note\'s name as it is until the note is renamed in Obsidian or the project is renamed in GTD.',
-  name_unusable: 'The project note\'s name has a character GTD does not allow in a project name, such as # or [ ]. GTD keeps the project\'s name and leaves the note\'s name as it is until the note is renamed in Obsidian or the project is renamed in GTD.',
+  name_unusable: 'The project note\'s name has a character GTD does not allow in a project name, such as # or [ ], or is too long once GTD adds a number. GTD keeps the project\'s name and leaves the note\'s name as it is until the note is renamed in Obsidian or the project is renamed in GTD.',
 };
 words.receipt = words.uncertain!;
 words.observation = words.changed!;

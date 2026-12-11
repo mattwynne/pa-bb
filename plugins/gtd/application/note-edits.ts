@@ -20,6 +20,8 @@ export interface NoteFieldStore {
   put(id: string, field: BaselineField, baseline: Baseline): void;
   /** The last GTD change to this field of the Project, other than a take-in. 0 for none. */
   changed(id: string, field: BaselineField): number;
+  /** Whether GTD itself, not a note, ever gave the Project this title. */
+  gave(id: string, title: string): boolean;
   holds(): { id: string; field: BaselineField; hold: string }[];
   /** Record what the note showed for a field when GTD's later change replaced it, forgetting entries from before `expired`. */
   dropped(id: string, field: string, typed: string, at: number, expired: number): void;
@@ -375,15 +377,25 @@ export function noteEdits(ports: NoteEditPorts) {
       },
       /** What to do with the name of a Project's note, found by its ID under the owner's lock. */
       name(project: ProjectState, name: string) {
-        return decideName({ name, baseline: fields.get(project.id, 'name'), title: project.title, changed: fields.changed(project.id, 'name') });
+        const decision = decideName({ name, baseline: fields.get(project.id, 'name'), title: project.title, changed: fields.changed(project.id, 'name') });
+        // A name GTD itself gave the Project, still on the note after a move that did happen, is not the owner's to list.
+        return decision.kind === 'gtd' && decision.listed && fields.gave(project.id, name) ? { kind: 'gtd' as const, listed: false } : decision;
       },
       holdName,
+      /** The note still shows the name GTD last wrote, as read when `mark` was the latest change: GTD's changes up to it are seen. */
+      saw(project: ProjectState, mark: number | undefined) {
+        const baseline = fields.get(project.id, 'name');
+        if (mark !== undefined && mark > baseline.seen) fields.put(project.id, 'name', { ...baseline, seen: mark });
+      },
       /**
        * Take a note's name in as the Project's, through GTD's rename, numbered when another Project has it or `free` says
-       * its path is taken. Returns the renamed Project, or undefined when GTD cannot give it that name, which is held.
+       * its path is taken. Returns the renamed Project; undefined when GTD cannot give it that name, which is held; or
+       * 'changed' when the Project changed since the decision, so nothing is taken in and the next pass decides again.
        */
-      takeName(project: ProjectState, name: string, free: (title: string) => boolean) {
+      takeName(project: ProjectState, name: string, free: (title: string) => boolean): ProjectState | undefined | 'changed' {
         return ports.transaction(() => {
+          const now = ports.project(project.id);
+          if (!now || now.title !== project.title || decideName({ name, baseline: fields.get(now.id, 'name'), title: now.title, changed: fields.changed(now.id, 'name') }).kind !== 'take_in') return 'changed' as const;
           const title = freeTitle(name, candidate => !ports.taken(candidate, project.id) && free(candidate));
           const outcome = title === undefined ? { state: 'invalid' as const }
             : ports.rename({ requestId: `obsidian:${ports.newId()}`, id: project.id, title });
@@ -409,7 +421,7 @@ export function noteEdits(ports: NoteEditPorts) {
           fields.dropped(project.id, droppedField.name, replaced, at, at - droppedMs);
         }
         const baseline = fields.get(project.id, 'name');
-        const text = JSON.stringify(name.normalize('NFC'));
+        const text = JSON.stringify(noteName(`${name}.md`));
         if (baseline.note === text && !baseline.hold && replaced === undefined) return;
         // GTD wrote another name since: a name it replaced before is no longer listed.
         if (replaced === undefined) fields.undrop(project.id, droppedField.name);

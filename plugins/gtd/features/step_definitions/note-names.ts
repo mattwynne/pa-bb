@@ -171,6 +171,9 @@ Then(/^its note is "([^"]+)"(, as the owner left it)?$/, function (this: NameWor
   assert.deepEqual(notesOf(this, this.current).map(([at]) => at), [path]);
   if (unchanged) assert.equal(this.installation!.notes.get(path), this.leftText);
 });
+Then('the Project that was {string} is called {string}', function (this: NameWorld, was: string, title: string) {
+  assert.equal(row(this, this.projectIds.get(was)!).title, title);
+});
 Then('its folder of supplementary notes is {string}', function (this: NameWorld, folder: string) {
   const installation = this.installation!;
   const holding = installation.folders.filter(path => installation.notes.has(`${path}/Forms.md`));

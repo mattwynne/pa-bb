@@ -44,6 +44,8 @@ export function sqliteNoteFields(db: Db): NoteFieldStore {
         .run(id, field, baseline.note, baseline.value, baseline.seen, baseline.hold, baseline.held, baseline.replaced);
     },
     changed: (id: string, field: BaselineField) => changed[field].get(id)?.value ?? 0,
+    gave: (id: string, title: string) => !!db.prepare<[string, string], { found: number }>(`SELECT 1 AS found FROM gtd_project_journal
+      WHERE project_id = ? AND request_id NOT LIKE 'obsidian:%' AND json_extract(after_value, '$.title') = ? LIMIT 1`).get(id, title),
     holds: () => db.prepare<[], { id: string; field: BaselineField; hold: string }>(
       'SELECT project_id AS id, field, hold FROM gtd_project_fields WHERE hold IS NOT NULL').all(),
     dropped(id: string, field: string, typed: string, at: number, expired: number) {

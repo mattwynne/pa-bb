@@ -93,6 +93,15 @@ Feature: A Project note renamed in Obsidian renames the Project
       Then its note is "Projects/Active/Renew passports.md"
       And the folder "Projects/Active/Passport forms" is as the owner left it
 
+    Scenario: Two notes trading a name each keep their own Project's folder
+      When the owner renames the note "Passport stuff" to "Passport papers" in Obsidian
+      And the owner renames the note "Plan the garden" to "Passport stuff" in Obsidian
+      And GTD has looked at the note
+      Then GTD calls the Project "Passport stuff 2" in every list
+      And its note is "Projects/Active/Passport stuff 2.md"
+      And the Project that was "Passport stuff" is called "Passport papers"
+      And its folder of supplementary notes is "Projects/Active/Passport papers"
+
     Scenario: A note renamed and moved to Done in one go keeps the new name, and goes back to Active with its folder
       When the owner renames the note "Passport stuff" to "Renew both passports" and moves it to the Done folder in Obsidian
       And GTD has looked at the note
@@ -229,7 +238,7 @@ Feature: A Project note renamed in Obsidian renames the Project
       And its note is "Projects/Active/Passport #2.md", as the owner left it
       And the out-of-step view says of "Passport stuff":
         """
-        The project note's name has a character GTD does not allow in a project name, such as # or [ ]. GTD keeps the project's name and leaves the note's name as it is until the note is renamed in Obsidian or the project is renamed in GTD.
+        The project note's name has a character GTD does not allow in a project name, such as # or [ ], or is too long once GTD adds a number. GTD keeps the project's name and leaves the note's name as it is until the note is renamed in Obsidian or the project is renamed in GTD.
         """
       When the owner renames the note "Passport #2" to "Second passport" in Obsidian
       And GTD has looked at the note
