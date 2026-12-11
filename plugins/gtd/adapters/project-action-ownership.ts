@@ -19,6 +19,7 @@ import { Hold, Later, reason } from './owner-holds.ts';
 import { isDeclaredAreaId, ownerInventory, stableProjectId, type Inventory, type Review } from './owner-inventory.ts';
 import { ownerActions, type Request } from './owner-actions.ts';
 import { ownerBinding, ownershipBatchLimit } from './owner-binding.ts';
+import { guardedWrites } from './guarded-writes.ts';
 import { ownerImports } from './owner-imports.ts';
 import { todoDelivery } from './todo-delivery.ts';
 import { ownerNotes, type NoteSnapshot } from './owner-notes.ts';
@@ -36,26 +37,9 @@ import { changeCheck, counterTime, sweepLimit, sweepTime } from '../application/
 import { normalizedTodo, observeTodo, plainTodo, renderTodo, todoNewline } from './todo-section.ts';
 
 const hash = noteEvidence.shape.hash;
-const pathInput = z.object({ vaultId: vaultIdSchema, path: relativeFolder, destination: relativeFolder.optional() });
 type LegacyEvidence = { held: boolean; revision: string };
 /** Obsidian's count of changes under the Projects and Areas folders, kept by its desktop watch; null when it cannot say. */
 const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
-const readMethods = new Set(['vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask',
-  'noteEvidence', 'noteSaveReceipt', 'gtdVaultStatus', 'moveReceipt',
-  'readPerson', 'listChildren', 'vaultDirectoryEvidence', 'gtdOwnershipScope']);
-const propertyWriter = z.object({ expectedHash: hash, operationId: z.uuid(),
-  set: z.strictObject({ area: z.unknown().optional() }).optional(), remove: z.array(z.literal('area')).optional() });
-const deferDateWriter = z.object({ expectedHash: hash, operationId: z.uuid() }).and(z.union([
-  z.object({ set: z.strictObject({ 'defer-until': z.iso.date() }), remove: z.never().optional() }),
-  z.object({ remove: z.tuple([z.literal('defer-until')]), set: z.never().optional() }),
-]));
-const writes = new Set(['applyNoteChange', 'writeNoteSection', 'createNote', 'writeProperties', 'movePath',
-  'savePersonAvatar', 'savePersonBio', 'replayLocalMutation']);
-const overlap = (a: string, b: string) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
-
-function touches(ownerPath: string, path: string) {
-  return [ownerPath, ownerPath.slice(0, -3)].some(value => overlap(pathKey(value), pathKey(path)));
-}
 
 /** Taking in an Area or defer date typed into a Project note (Plan 058), which the scheduled look drives. */
 export type NoteEditLook = {
@@ -78,16 +62,12 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const { actions, requests: { find, pending, settle, recordSave }, ownsProject, owner, current, undelivered, localRow, initializeLocalActions,
     localActions, changeLocal, takeAction } = ownerActions({ db, registry: { put, page: registry.page, generation: registry.generation }, catalog, areas });
   const tails = new Map<string, Promise<unknown>>();
-  const enteredWrites = new Set<{ source: string; path: string; destination?: string }>();
   function serial<T>(generation: string, run: () => Promise<T>) {
     const task = (tails.get(generation) ?? Promise.resolve()).then(run);
     const tail = task.catch(() => {});
     tails.set(generation, tail);
     return task.finally(() => { if (tails.get(generation) === tail) tails.delete(generation); });
   }
-  const moveFence = (source: string, path: string, ownPlan?: string) =>
-    registry.activeBindings(source).some(row => row.move_destination && row.move_plan !== ownPlan &&
-      (touches(row.path, path) || touches(row.move_destination, path)));
   const rpc: ObsidianCall = (method, input, signal) => vaultRpc(bb.sdk, method, input, signal);
   const { selection, scope, refreshAccess, assertAccess, requireGrant, directory } =
     vaultAccess({ select, rpc, grants: { scopeAccess: registry.scopeAccess, recordScopeAccess: registry.recordScopeAccess }, warn: message => bb.log.warn(message) });
@@ -108,49 +88,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const { importAreas, importCatalog } = ownerImports({ catalog, areas,
     registry: { activePath: registry.activePath, activeBindings: registry.activeBindings, put }, access: { selection, refreshAccess }, snapshot,
     listing: { inventory, identity, inspect }, legacyEvidence, activate, initializeLocalActions });
-  const guardedCall: BbPluginApi['sdk']['plugins']['callRpc'] = options => {
-    const call = () => bb.sdk.plugins.callRpc(options);
-    if (options.pluginId !== 'obsidian' || readMethods.has(options.method)) return call();
-    return dispatch(async () => {
-      if (!registry.hasActive()) return call();
-      const raw = options.input as { change?: unknown; type?: unknown } | null;
-      const change = options.method === 'applyNoteChange' ? raw?.change : raw;
-      const target = pathInput.safeParse(change);
-      if (!writes.has(options.method) || !target.success) throw new GtdError('invalid_source');
-      const { vaultId, path, destination } = target.data;
-      if (moveFence(vaultId, path) || destination && moveFence(vaultId, destination))
-        throw new GtdError('source_unavailable');
-      const bindings = registry.activeBindings(vaultId);
-      const touching = bindings.filter(row => row.kind === 'area' && !destination
-        ? pathKey(row.path) === pathKey(path) : touches(row.path, path) || destination && touches(row.path, destination));
-      const signal = options.signal ?? AbortSignal.timeout(30_000);
-      if (!touching.length) {
-        const entered = { source: vaultId, path, destination };
-        enteredWrites.add(entered);
-        try { return await call(); } finally { enteredWrites.delete(entered); }
-      }
-      const row = touching.length === 1 ? registry.activePath(vaultId, pathKey(path)) : undefined;
-      const allowed = options.method === 'writeProperties' && propertyWriter.safeParse(raw).success ||
-        options.method === 'writeProperties' && deferDateWriter.safeParse(raw).success;
-      if (!row || row.kind === 'area' || path !== row.path || !allowed) throw new GtdError('invalid_source');
-      return serial(row.generation, async () => {
-        const current = registry.generation(row.generation);
-        if (!current?.active || current.path !== path || current.move || current.identityHeld || current.attempt || pending(row.generation))
-          throw new GtdError('source_unavailable');
-        await checkedSnapshot(current, signal);
-        const result = await call();
-        // The adjacent write may advance the whole-note hash. Keep local
-        // action versions aligned with a checked readback under the same lock.
-        try { await observe(current, await checkedSnapshot(current, signal), signal); }
-        catch (error) { recordHold(current, reason(error)); }
-        return result;
-      });
-    });
-  };
-  const guardedSdk: BbPluginApi['sdk'] = Object.create(bb.sdk, {
-    plugins: { value: Object.create(bb.sdk.plugins, { callRpc: { value: guardedCall } }) },
-  });
-
+  const guardedSdk = guardedWrites({ sdk: () => bb.sdk, dispatch,
+    registry: { hasActive: registry.hasActive, activeBindings: registry.activeBindings, activePath: registry.activePath, generation: registry.generation },
+    serial, pending, checkedSnapshot, observe, recordHold });
   /** The Project owners whose notes the minute's fresh listing shows with an Area or defer date GTD has not looked at. */
   async function editedNotes(signal: AbortSignal) {
     if (!noteEdits || !catalog) return [];
