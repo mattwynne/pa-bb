@@ -5,7 +5,7 @@
 ## Owner decisions
 
 1. **Areas follow Projects.** Obsidian is a one-way view of Areas, as it is of Projects ([ADR 0010](../adrs/0010-apply-gtd-project-changes-at-commit.md)). A change is applied when GTD commits it to SQLite.
-2. **GTD never creates an Area note.** An Area whose note has gone keeps its Actions and reports `note_missing`.
+2. **GTD never creates an Area note.** An Area whose note has gone keeps its Actions and reports `note_missing`. *Amended by [056](056-gtd-every-area-has-a-note-and-a-folder.md): GTD makes the landing note of a top-level Area that is only a folder, once, or adopts a note already there with the Area's ID. A note the owner removes after that is still not made again.*
 3. **An Area GTD held keeps its Actions.** The import adopts held owner rows, with their open Actions.
 4. **Area Action lists behave as Project Action lists do.** An edit to an Area's TODO section in Obsidian is taken in, as for a Project.
 5. **The import is exact or waits.** If any Area's TODO section cannot be read exactly, the whole Area import waits and names the category.
@@ -18,7 +18,7 @@ After a normal GTD update and reload, the owner opens GTD and carries on. Every 
 
 - **One write path.** Each Area command is an application function ([`application/areas.ts`](../../plugins/gtd/application/areas.ts)) that runs one transaction: update the Area, append a journal entry with the request ID and before and after values, record the request outcome, and mark the Area and the Projects filed in it for projection. Filing a Project in a nested note records the child Area in the same transaction and journal entry as the assignment. It creates no note. SQLite and in-memory stores implement the port.
 - **One Action store.** Area Actions live in the same store and ownership registry as Project Actions, keyed by the owner's stable ID. Their TODO delivery and read-back are the Project ones.
-- **Projection.** The slice 1 projector also handles Areas. A rename moves the Area note and its companion folder; child Areas and filed Projects follow, and each child's TODO delivery follows its note. GTD reserves the new path before it moves the note, so a rename interrupted after the note moved finishes on the next pass, with or without an `id`. A Project's Area links name the Area's current note. The projector never creates an Area note and never removes what it did not read.
+- **Projection.** The slice 1 projector also handles Areas. A rename moves the Area note and its companion folder; child Areas and filed Projects follow, and each child's TODO delivery follows its note. GTD reserves the new path before it moves the note, so a rename interrupted after the note moved finishes on the next pass, with or without an `id`. A Project's Area links name the Area's current note. The projector never creates an Area note (until [056](056-gtd-every-area-has-a-note-and-a-folder.md), which makes a folder Area's landing note once) and never removes what it did not read.
 - **Automatic import.** At startup, after the Project import, GTD imports every Area in one transaction and writes nothing to the vault. It records each note path as an alias, including the `.md` form of a folder Area, and rewrites Project Area references from paths to IDs. It adopts held owner rows and imports each TODO section exactly. It waits while an earlier request that touches an Area is unsettled, and while any owner row matches no Area. An unfinished legacy Area rename is history. If an Area cannot be imported exactly, nothing is imported; GTD logs the categories, shows them in the panel and `gtd catalog check`, and retries.
 - **Existing references** resolve through the aliases. An unknown Area path stays unavailable.
 
@@ -32,7 +32,7 @@ After a normal GTD update and reload, the owner opens GTD and carries on. Every 
 
 ## Known gaps
 
-- A folder Area has no landing note, so Obsidian does not show its Actions. GTD shows them.
+- ~~A folder Area has no landing note, so Obsidian does not show its Actions. GTD shows them.~~ Closed by [056](056-gtd-every-area-has-a-note-and-a-folder.md): a top-level Area that is only a folder gets its landing note, once.
 - An Area note created directly in Obsidian after the import does not appear in GTD.
 - A child Area GTD records after the import, by filing a Project in a nested note, starts with no Actions. A TODO section already in that note is not shown in GTD.
 - An Area note without an `id` that is renamed or moved in Obsidian reports `note_missing`, and its TODO edits are no longer taken in. An Area note with an `id` is found and given back its GTD name.
