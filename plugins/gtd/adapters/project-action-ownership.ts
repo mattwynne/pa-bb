@@ -88,7 +88,7 @@ function bindingOf(row: Registry): Binding {
 export type NoteEditLook = {
   look(owner: { projectId: string; generation: string; source: string; root: string; path: string }, properties: Record<string, unknown>,
     signal: AbortSignal): Promise<void>;
-  urgent(notes: { properties: Record<string, unknown> }[], limit: number): string[];
+  urgent(notes: { path: string; properties: Record<string, unknown> }[], limit: number): string[];
   passed(): void;
 };
 
@@ -264,9 +264,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (undeclared ? id !== undefined : typeof id !== 'string' || !valid || expectedId !== undefined && id !== expectedId ||
         evidence.identities.get(projectIdKey(id))?.length !== 1) throw new Hold('binding');
     const companion = path.slice(0, -3);
+    // One folder beside the note is its folder, in any letter case: the owner may rename it so (Plan 059).
     const companions = evidence.folders.get(pathKey(companion));
-    if (companions && (companions.length !== 1 || companions[0] !== companion) ||
-        evidence.folders.has(pathKey(path))) throw new Hold('binding');
+    if (companions && companions.length !== 1 || evidence.folders.has(pathKey(path))) throw new Hold('binding');
     // An undeclared Area note has no id; its binding supplies the Area ID.
     return { id: id as string, revision: digest([path, id, companions ?? []]) };
   }

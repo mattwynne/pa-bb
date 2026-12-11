@@ -12,11 +12,12 @@ export function sqliteInStepStore(db: Db): InStepStore {
   const holds = db.prepare<[string | null, string | null], { owner: 'project' | 'area' | 'person'; id: string; name: string; part: string; reason: string }>(`
     SELECT * FROM (
       SELECT 'project' AS owner, id, title AS name, 'note' AS part, CASE WHEN failure = 'note_missing' THEN failure ELSE
-        rtrim(coalesce(failure || ',', '') || coalesce(area || ',', '') || coalesce(defer || ',', ''), ',') END AS reason FROM (
+        rtrim(coalesce(failure || ',', '') || coalesce(name || ',', '') || coalesce(area || ',', '') || coalesce(defer || ',', ''), ',') END AS reason FROM (
         SELECT p.id, p.title, p.failure,
+          (SELECT hold FROM gtd_project_fields WHERE project_id = p.id AND field = 'name') AS name,
           (SELECT hold FROM gtd_project_fields WHERE project_id = p.id AND field = 'area') AS area,
           (SELECT hold FROM gtd_project_fields WHERE project_id = p.id AND field = 'defer') AS defer FROM gtd_projects p
-      ) WHERE failure IS NOT NULL OR area IS NOT NULL OR defer IS NOT NULL
+      ) WHERE failure IS NOT NULL OR name IS NOT NULL OR area IS NOT NULL OR defer IS NOT NULL
       UNION ALL SELECT 'area', id, title, 'note', failure FROM gtd_areas WHERE failure IS NOT NULL
       UNION ALL SELECT 'area', id, title, 'note', companion_failure FROM gtd_areas WHERE companion_failure IS NOT NULL AND companion = 0 AND failure IS NULL
       UNION ALL SELECT 'person', id, name, 'person', failure FROM gtd_people WHERE failure IS NOT NULL

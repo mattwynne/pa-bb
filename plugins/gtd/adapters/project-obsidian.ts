@@ -6,7 +6,7 @@ import { ConversationsUnreadable, LIMIT, sections, type Conversation, type Conve
 import { correspondenceSections, renderSection, sectionEntries } from '../core/correspondence.ts';
 import { shownInNote } from '../domain/conversation-note.ts';
 import type { ProjectState } from '../application/projects.ts';
-import { noteKey, type NoteField, type ProjectionEdits } from '../application/note-edits.ts';
+import { noteKey, noteName, type NoteField, type ProjectionEdits } from '../application/note-edits.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { relationshipTable, relationshipsHeading, renderRelationships, sameRelationships } from '../core/relationships.ts';
 import { pathKey } from '../core/path-key.ts';
@@ -385,8 +385,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     return { path: destination, changed };
   }
 
-  async function projectOne({ project, generation, path: lastPath, body, areasRead = true }: ProjectionItem, scan: Scan, signal: AbortSignal) {
-    let changed = 0;
+  async function projectOne({ project: item, generation, path: lastPath, body, areasRead = true }: ProjectionItem, scan: Scan, signal: AbortSignal) {
+    let changed = 0, project = item;
     const notes = new Map(scan.notes.map(note => [note.path, note]));
     const entries = new Set([...scan.folders, ...scan.notes.map(note => note.path)]);
     const keys = new Set([...entries].map(pathKey));
@@ -399,18 +399,35 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     let current = lastPath && notes.get(lastPath)?.properties.id === project.id ? lastPath : matches[0]?.path;
     // A projected note that cannot be found is held, never recreated beside a moved original.
     if (!current && lastPath) throw new ProjectionHold('note_missing');
-    const destination = target(project, current, scan.folders);
     // A path is taken by another note, its companion folder, or an earlier link to another Project.
     // Changing only letter case keeps the note's own path.
     const own = new Set([current, lastPath].filter(path => !!path).flatMap(path => [pathKey(path!), pathKey(stem(path!))]));
     const occupied = (path: string) => keys.has(pathKey(path)) && !own.has(pathKey(path)) ||
       (aliasOwner(path) ?? project.id) !== project.id;
+    const mark = edits?.mark();
+    // The note's name is the Project's (Plan 059): a name the owner gave it is taken in, or kept as it is while held.
+    let keep: string | undefined, replaced: string | undefined;
+    if (current && edits) {
+      const name = noteName(current), decision = edits.name(project, name);
+      if (decision.kind === 'take_in') {
+        const note = await vault.note(current, signal);
+        if (note?.properties.id !== project.id) throw new ProjectionHold('changed');
+        const folder = posix.dirname(target(project, current, scan.folders));
+        project = edits.takeName(project, name, title => !occupied(`${folder}/${title}.md`) && !occupied(`${folder}/${title}`)) ?? project;
+        if (project === item) keep = current;
+      } else if (decision.kind === 'hold') {
+        edits.holdName(project, name, decision.reason);
+        keep = current;
+      } else if (decision.kind === 'standing') keep = current;
+      else if (decision.kind === 'gtd' && decision.listed) replaced = name;
+    }
+    const destination = target(project, current, scan.folders, keep);
     if (current !== destination && (occupied(destination) || occupied(stem(destination))))
       throw new ProjectionHold('destination_occupied');
     if (!current) {
-      const mark = edits?.mark();
       await vault.create(destination, noteText(project, body), signal);
       if (edits && areas) edits.written(project, { area: areaField(project), defer: project.deferUntil ?? undefined }, mark!);
+      edits?.named(project, project.title, mark!);
       await owners.rebind(generation, destination, signal);
       return { path: destination, changed: 1 };
     }
@@ -420,24 +437,30 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       await vault.move(current, destination, 'note', note.hash, signal);
       changed++;
     }
-    // A companion folder follows its note, including after an interrupted earlier pass.
-    const companion = [current, lastPath].find(path => path && entries.has(stem(path)) &&
-      (path === current || !notes.has(path)));
-    if (companion && stem(companion) !== stem(destination)) {
-      if (occupied(stem(destination)) && pathKey(stem(companion)) !== pathKey(stem(destination))) throw new ProjectionHold('destination_occupied');
-      await vault.move(stem(companion), stem(destination), 'folder', undefined, signal);
+    // A companion folder follows its note, including after an interrupted earlier pass. One beside the note named only
+    // in another letter case is its folder too, and moves only when the note's name changes. A folder renamed to
+    // anything else is no longer the Project's.
+    const exact = [current, lastPath].find(path => path && entries.has(stem(path)) && (path === current || !notes.has(path)));
+    const companion = exact ? stem(exact) : scan.folders.find(folder => [current, lastPath].some(path => path &&
+      (path === current || !notes.has(path)) && pathKey(folder) === pathKey(stem(path))));
+    if (companion && (exact ? companion !== stem(destination) : pathKey(companion) !== pathKey(stem(destination)))) {
+      if (occupied(stem(destination)) && pathKey(companion) !== pathKey(stem(destination))) throw new ProjectionHold('destination_occupied');
+      await vault.move(companion, stem(destination), 'folder', undefined, signal);
       changed++;
     }
+    if (!keep) edits?.named(project, posix.basename(destination, '.md'), mark!, replaced);
     changed += await fields(project, destination, notes.get(current)!.properties, scan, areasRead, signal);
     await owners.rebind(generation, destination, signal);
     return { path: destination, changed };
   }
 
-  function target(project: ProjectState, current: string | undefined, folders: string[]) {
+  /** Where a Project's note belongs: its status folder, under its title, or under the note's own name when `keep` names it. */
+  function target(project: ProjectState, current: string | undefined, folders: string[], keep?: string) {
     const parsed = current ? projectFromNote(projectRoot, current) : null;
-    if (parsed && parsed !== 'invalid' && parsed.status === project.status && parsed.title === project.title) return current!;
+    const name = keep ? posix.basename(keep, '.md') : project.title;
+    if (parsed && parsed !== 'invalid' && parsed.status === project.status && (keep ? keep === current : parsed.title === project.title)) return current!;
     const folder = parsed && parsed !== 'invalid' && parsed.status === project.status ? posix.dirname(current!) : statusFolder(project.status, folders);
-    return `${folder}/${project.title}.md`;
+    return `${folder}/${name}.md`;
   }
   function statusFolder(status: ProjectState['status'], folders: string[]) {
     const matches = folders.filter(path => posix.dirname(path) === projectRoot && statusNames[status].includes(posix.basename(path).toLowerCase()));
@@ -544,8 +567,11 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       if (!note) { add('note_missing'); continue; }
       const unique = (titles.get(pathKey(project.title)) ?? 0) <= 1;
       if (!unique) add('duplicate_title');
-      // A companion folder away from its note means an earlier move stopped part-way.
-      if (target(project, path, scan.folders) !== path || unique && !folders.has(stem(path)) && companions.has(pathKey(project.title)))
+      // A companion folder away from its note means an earlier move stopped part-way. One beside the note in another
+      // letter case is the note's own, and a note whose name GTD holds keeps that name.
+      const besideNote = scan.folders.some(folder => pathKey(folder) === pathKey(stem(path)));
+      if (target(project, path, scan.folders, held?.get(project.id)?.name ? path : undefined) !== path ||
+          unique && !besideNote && companions.has(pathKey(project.title)))
         add('note_layout');
       const raw = note.properties['defer-until'];
       if (project.status === 'deferred' && !project.deferUntil) add(raw === undefined ? 'defer_date_missing' : 'defer_date_invalid');

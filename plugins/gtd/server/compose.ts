@@ -15,7 +15,7 @@ import { areaCommands, areaStandards } from '../application/areas.ts';
 import { listingCopies } from '../application/listings.ts';
 import { sqliteListingStore } from '../adapters/listing-sqlite.ts';
 import { standardRules } from '../core/standard-section.ts';
-import { projectCommands } from '../application/projects.ts';
+import { projectCommands, titleKey } from '../application/projects.ts';
 import { writeAdmission } from '../server/writes.ts';
 import { oneTimeImports, readiness } from '../server/imports.ts';
 import { obsidianSync } from '../server/sync.ts';
@@ -127,6 +127,8 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     projectRules, () => 'area-' + randomUUID(), wakeProjection);
   edits = noteEdits({ fields: noteFieldStore, project: id => catalog.store.get(id), transaction: catalog.store.transaction,
     defer: projects.defer, wake: projects.setStatus, file: areaCmds.fileProject, reproject: generation => { catalog.reproject(generation); wakeProjection(); }, areaPath: areaCatalog.pathOf,
+    generation: catalog.generation, rename: projects.rename,
+    taken: (title, except) => catalog.store.list().some(other => other.id !== except && titleKey(other.title) === titleKey(title)),
     today: () => pacificCalendar.format(reactivationClock()), now: reactivationClock, date: projectRules.date, newId: randomUUID, log: bb.log });
   // Each Area's Standard and each Project's saved email conversations are GTD's. Obsidian's notes show them once the
   // projection has written them.

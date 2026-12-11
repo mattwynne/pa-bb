@@ -24,7 +24,8 @@ export interface ProjectActions {
   take(projectId: string, actionId: string, requestId: string, kind?: 'project' | 'area'): string | undefined;
 }
 
-const titleKey = (title: string) => title.normalize('NFC').toLocaleLowerCase('und');
+/** How GTD compares Project titles: in one Unicode form, without regard to letter case. */
+export const titleKey = (title: string) => title.normalize('NFC').toLocaleLowerCase('und');
 export const inNextActions = (project: Pick<ProjectState, 'status'>) => project.status === 'active';
 
 /** Validation supplied by the caller, so this layer has no schema dependency. */

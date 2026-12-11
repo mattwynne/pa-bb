@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { areaMeaning, canonical, decide, deferMeaning, noteEdits, shown, type AreaNames, type Baseline, type NoteField } from '../application/note-edits.ts';
+import { areaMeaning, canonical, decide, decideName, deferMeaning, freeTitle, noteEdits, noteName, shown, type AreaNames, type Baseline,
+  type NoteField } from '../application/note-edits.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { droppedWords, holdWords } from '../domain/hold-words.ts';
 
@@ -72,13 +73,13 @@ test('an earlier name of an Area confirms only an Area the Project is already fi
 
 test('the minute\'s listing sends a note to be looked at once for each new value, not for a difference that stands', () => {
   const rows = new Map<string, Baseline>([['p1:area', baseline('["k"]', '["Areas/Kitchen.md"]')], ['p1:defer', baseline('', 'null')],
-    ['p2:area', baseline('[]', null)], ['p2:defer', baseline('', null)]]);
+    ['p2:area', baseline('[]', null)], ['p2:defer', baseline('', null)], ['p1:name', baseline('t', '"t"')], ['p2:name', baseline('t', '"t"')]]);
   const project: ProjectState = { id: 'p1', title: 't', status: 'active', areaIds: ['k'], deferUntil: null };
   const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: () => {}, changed: () => 0, holds: () => [], dropped: () => {}, undrop: () => {} },
     project: id => ({ ...project, id }), transaction: run => run(), defer: () => ({ state: 'invalid' }), wake: () => ({ state: 'invalid' }),
-    file: () => ({ state: 'invalid' }), reproject: () => {}, areaPath: () => undefined, today: () => '2026-12-11', now: () => 0, date: () => true, newId: () => 'n',
+    file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined, rename: () => ({ state: 'invalid' }), taken: () => false, areaPath: () => undefined, today: () => '2026-12-11', now: () => 0, date: () => true, newId: () => 'n',
     log: { info() {}, warn() {} } });
-  const listed = (area: unknown, id = 'p1') => [{ properties: { id, area } }];
+  const listed = (area: unknown, id = 'p1') => [{ path: 'Projects/t.md', properties: { id, area } }];
   assert.deepEqual(edits.urgent(listed('Areas/Kitchen.md'), 16), []);
   assert.deepEqual(edits.urgent(listed('[[Kitchne]]'), 16), ['p1']);
   assert.deepEqual(edits.urgent(listed('[[Kitchne]]'), 16), []);
@@ -97,12 +98,13 @@ test('the minute\'s listing sends a note to be looked at once for each new value
 });
 
 test('a take-in GTD refuses is held with words, once, and the note is left as typed', async () => {
-  const rows = new Map<string, Baseline>([['p1:area', baseline('["k"]', canonical('area', 'Areas/Kitchen.md'))], ['p1:defer', baseline('', 'null')]]);
+  const rows = new Map<string, Baseline>([['p1:area', baseline('["k"]', canonical('area', 'Areas/Kitchen.md'))], ['p1:defer', baseline('', 'null')],
+    ['p1:name', baseline('t', '"t"')]]);
   const warned: string[] = [];
   const project: ProjectState = { id: 'p1', title: 't', status: 'active', areaIds: ['k'], deferUntil: null };
   const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: (id, field, row) => { rows.set(`${id}:${field}`, row); },
     changed: () => 0, holds: () => [], dropped: () => {}, undrop: () => {} }, project: () => project, transaction: run => run(), defer: () => ({ state: 'invalid' }),
-    wake: () => ({ state: 'invalid' }), file: () => ({ state: 'invalid' }), reproject: () => {}, areaPath: () => undefined, today: () => '2026-12-11',
+    wake: () => ({ state: 'invalid' }), file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined, rename: () => ({ state: 'invalid' }), taken: () => false, areaPath: () => undefined, today: () => '2026-12-11',
     now: () => 0, date: () => true, newId: () => 'n', log: { info() {}, warn: line => { warned.push(line); } } });
   const many = Array.from({ length: 9 }, (_, i) => `[[A${i}]]`);
   const names: AreaNames = { lookup: ref => String(ref), live: () => true, areaAt: path => path, declared: async () => undefined, former: () => [], isArea: () => true };
@@ -136,4 +138,41 @@ test('an edit GTD replaced is shown as the owner reads it: Areas by name, a date
   assert.equal(shown('defer', ' 2027-05-01 '), '2027-05-01');
   assert.equal(shown('defer', { not: 'a date' }), '');
   assert.equal(shown('area', 'x'.repeat(300)).length, 200);
+});
+
+test('a note\'s name is a rename only when it is neither the name GTD last wrote or took in nor the Project\'s title', () => {
+  const wrote = baseline('Renew passport', '"Renew passport"');
+  const name = (value: string, base = wrote, changed = 0, title = 'Renew passport') => decideName({ name: value, baseline: base, title, changed });
+  assert.equal(name('Renew passport').kind, 'same');
+  assert.equal(name('Renew passport', wrote, 0, 'Renew both passports').kind, 'same');
+  assert.equal(name('Renew both passports', wrote, 0, 'Renew both passports').kind, 'adopt');
+  assert.equal(name('Renew both passports').kind, 'take_in');
+  // A change of letter case is a rename; a name written in another Unicode form is not.
+  assert.equal(name('Renew Passport').kind, 'take_in');
+  assert.equal(noteName('Projects/Active/Cafe\u0301 plans .md'), 'Caf\u00e9 plans');
+  // Both renamed: the one that reached GTD later wins. A replaced name is listed only when GTD knew what it last wrote.
+  assert.deepEqual(name('Renew both passports', wrote, 6), { kind: 'gtd', listed: true });
+  assert.deepEqual(name('Renew both passports', baseline('Renew passport', null, { seen: 0 }), 6), { kind: 'gtd', listed: false });
+  // A name from before GTD took renames in is held; one GTD holds stands until either side changes it.
+  assert.deepEqual(name('Passport things', baseline('Renew passport', null)), { kind: 'hold', reason: 'note_differs_name' });
+  const held = baseline('Renew passport', '"Renew passport"', { hold: 'name_unusable', held: '"Passport #2"' });
+  assert.equal(name('Passport #2', held).kind, 'standing');
+  assert.equal(name('Second passport', held).kind, 'take_in');
+  assert.equal(name('Renew passport', held).kind, 'clear');
+});
+
+test('a name another Project has takes the lowest free number from 2, and a number already in a name is part of it', () => {
+  const taken = (...titles: string[]) => (title: string) => !titles.map(t => t.toLowerCase()).includes(title.toLowerCase());
+  assert.equal(freeTitle('Renew both passports', taken('Renew passport')), 'Renew both passports');
+  assert.equal(freeTitle('Renew passport', taken('Renew passport')), 'Renew passport 2');
+  assert.equal(freeTitle('Renew passport', taken('Renew passport', 'renew passport 2')), 'Renew passport 3');
+  assert.equal(freeTitle('Renew passport', taken('Renew passport', 'Renew passport 3')), 'Renew passport 2');
+  assert.equal(freeTitle('Plan 2027', taken('Plan 2027')), 'Plan 2027 2');
+});
+
+test('a held name and a replaced name each say what clears or keeps them', () => {
+  assert.match(holdWords('project', 'note', 'note_differs_name'), /until the note is renamed in Obsidian or the project is renamed in GTD\.$/);
+  assert.match(holdWords('project', 'note', 'name_unusable'), /such as # or \[ \]\..* until the note is renamed in Obsidian or the project is renamed in GTD\.$/);
+  assert.equal(droppedWords('name', 'Renew both passports'), 'GTD renamed the project note from Renew both passports back to the project\'s name, ' +
+    'because its own rename came later. To keep that name, rename the project to it in GTD.');
 });

@@ -55,15 +55,16 @@ export function sqliteProjectStore(db: Db) {
       project_id TEXT NOT NULL, field TEXT NOT NULL, typed TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (project_id, field)
     ) STRICT;
   `);
-  // Each Project's Area and defer date as its note had them when GTD last wrote or took them in (Plan 058). A Project
+  // Each Project's Area and defer date, and its note's name (Plan 059), as its note had them when GTD last wrote or took them in (Plan 058). A Project
   // with none yet starts from what GTD holds, from the latest GTD change on: its first look adopts a note that means
   // the same and holds one that differs, until one side changes it. A Project still marked for projection starts from
   // before every change, so a GTD change not yet written is still written.
   const seedFields = (id: string | null) => db.prepare(`INSERT OR IGNORE INTO gtd_project_fields (project_id, field, note, value, seen)
     SELECT p.id, f.field, NULL, CASE f.field WHEN 'area' THEN
-      (SELECT json_group_array(value) FROM (SELECT value FROM json_each(p.area_ids) ORDER BY value)) ELSE coalesce(p.defer_until, '') END,
+      (SELECT json_group_array(value) FROM (SELECT value FROM json_each(p.area_ids) ORDER BY value))
+      WHEN 'name' THEN p.title ELSE coalesce(p.defer_until, '') END,
       CASE WHEN p.pending = 1 THEN 0 ELSE (SELECT coalesce(max(sequence), 0) FROM gtd_project_journal) END
-    FROM gtd_projects p, (SELECT 'area' AS field UNION ALL SELECT 'defer') f WHERE ? IS NULL OR p.id = ?`).run(id, id);
+    FROM gtd_projects p, (SELECT 'area' AS field UNION ALL SELECT 'defer' UNION ALL SELECT 'name') f WHERE ? IS NULL OR p.id = ?`).run(id, id);
   seedFields(null);
   const rowById = db.prepare<[string], Row>('SELECT * FROM gtd_projects WHERE id = ?');
   const allRows = db.prepare<[], Row>('SELECT * FROM gtd_projects ORDER BY id');

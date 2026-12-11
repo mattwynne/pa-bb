@@ -49,6 +49,9 @@ const words: Record<string, string> = {
   defer_status: 'The project note has a defer date, but the project is Someday or Done in GTD, and a date does not change that. GTD leaves the note\'s date as it is until it is removed in Obsidian or the project\'s status is changed in GTD.',
   note_differs_area: 'The Areas in the project note differed from GTD\'s before GTD took in edits from Obsidian. GTD keeps its own and leaves the note\'s Areas as they are until they are changed in Obsidian or the project is filed in GTD.',
   note_differs_defer: 'The defer date in the project note differed from GTD\'s before GTD took in edits from Obsidian. GTD keeps its own and leaves the note\'s date as it is until it is changed in Obsidian or the project is deferred in GTD.',
+  // A project note renamed in Obsidian whose name GTD did not take in (Plan 059).
+  note_differs_name: 'The project note\'s name differed from the project\'s name in GTD before GTD took in renamed notes. GTD keeps its own name and leaves the note\'s name as it is until the note is renamed in Obsidian or the project is renamed in GTD.',
+  name_unusable: 'The project note\'s name has a character GTD does not allow in a project name, such as # or [ ]. GTD keeps the project\'s name and leaves the note\'s name as it is until the note is renamed in Obsidian or the project is renamed in GTD.',
 };
 words.receipt = words.uncertain!;
 words.observation = words.changed!;
@@ -95,6 +98,8 @@ const dropped: Record<string, { label: string; words: (typed: string) => string 
   area: { label: 'Areas', words: typed => typed
     ? `GTD replaced the Areas in the project note, ${typed}, because its own change came later. To keep them, file the project under them in GTD.`
     : 'GTD wrote its Areas back into the project note after they were removed there, because its own change came later. To keep the project with no Area, remove its Areas in GTD.' },
+  name: { label: 'Name', words: typed =>
+    `GTD renamed the project note from ${typed} back to the project's name, because its own rename came later. To keep that name, rename the project to it in GTD.` },
   defer_date: { label: 'Defer date', words: typed => typed
     ? `GTD replaced the defer date in the project note, ${typed}, because its own change came later. To keep it, defer the project to that date in GTD.`
     : 'GTD wrote its defer date back into the project note after it was removed there, because its own change came later. To keep the project with no date, change its status in GTD.' },

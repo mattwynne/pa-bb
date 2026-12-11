@@ -1,4 +1,4 @@
-@installation @wip
+@installation
 Feature: A Project note renamed in Obsidian renames the Project
   When the owner renames a Project's note in Obsidian, GTD renames the Project, so he can name things from either place.
   GTD follows the note by the ID it declares, so everything attached to the Project stays attached. A name another
@@ -216,7 +216,8 @@ Feature: A Project note renamed in Obsidian renames the Project
       Given GTD has looked at the note
       When an agent renames "Passport stuff" to "Renew passports"
       And GTD has looked at the note
-      Then its note is "Projects/Active/Renew passports.md"
+      Then GTD calls the Project "Renew passports" in every list
+      And its note is "Projects/Active/Renew passports.md"
       And the out-of-step view shows nothing for "Renew passports"
 
   Rule: A name GTD cannot give a Project leaves the Project as it is, and says what clears it

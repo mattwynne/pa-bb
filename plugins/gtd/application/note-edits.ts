@@ -4,6 +4,8 @@ import type { ProjectOutcome, ProjectState } from './projects.ts';
 export type NoteField = 'area' | 'defer';
 export const noteFields: NoteField[] = ['area', 'defer'];
 export const noteKey: Record<NoteField, string> = { area: 'area', defer: 'defer-until' };
+/** Every field GTD keeps a baseline for: the two the owner types into the note, and the note's name (Plan 059). */
+export type BaselineField = NoteField | 'name';
 /**
  * A field as GTD last wrote it to the note or took it in: the note's text for it (`null` before GTD first looked) and
  * what it meant. `seen` is the last GTD change GTD knew of when it last found the note unedited. A hold names why an
@@ -14,11 +16,11 @@ export type Baseline = { note: string | null; value: string; seen: number; hold:
 export interface NoteFieldStore {
   /** The latest GTD change, as a number that only grows. */
   sequence(): number;
-  get(id: string, field: NoteField): Baseline;
-  put(id: string, field: NoteField, baseline: Baseline): void;
+  get(id: string, field: BaselineField): Baseline;
+  put(id: string, field: BaselineField, baseline: Baseline): void;
   /** The last GTD change to this field of the Project, other than a take-in. 0 for none. */
-  changed(id: string, field: NoteField): number;
-  holds(): { id: string; field: NoteField; hold: string }[];
+  changed(id: string, field: BaselineField): number;
+  holds(): { id: string; field: BaselineField; hold: string }[];
   /** Record what the note showed for a field when GTD's later change replaced it, forgetting entries from before `expired`. */
   dropped(id: string, field: string, typed: string, at: number, expired: number): void;
   undrop(id: string, field: string): void;
@@ -26,7 +28,7 @@ export interface NoteFieldStore {
 /** How long the out-of-step view lists an edit GTD's later change replaced. */
 export const droppedMs = 7 * 86_400_000;
 /** A field's name in the out-of-step view's list of replaced edits: an open list of words, for the fields to come too. */
-const droppedField: Record<NoteField, string> = { area: 'area', defer: 'defer_date' };
+const droppedField: Record<BaselineField, string> = { area: 'area', defer: 'defer_date', name: 'name' };
 const decode = (text: string) => { try { return decodeURIComponent(text); } catch { return text; } };
 /** What the note showed, as the owner reads it: each Area by its name, a date as written, within a short line. */
 export function shown(field: NoteField, raw: unknown) {
@@ -120,6 +122,32 @@ export function decide({ field, text, meaning, baseline, gtd, changed, status, t
   return !meaning || meaning <= today ? { kind: 'wake' } : { kind: 'defer', date: meaning };
 }
 
+/** A note's name as GTD compares names: the file name without `.md`, trimmed, in one Unicode form. */
+export const noteName = (path: string) => path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/, '').trim().normalize('NFC');
+type NameDecision = { kind: 'same' | 'clear' | 'adopt' | 'standing' | 'take_in' } | { kind: 'hold'; reason: string }
+  /** GTD's rename came later. `listed` when GTD knew the name it last wrote, so the replaced name is listed. */
+  | { kind: 'gtd'; listed: boolean };
+/**
+ * What to do with a Project note's name (Plan 059), by slice 19's rules: the name GTD last wrote or took in is no rename,
+ * nor is GTD's own title; when both sides renamed, the change that reached GTD later wins.
+ */
+export function decideName({ name, baseline, title, changed }: { name: string; baseline: Baseline; title: string; changed: number }): NameDecision {
+  const text = JSON.stringify(name);
+  if (baseline.note !== null && text === baseline.note) return baseline.hold ? { kind: 'clear' } : { kind: 'same' };
+  if (name === title.normalize('NFC')) return { kind: 'adopt' };
+  if (changed > baseline.seen) return { kind: 'gtd', listed: baseline.note !== null };
+  if (baseline.hold && baseline.held === text) return { kind: 'standing' };
+  if (baseline.note === null && baseline.held === null) return hold('note_differs_name');
+  return { kind: 'take_in' };
+}
+/** The title a renamed note gives its Project: its name, or with the lowest number from 2 that is free. */
+export function freeTitle(name: string, free: (title: string) => boolean) {
+  for (let n = 1; n < 1000; n++) {
+    const title = n === 1 ? name : `${name} ${n}`;
+    if (free(title)) return title;
+  }
+}
+
 export type NoteEditPorts = {
   fields: NoteFieldStore;
   project(id: string): ProjectState | undefined;
@@ -128,6 +156,12 @@ export type NoteEditPorts = {
   wake(input: { requestId: string; id: string; status: 'active' }): ProjectOutcome;
   file(input: { requestId: string; projectId: string; areaIds: string[] }): ProjectOutcome;
   reproject(generation: string): void;
+  /** A Project's generation, to send it to be projected. */
+  generation(id: string): string | undefined;
+  /** Rename a Project through GTD's one rename operation. */
+  rename(input: { requestId: string; id: string; title: string }): ProjectOutcome;
+  /** Whether another Project already has this title, compared as GTD's rename compares titles. */
+  taken(title: string, except: string): boolean;
   /** Where GTD writes links to an Area. */
   areaPath(id: string): string | undefined;
   today(): string;
@@ -165,6 +199,9 @@ export function noteEdits(ports: NoteEditPorts) {
     }
     let stale = false;
     ports.transaction(() => {
+      // The note is where GTD last put it: a GTD rename after this is a later change than any rename of the note.
+      const name = fields.get(owner.projectId, 'name');
+      if (name.note === JSON.stringify(noteName(owner.path))) fields.put(owner.projectId, 'name', { ...name, seen: fields.sequence() });
       for (const field of noteFields) {
         const project = ports.project(owner.projectId)!;
         const baseline = fields.get(project.id, field), text = canonical(field, properties[noteKey[field]]);
@@ -214,13 +251,47 @@ export function noteEdits(ports: NoteEditPorts) {
     }
   }
 
+  // The name each Project's note was last sent to be looked at under, so a name that stands is not looked at every minute.
+  const named = new Map<string, string>();
+  /**
+   * A note listed under a name GTD did not write or take in is sent to the projector, which decides on the note itself.
+   * A note listed under GTD's own name, never looked at before, is adopted. A copy sharing the ID is the projector's to hold.
+   */
+  function renamed(notes: { path: string; properties: Record<string, unknown> }[]) {
+    const listed = new Map<string, string[]>();
+    for (const { path, properties } of notes) if (typeof properties.id === 'string')
+      listed.set(properties.id, [...listed.get(properties.id) ?? [], path]);
+    ports.transaction(() => {
+      for (const [id, paths] of listed) {
+        const project = ports.project(id);
+        if (!project || paths.length !== 1) continue;
+        const name = noteName(paths[0]!), text = JSON.stringify(name), baseline = fields.get(id, 'name');
+        if (text === baseline.note || text === baseline.held) { named.delete(id); continue; }
+        if (baseline.note === null && baseline.held === null && name === project.title.normalize('NFC')) {
+          fields.put(id, 'name', { note: text, value: project.title, seen: fields.sequence(), hold: null, held: null, replaced: null });
+          continue;
+        }
+        if (named.get(id) === text) continue;
+        named.set(id, text);
+        const generation = ports.generation(id);
+        if (generation) ports.reproject(generation);
+      }
+    });
+  }
+  /** Record a name GTD could not take in, logging a hold once when it starts. */
+  function holdName(project: ProjectState, name: string, reason: string) {
+    const baseline = fields.get(project.id, 'name');
+    fields.put(project.id, 'name', { ...baseline, hold: reason, held: JSON.stringify(name) });
+    if (baseline.hold !== reason) ports.log.warn(`GTD note_fields stage=projection outcome=held field=name reason=${reason}`);
+  }
+
   return {
     look,
     /**
      * The Projects whose listed fields differ from what GTD last wrote, took in or held, and that GTD has not looked at
      * for these values yet, up to `limit`. The listing only says where to look: the decision is made on the note itself.
      */
-    urgent(notes: { properties: Record<string, unknown> }[], limit: number) {
+    urgent(notes: { path: string; properties: Record<string, unknown> }[], limit: number) {
       // Every note listed with a Project's ID counts, so a copy that shares the ID is looked at once, not every minute.
       const listed = new Map<string, string[][]>();
       for (const { properties } of notes) {
@@ -228,6 +299,7 @@ export function noteEdits(ports: NoteEditPorts) {
         if (typeof id === 'string' && ports.project(id))
           listed.set(id, [...listed.get(id) ?? [], noteFields.map(field => canonical(field, properties[noteKey[field]]))]);
       }
+      renamed(notes);
       const found: string[] = [];
       for (const [id, copies] of listed) {
         if (found.length >= limit) break;
@@ -301,9 +373,52 @@ export function noteEdits(ports: NoteEditPorts) {
             value: gtdMeaning(field, project), seen: fields.sequence(), hold: null, held: null });
         }
       },
+      /** What to do with the name of a Project's note, found by its ID under the owner's lock. */
+      name(project: ProjectState, name: string) {
+        return decideName({ name, baseline: fields.get(project.id, 'name'), title: project.title, changed: fields.changed(project.id, 'name') });
+      },
+      holdName,
+      /**
+       * Take a note's name in as the Project's, through GTD's rename, numbered when another Project has it or `free` says
+       * its path is taken. Returns the renamed Project, or undefined when GTD cannot give it that name, which is held.
+       */
+      takeName(project: ProjectState, name: string, free: (title: string) => boolean) {
+        return ports.transaction(() => {
+          const title = freeTitle(name, candidate => !ports.taken(candidate, project.id) && free(candidate));
+          const outcome = title === undefined ? { state: 'invalid' as const }
+            : ports.rename({ requestId: `obsidian:${ports.newId()}`, id: project.id, title });
+          if (outcome.state !== 'applied' && outcome.state !== 'unchanged') {
+            holdName(project, name, hold('name_unusable').reason);
+            return;
+          }
+          fields.undrop(project.id, droppedField.name);
+          fields.put(project.id, 'name', { note: JSON.stringify(name), value: outcome.project.title, seen: fields.sequence(), hold: null,
+            held: null, replaced: null });
+          ports.log.info(`GTD note_fields stage=projection outcome=taken_in field=name numbered=${outcome.project.title === name ? 0 : 1}`);
+          return outcome.project;
+        });
+      },
+      /**
+       * Record the name GTD gave the note or found it already has. `replaced` is a name of the owner's that GTD's later
+       * rename replaced, listed for seven days.
+       */
+      named(project: ProjectState, name: string, mark: number, replaced?: string) {
+        const at = ports.now();
+        if (replaced !== undefined) {
+          ports.log.info('GTD note_fields stage=projection outcome=dropped field=name');
+          fields.dropped(project.id, droppedField.name, replaced, at, at - droppedMs);
+        }
+        const baseline = fields.get(project.id, 'name');
+        const text = JSON.stringify(name.normalize('NFC'));
+        if (baseline.note === text && !baseline.hold && replaced === undefined) return;
+        // GTD wrote another name since: a name it replaced before is no longer listed.
+        if (replaced === undefined) fields.undrop(project.id, droppedField.name);
+        fields.put(project.id, 'name', { note: text, value: project.title, seen: Math.max(mark, baseline.note === text ? baseline.seen : 0),
+          hold: null, held: null, replaced: null });
+      },
       /** Each held field's reason, by Project. */
       holds() {
-        const held = new Map<string, Partial<Record<NoteField, string>>>();
+        const held = new Map<string, Partial<Record<BaselineField, string>>>();
         for (const { id, field, hold } of fields.holds()) held.set(id, { ...held.get(id), [field]: hold });
         return held;
       },

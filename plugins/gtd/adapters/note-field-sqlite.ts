@@ -1,5 +1,5 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import type { Baseline, NoteField, NoteFieldStore } from '../application/note-edits.ts';
+import type { Baseline, BaselineField, NoteFieldStore } from '../application/note-edits.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 type Row = { note: string | null; value: string; seen: number; hold: string | null; held: string | null; replaced: string | null };
@@ -12,7 +12,8 @@ export function sqliteNoteFields(db: Db): NoteFieldStore {
   db.exec('CREATE INDEX IF NOT EXISTS gtd_project_journal_project ON gtd_project_journal(project_id, sequence)');
   const sequence = () => db.prepare<[], { value: number }>('SELECT coalesce(max(sequence), 0) AS value FROM gtd_project_journal').get()!.value;
   const read = db.prepare<[string, string], Row>('SELECT note, value, seen, hold, held, replaced FROM gtd_project_fields WHERE project_id = ? AND field = ?');
-  const project = db.prepare<[string], { area_ids: string; defer_until: string | null }>('SELECT area_ids, defer_until FROM gtd_projects WHERE id = ?');
+  const project = db.prepare<[string], { area_ids: string; defer_until: string | null; title: string }>(
+    'SELECT area_ids, defer_until, title FROM gtd_projects WHERE id = ?');
   // A change counts when GTD made it: not a take-in from the note, and not the Project's creation, which GTD writes whole.
   const changed = {
     area: db.prepare<[string], { value: number | null }>(`SELECT max(sequence) AS value FROM gtd_project_journal
@@ -22,24 +23,28 @@ export function sqliteNoteFields(db: Db): NoteFieldStore {
       WHERE project_id = ? AND before_value IS NOT NULL AND request_id NOT LIKE 'obsidian:%'
       AND (json_extract(before_value, '$.status') IS NOT json_extract(after_value, '$.status')
         OR json_extract(before_value, '$.deferUntil') IS NOT json_extract(after_value, '$.deferUntil'))`),
+    name: db.prepare<[string], { value: number | null }>(`SELECT max(sequence) AS value FROM gtd_project_journal
+      WHERE project_id = ? AND before_value IS NOT NULL AND request_id NOT LIKE 'obsidian:%'
+      AND json_extract(before_value, '$.title') IS NOT json_extract(after_value, '$.title')`),
   };
   return {
     sequence,
-    get(id: string, field: NoteField): Baseline {
+    get(id: string, field: BaselineField): Baseline {
       const row = read.get(id, field);
       if (row) return row;
       // A Project GTD made after it started, whose note GTD has not written yet: every GTD change to it wins.
       const state = project.get(id);
       if (!state) throw new Error('Project unknown');
-      const value = field === 'area' ? JSON.stringify((JSON.parse(state.area_ids) as string[]).sort()) : state.defer_until ?? '';
+      const value = field === 'area' ? JSON.stringify((JSON.parse(state.area_ids) as string[]).sort())
+        : field === 'name' ? state.title : state.defer_until ?? '';
       return { note: null, value, seen: 0, hold: null, held: null, replaced: null };
     },
-    put(id: string, field: NoteField, baseline: Baseline) {
+    put(id: string, field: BaselineField, baseline: Baseline) {
       db.prepare('INSERT OR REPLACE INTO gtd_project_fields VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
         .run(id, field, baseline.note, baseline.value, baseline.seen, baseline.hold, baseline.held, baseline.replaced);
     },
-    changed: (id: string, field: NoteField) => changed[field].get(id)?.value ?? 0,
-    holds: () => db.prepare<[], { id: string; field: NoteField; hold: string }>(
+    changed: (id: string, field: BaselineField) => changed[field].get(id)?.value ?? 0,
+    holds: () => db.prepare<[], { id: string; field: BaselineField; hold: string }>(
       'SELECT project_id AS id, field, hold FROM gtd_project_fields WHERE hold IS NOT NULL').all(),
     dropped(id: string, field: string, typed: string, at: number, expired: number) {
       db.prepare('DELETE FROM gtd_project_dropped WHERE at <= ?').run(expired);
