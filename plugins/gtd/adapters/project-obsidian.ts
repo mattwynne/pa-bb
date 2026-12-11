@@ -488,7 +488,7 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
   project: ReturnType<typeof obsidianProjection>, signal: AbortSignal, limit = 32, areaMarks?: AreaMarks, roleMarks?: RoleMarks,
   standardMarks?: StandardMarks, conversationMarks?: ConversationMarks) {
   const areaItems = areaMarks?.pending(limit) ?? [];
-  const areaReasons = new Set<string>();
+  const areaReasons = new Set<string>(), areaHolds: string[] = [];
   let areasFailed = 0, areasChanged = 0;
   for (const result of areaItems.length ? await project.areas(areaItems, signal) : []) {
     if ('path' in result) {
@@ -497,6 +497,7 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
     } else {
       areaMarks!.failed(result.id, result.failure);
       areaReasons.add(result.failure);
+      areaHolds.push(`${result.id}:${result.failure}`);
       areasFailed++;
     }
   }
@@ -555,7 +556,7 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
   if (conversationItems.length) mark(conversationMarks!, await project.conversations(conversationItems, signal));
   return { areas: areaItems.length, projects: results.length, roles: roleItems.length, people: peopleItems.length,
     standards: standardItems.length, conversations: conversationItems.length, changed: changed + areasChanged,
-    failed: failed + areasFailed, reasons: [...reasons].sort(),
+    failed: failed + areasFailed, reasons: [...reasons].sort(), areaHolds: areaHolds.sort(),
     more: [items, areaItems, roleItems, peopleItems, standardItems, conversationItems].some(rows => rows.length === limit) &&
       failed + areasFailed === 0 };
 }

@@ -88,9 +88,8 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
       inStepView.observe();
       const covered = pass.projects + pass.areas + pass.roles + pass.people + pass.standards + pass.conversations;
       if (!covered) return { covered, result: 'complete' };
-      // Only Areas held as before: a hold that stands, already logged.
-      const held = covered === pass.areas && pass.failed === pass.areas && !pass.changed
-        ? `${pass.areas}:${pass.reasons.join(',')}` : '';
+      // Only the same Areas held for the same reasons as before: holds that stand, already logged.
+      const held = covered === pass.areas && pass.failed === pass.areas && !pass.changed ? pass.areaHolds.join(',') : '';
       if (held && held === standingHold) return { covered, result: 'held' };
       if (pass.areas) standingHold = held;
       log[pass.failed ? 'warn' : 'info'](`GTD projection outcome=${pass.failed ? 'held' : 'complete'} areas=${pass.areas} projects=${pass.projects} roles=${pass.roles} people=${pass.people} standards=${pass.standards} conversations=${pass.conversations} ` +
