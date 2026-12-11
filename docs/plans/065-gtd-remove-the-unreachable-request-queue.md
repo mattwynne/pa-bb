@@ -67,6 +67,10 @@ The previous build still starts on the database afterwards: the table, its index
 - **Each minute's work** on those copies, 24 quiet runs per build, alternating builds: median 228 and 225 ms on the base build, 217 and 237 ms on the final build.
 - **Inbox Zero's own tests** give the same counts on both builds: 6 scenarios and 72 unit tests, all passing.
 
+## Rendered review
+
+One run of the build before the slice and one of the final build, every mode, in a disposable BB with synthetic data: both passed, with the same 54 checked steps. The in-step page's scheduled checks list differs only by the line "Saving requests from other plugins". The conversion and Actions modes, including the lost-reply state, pass unchanged.
+
 ## Review
 
 An independent read-only review of the whole range found:
