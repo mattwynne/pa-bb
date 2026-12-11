@@ -8,7 +8,7 @@ import { holdWords } from '../../domain/hold-words.ts';
 
 type Action = { line: number; text: string; status: string; id: string };
 type EditWorld = GtdWorld & { installation?: Installation; projectId: string; ids: Map<string, string>;
-  writes: number; onSectionTask?: () => void };
+  writes: number; onSectionTask?: () => void; onSectionWrite?: () => void };
 const path = 'Projects/Fence.md';
 const note = (world: EditWorld) => world.installation!.notes.get(path)!;
 const setNote = (world: EditWorld, text: string) => {
@@ -26,7 +26,11 @@ Given('GTD keeps a Project whose note lists {string}, {string}, {string} and {st
     const actions = [a, b, c, d];
     const body = `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n${actions.map(title => `- [ ] ${title}\n`).join('')}`;
     this.installation = await offlineInstallation(new Map([[path, body]]), {
-      sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } }, dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } }, rpc: call => { if (call.method === 'readSectionTask') this.onSectionTask?.(); return undefined; },
+      sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } }, dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } }, rpc: call => {
+        if (call.method === 'readSectionTask') this.onSectionTask?.();
+        if (call.method === 'writeNoteSection') this.onSectionWrite?.();
+        return undefined;
+      },
     });
     const { projects } = await this.installation.rpcCall('browseInventory', { includeAreas: true }) as { projects: { projects: { id: string }[] } };
     this.projectId = projects.projects[0]!.id;
@@ -155,4 +159,24 @@ Given("the note's tasks are numbered, and GTD has taken that in", async function
 });
 Then(/^GTD's page lists (.+)$/, async function (this: EditWorld, expected: string) {
   assert.deepEqual((await read(this)).actions.map(action => action.text), titles(expected));
+});
+When('someone ticks {string} in the note', function (this: EditWorld, title: string) {
+  setNote(this, note(this).replace(`- [ ] ${title}\n`, `- [x] ${title}\n`));
+});
+Given('an agent deletes {string} in GTD', async function (this: EditWorld, title: string) {
+  const { version, actions } = await read(this);
+  const deleted = await this.installation!.tool('gtd_delete_action', { kind: 'project', source: 'vault', id: this.projectId,
+    line: actions.find(action => action.text === title)!.line, version });
+  assert.equal(deleted.outcome, 'saved_in_gtd', JSON.stringify(deleted));
+});
+const otherHeading = '## Notes\n\nThe shop shuts at six.\n\n';
+Given('the owner will write under another heading of the note while GTD writes it', function (this: EditWorld) {
+  // Between GTD's read of the note and its write, as an edit arriving from another device does.
+  this.onSectionWrite = () => {
+    this.onSectionWrite = undefined;
+    this.installation!.notes.set(path, note(this).replace('## TODO\n', otherHeading + '## TODO\n'));
+  };
+});
+Then('the note still has what the owner wrote under the other heading', function (this: EditWorld) {
+  assert.ok(note(this).includes(otherHeading + '## TODO\n'));
 });

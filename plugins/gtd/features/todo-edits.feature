@@ -188,3 +188,96 @@ Feature: An edit to a TODO section in Obsidian is the owner's
     Then GTD's actions are "Buy primer", "Call Alex", "Sand the boards" and "Paint the fence", as the note lists them
     And "Buy primer" is the action that was "Buy paint"
     And nothing is held for the Project
+
+  # What GTD does when the note and GTD have both changed since GTD last wrote the note. GTD's own change now reaches the
+  # note at the next minute's look, so the owner sees this within a minute (Plan 062).
+
+  Scenario: A tick in the note and new words in GTD for the same action are both kept
+    Given Obsidian is not answering
+    And an agent renames "Buy paint" to "Buy the paint" in GTD
+    And Obsidian answers again
+    When someone ticks "Buy paint" in the note
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Buy the paint", "Call Alex", "Sand the boards" and "Paint the fence", as the note lists them
+    And "Buy the paint" is the action that was "Buy paint"
+    And "Buy the paint" is done
+    And nothing is held for the Project
+
+  Scenario: An action marked in progress in GTD and ticked in the note is done, as the note says
+    Given Obsidian is not answering
+    And an agent marks "Sand the boards" in progress in GTD
+    And Obsidian answers again
+    When someone ticks "Sand the boards" in the note
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Buy paint", "Call Alex", "Sand the boards" and "Paint the fence", as the note lists them
+    And "Sand the boards" is done
+    And nothing is held for the Project
+
+  Scenario: An action given new words in GTD and other new words in the note takes the note's words
+    Given Obsidian is not answering
+    And an agent renames "Buy paint" to "Buy the paint" in GTD
+    And Obsidian answers again
+    When someone rewrites "Buy paint" as "Buy primer" in the note
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Buy primer", "Call Alex", "Sand the boards" and "Paint the fence", as the note lists them
+    And "Buy primer" is the action that was "Buy paint"
+    And nothing is held for the Project
+
+  Scenario: An action GTD has changed that the owner deletes in the note, adding nothing, is deleted
+    Given Obsidian is not answering
+    And an agent renames "Buy paint" to "Buy the paint" in GTD
+    And Obsidian answers again
+    When someone deletes the line "Buy paint" in the note
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Call Alex", "Sand the boards" and "Paint the fence", as the note lists them
+    And nothing is held for the Project
+
+  Scenario: An action deleted in GTD stays deleted when the owner changes other lines in the note
+    Given Obsidian is not answering
+    And an agent deletes "Sand the boards" in GTD
+    And Obsidian answers again
+    When someone ticks "Call Alex" in the note
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Buy paint", "Call Alex" and "Paint the fence", as the note lists them
+    And "Call Alex" is done
+    And nothing is held for the Project
+
+  Scenario: An action deleted in GTD and ticked in the note comes back, done
+    Given Obsidian is not answering
+    And an agent deletes "Sand the boards" in GTD
+    And Obsidian answers again
+    When someone ticks "Sand the boards" in the note
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Buy paint", "Call Alex", "Sand the boards" and "Paint the fence", as the note lists them
+    And "Sand the boards" is the action that was "Sand the boards"
+    And "Sand the boards" is done
+    And nothing is held for the Project
+
+  Scenario: The owner's new order in the note is kept, and an action GTD added stays first, where GTD put it
+    Given Obsidian is not answering
+    And an agent adds "Wash the brushes" in GTD
+    And Obsidian answers again
+    When someone changes the note's TODO section to:
+      """
+      - [ ] Paint the fence
+      - [ ] Buy paint
+      - [ ] Call Alex
+      - [ ] Sand the boards
+      """
+    And GTD's scheduled checks have run
+    Then GTD's actions are "Wash the brushes", "Paint the fence", "Buy paint", "Call Alex" and "Sand the boards", as the note lists them
+    And "Buy paint" and "Paint the fence" keep their identity
+    And nothing is held for the Project
+
+  Scenario: GTD's write that meets the owner typing elsewhere in the note is refused, says GTD tries again, and is written at the next pass
+    Given an agent adds "Wash the brushes" in GTD
+    And the owner will write under another heading of the note while GTD writes it
+    When GTD's TODO audit runs
+    Then the Project's actions are held, with these words on the page and in the Obsidian view:
+      """
+      The project note changed while GTD was updating it. GTD tries again shortly.
+      """
+    When GTD's TODO audit runs
+    Then GTD's actions are "Wash the brushes", "Buy paint", "Call Alex", "Sand the boards" and "Paint the fence", as the note lists them
+    And the note still has what the owner wrote under the other heading
+    And nothing is held for the Project
