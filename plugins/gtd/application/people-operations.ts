@@ -1,4 +1,4 @@
-import { GtdError, safeError } from '../domain/errors.ts';
+import { GtdError, GtdStopping, safeError } from '../domain/errors.ts';
 import { bioAffiliation } from '../domain/people.ts';
 import { photoMime, type PeopleCommands, type PeopleProfiles, type PersonEntry, type PhotoMime, type Profile, type RoleChange } from './people.ts';
 
@@ -67,8 +67,8 @@ export type PeoplePorts<C extends PersonConfig = PersonConfig> = {
     config: { gravatarEnabled: boolean; braveImageKey?: string }, signal: AbortSignal): Promise<PhotoResults>;
     /** A candidate offered for this scope, with its image; none once it has expired or was offered for another scope. */
     selected(id: string, scope: PhotoScope, signal: AbortSignal): Promise<{ state: 'ready'; base64: string; source?: string } | { state: 'unavailable' } | null> };
-  /** Write admission, and GTD's lifetime: aborted once shutdown begins. */
-  writes: { withWrite<T>(run: () => Promise<T>): Promise<T>; lifetime: AbortSignal };
+  /** Write admission, whether GTD is shutting down, and GTD's lifetime: aborted once shutdown begins. */
+  writes: { withWrite<T>(run: () => Promise<T>): Promise<T>; closing(): boolean; lifetime: AbortSignal };
   /** The Person whose note is, or was, at this path. */
   noteOwner(path: string): string | undefined;
   /** The note a command reads or writes in the configured vault, or none for another source or any other path. */
@@ -211,17 +211,24 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       throw new Error('Could not load related Areas and projects. Check the Obsidian vault and try again.');
     }
   };
-  /** Photo candidates for a person, from their note as it is now. `organization` overrides the affiliation sent to the image search. */
+  /**
+   * Photo candidates for a person, from their note as it is now. `organization` overrides the affiliation sent to the image
+   * search. Once GTD is shutting down a search asks nothing more of Obsidian or any photo service, and says why it stopped.
+   */
   const findPhotos = async (input: Ref & { organization?: string }, signal: AbortSignal) => {
+    const request = AbortSignal.any([signal, ports.writes.lifetime]);
+    const refusal = 'Could not start a photo search for this People note.';
     try {
+      if (ports.writes.closing()) throw new GtdStopping();
       const config = await ports.settings();
-      const { profile, photoContext, email, references } = await readNote(input, config, signal);
+      const { profile, photoContext, email, references } = await readNote(input, config, request);
       return await ports.photos.search({ source: input.source, id: input.id, version: profile.version, settings: ports.photoSettings(config) },
         { name: profile.name, organization: input.organization ?? photoContext, email, references },
-        { gravatarEnabled: config.gravatarEnabled ?? true, braveImageKey: config.braveImageKey }, signal);
+        { gravatarEnabled: config.gravatarEnabled ?? true, braveImageKey: config.braveImageKey }, request);
     } catch {
+      if (ports.writes.closing() || ports.writes.lifetime.aborted) throw new GtdStopping(refusal);
       if (!signal.aborted) ports.warn('GTD avatar_lookup unavailable');
-      throw new Error('Could not start a photo search for this People note.');
+      throw new Error(refusal);
     }
   };
   /** Save the photo the owner chose into their note, then copy the note. Uncertain once Obsidian was asked and did not confirm. */

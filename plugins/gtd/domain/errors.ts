@@ -25,7 +25,11 @@ export class GtdError extends Error {
  * that answer a cancellation are unchanged; a door that answers in words says that nothing was done.
  */
 export class GtdStopping extends GtdError {
-  constructor() { super('cancelled'); }
+  /** `message` keeps the words a door already answered with, where it had its own. */
+  constructor(message?: string) {
+    super('cancelled');
+    if (message) this.message = message;
+  }
 }
 /** Whether a call was refused because GTD is shutting down, before anything was done. */
 export const refusedWhileStopping = (error: unknown) => error instanceof GtdStopping;

@@ -12,6 +12,7 @@ import { bioResearcher, citable, photoSettingsKey, publicLinks } from '../adapte
 import { areaRoleOwners, roleOwnerTitle, roleTarget } from '../adapters/people-catalog.ts';
 import type { Gtd } from './compose.ts';
 import { answerTool, toolText, type Handlers } from './answers.ts';
+import { refusedWhileStopping, shuttingDown } from '../core/model.ts';
 
 export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   const { settings, choices, writes, diagnose, inStepView, catalog, areaCatalog, peopleCatalog, ready, localProject, localArea, peopleFolder, people, profiles, configured, backendFor, imports, dependencies } = gtd;
@@ -72,7 +73,10 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
         return { content: [toolText({ version, providers, candidates: candidates.map(({ thumbnail, ...candidate }) =>
           ({ ...candidate, ...('url' in thumbnail ? { thumbnail: thumbnail.url } : {}) })) }),
           ...candidates.flatMap(({ thumbnail }) => 'base64' in thumbnail ? [{ type: 'image' as const, mimeType: thumbnail.mime, data: thumbnail.base64 }] : [])] };
-      } catch { return { isError: true, content: [toolText('Could not start a photo search.')] }; }
+      } catch (error) {
+        return { isError: true, content: [toolText(refusedWhileStopping(error)
+          ? shuttingDown('the photo search was stopped', 'Search again once GTD is running.') : 'Could not start a photo search.')] };
+      }
     },
   });
   guarded.agents.registerTool({

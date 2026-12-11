@@ -57,6 +57,8 @@ export class PersonLookup {
     private now = Date.now, private publicRead: PublicRead = readPublic) {}
 
   private async get(url: URL, signal: AbortSignal, headers?: Record<string, string>) {
+    // Nothing is sent once the search is cancelled or GTD is shutting down.
+    signal.throwIfAborted();
     return this.request(url, { headers, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(6500)]) });
   }
 
@@ -88,6 +90,7 @@ export class PersonLookup {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(9500)]);
     const matches = await Promise.all(references.map(async href => {
       try {
+        deadline.throwIfAborted();
         const page = await this.publicRead(new URL(href), 'html', deadline);
         if (!page) return null;
         const profile = profileEvidence(page.bytes.toString('utf8'), name);
@@ -95,6 +98,7 @@ export class PersonLookup {
           const url = publicTarget(value, page.url);
           if (!url) continue;
           try {
+            deadline.throwIfAborted();
             const image = await this.publicRead(url, 'image', deadline);
             const mime = raster.safeParse(image?.type);
             if (!image?.bytes.length || !mime.success) continue;

@@ -123,8 +123,11 @@ class Outside {
     }
     throw new Error('Unexpected fetch');
   };
+  /** Runs as each public page or image read is sent, before it answers, to change something while GTD waits for it. */
+  beforePublicRead?: () => Promise<void>;
   publicRead = async (url: URL, kind: 'html' | 'image') => {
     this.pages.push({ url: url.href, kind });
+    await this.beforePublicRead?.();
     if (kind === 'image') return { url, type: 'image/png', bytes: Buffer.from(png, 'base64') };
     // Only the first linked page names the person and shows a portrait.
     const html = url.href === 'https://example.org/profile/avery'
@@ -915,8 +918,7 @@ test('every People door after GTD has begun to shut down', held, async t => {
   out.release();
   await holding;
   await disposing;
-  const tool = results.gtd_lookup_person_avatar.answer;
-  assert.deepEqual({ ...results, gtd_lookup_person_avatar: { ...results.gtd_lookup_person_avatar, answer: tool.version } }, {
+  assert.deepEqual(results, {
     // Reads answer from GTD's copy.
     readPerson: quiet(page),
     gtd_read_person: quiet({ ...page, avatar: { path: page.avatar.path, source: page.avatar.source } }),
@@ -930,17 +932,40 @@ test('every People door after GTD has begun to shut down', held, async t => {
     gtd_draft_person_bio: quiet({ outcome: 'unavailable' }),
     savePersonBio: quiet({ thrown: 'GTD cancelled.' }),
     lookupPersonAvatar: quiet({ thrown: 'Could not start a photo search for this People note.' }),
-    // Known fault: the tool's lookup is not refused. It reads the note and asks each photo service.
-    gtd_lookup_person_avatar: quiet(sha(d.installation.notes.get(avery)!)),
+    // The tool's lookup is refused before it asks anything, in words.
+    gtd_lookup_person_avatar: quiet({ isError: true, answer: 'GTD is shutting down, so the photo search was stopped. Search again once GTD is running.' }),
     savePersonAvatar: quiet({ thrown: 'GTD cancelled.' }),
     gtd_save_person_avatar: quiet({ isError: true, answer: 'GTD is shutting down. Check the People note before trying again.' }),
     readRelationships: quiet({ state: 'ready', peopleFolder: 'People', relationships: [{ person: id(jo), name: 'Jo Example', notePath: jo, role: 'Builder' }] }),
     gtd_list_relationships: quiet({ state: 'ready', peopleFolder: 'People', relationships: [{ person: id(jo), name: 'Jo Example', notePath: jo, role: 'Builder' }] }),
     gtd_update_relationships: quiet({ isError: true, answer: 'GTD is shutting down, so the relationships were not changed. Repeat the request with the same request ID once GTD is running.' }),
   });
-  // The drafts and the panel's lookup call Obsidian with a signal already aborted, which BB refuses; the tool's lookup with its own.
-  assert.deepEqual(lookupCalls, { made: [['readPerson', true, true], ['readPerson', true, true], ['readPerson', true, true], ['readPerson', true, false]],
-    fetched: ['www.gravatar.com', 'api.search.brave.com'], pages: 3, seeds: 0 });
+  // The drafts call Obsidian with a signal already aborted, which BB refuses. Neither photo search asks anything.
+  assert.deepEqual(lookupCalls, { made: [['readPerson', true, true], ['readPerson', true, true]], fetched: [], pages: 0, seeds: 0 });
+});
+
+test('a photo search running when GTD begins to shut down sends nothing more and answers in words', held, async t => {
+  const { d, out, id } = await people(t);
+  const A = { source, id: id(avery) };
+  // The first linked page is read and held; GTD begins to shut down meanwhile.
+  let reached!: () => void, release!: () => void;
+  const reading = new Promise<void>(resolve => { reached = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  out.beforePublicRead = async () => { out.beforePublicRead = undefined; reached(); await held; };
+  const search = answer(d, d.tool('gtd_lookup_person_avatar', { ...A, organization: '' }));
+  await reading;
+  // Gravatar and the image search were asked at the same moment; their requests are recorded once the stand-in takes them.
+  await setImmediate();
+  const sent = { pages: out.pages.length, fetched: out.fetched.length, obsidian: out.calls.length };
+  assert.deepEqual(sent, { pages: 2, fetched: 2, obsidian: 1 });
+  const disposing = d.dispose();
+  await setImmediate();
+  release();
+  assert.deepEqual(await search, quiet({ isError: true, answer: 'GTD is shutting down, so the photo search was stopped. Search again once GTD is running.' }));
+  await disposing;
+  // Nothing was sent after that moment: no portrait from the page, no other request.
+  assert.deepEqual({ pages: out.pages.length, fetched: out.fetched.length, obsidian: out.calls.length }, sent);
+  assert.deepEqual(out.pages.map(page => page.kind), ['html', 'html']);
 });
 
 test('the bio research GTD runs: what its hidden thread is given, and each call\'s time', async t => {
