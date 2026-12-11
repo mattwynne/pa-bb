@@ -1,8 +1,8 @@
 import { noteOperationId } from './core/operation-id.ts';
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { definePluginApp, useRpc, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
-import { rpcContract, reference, projectName, type projectActionInput, type importWaiting } from './contract.ts';
+import { definePluginApp, useRpc, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_ThreadTitleText as TitleText, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
+import { rpcContract, reference, projectName, type linkedThreadList, type projectActionInput, type importWaiting } from './contract.ts';
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
 import { projectAreas } from './core/area-presentation.ts';
@@ -556,22 +556,47 @@ function ThreadReadStatus({ loading, error, metadataError }: { loading: boolean;
   </>;
 }
 
+type LinkedThread = z.infer<typeof linkedThreadList>[number];
+/** When GTD's copy says a thread was created: the day, with the year when it is not this year. */
+const createdOn = (at: number) => new Date(at).toLocaleDateString('en-US',
+  { month: 'short', day: 'numeric', ...(new Date(at).getFullYear() !== new Date().getFullYear() && { year: 'numeric' }) });
+
+/** A linked thread BB's sidebar has not loaded, as GTD's copy shows it; it opens the thread in BB. */
+function CopyRow({ thread, showArchived }: { thread: LinkedThread; showArchived: boolean }) {
+  const navigate = useBbNavigate();
+  return <div className="gtd-thread">
+    <a href={`/threads/${encodeURIComponent(thread.threadId)}`} onClick={event => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      navigate.toThread(thread.threadId);
+    }}>
+      <StatusGlyph indicator="none" archived={thread.archived} /><TitleText title={thread.title} />
+    </a>
+    {showArchived && thread.archived && <span className="gtd-row-status">Archived</span>}
+    <time className="gtd-row-status" dateTime={new Date(thread.createdAt).toISOString()}>{createdOn(thread.createdAt)}</time>
+  </div>;
+}
+
+/**
+ * A Project's or Area's threads, from GTD's record: open first, then archived, each newest first. A thread BB's sidebar has
+ * is shown as BB shows it, with its status and menu; any other from GTD's copy.
+ */
 function LinkedThreads({ kind, id, source, action }: {
   kind: 'area' | 'project'; id: string; source: string; action?: React.ReactNode;
 }) {
   const identity = key(source, id);
-  const [selected, setSelected] = useState<ThreadFilter[]>(() => linkedThreadFilters.get(identity) ?? ['active']);
-  const { sidebar, threads, links, loading, error, hasCurrentRoster } = useThreadRoster(selected);
-  const archived = sidebar.experimental_archived;
-  const matching = !hasCurrentRoster ? [] : threads.filter(thread => {
-    const project = links[thread.id]?.project;
-    // A project association takes precedence over a direct Area association.
-    const stored = kind === 'project' ? project : project === undefined ? links[thread.id]?.area : undefined;
-    const ref = reference.safeParse(stored).data;
-    return ref?.source === source && ref.id === id;
-  }).sort((left, right) => Number(left.isArchived) - Number(right.isArchived));
-  const pending = sidebar.status === 'loading' || archived?.status === 'loading' || loading;
-  const failed = sidebar.status === 'error' || archived?.status === 'error' || error;
+  const [selected, setSelected] = useState<ThreadFilter[]>(() => linkedThreadFilters.get(identity) ?? [...threadStatuses]);
+  const { data, error, isLoading, refetch } = useRpcQuery({ contract: rpcContract, method: 'readLinkedThreads', input: { kind, source, id } });
+  useEffect(() => {
+    const refresh = () => { void refetch(); };
+    window.addEventListener('gtd:changed', refresh);
+    return () => window.removeEventListener('gtd:changed', refresh);
+  }, [refetch]);
+  const { threads: sidebar } = useThreads();
+  const live = new Map(sidebar.map(thread => [thread.id, thread]));
+  const waiting = !!data && !Array.isArray(data);
+  const shown = (Array.isArray(data) ? data : []).filter(thread => selected.includes(thread.archived ? 'archived' : 'active'));
+  const showArchived = selected.length > 1;
   const toggle = (status: ThreadFilter) => {
     const next = selected.includes(status) ? selected.filter(value => value !== status) : [...selected, status];
     if (next.length) {
@@ -579,24 +604,21 @@ function LinkedThreads({ kind, id, source, action }: {
       setSelected(next);
     }
   };
-  const tools = <FilterControls label="Thread status" action={action}>
+  const tools = <FilterControls label="Thread status" action={action} active={selected.length < threadStatuses.length}>
     {threadStatuses.map(status => <FilterOption key={status} type="checkbox" label={status === 'active' ? 'Active' : 'Archived'}
       checked={selected.includes(status)} disabled={selected.length === 1 && selected.includes(status)} onChange={() => toggle(status)} />)}
   </FilterControls>;
   return <FoldableSection title="Threads" tools={tools}>
-    <ThreadReadStatus loading={pending} error={failed} metadataError={error} />
-    {!!matching.length && <ThreadList threads={matching} showArchived={selected.length > 1} />}
-    {!matching.length && !pending && !failed && <p className="gtd-empty gtd-thread-empty" role="status">
-      <Icon name="MessageSquare" aria-hidden="true" />
-      {archived?.hasNextPage ? 'No threads in the loaded pages.' : 'No threads'}
+    <ThreadReadStatus loading={isLoading} error={!!error} metadataError />
+    {waiting && <p role="status">GTD is still recording which threads belong here.</p>}
+    {!!shown.length && <ul className="gtd-rows">{shown.map(thread => {
+      const row = live.get(thread.threadId);
+      return <li key={thread.threadId}>{row && row.isArchived === thread.archived ? <ThreadRow thread={row} showArchived={showArchived} />
+        : <CopyRow thread={thread} showArchived={showArchived} />}</li>;
+    })}</ul>}
+    {!shown.length && !isLoading && !error && !waiting && <p className="gtd-empty gtd-thread-empty" role="status">
+      <Icon name="MessageSquare" aria-hidden="true" />No threads
     </p>}
-    {archived?.hasNextPage && <>
-      {archived.isFetchNextPageError && <p role="alert">More archived threads could not load.</p>}
-      <button className="gtd-load-more" type="button" disabled={archived.isFetchingNextPage}
-        onClick={() => { void archived.fetchNextPage().catch(() => {}); }}>
-        {archived.isFetchingNextPage ? 'Loading more…' : archived.isFetchNextPageError ? 'Retry archived threads' : 'Show more archived threads'}
-      </button>
-    </>}
   </FoldableSection>;
 }
 

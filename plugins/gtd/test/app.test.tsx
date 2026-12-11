@@ -9,6 +9,14 @@ const source = { backend: 'fake', id: 'one', name: 'Synthetic', scope: 'Projects
 const project = { id: ref.id, title: 'Learn woodworking', status: 'active', areaId: 'Areas/Learning.md' };
 const learning = recordDestination('areas', ref.source, project.areaId);
 const woodwork = recordDestination('projects', ref.source, ref.id);
+/** GTD's record of the Project's threads: two the sidebar has, and an archived one only GTD's copy shows. */
+function linkedThreads(mode: string) {
+  if (mode === 'threads-waiting') return { waiting: 'thread_links' };
+  if (mode === 'threads-error') throw new Error('synthetic');
+  return [{ threadId: 't1', title: 'Woodwork thread 0', archived: false, createdAt: Date.UTC(2026, 11, 3) },
+    { threadId: 't2', title: 'Woodwork thread 1', archived: false, createdAt: Date.UTC(2026, 11, 2) },
+    { threadId: 'old', title: 'Old bench plans', archived: true, createdAt: Date.UTC(2025, 4, 6) }];
+}
 function setup(mode = 'normal', newThread = async () => ({ threadId: 'created' }), destination: Destination = learning) {
   const panel = app.navPanels.find(panel => panel.path === destination.panel)!;
   let reads = 0;
@@ -38,6 +46,7 @@ function setup(mode = 'normal', newThread = async () => ({ threadId: 'created' }
       readAreaStandard: async () => ({ text: 'Practice weekly.', hash: 'a'.repeat(64) }),
       readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [{ line: 1, text: 'Check the supplies', status: 'todo', complete: false }] }),
       readThreadLinks: async input => Object.fromEntries((input as { threadIds: string[] }).threadIds.map(id => [id, { project: ref }])),
+      readLinkedThreads: async input => (input as { kind: string }).kind === 'area' ? [] : linkedThreads(mode),
       newThread,
     },
     sidebarThreads: { status: 'ready', threads: ['t1', 't2'].map((id, i) => ({ id, projectId: 'personal', href: '/threads/' + id, displayTitle: 'Woodwork thread ' + i, title: 'Woodwork thread ' + i, titleFallback: '', indicator: 'idle', indicatorLabel: 'Idle', environment: null, isHidden: false, isArchived: false, isUnread: false, activity: {}, status: 'idle' })) as any },
@@ -254,15 +263,36 @@ test('the Areas index omits unconfirmed counts when the inventory is partial', a
   slot.lifecycle.unmount();
 });
 
-test('a project bookmark shows only the threads linked to its exact reference', async () => {
+test('a project lists every thread GTD records for it: the sidebar\'s own rows, then archived ones from GTD\'s copy', async () => {
   const slot = setup('normal', undefined, woodwork);
   await slot.findByRole('heading', { name: project.title });
-  expect((await slot.findByRole('link', { name: 'Woodwork thread 0' })).getAttribute('href')).toBe('/threads/t1');
+  const threads = within(await slot.findByRole('region', { name: 'Threads' }));
+  expect((await threads.findByRole('link', { name: 'Woodwork thread 0' })).getAttribute('href')).toBe('/threads/t1');
+  // An archived thread the sidebar has not loaded: GTD's copy, with its created date, opening the thread in BB.
+  const old = threads.getByRole('link', { name: /Old bench plans/ });
+  expect(old.getAttribute('href')).toBe('/threads/old');
+  const rows = threads.getAllByRole('listitem').filter(item => item.closest('ul.gtd-rows'));
+  expect(rows[2]!.textContent).toBe('Old bench plansArchivedMay 6, 2025');
+  expect(rows[0]!.textContent).not.toContain('Archived');
+  expect(slot.queryByRole('button', { name: 'Show more archived threads' })).toBeNull();
   expect(slot.getByRole('link', { name: 'Learning' }).getAttribute('href')).toBe(panelHref(learning));
+  // Both statuses are shown at first; the filter still hides archived ones.
   fireEvent.click(slot.getByLabelText('Filter by thread status'));
+  expect((slot.getByRole('checkbox', { name: 'Archived' }) as HTMLInputElement).checked).toBe(true);
+  fireEvent.click(slot.getByRole('checkbox', { name: 'Archived' }));
+  expect(threads.queryByRole('link', { name: /Old bench plans/ })).toBeNull();
   expect((slot.getByRole('checkbox', { name: 'Active' }) as HTMLInputElement).disabled).toBe(true);
-  expect((slot.getByRole('checkbox', { name: 'Archived' }) as HTMLInputElement).checked).toBe(false);
   slot.lifecycle.unmount();
+});
+
+test('a project\'s threads say when GTD is still recording them, and offer Retry when they cannot load', async () => {
+  const waiting = setup('threads-waiting', undefined, woodwork);
+  expect(await waiting.findByText('GTD is still recording which threads belong here.')).toBeTruthy();
+  waiting.lifecycle.unmount();
+  const failed = setup('threads-error', undefined, woodwork);
+  expect((await failed.findByRole('alert')).textContent).toBe('Linked threads could not load.');
+  expect(failed.getByRole('button', { name: 'Retry linked threads' })).toBeTruthy();
+  failed.lifecycle.unmount();
 });
 
 test.each([
@@ -374,6 +404,7 @@ function catalogSetup(destination: Destination, waiting?: object) {
     readAreaStandard: async () => ({ text: 'Practice weekly.', hash: 'a'.repeat(64) }),
     readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [{ line: 1, text: 'Check the supplies', status: 'todo', complete: false }] }),
     readThreadLinks: async () => ({}),
+    readLinkedThreads: async () => [],
   }, sidebarThreads: { status: 'ready', threads: [] } as any });
 }
 
@@ -442,6 +473,7 @@ test('in the evening in Vancouver the return date field starts at tomorrow in Va
       readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [] }),
       readRelationships: async () => ({ state: 'ready', peopleFolder: 'People', relationships: [] }),
       readThreadLinks: async () => ({}),
+      readLinkedThreads: async () => [],
       readCorrespondence: async () => links,
       refreshCorrespondence: async () => ({ correspondence: links, returned: [], snoozedMailIncomplete: false,
         mail: [{ url: gmail + 'a', mail: ok }, { url: gmail + 'b', mail: ok }] }),
@@ -468,6 +500,7 @@ test('while email refreshes in the background the conversation controls stay usa
     readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [] }),
     readRelationships: async () => ({ state: 'ready', peopleFolder: 'People', relationships: [] }),
     readThreadLinks: async () => ({}),
+    readLinkedThreads: async () => [],
     readCorrespondence: async () => { reads++; return links(); },
     refreshCorrespondence: async () => {
       // Every refresh after the first waits until the test lets it finish.
@@ -513,6 +546,7 @@ test('a long Archived list shows its newest 40 first and reveals older ones 40 a
     readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [] }),
     readRelationships: async () => ({ state: 'ready', peopleFolder: 'People', relationships: [] }),
     readThreadLinks: async () => ({}),
+    readLinkedThreads: async () => [],
     readCorrespondence: async () => links,
     refreshCorrespondence: async () => { lookups++; return { correspondence: links, returned: [], snoozedMailIncomplete: false, mail: [] }; },
   }, sidebarThreads: { status: 'ready', threads: [] } } as never);
