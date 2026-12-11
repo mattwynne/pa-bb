@@ -24,6 +24,7 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
     if (area) return { id: area.area.id, title: area.area.title, stableId: area.area.id };
   }, { find: gtd.threadRecord.findStart, record: (threadId, link, copy) => gtd.threadLinks.set(threadId, link, copy, Date.now()) });
   const links = threadLinkOperations({ threads, suggestions: () => suggestions, warn: line => guarded.log.warn(line), withWrite: writes.withWrite,
+    closing: writes.closing,
     record: gtd.threadLinks, bb: gtd.threadBb, lock: gtd.threadLock, clock: Date.now, changed: threadId => gtd.changedLinks([threadId]),
     projects: () => catalog.scope() ? ref => localProject(ref)?.project.id : undefined,
     areas: () => ready.areas() ? ref => localArea(ref)?.area.id : undefined });

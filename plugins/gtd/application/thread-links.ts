@@ -1,3 +1,5 @@
+import { GtdError } from '../domain/errors.ts';
+
 type Ref = { source: string; id: string };
 type Target = Ref & { kind: LinkKind };
 /** A Project or Area, by the reference a caller gave. */
@@ -90,6 +92,8 @@ export type ThreadLinkPorts = {
   /** The ID GTD has for a Project or Area reference, once GTD has imported them. */
   projects(): ((ref: Ref) => string | undefined) | undefined; areas(): ((ref: Ref) => string | undefined) | undefined;
   withWrite<T>(run: () => Promise<T>): Promise<T>; warn(line: string): void;
+  /** Whether GTD is shutting down. */
+  closing(): boolean;
 };
 
 /** Each user operation on a thread's GTD link, for every front door that offers it. GTD's record is the link; BB keeps a copy. */
@@ -179,7 +183,9 @@ export function threadLinkOperations(ports: ThreadLinkPorts) {
         const item = await threads.resolveTarget(target, signal);
         if (await suggestions().current(threadId, signal)) return { ...target, title: item.title };
       } catch {
-        if (!signal.aborted) ports.warn('GTD thread_suggestion target_unavailable');
+        // A check that could not be made, because its caller gave up or GTD is shutting down, never answers that there is none.
+        if (signal.aborted || ports.closing()) throw new GtdError('cancelled');
+        ports.warn('GTD thread_suggestion target_unavailable');
       }
       return null;
     },

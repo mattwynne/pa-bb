@@ -153,6 +153,22 @@ test('a suggestion is read and decided the same way through either door', async 
   assert.deepEqual(d.recorded('thr_v'), []);
 });
 
+test('a suggestion read whose caller gave up answers that it could not check, not that there is none', async t => {
+  const { d, fence } = await linked();
+  t.after(() => d.dispose());
+  d.threads.add({ id: 'thr_s' }, { id: 'thr_gone' });
+  d.suggest('thr_s', { kind: 'project', ...fence });
+  d.suggest('thr_gone', { kind: 'project', source, id: 'project-gone' });
+  const read = (threadId: string) => answer(d, d.rpc('readThreadSuggestion', { threadId }, aborted()));
+  const readTool = (threadId: string) => answer(d, d.tool('gtd_read_thread_suggestion', { threadId }, 'thr_caller', aborted()));
+  const refused = { isError: true, answer: 'Could not check the GTD suggestion. Refresh the thread and try again.' };
+  // GTD's record answers without asking anything that a cancelled call could stop.
+  assert.deepEqual(await read('thr_s'), { answer: { ...fence, kind: 'project', title: 'Paint the fence' }, logs: [] });
+  // A target GTD does not have is looked for in the listing, which the cancelled call stops: GTD could not check.
+  assert.deepEqual(await read('thr_gone'), { answer: { thrown: 'GTD cancelled.' }, logs: [] });
+  assert.deepEqual(await readTool('thr_gone'), { answer: refused, logs: [] });
+});
+
 test('a new linked thread is started once per request through either door', async t => {
   const { d, fence, home } = await linked();
   t.after(() => d.dispose());

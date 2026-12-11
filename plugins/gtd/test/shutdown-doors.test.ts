@@ -25,6 +25,10 @@ async function shutdownAnswers() {
   d.threads.add({ id: 'thr_one', project: { source, id: fence } });
   await d.importLinks();
   d.suggest('thr_one', { kind: 'area', source, id: home });
+  // Two threads with no link: one suggested an Area GTD has, one a Project it does not.
+  d.threads.add({ id: 'thr_two' }, { id: 'thr_gone' });
+  d.suggest('thr_two', { kind: 'area', source, id: home });
+  d.suggest('thr_gone', { kind: 'project', source, id: 'project-gone' });
   // Hold one write open, then begin shutdown.
   let release!: () => void, reached!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
@@ -88,6 +92,10 @@ async function shutdownAnswers() {
   await tool('gtd_link_thread', { threadId: 'thr_one', project: null });
   await rpc('readThreadSuggestion', { threadId: 'thr_one' });
   await tool('gtd_read_thread_suggestion', { threadId: 'thr_one' });
+  await call('readThreadSuggestion (unlinked)', d.rpc('readThreadSuggestion', { threadId: 'thr_two' }));
+  await call('gtd_read_thread_suggestion (unlinked)', d.tool('gtd_read_thread_suggestion', { threadId: 'thr_two' }));
+  await call('readThreadSuggestion (not checked)', d.rpc('readThreadSuggestion', { threadId: 'thr_gone' }));
+  await call('gtd_read_thread_suggestion (not checked)', d.tool('gtd_read_thread_suggestion', { threadId: 'thr_gone' }));
   await rpc('decideThreadSuggestion', { threadId: 'thr_one', target: { kind: 'area', source, id: home }, decision: 'dismiss' });
   await tool('gtd_decide_thread_suggestion', { threadId: 'thr_one', target: { kind: 'area', source, id: home }, decision: 'dismiss' });
   await rpc('newThread', { source, id: fence, requestId: randomUUID() });
@@ -154,7 +162,14 @@ test('after shutdown begins, each door answers as it does today', async () => {
     readThreadLinks: { thr_one: { project: { source, id: fence } } },
     associate: cancelled,
     gtd_link_thread: { isError: true, answer: 'Association was not confirmed. Refresh the GTD list and inspect the thread before another change; do not retry automatically. Its coding environment was not moved.' },
+    // thr_one is linked to Fence, so it truthfully has no suggestion, shutting down or not.
     readThreadSuggestion: null, gtd_read_thread_suggestion: null,
+    // GTD's record still answers an unlinked thread's suggestion.
+    'readThreadSuggestion (unlinked)': { source, id: home, kind: 'area', title: 'Home' },
+    'gtd_read_thread_suggestion (unlinked)': { source, id: home, kind: 'area', title: 'Home' },
+    // A suggestion GTD could not check while shutting down is never answered as none.
+    'readThreadSuggestion (not checked)': cancelled,
+    'gtd_read_thread_suggestion (not checked)': { isError: true, answer: 'Could not check the GTD suggestion. Refresh the thread and try again.' },
     decideThreadSuggestion: cancelled,
     gtd_decide_thread_suggestion: { isError: true, answer: 'Could not confirm the GTD suggestion decision. Refresh the thread before trying again.' },
     newThread: cancelled, newAreaThread: cancelled, startAreaRelationshipReview: cancelled,
