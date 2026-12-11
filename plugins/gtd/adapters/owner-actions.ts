@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { actionApplication, type ActionCommand } from '../application/actions.ts';
-import { actionEffectOutcome, hasActionProjection } from '../application/action-delivery.ts';
+import { hasActionProjection } from '../application/action-delivery.ts';
 import { changeActions, listActions, type ActionChange, type ActionTarget } from '../core/actions.ts';
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { digest } from '../core/digest.ts';
@@ -95,8 +95,7 @@ export function ownerActions({ db, registry, catalog, areas }: { db: Db;
     const status = input.status ?? (input.complete === undefined ? undefined : input.complete ? 'done' : 'todo');
     return { ...target, kind: 'edit', patch: { ...(changed && { title: changed.body, contexts: changed.names }), ...(status && { status }) } };
   }
-  function commitAction(ready: Registry, id: string, input: Change, fingerprint: string, signal: AbortSignal,
-    state: 'local' | 'pending') {
+  function commitAction(ready: Registry, id: string, input: Change, fingerprint: string, signal: AbortSignal) {
     const command = translate(ready, id, input);
     if (typeof command === 'string') return command;
     const previousStatus = command.kind === 'edit' ? current(ready).find(a => a.id === command.actionId)?.status : undefined;
@@ -112,9 +111,7 @@ export function ownerActions({ db, registry, catalog, areas }: { db: Db;
           ? { title: item!.title, status: item!.status, contexts: item!.contexts }
           : Object.fromEntries(Object.keys(command.patch).map(key => [key, item![key as keyof BoundAction]]));
         const effect = { actionId, values };
-        const needsProjection = state === 'pending' && ownsProject(ready) &&
-          actionEffectOutcome(effect, ready.baseline.actions, false) === 'needs_attention';
-        const outcome = result.status === 'unchanged' && !needsProjection ? 'unchanged' : state;
+        const outcome = result.status === 'unchanged' ? 'unchanged' : 'local';
         db.prepare('INSERT INTO gtd_production_requests VALUES (?, ?, ?, ?, ?, ?, NULL)')
           .run(id, ready.generation, fingerprint, outcome, actionId, JSON.stringify(effect));
         return true;
@@ -158,7 +155,7 @@ export function ownerActions({ db, registry, catalog, areas }: { db: Db;
       // Preserve pre-upgrade outcomes and the exact save gate for peer requests.
       return prior.state;
     }
-    const result = commitAction(row, id, input, fingerprint, signal, 'local');
+    const result = commitAction(row, id, input, fingerprint, signal);
     if (typeof result === 'string') return result;
     previous?.(result.previousStatus, completionVersion(row));
     return find(id)!.state;
