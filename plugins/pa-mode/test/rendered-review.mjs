@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout } from 'node:timers/promises';
 import { withPreview } from './preview.mjs';
 import { withCodingFixture } from './coding-fixture.mjs';
 
@@ -161,6 +162,15 @@ await withPreview(async setup => {
       await openSidebar();
       await builder.waitFor();
       await closeSidebar();
+      // BB shows Machine when there is more than one persistent host. Keep
+      // the fixture host and add a synthetic second one to the hosts response.
+      await page.route(/\/api\/v1\/hosts(\?.*)?$/, async route => {
+        const response = await route.fetch();
+        const hosts = await response.json();
+        await route.fulfill({ json: [
+          ...hosts, { ...hosts[0], id: 'host_synthetic2', name: 'Synthetic second host' },
+        ] });
+      });
       await page.goto(`${base}/projects/${thread.projectId}/threads/${thread.id}`);
       assert.equal(await homepage.count(), 0);
       const existingPermission = page.locator('[data-follow-up-composer-footer] button[aria-label="Permission mode"]');
@@ -179,20 +189,62 @@ await withPreview(async setup => {
         await page.getByRole('button', { name: /Show right panel/ }).first().click();
       }
       await diff.waitFor();
-      if (width < 500) {
-        const info = page.getByRole('button', { name: /Show thread info panel/ });
-        await info.click();
-        const copyBranch = page.getByRole('button', { name: 'Copy branch name' });
-        const uncommitted = page.getByRole('button', { name: /Uncommitted files/ });
-        await copyBranch.waitFor();
-        await uncommitted.waitFor();
-        await cli('pa-mode', 'set', 'simple');
-        await diff.waitFor({ state: 'hidden' });
-        await copyBranch.waitFor({ state: 'hidden' });
-        await uncommitted.waitFor({ state: 'hidden' });
-        await cli('pa-mode', 'set', 'builder');
-        await copyBranch.waitFor();
+      const info = page.getByRole('button', { name: /Show thread info panel/ });
+      await info.click();
+      const infoRows = page.locator('[data-bb-plugin="core"] > div > dl dt');
+      const infoRow = label => infoRows.filter({ hasText: new RegExp(`^${label}$`) });
+      const codingLabels = ['Project', 'Environment', 'Machine', 'Directory'];
+      const environmentAdd = page.getByRole('button', { name: 'New thread in environment', exact: true });
+      const copyBranch = page.getByRole('button', { name: 'Copy branch name' });
+      const uncommitted = page.getByRole('button', { name: /Uncommitted files/ });
+      for (const label of codingLabels) await infoRow(label).waitFor();
+      await environmentAdd.waitFor();
+      await copyBranch.waitFor();
+      await uncommitted.waitFor();
+      await infoRow('Parent').evaluate(term => {
+        const plugin = document.createElement('div');
+        plugin.setAttribute('data-bb-plugin', 'synthetic-links');
+        plugin.innerHTML = '<section data-info-section><h3>Project links</h3><a href="#synthetic">Synthetic project note</a></section>';
+        term.closest('dl').firstElementChild.append(plugin);
+      });
+      const kept = [
+        infoRow('Parent'),
+        page.getByText('Child threads', { exact: true }),
+        page.getByText('Thread storage', { exact: true }),
+        page.getByRole('link', { name: 'Synthetic project note' }),
+      ];
+      for (const item of kept) await item.waitFor();
+      const beforeInfoSwitch = navigations;
+      await page.screenshot({ path: join(artifacts, `info-builder-${width}.png`) });
+      await cli('pa-mode', 'set', 'simple');
+      for (const label of codingLabels) {
+        const row = infoRow(label).locator('..');
+        await row.waitFor({ state: 'hidden' });
+        assert.equal(await row.getAttribute('data-pa-mode-hidden'), '');
       }
+      await environmentAdd.waitFor({ state: 'hidden' });
+      await diff.waitFor({ state: 'hidden' });
+      await copyBranch.waitFor({ state: 'hidden' });
+      await uncommitted.waitFor({ state: 'hidden' });
+      for (const item of kept) await item.waitFor();
+      let report;
+      for (let attempt = 0; attempt < 25 && !report; attempt++) {
+        const { diagnostics } = JSON.parse(await cli('pa-mode', 'get', '--diagnostics'));
+        report = Object.values(diagnostics).find(entry =>
+          codingLabels.every(label => entry.hidden.includes(`info_${label.toLowerCase()}`)));
+        if (!report) await setTimeout(200);
+      }
+      assert.ok(report, 'All four Info rows appear in window diagnostics');
+      assert.ok(!report.failed.includes('info_row_unrecognized'));
+      await page.screenshot({ path: join(artifacts, `info-simple-${width}.png`) });
+      await cli('pa-mode', 'set', 'builder');
+      for (const label of codingLabels) await infoRow(label).waitFor();
+      await environmentAdd.waitFor();
+      await copyBranch.waitFor();
+      for (const item of kept) await item.waitFor();
+      assert.equal(navigations, beforeInfoSwitch);
+      assert.equal(await info.getAttribute('aria-pressed'), 'true');
+      console.log(`${width}px: Info rows, retained sections, restoration and diagnostics verified`);
       await diff.click();
       await page.locator('[data-testid="git-diff-toolbar-layout"]').waitFor();
       await cli('pa-mode', 'set', 'simple');

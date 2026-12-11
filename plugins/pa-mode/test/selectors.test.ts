@@ -56,6 +56,87 @@ function fixture() {
 const hidden = (doc: Document) => [...doc.querySelectorAll(`[${hiddenAttribute}]`)].map(el => el.id).filter(Boolean).sort();
 const expected = ['branch', 'diff', 'environment', 'launcher', 'panel', 'project', 'terminal', 'thread-prompt-banner-git-body', 'thread-prompt-banner-git-toggle'];
 
+function infoFixture() {
+  return new JSDOM(`
+    <style>[data-pa-mode-hidden] { display: none !important; }</style>
+    <div><div data-testid="thread-secondary-panel-top-chrome">
+      <div role="toolbar" aria-label="Right panel views">
+        <button aria-label="Show thread info panel" aria-pressed="true"></button>
+      </div>
+    </div></div>
+    <div><div><div data-bb-plugin-root data-bb-plugin="core"><div><dl><div>
+      <div id="rows">
+        <h3>Workspace</h3><hr>
+        <div id="project"><dt><span><svg data-icon="Folder"></svg>Projet</span></dt><dd>Synthetic</dd></div>
+        <div id="environment"><dt>Environnement</dt><dd>Checkout<button aria-label="New thread in environment"></button></dd></div>
+        <div id="machine"><dt><span><svg data-icon="Laptop"></svg>Machine</span></dt><dd>Synthetic host</dd></div>
+        <div id="directory"><dt><span><svg data-icon="FolderOpen"></svg>Dossier</span></dt><dd>Checkout directory</dd></div>
+        <div data-bb-plugin-root data-bb-plugin="example"></div>
+      </div>
+      <div data-bb-plugin-root data-bb-plugin="gtd"><section data-info-section id="gtd">
+        <h3>Uncommitted files</h3>
+        <dl><div id="plugin-row"><dt><span><svg data-icon="Folder"></svg>Project</span></dt><dd>Linked project</dd></div>
+        <div id="plugin-branch"><dt><svg data-icon="GitBranch"></svg>Related branch</dt><dd>Link</dd></div></dl>
+      </section></div>
+      <section data-info-section id="children"><h3>Child threads</h3></section>
+      <section data-info-section id="storage"><h3>Thread storage</h3></section>
+    </div></dl></div></div></div></div>
+  `);
+}
+
+test('Info rows and their empty group hide in Simple and restore together in Builder', () => {
+  const dom = infoFixture();
+  const doc = dom.window.document;
+  const controller = new AbortController();
+  let simple = true;
+  let change!: () => void;
+  const hiding = mountHiding(doc, {
+    isSimple: () => simple,
+    subscribe(listener) { change = listener; return () => {}; },
+  }, controller.signal);
+  assert.deepEqual(hidden(doc), ['directory', 'environment', 'machine', 'project', 'rows']);
+  assert.deepEqual(hiding.report().hidden, ['info_project', 'info_environment', 'info_machine', 'info_directory']);
+  simple = false;
+  change();
+  assert.deepEqual(hidden(doc), []);
+  controller.abort();
+  dom.window.close();
+});
+
+test('unknown Info rows and contributed content keep the row group visible', async () => {
+  const dom = infoFixture();
+  const doc = dom.window.document;
+  const controller = new AbortController();
+  const hiding = mountHiding(doc, {
+    isSimple: () => true,
+    subscribe: () => () => {},
+  }, controller.signal);
+  const hostIcon = doc.querySelector('#machine svg')!;
+  hostIcon.setAttribute('data-icon', 'Unknown');
+  await Promise.resolve();
+  assert.deepEqual(hidden(doc), ['directory', 'environment', 'project']);
+  assert.deepEqual(hiding.report().failed, ['info_row_unrecognized']);
+
+  const contributed = doc.querySelector('#rows [data-bb-plugin="example"]')!;
+  contributed.append('Open project notes');
+  hostIcon.setAttribute('data-icon', 'Laptop');
+  await Promise.resolve();
+  assert.deepEqual(hidden(doc), ['directory', 'environment', 'machine', 'project']);
+  assert.deepEqual(hiding.report().failed, []);
+  contributed.textContent = '';
+
+  const parent = doc.createElement('div');
+  parent.innerHTML = '<dt>Parent</dt><dd>Synthetic parent</dd>';
+  doc.querySelector('#rows')!.prepend(parent);
+  await Promise.resolve();
+  assert.deepEqual(hidden(doc), ['directory', 'environment', 'machine', 'project']);
+  doc.querySelector('[aria-pressed]')!.setAttribute('aria-pressed', 'false');
+  await Promise.resolve();
+  assert.deepEqual(hidden(doc), []);
+  controller.abort();
+  dom.window.close();
+});
+
 test('selectors recognize only the coding controls and scoped panel targets', () => {
   const dom = fixture();
   assert.deepEqual([...hidingTargets(dom.window.document).targets.keys()].map(el => el.id).filter(Boolean).sort(), expected);

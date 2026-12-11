@@ -16,6 +16,10 @@ is unsupported. Existing-thread composers hide it with their current
 selection intact. Each failed selector check leaves its control visible
 while recognized controls still hide.
 
+In the thread Info panel, Simple hides Project, Environment, Machine and
+Directory. Parent, Child threads, Thread storage and contributed sections
+stay available. Builder restores the rows in the open panel.
+
 ```sh
 bb pa-mode get
 bb pa-mode set builder

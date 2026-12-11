@@ -36,6 +36,13 @@ export async function withCodingFixture({ base, cli, root, app, env }, review) {
       '--provider', 'acp-pa-mode-review', '--title', 'Synthetic coding thread', '--prompt', 'Synthetic review', '--json'));
     await cli('thread', 'wait', thread.id, '--status', 'idle', '--timeout', '20s');
     const ready = JSON.parse(await cli('thread', 'show', thread.id, '--json'));
+    const child = JSON.parse(await cli('thread', 'spawn', '--project', project.id, '--environment', repo,
+      '--provider', 'acp-pa-mode-review', '--parent-thread', thread.id, '--parent-notifications', 'off',
+      '--title', 'Synthetic child', '--prompt', 'Synthetic review', '--json'));
+    await cli('thread', 'wait', child.id, '--status', 'idle', '--timeout', '20s');
+    const storage = join(env.BB_DATA_DIR, 'thread-storage', thread.id);
+    await mkdir(storage, { recursive: true });
+    await writeFile(join(storage, 'synthetic-notes.txt'), 'Synthetic review attachment\n');
     await review({ project, thread: { ...thread, ...ready } });
   } finally {
     daemon.kill('SIGTERM');

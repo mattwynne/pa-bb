@@ -109,3 +109,21 @@ and the sidebar switch remains available. A supported top-of-New-thread slot
 would remove this DOM dependency. The rendered review covers both directions
 on the same open page, including project routing, permission behavior,
 keyboard focus and sidebar synchronization.
+
+## Thread Info panel
+
+Simple also hides the built-in Project, Environment, Machine and Directory
+rows in an open Info panel. The environment's new-thread button goes with its
+row. Parent, Child threads, Thread storage and contributed sections stay
+available. When every row in the built-in group is hidden, its empty heading
+and divider go with it. Builder restores the rows on the open panel as soon as
+that window applies the mode change.
+
+The selector checks BB's core row group, the definition-row structure and
+the row's icon or action. Where provider icons are shared, the label helps
+identify the row. Unknown rows stay visible. Diagnostics use `info_project`,
+`info_environment`, `info_machine` and `info_directory`, with
+`info_row_unrecognized` for a known label on an unfamiliar row.
+
+The disposable BB review exercises the open Info panel at 1280 px and 390 px
+in both modes, including restoration without navigation.

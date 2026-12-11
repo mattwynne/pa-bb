@@ -1,4 +1,7 @@
-export const controlNames = ['project', 'environment', 'branch', 'changes', 'diff', 'terminal', 'permission'] as const;
+export const controlNames = [
+  'project', 'environment', 'branch', 'changes', 'diff', 'terminal', 'permission',
+  'info_project', 'info_environment', 'info_machine', 'info_directory',
+] as const;
 export type Control = typeof controlNames[number];
 
 export const checkNames = [
@@ -8,6 +11,7 @@ export const checkNames = [
   'diff_tab_unrecognized', 'terminal_tab_unrecognized', 'panel_content_unrecognized',
   'git_info_row_unrecognized', 'terminal_launcher_unrecognized', 'hidden_style_missing',
   'permission_picker_unrecognized', 'permission_auto_pending', 'permission_auto_unavailable',
+  'info_row_unrecognized',
 ] as const;
 export type Check = typeof checkNames[number];
 

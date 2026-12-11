@@ -39,6 +39,8 @@ export const selectors = {
   panelChrome: '[data-testid="thread-secondary-panel-top-chrome"]',
   diffTabLabel: 'button[aria-label^="Show diff panel"]',
   infoTabLabel: 'button[aria-label^="Show thread info panel"][aria-pressed="true"]',
+  infoRows: '[data-bb-plugin-root][data-bb-plugin="core"] > div > dl > div > div',
+  gitInfoOwner: '[data-bb-plugin="bb--git"]',
   gitInfoIcon: 'dt [data-icon="GitBranch"], dt [data-icon="GitMerge"], dt [data-icon="FileDiff"]',
   changesHeading: '[data-info-section] h3',
   changesSection: '[data-info-section]',
@@ -56,6 +58,42 @@ export function findHomepageSwitchHost(anchor: HTMLElement) {
 }
 
 export const hiddenAttribute = 'data-pa-mode-hidden';
+
+const infoLabels = new Set(['Project', 'Environment', 'Machine', 'Directory']);
+
+function infoRowControl(term: Element, value: Element): Control | undefined {
+  if (term.querySelector(':scope > span > [data-icon="Folder"]')) return 'info_project';
+  if (term.querySelector(':scope > span > [data-icon="FolderOpen"]')) return 'info_directory';
+  if (value.querySelector('button[aria-label="New thread in environment"], button:has([data-icon="MessageSquarePlus"])')) {
+    return 'info_environment';
+  }
+  // Environment and machine rows can use the same provider icon. Use their
+  // labels to distinguish those variants, including an unavailable environment.
+  const label = term.textContent?.trim();
+  if (label === 'Environment' && term.querySelector(':scope > span > :is([data-icon="Laptop"], [data-icon="AlertTriangle"], [data-icon="Zap"], span[aria-hidden="true"])')) {
+    return 'info_environment';
+  }
+  if (label === 'Machine' && term.querySelector(':scope > span > :is([data-icon="Laptop"], [data-icon="ComputerCloud"], [data-icon="Zap"], span[aria-hidden="true"])')) {
+    return 'info_machine';
+  }
+}
+
+function hideEmptyInfoRowGroup(group: Element, targets: Map<Element, Control>) {
+  const control = [...group.children].map(child => targets.get(child)).find(candidate => candidate !== undefined);
+  if (!control) return;
+  // BB attaches the divider to the row group itself. Empty plugin mounts
+  // and plain headings or separators do not supply any row content.
+  const hiddenOrWhitespace = (node: Node) =>
+    node.nodeType === 1 ? targets.has(node as Element) : node.nodeType === 8 || !node.textContent?.trim();
+  const empty = [...group.childNodes].every(node => {
+    if (hiddenOrWhitespace(node)) return true;
+    if (node.nodeType !== 1) return false;
+    const child = node as Element;
+    return (child.matches('[data-bb-plugin]') && [...child.childNodes].every(hiddenOrWhitespace)) ||
+      child.matches('hr, h3:not(:has(*))');
+  });
+  if (empty) targets.set(group, control);
+}
 
 export function hidingTargets(doc: Document) {
   const targets = new Map<Element, Control>();
@@ -181,13 +219,26 @@ export function hidingTargets(doc: Document) {
       else if (activeCodingTab) add(activeCodingTab, [content]);
       else {
         for (const icon of content.querySelectorAll(selectors.gitInfoIcon)) {
+          if (!icon.closest(selectors.gitInfoOwner)) continue;
           const term = icon.closest('dt');
           if (!term?.parentElement?.querySelector('dd')) failed.add('git_info_row_unrecognized');
           else add(icon.matches(selectors.diffTabIcon) ? 'changes' : 'branch', [term.parentElement]);
         }
         for (const heading of content.querySelectorAll(selectors.changesHeading)) {
           const section = heading.closest(selectors.changesSection);
-          if (section && heading.textContent?.startsWith('Uncommitted files')) add('changes', [section]);
+          if (section?.closest(selectors.gitInfoOwner) && heading.textContent?.startsWith('Uncommitted files')) add('changes', [section]);
+        }
+        for (const group of content.querySelectorAll(selectors.infoRows)) {
+          for (const row of group.querySelectorAll(':scope > div:has(> dt)')) {
+            const [term, value] = row.children;
+            const control = term?.matches('dt') && value?.matches('dd') && row.children.length === 2
+              ? infoRowControl(term, value) : undefined;
+            if (control) add(control, [row]);
+            else if (infoLabels.has(row.querySelector(':scope > dt')?.textContent?.trim() ?? '')) {
+              failed.add('info_row_unrecognized');
+            }
+          }
+          hideEmptyInfoRowGroup(group, targets);
         }
       }
     }
@@ -249,16 +300,18 @@ export function mountHiding(doc: Document, state: {
   }
   const observer = new window.MutationObserver(records => {
     if (records.some(record => record.type === 'attributes' ||
+      (record.target instanceof window.Element ? record.target : record.target.parentElement)?.closest(selectors.infoRows) ||
       [...record.addedNodes, ...record.removedNodes].some(node => node.nodeType === 1))) reconcile();
   });
   observer.observe(doc.body, {
-    subtree: true, childList: true, attributes: true,
+    subtree: true, childList: true, attributes: true, characterData: true,
     attributeFilter: [
       'data-pa-mode-routing', 'data-pa-mode-permission', 'data-new-thread-footer', 'data-follow-up-composer-footer', 'inert', 'data-promptbox-project-control',
       'aria-label', 'aria-controls', 'aria-pressed', 'data-app-terminal',
       'data-app-composer-role', 'data-promptbox-shell', 'data-icon', 'data-testid', 'id', 'role',
       'data-promptbox-shrinkable-control', 'data-promptbox-icon-only-control',
       'data-promptbox-hide-branch-compact', 'data-tab-pill', 'data-panel-new-tab-item', 'title',
+      'aria-hidden', 'data-bb-plugin-root', 'data-bb-plugin',
     ],
   });
   const unsubscribe = state.subscribe(reconcile);
