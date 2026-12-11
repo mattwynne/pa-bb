@@ -95,9 +95,9 @@ Inbox Zero's own tests, run unedited against this build and the build before: 6 
 
 ## Size
 
-Non-test GTD source is 16,875 lines, against 16,389 at the slice's base (+486), counted as `.ts`, `.tsx`, `.css`, `.mjs` and `.js` under `plugins/gtd` outside `test/`, `features/`, `docs/` and `skills/`:
+Non-test GTD source is 16,901 lines, against 16,389 at the slice's base (+512), counted as `.ts`, `.tsx`, `.css`, `.mjs` and `.js` under `plugins/gtd` outside `test/`, `features/`, `docs/` and `skills/`:
 
-- **New behaviour: +401.** The decisions, meanings and take-in, the projector's guard and baselines, the baseline store and its seeding, the per-minute listing's look at edited notes, the earlier-name rule and its record, the out-of-step join, the catalog check's reasons and seven sets of words. The review's fixes added 11 of these.
+- **New behaviour: +427.** The decisions, meanings and take-in, the projector's guard and baselines, the baseline store and its seeding, the per-minute listing's look at edited notes, the earlier-name rule and its record, the out-of-step join, the catalog check's reasons and nine sets of words. The review's fixes added 11 of these, and the guard against old copies 26.
 - **Port declarations and wiring: +82.** The take-in's, baseline store's and Area names' ports, the ownership adapter's take-in port, and their wiring in `server/compose.ts` and `server/sync.ts`.
 - **Everything else: +3.** One helper that reads a link's target, now shared by both Area lookups.
 
