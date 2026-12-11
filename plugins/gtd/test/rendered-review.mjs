@@ -354,6 +354,8 @@ try {
     });
     await page.route(/\/api\/v1\/threads\/fixture1(?:\?|$)/, route =>
       route.fulfill({ json: thread('fixture1', 'proj_personal', firstThreadTitle(), 100) }));
+    await page.route(/\/api\/v1\/threads\/fixture4(?:\?|$)/, route =>
+      route.fulfill({ json: thread('fixture4', 'proj_personal', 'Earlier rehearsal', 10, 20) }));
     if (mode === 'composer-project') {
       await page.route(/\/api\/v1\/threads\/(?:fixture1|fixture2|unlinked|area1)\/tabs(?:\?|$)/, route => {
         const input = route.request().postDataJSON();
@@ -366,7 +368,7 @@ try {
       await page.route(/\/api\/v1\/threads\/area1(?:\?|$)/, route =>
         route.fulfill({ json: thread('area1', 'proj_personal', 'Area conversation', 90) }));
     }
-    await page.route(/\/api\/v1\/threads\/(?:fixture1|fixture2|unlinked|area1)\/timeline(?:\?|$)/, route =>
+    await page.route(/\/api\/v1\/threads\/(?:fixture1|fixture2|fixture4|unlinked|area1)\/timeline(?:\?|$)/, route =>
       route.fulfill({ json: {
         rows: [], maxSeq: 0, contextBoundarySeq: null, completedTurnDisplay: 'collapse',
         activePromptMode: null, activeThinking: null, activeWorkflows: [], activeBackgroundCommands: [],
@@ -375,6 +377,23 @@ try {
       } }));
     associations.set('fixture3', ref);
     associations.set('fixture4', ref);
+    // GTD's record of the threads linked to a Project or Area, with its copy of each title; BB's sidebar loads only some of them.
+    let linkedThreadsState = 'ready';
+    const day = (year, month, date) => Date.UTC(year, month - 1, date, 12);
+    const recordedThreads = () => [
+      { threadId: 'fixture1', title: firstThreadTitle(), archived: false, createdAt: day(2026, 11, 2) },
+      { threadId: 'fixture2', title: 'Practice joints', archived: false, createdAt: day(2026, 11, 3) },
+      { threadId: 'fixture3', title: 'Archived rehearsal', archived: true, createdAt: day(2026, 10, 1) },
+      { threadId: 'fixture4', title: 'Earlier rehearsal', archived: true, createdAt: day(2025, 5, 6) },
+      ...(mode === 'browser-flow' ? [
+        { threadId: 'area1', title: 'Practice plan', archived: false, createdAt: day(2026, 11, 1) },
+        { threadId: 'area2', title: 'Past practice plan', archived: true, createdAt: day(2026, 9, 1) },
+      ] : []),
+      ...(mode === 'composer-project' ? [
+        { threadId: 'unlinked', title: 'Unlinked thread', archived: false, createdAt: day(2026, 11, 4) },
+        { threadId: 'area1', title: 'Area conversation', archived: false, createdAt: day(2026, 11, 1) },
+      ] : []),
+    ];
     const threadLink = threadId => {
       if (mode === 'composer-project') {
         if (threadId === 'unlinked' && acceptedArea) return { area: acceptedArea };
@@ -755,6 +774,13 @@ try {
           projectId = `Projects/Done/${title}.md`;
           result = { state: 'done', movedToDone: true, message: 'Project moved to Done locally and all linked threads archived.' };
         }
+      }
+      if (method === 'readLinkedThreads') {
+        if (linkedThreadsState === 'error') return readError();
+        result = linkedThreadsState === 'waiting' ? { waiting: 'thread_links' } : recordedThreads().filter(({ threadId }) => {
+          const links = threadLink(threadId), target = links[input.kind];
+          return target?.source === input.source && target.id === input.id && !(input.kind === 'area' && links.project);
+        }).sort((left, right) => Number(left.archived) - Number(right.archived) || right.createdAt - left.createdAt);
       }
       if (method === 'associate') { if (input.project) associations.set(input.threadId, input.project); else associations.delete(input.threadId); result = null; }
       if (method === 'readThreadSuggestion') result = input.threadId === 'unlinked' ? suggestion : null;
@@ -1377,13 +1403,20 @@ try {
       assert.equal(await link('Home').count(), 0);
       await link('Learn woodworking').waitFor();
       await link('Practice plan').waitFor();
+      // The Area lists every thread GTD records for it, archived ones included, without asking for more.
+      await link('Past practice plan').waitFor();
       assert.equal(await link('Choose tools').isVisible(), false);
       await threadFilter.press('Enter');
       const active = nav.getByRole('checkbox', { name: 'Active' });
       const archived = nav.getByRole('checkbox', { name: 'Archived' });
       assert.equal(await active.isChecked(), true);
+      assert.equal(await archived.isChecked(), true);
       await page.keyboard.press('Tab');
       assert.equal(await archived.evaluate(el => el.matches(':focus-visible')), true);
+      await page.keyboard.press('Space');
+      await link('Past practice plan').waitFor({ state: 'hidden' });
+      await link('Practice plan').waitFor();
+      assert.equal(await active.isDisabled(), true);
       await page.keyboard.press('Space');
       await link('Past practice plan').waitFor();
       await link('Practice plan').waitFor();
@@ -1423,26 +1456,45 @@ try {
       await project.focus();
       await page.keyboard.press('Enter');
       await heading('Learn woodworking').waitFor();
-      await link('Choose tools').waitFor();
-      assert.equal(await link('Archived rehearsal').isVisible(), false);
+      // Open threads first, then archived, each newest first; one BB's sidebar has not loaded shows GTD's copy and date.
+      const projectThreads = nav.getByRole('region', { name: 'Threads', exact: true }).getByRole('list');
+      await link('Earlier rehearsal').waitFor();
+      assert.deepEqual(await projectThreads.getByRole('link').allTextContents(),
+        ['Practice joints', 'Choose tools', 'Archived rehearsal', 'Earlier rehearsal']);
+      assert.equal(await projectThreads.getByRole('listitem').last().textContent(), 'Earlier rehearsalArchivedMay 6, 2025');
+      assert.equal(await nav.getByRole('button', { name: /Show more archived threads/ }).count(), 0);
+      const copyRow = link('Earlier rehearsal');
+      const copyBounds = await copyRow.locator('..').boundingBox();
+      assert.ok(copyBounds && copyBounds.x >= 0 && copyBounds.x + copyBounds.width <= width);
+      await page.screenshot({ path: join(artifacts, `project-archived-${width}.png`) });
       await threadFilter.press('Enter');
       assert.equal(await active.isChecked(), true);
-      assert.equal(await active.isDisabled(), true);
+      assert.equal(await archived.isChecked(), true);
       await page.keyboard.press('Tab');
       assert.equal(await archived.evaluate(el => el.matches(':focus-visible')), true);
       await page.keyboard.press('Space');
-      await link('Archived rehearsal').waitFor();
+      await link('Archived rehearsal').waitFor({ state: 'hidden' });
+      assert.equal(await link('Earlier rehearsal').count(), 0);
       await link('Choose tools').waitFor();
+      assert.equal(await active.isDisabled(), true);
       await page.screenshot({ path: join(artifacts, `thread-filter-${width}.png`) });
+      await page.keyboard.press('Space');
       await page.keyboard.press('Shift+Tab');
       await page.keyboard.press('Space');
       assert.equal(await archived.isDisabled(), true);
       assert.equal(await link('Choose tools').isVisible(), false);
+      await link('Earlier rehearsal').waitFor();
       await page.keyboard.press('Escape');
       assert.equal(await threadFilter.evaluate(el => el.matches(':focus')), true);
-      await nav.getByRole('button', { name: 'Show more archived threads' }).click();
-      await link('Earlier rehearsal').waitFor();
-      await page.screenshot({ path: join(artifacts, `project-archived-${width}.png`) });
+      // The copy row opens the thread in BB from the keyboard.
+      for (let step = 0; step < 4 && !await copyRow.evaluate(el => el.matches(':focus')); step++) await page.keyboard.press('Tab');
+      assert.equal(await copyRow.evaluate(el => el.matches(':focus-visible')), true);
+      assert.notEqual(await copyRow.evaluate(el => getComputedStyle(el).outlineStyle), 'none');
+      await page.keyboard.press('Enter');
+      await page.waitForURL('**/threads/fixture4');
+      await page.getByTestId('app-page-header-content-row').getByText('Earlier rehearsal', { exact: true }).waitFor();
+      await page.goBack();
+      await heading('Learn woodworking').waitFor();
       await page.goBack();
       await page.waitForURL(areaUrl);
       await heading('Learning').waitFor();
@@ -1461,6 +1513,20 @@ try {
       await heading('Restore a plane').waitFor();
       await nav.getByText('No threads', { exact: true }).waitFor();
       await page.screenshot({ path: join(artifacts, `project-empty-threads-${width}.png`) });
+      // Before GTD has recorded its links, and when the read fails.
+      linkedThreadsState = 'waiting';
+      await page.reload();
+      await nav.getByText('GTD is still recording which threads belong here.', { exact: true }).waitFor();
+      assert.equal(await nav.getByText('No threads', { exact: true }).count(), 0);
+      await page.screenshot({ path: join(artifacts, `project-threads-waiting-${width}.png`) });
+      linkedThreadsState = 'error';
+      await page.reload();
+      await nav.getByRole('alert').getByText('Linked threads could not load.', { exact: true }).waitFor();
+      await page.screenshot({ path: join(artifacts, `project-threads-error-${width}.png`) });
+      linkedThreadsState = 'ready';
+      await nav.getByRole('button', { name: 'Retry linked threads' }).press('Enter');
+      await nav.getByText('No threads', { exact: true }).waitFor();
+      assert.ok(await heading('Restore a plane').evaluate(el => el.matches(':focus')));
       await page.goto(new URL(emptyHref, base).href);
       await heading('Empty Area').waitFor();
       await nav.getByText('No projects in this Area yet.').waitFor();
