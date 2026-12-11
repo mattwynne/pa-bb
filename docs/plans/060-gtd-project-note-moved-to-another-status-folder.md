@@ -1,6 +1,6 @@
 # 060 — Moving a Project's note to another status folder changes its status
 
-**Status** · Built and reviewed; going live.
+**Status** · Delivered and running on local-path BB.
 
 The owner's direction: "When I move a Project's note into another status folder in Obsidian, the Project's status changes in GTD, so I can do a review by dragging notes around."
 
@@ -196,4 +196,27 @@ The previous build runs on a database this build has used:
 
 ## Go-live
 
-To be completed after the reload.
+Went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data. The live build was byte-identical to the one compared, tried and rendered.
+
+Before the reload:
+- no Inbox Zero review was running;
+- GTD had made no change for over five hours and logged nothing for over an hour and a half;
+- the GTD database was backed up and checked, and the vault's Areas, Projects, People and Contexts folders were checksummed;
+- the archived state of every BB thread was saved, by ID only;
+- the catalog status, the catalog check and the out-of-step view were saved: in step, no holds, nothing waiting to be written, nothing listed.
+
+Counts on fresh copies, just before:
+- 156 notes, every one in its status's folder;
+- no note in a folder of the owner's own or deeper;
+- no duplicates, no missing note, nothing pending or failed;
+- every Deferred note with a future date.
+
+After the reload, by reads only, over one full rotation:
+- all 156 notes' folders were adopted, with nothing held, taken in, dropped or listed;
+- no Project's title, status or path changed, and GTD's journal has no new entry;
+- no BB thread's archived state changed;
+- no vault file or folder changed;
+- the out-of-step view agrees, and the catalog check reports 156 Projects with no problems;
+- every job that runs on its own ran, and none is overdue;
+- GTD logged two information lines, once each, and no warnings;
+- a fresh agent session was offered the same 48 GTD tools, with `gtd_read_in_step`'s new description sentence.
