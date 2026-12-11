@@ -60,6 +60,7 @@ export function inStepView(state, now = Date.now()) {
       // A Project note moved in Obsidian whose folder GTD did not take in as its status (Plan 060).
       hold('project', 'project-shed', 'Build the shed', 'note', 'note_differs_status'),
       hold('project', 'project-bikes', 'Sell the bikes', 'note', 'status_folder_renamed'),
+      hold('project', 'project-quilt', 'Finish the quilt', 'note', 'status_replaced'),
       hold('project', 'project-garage', 'Tidy the garage', 'note', 'save_refused,area_unmatched'),
     ];
     return { ...view, agree: false, attention: holds.length, holds };
@@ -150,10 +151,10 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
 
   state.value = 'note-edits';
   await refresh.click();
-  await nav.getByRole('heading', { name: 'Not shown in Obsidian (14)' }).waitFor();
-  await named('14 to check');
+  await nav.getByRole('heading', { name: 'Not shown in Obsidian (15)' }).waitFor();
+  await named('15 to check');
   for (const reason of ['area_unmatched', 'area_refused', 'area_replaced', 'defer_replaced', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer',
-    'note_differs_name', 'name_unusable', 'note_differs_status', 'status_folder_renamed', 'save_refused,area_unmatched']) await nav.getByText(holdWords('project', 'note', reason), { exact: true }).waitFor();
+    'note_differs_name', 'name_unusable', 'note_differs_status', 'status_folder_renamed', 'status_replaced', 'save_refused,area_unmatched']) await nav.getByText(holdWords('project', 'note', reason), { exact: true }).waitFor();
   assert.equal(await nav.locator('code').count(), 0, 'No category code is shown');
   await fits();
   await capture('note-edits');

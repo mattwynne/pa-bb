@@ -170,6 +170,8 @@ export function decideStatus({ place, baseline, status, changed, folderKept }: {
   if (baseline.hold && baseline.held === text) return { kind: 'standing' };
   // A folder renamed is not a move, whenever it happened.
   if (!folderKept) return hold('status_folder_renamed');
+  // Back in the folder GTD last moved it out of: it may be an old copy of the note, so it is not taken as a move.
+  if (baseline.replaced !== null && text === baseline.replaced) return hold('status_replaced');
   if (baseline.note === null && baseline.held === null) return hold('note_differs_status');
   return { kind: 'take_in', status: place };
 }
@@ -328,7 +330,9 @@ export function noteEdits(ports: NoteEditPorts) {
           send = true;
         }
         const where = place(paths[0]!), status = fields.get(id, 'status'), at = JSON.stringify(where);
-        if (doneSeen.has(id)) send = true;
+        // A note waiting for its second look in Done is looked at each minute while the listing still shows it there.
+        if (doneSeen.has(id) && where === 'done') send = true;
+        else if (doneSeen.delete(id)) send = true;
         else if (where === null || at === status.note || at === status.held) placed.delete(id);
         else if (status.note === null && status.held === null && where === project.status)
           fields.put(id, 'status', { note: at, value: project.status, seen: fields.sequence(), hold: null, held: null, replaced: null });
@@ -341,7 +345,7 @@ export function noteEdits(ports: NoteEditPorts) {
       }
     });
   }
-  const statusCounts = { held: 0, note_differs_status: 0, status_folder_renamed: 0 };
+  const statusCounts = { held: 0, note_differs_status: 0, status_folder_renamed: 0, status_replaced: 0 };
   /** Record a folder GTD did not take as a move, counting a hold once when it starts. */
   function holdStatus(project: ProjectState, place: Place, reason: string) {
     const baseline = fields.get(project.id, 'status');
@@ -569,7 +573,7 @@ export function noteEdits(ports: NoteEditPorts) {
        * Record the folder GTD put the note in or found it already in. `replaced` is a status folder the owner moved the
        * note to that GTD's later status change replaced, listed for seven days.
        */
-      placed(project: ProjectState, place: Place | null, mark: number, replaced?: Place) {
+      placed(project: ProjectState, place: Place | null, mark: number, replaced?: Place, from?: Place | null) {
         const at = ports.now();
         if (replaced !== undefined && replaced !== 'own') {
           ports.log.info('GTD note_fields stage=projection outcome=dropped field=status');
@@ -578,8 +582,10 @@ export function noteEdits(ports: NoteEditPorts) {
         const baseline = fields.get(project.id, 'status'), text = JSON.stringify(place);
         if (baseline.note === text && !baseline.hold && replaced === undefined) return;
         if (replaced === undefined) fields.undrop(project.id, droppedField.status);
+        // The status folder GTD moved the note out of: a note found there again may be an old copy come back.
+        const left = from && from !== 'own' && JSON.stringify(from) !== text ? JSON.stringify(from) : baseline.note === text ? baseline.replaced : null;
         fields.put(project.id, 'status', { note: text, value: project.status, seen: Math.max(mark, baseline.note === text ? baseline.seen : 0),
-          hold: null, held: null, replaced: null });
+          hold: null, held: null, replaced: left });
       },
       /** One line for the projector's pass, with counts only, when a folder began to be held. */
       flush() {

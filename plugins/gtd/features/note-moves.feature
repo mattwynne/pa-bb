@@ -311,6 +311,23 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       And the thread "Fence quotes" is open
       And the out-of-step view holds the actions of "Paint the fence" because two notes have its ID
 
+    Scenario: A note back in the Done folder GTD moved it out of may be an old copy: nothing is reopened or archived, and it says why
+      Given "Renew passport" has a linked thread "Passport photos"
+      And an agent marks "Renew passport" Active
+      When the owner moves the note "Renew passport" to the Done folder in Obsidian
+      And GTD has looked at the note twice, a minute apart
+      Then "Renew passport" is Active
+      And its note is "Projects/Done/Renew passport.md", as the owner left it
+      And the thread "Passport photos" is open
+      And the out-of-step view says of "Renew passport":
+        """
+        The project note is back in the folder GTD moved it out of when the project's status last changed, which may be an old copy of the note. GTD keeps the project's status and leaves the note where it is until the note is moved to another folder in Obsidian or the project's status is changed in GTD.
+        """
+      When the owner moves the note "Renew passport" to the Someday folder in Obsidian
+      And GTD has looked at the note
+      Then "Renew passport" is Someday
+      And the out-of-step view shows nothing for "Renew passport"
+
   Rule: A note in another folder than its status before GTD took in moves waits until one side changes it
 
     Scenario: "Renew passport", Done with a thread still open when GTD started taking in moves, is left alone

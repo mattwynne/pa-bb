@@ -244,7 +244,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const place = (path: string) => noteEdits ? projectPlace(folder, path, keys) : null;
     for (const entry of value.notes) {
       if (kind === 'project' && projectFromNote(folder, entry.path) === null &&
-        (place(entry.path) !== 'own' || typeof entry.properties.id !== 'string')) continue;
+        (place(entry.path) !== 'own' || !stableProjectId.safeParse(entry.properties.id).success)) continue;
       const key = pathKey(entry.path);
       paths.set(key, [...paths.get(key) ?? [], entry]);
       const id = entry.properties.id;
