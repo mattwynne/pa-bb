@@ -8,6 +8,7 @@ import { standardOperations } from '../application/areas.ts';
 import type { InventorySurface } from './inventory.ts';
 import type { MailSurface } from './correspondence.ts';
 import { answerTool, plainText, type Handlers } from './answers.ts';
+import { refusedWhileStopping, shuttingDown } from '../core/model.ts';
 
 export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { operations }: PeopleSurface, { browseInventory }: InventorySurface, { areaMail, areaMailStatus }: MailSurface) {
   const { writes, ready, localArea, standards, configured, imports } = gtd;
@@ -27,7 +28,9 @@ export function areaSurface(guarded: BbPluginApi, gtd: Gtd, { operations }: Peop
   answerTool(guarded, {
     name: 'gtd_update_relationships', parameters: relationshipUpdate,
     description: 'Apply user-authorized role changes to one GTD Area or project, all together or none. An explicit Area update request covers clear changes under the relationship review skill. Name each person by Person ID or the exact path of a note directly in the People folder. Set adds or updates a role; remove drops it. A People note GTD has not seen needs Obsidian. Use a fresh request UUID; repeating it returns the first outcome. Saved in GTD when applied; Obsidian is updated afterwards.' },
-    (input, context) => operations.changeRoles(input, context.signal), plainText('The relationships tool is shutting down. Repeat the request with the same request ID.'));
+    (input, context) => operations.changeRoles(input, context.signal), error => plainText(refusedWhileStopping(error)
+      ? shuttingDown('the relationships were not changed', 'Repeat the request with the same request ID once GTD is running.')
+      : 'The relationships tool is shutting down. Repeat the request with the same request ID.'));
   const areaMailLifetime = new AbortController();
   guarded.onDispose(() => areaMailLifetime.abort());
   areaMail.bind({ selection: () => configured('projectsFolder', true), inventory: signal => browseInventory(true, signal),

@@ -936,7 +936,7 @@ test('every People door after GTD has begun to shut down', held, async t => {
     gtd_save_person_avatar: quiet({ isError: true, answer: 'GTD is shutting down. Check the People note before trying again.' }),
     readRelationships: quiet({ state: 'ready', peopleFolder: 'People', relationships: [{ person: id(jo), name: 'Jo Example', notePath: jo, role: 'Builder' }] }),
     gtd_list_relationships: quiet({ state: 'ready', peopleFolder: 'People', relationships: [{ person: id(jo), name: 'Jo Example', notePath: jo, role: 'Builder' }] }),
-    gtd_update_relationships: quiet({ isError: true, answer: 'The relationships tool is shutting down. Repeat the request with the same request ID.' }),
+    gtd_update_relationships: quiet({ isError: true, answer: 'GTD is shutting down, so the relationships were not changed. Repeat the request with the same request ID once GTD is running.' }),
   });
   // The drafts and the panel's lookup call Obsidian with a signal already aborted, which BB refuses; the tool's lookup with its own.
   assert.deepEqual(lookupCalls, { made: [['readPerson', true, true], ['readPerson', true, true], ['readPerson', true, true], ['readPerson', true, false]],
