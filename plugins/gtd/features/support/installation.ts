@@ -46,6 +46,8 @@ export class Installation implements StandInVault {
   refuseNotes = false;
   /** Paths with an unresolved sync conflict in Obsidian. */
   conflictedNotes = new Set<string>();
+  /** Each path GTD asked Obsidian to create a note at, in order. */
+  createAttempts: string[] = [];
   /** The mail status Fastmail reports for each conversation URL. */
   mailbox = new Map<string, unknown>();
   /** Obsidian is not running: every call to it fails. */

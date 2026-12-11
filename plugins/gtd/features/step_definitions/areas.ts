@@ -328,3 +328,28 @@ Then('GTD logged that it took in the note\'s lines: {string}', function (this: A
     .filter(message => message.startsWith('GTD ownership stage=bind'));
   assert.deepEqual(lines, [`GTD ownership stage=bind outcome=taken_in ${counts}`]);
 });
+
+// What a run of minute checks logged about the projection, and the notes GTD asked Obsidian to create.
+type Checks = { logs: number; creates: number };
+const checksFrom = (world: AreaWorld): Checks => ({ logs: world.installation!.host.harness.inspection.logEntries.length,
+  creates: world.installation!.createAttempts.length });
+const since = (world: AreaWorld) => {
+  const { logs, creates } = (world as AreaWorld & { checks: Checks }).checks;
+  return { projection: (world.installation!.host.harness.inspection.logEntries.slice(logs) as { message: string }[])
+    .map(entry => entry.message).filter(message => message.startsWith('GTD projection')),
+  creates: world.installation!.createAttempts.slice(creates) };
+};
+When('GTD runs its minute checks {int} more times', async function (this: AreaWorld, times: number) {
+  (this as AreaWorld & { checks: Checks }).checks = checksFrom(this);
+  for (let pass = 0; pass < times; pass++) await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+  await this.installation!.projected();
+});
+Then('in those checks GTD logged nothing about the projection and asked Obsidian to create nothing', function (this: AreaWorld) {
+  assert.deepEqual(since(this), { projection: [], creates: [] });
+});
+Then('in those checks GTD logged one projection line, that it was complete, and asked Obsidian to create nothing', function (this: AreaWorld) {
+  const { projection, creates } = since(this);
+  assert.equal(projection.length, 1, projection.join('\n'));
+  assert.match(projection[0]!, /^GTD projection outcome=complete areas=1 /);
+  assert.deepEqual(creates, []);
+});

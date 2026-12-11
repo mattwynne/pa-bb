@@ -16,6 +16,8 @@ const listedArea = (row: Row): Area => ({ id: row.id, title: row.title, notePath
   ...(row.parent_id && { parentId: row.parent_id }), ...(row.failure && { obsidian: 'not_updated' as const,
     obsidianReason: { code: row.failure, text: holdWords('area', 'note', row.failure) } }) });
 
+/** Why a landing note waits for the owner in Obsidian: nothing GTD does alone changes it. */
+const landingHolds = ['conflict', 'destination_occupied', 'duplicate_id', 'folder_missing'].map(reason => `'${reason}'`).join(', ');
 export function sqliteAreaStore(db: Db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS gtd_area_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
@@ -152,8 +154,10 @@ export function sqliteAreaStore(db: Db) {
       .map(row => ({ requestId: row.request_id, areaId: row.area_id, command: row.command,
         before: row.before_value === null ? null : JSON.parse(row.before_value) as AreaJournalValue, after: JSON.parse(row.after_value) as AreaJournalValue })),
     // Projection bookkeeping, as for Projects. A revision guards against clearing a mark for a later change.
-    pending: (limit: number) => db.prepare<[number], Row>(
-      'SELECT * FROM gtd_areas WHERE pending = 1 ORDER BY failure IS NOT NULL, revision LIMIT ?').all(limit)
+    // A landing held for something in Obsidian is left out until the Areas folder's listing changes.
+    pending: (limit: number, heldLandings = true) => db.prepare<[number, number], Row>(
+      `SELECT * FROM gtd_areas WHERE pending = 1 AND (? OR NOT (folder = 1 AND failure IN (${landingHolds})))
+       ORDER BY failure IS NOT NULL, revision LIMIT ?`).all(Number(heldLandings), limit)
       .map(row => ({ area: state(row), generation: row.generation, path: row.path, revision: row.revision })),
     /** Changes whenever an Area changes or its projection fails, so the panel refreshes. */
     revision: () => db.prepare<[], { value: number }>('SELECT coalesce(sum(revision), 0) + count(*) + count(failure) AS value FROM gtd_areas').get()!.value,

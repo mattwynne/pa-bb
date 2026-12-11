@@ -38,6 +38,8 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
   // Obsidian catches up with committed Project state. A failure leaves the Project marked for the next pass.
   let projecting: Promise<void> | undefined;
   let projectAgain = false;
+  // A landing note held for something in Obsidian is looked at again after a start and when the Areas listing changes.
+  let listingChanges = 1, landingsLookedAt = 0;
   function wakeProjection() {
     if (writes.closing()) return;
     if (projecting) { projectAgain = true; return; }
@@ -51,7 +53,9 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
     projectAgain = false;
     let more = false;
     projecting = writes.withWrite(async () => void await run('projection', async () => {
-      const areas = areaCatalog.imported() ? areaCatalog : undefined;
+      const changes = listingChanges, due = changes !== landingsLookedAt;
+      const areas = areaCatalog.imported()
+        ? { ...areaCatalog, pending: (limit: number) => areaCatalog.pending(limit, due) } : undefined;
       const project = projector(scope, areas);
       // Roles are projected once People are imported, to the note each Project or Area now has.
       const roles = ready.people() ? {
@@ -73,6 +77,7 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
       const pass = await projectionPass(catalog, project, signal, 32, areas, roles, standardMarks, ready.conversations()
         ? { pending: conversationCatalog.pending, delivered: conversations.delivered, held: conversations.held } : undefined);
       more = pass.more;
+      if (!more) landingsLookedAt = changes;
       inStepView.observe();
       const covered = pass.projects + pass.areas + pass.roles + pass.people + pass.standards + pass.conversations;
       if (!covered) return { covered, result: 'complete' };
@@ -179,6 +184,7 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
       const { config } = await sources.configured('areasFolder');
       const changed = await listings.refresh(new ObsidianBackend(projectionSdk, scopeFor(config)), signal);
       if (changed.contexts || changed.targets) log.info(`GTD listing_refresh contexts=${changed.contexts} area_targets=${changed.targets}`);
+      if (changed.targets) listingChanges++;
       const { contexts, areaTargets } = listings.counts();
       return { covered: (contexts ?? 0) + (areaTargets ?? 0), result: 'complete' };
     } catch {

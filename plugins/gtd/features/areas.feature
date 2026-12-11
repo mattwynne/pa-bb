@@ -165,3 +165,19 @@ Feature: Areas are saved in GTD
       """
     And the note "Areas/Garden.md" has the Standard "Beds weeded weekly."
     And GTD logged that it took in the note's lines: "matched=2 rewritten=1 new=1"
+
+  @installation
+  Scenario: An Area note held by a sync conflict is looked at again only when the Areas folder changes, and is taken on the next pass once resolved
+    Given an installation whose Area "Garden" is only a folder holding the note "Areas/Garden/Beds.md", and Obsidian has an unresolved sync conflict on "Areas/Garden.md"
+    And Obsidian catches up
+    And GTD's out-of-step view says of the Area "Garden": "Obsidian has an unresolved sync conflict on the Area note. GTD keeps its own copy and leaves the note alone until the conflict is resolved in Obsidian."
+    When GTD runs its minute checks 5 more times
+    Then in those checks GTD logged nothing about the projection and asked Obsidian to create nothing
+    And GTD's out-of-step view says of the Area "Garden": "Obsidian has an unresolved sync conflict on the Area note. GTD keeps its own copy and leaves the note alone until the conflict is resolved in Obsidian."
+    When the conflict is resolved in Obsidian, leaving "Areas/Garden.md" with the Area "Garden"'s id and:
+      """
+      ## TODO
+      """
+    And GTD runs its minute checks 1 more times
+    Then GTD lists the Area "Garden" at "Areas/Garden.md", and its out-of-step view shows nothing held or waiting
+    And in those checks GTD logged one projection line, that it was complete, and asked Obsidian to create nothing
