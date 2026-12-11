@@ -161,8 +161,8 @@ When(/^(?:before GTD looks at the note, )?an agent marks "([^"]+)" (Active|Somed
   await marks(this, name, status);
   this.loggedAt = loggedAt;
 });
-Given('an agent marked {string} Done', async function (this: MoveWorld, name: string) {
-  await marks(this, name, 'Done');
+Given(/^an agent marked "([^"]+)" (Someday|Done)$/, async function (this: MoveWorld, name: string, status: string) {
+  await marks(this, name, status);
   mark(this);
 });
 

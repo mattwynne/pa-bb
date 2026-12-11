@@ -226,11 +226,13 @@ test('a note\'s folder is a move only when it is neither the folder GTD last put
   assert.equal(status('someday', held).kind, 'standing');
   assert.deepEqual(status('done', held), { kind: 'take_in', status: 'done' });
   assert.equal(status('active', { ...active, hold: 'status_folder_renamed', held: JSON.stringify('done') }).kind, 'clear');
-  // Back in the folder GTD last moved it out of: maybe an old copy, so held; GTD's own later change still wins.
+  // Back in Done after a reopen: maybe an old copy, so held; GTD's own later change still wins. Only Done is guarded.
   const reopened = { ...active, replaced: JSON.stringify('done') };
   assert.deepEqual(status('done', reopened), { kind: 'hold', reason: 'status_replaced' });
   assert.deepEqual(status('someday', reopened), { kind: 'take_in', status: 'someday' });
   assert.deepEqual(status('done', reopened, { changed: 6 }), { kind: 'gtd', listed: true });
+  assert.deepEqual(status('active', { ...baseline('someday', JSON.stringify('someday')), replaced: JSON.stringify('active') }, { status: 'someday' }),
+    { kind: 'take_in', status: 'active' });
 });
 
 test('the day after a date crosses months, years and the change of clocks', () => {
@@ -240,6 +242,7 @@ test('the day after a date crosses months, years and the change of clocks', () =
 
 test('a move GTD replaced says which folder it moved the note out of and what keeps that status', () => {
   assert.equal(droppedWords('status', 'Someday'), 'GTD moved the project note out of the Someday folder, because its own change to the project\'s status came later. To make the project Someday, change its status in GTD.');
-  for (const reason of ['note_differs_status', 'status_folder_renamed', 'status_replaced'])
+  for (const reason of ['note_differs_status', 'status_folder_renamed'])
     assert.match(holdWords('project', 'note', reason), /until .*the project's status is changed in GTD\.$/);
+  assert.match(holdWords('project', 'note', 'status_replaced'), /^The project note is back in the Done folder after the project was reopened.* until the project is marked Done in GTD, if that is what is meant, or the note is moved out of the Done folder\.$/);
 });

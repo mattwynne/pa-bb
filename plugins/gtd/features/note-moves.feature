@@ -25,6 +25,14 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       And its note is "Projects/Someday/Paint the fence.md", as the owner left it
       And GTD logged taking in one move, with no names
 
+    Scenario: Made Someday in GTD, then dragged back to Active, "Paint the fence" is Active
+      Given an agent marked "Paint the fence" Someday
+      When the owner moves the note "Paint the fence" to the Active folder in Obsidian
+      And GTD has looked at the note
+      Then "Paint the fence" is Active
+      And its note is "Projects/Active/Paint the fence.md", as the owner left it
+      And the out-of-step view shows nothing for "Paint the fence"
+
     Scenario Outline: A note moved from <from> to <to> makes the Project <status>
       When the owner moves the note "<project>" to the <to> folder in Obsidian
       And GTD has looked at the note twice, a minute apart
@@ -86,12 +94,27 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       Then "Book summer camp" is Someday
       And its note is in the "Someday" folder with no defer date
 
+    Scenario: Deferred in GTD, then dragged back to Active, "Paint the fence" is Active now and the date comes off the note
+      Given an agent defers "Paint the fence" until 2027-01-15
+      And its note is in the "Deferred" folder
+      When the owner moves the note "Paint the fence" to the Active folder in Obsidian
+      And GTD has looked at the note
+      Then "Paint the fence" is Active
+      And its note is in the "Active" folder with no defer date
+
   Rule: A note moved out of Done reopens the Project
 
     Scenario: Dragging "Renew passport" from Done back to Active reopens it, as Reopen does
       When the owner moves the note "Renew passport" to the Active folder in Obsidian
       And GTD has looked at the note
       Then "Renew passport" is Active
+      And GTD reopened it as the page's Reopen does
+
+    Scenario: Marked Done in GTD, then dragged back to Active, "Paint the fence" is reopened
+      Given an agent marked "Paint the fence" Done
+      When the owner moves the note "Paint the fence" to the Active folder in Obsidian
+      And GTD has looked at the note
+      Then "Paint the fence" is Active
       And GTD reopened it as the page's Reopen does
 
   Rule: A note moved into Done marks the Project Done, as the Done button does
@@ -311,9 +334,13 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       And the thread "Fence quotes" is open
       And the out-of-step view holds the actions of "Paint the fence" because two notes have its ID
 
-    Scenario: A note back in the Done folder GTD moved it out of may be an old copy: nothing is reopened or archived, and it says why
+  Rule: A note found in Done again after the Project was reopened may be an old copy, and marks nothing Done
+
+    Background:
       Given "Renew passport" has a linked thread "Passport photos"
-      And an agent marks "Renew passport" Active
+
+    Scenario: Reopened in GTD, then found in the Done folder again, "Renew passport" stays open and nothing is archived
+      Given an agent marks "Renew passport" Active
       When the owner moves the note "Renew passport" to the Done folder in Obsidian
       And GTD has looked at the note twice, a minute apart
       Then "Renew passport" is Active
@@ -321,11 +348,36 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       And the thread "Passport photos" is open
       And the out-of-step view says of "Renew passport":
         """
-        The project note is back in the folder GTD moved it out of when the project's status last changed, which may be an old copy of the note. GTD keeps the project's status and leaves the note where it is until the note is moved to another folder in Obsidian or the project's status is changed in GTD.
+        The project note is back in the Done folder after the project was reopened, which may be an old copy of the note. GTD keeps the project open and leaves the note where it is until the project is marked Done in GTD, if that is what is meant, or the note is moved out of the Done folder.
         """
+      And GTD logged one held move, with no names
+
+    Scenario: Dragged out of Done and back again, "Renew passport" stays open and nothing is archived
+      When the owner moves the note "Renew passport" to the Active folder in Obsidian
+      And GTD has looked at the note
+      And the owner moves the note "Renew passport" to the Done folder in Obsidian
+      And GTD has looked at the note twice, a minute apart
+      Then "Renew passport" is Active
+      And the thread "Passport photos" is open
+
+    Scenario: Reopened in GTD, dragged to Someday, then dragged to Done, "Renew passport" is Done and its thread is archived
+      Given an agent marks "Renew passport" Active
       When the owner moves the note "Renew passport" to the Someday folder in Obsidian
       And GTD has looked at the note
       Then "Renew passport" is Someday
+      When the owner moves the note "Renew passport" to the Done folder in Obsidian
+      And GTD has looked at the note twice, a minute apart
+      Then "Renew passport" is Done
+      And the thread "Passport photos" is archived
+      And the out-of-step view shows nothing for "Renew passport"
+
+    Scenario: Held in Done after a reopen, then marked Done in GTD, "Renew passport" is Done and its thread is archived
+      Given an agent marks "Renew passport" Active
+      When the owner moves the note "Renew passport" to the Done folder in Obsidian
+      And GTD has looked at the note twice, a minute apart
+      And an agent marks "Renew passport" Done
+      Then "Renew passport" is Done
+      And the thread "Passport photos" is archived
       And the out-of-step view shows nothing for "Renew passport"
 
   Rule: A note in another folder than its status before GTD took in moves waits until one side changes it

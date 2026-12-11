@@ -170,11 +170,14 @@ export function decideStatus({ place, baseline, status, changed, folderKept }: {
   if (baseline.hold && baseline.held === text) return { kind: 'standing' };
   // A folder renamed is not a move, whenever it happened.
   if (!folderKept) return hold('status_folder_renamed');
-  // Back in the folder GTD last moved it out of: it may be an old copy of the note, so it is not taken as a move.
-  if (baseline.replaced !== null && text === baseline.replaced) return hold('status_replaced');
+  // Back in Done after the Project was reopened: it may be an old copy of the note, and Done archives threads, so it is
+  // not taken as a move. Any other folder is: a wrong take-in there is a status change the owner can see and undo.
+  if (place === 'done' && baseline.replaced === doneText) return hold('status_replaced');
   if (baseline.note === null && baseline.held === null) return hold('note_differs_status');
   return { kind: 'take_in', status: place };
 }
+/** The Done folder, as the status record keeps it: the folder a reopened Project's note was moved out of. */
+const doneText = JSON.stringify('done');
 /** The day after a local calendar date. */
 export const dayAfter = (date: string) => new Date(Date.parse(`${date}T12:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 /** A status as the owner reads it, for a move GTD replaced. */
@@ -357,7 +360,9 @@ export function noteEdits(ports: NoteEditPorts) {
   /** Record the folder a moved note is in as taken in, and the note's defer date as GTD's starting point for that field. */
   function settleStatus(id: string, status: ProjectStatus, properties: Record<string, unknown>) {
     fields.undrop(id, droppedField.status);
-    fields.put(id, 'status', { note: JSON.stringify(status), value: status, seen: fields.sequence(), hold: null, held: null, replaced: null });
+    // A move out of Done reopens the Project: until its status changes again, the note back in Done is held.
+    const reopened = fields.get(id, 'status').note === doneText && status !== 'done' ? doneText : null;
+    fields.put(id, 'status', { note: JSON.stringify(status), value: status, seen: fields.sequence(), hold: null, held: null, replaced: reopened });
     // The status writes or removes the date: whatever the note shows for it now is GTD's to change.
     const raw = properties[noteKey.defer];
     fields.undrop(id, droppedField.defer);
@@ -582,8 +587,9 @@ export function noteEdits(ports: NoteEditPorts) {
         const baseline = fields.get(project.id, 'status'), text = JSON.stringify(place);
         if (baseline.note === text && !baseline.hold && replaced === undefined) return;
         if (replaced === undefined) fields.undrop(project.id, droppedField.status);
-        // The status folder GTD moved the note out of: a note found there again may be an old copy come back.
-        const left = from && from !== 'own' && JSON.stringify(from) !== text ? JSON.stringify(from) : baseline.note === text ? baseline.replaced : null;
+        // GTD moved the note out of Done, reopening the Project: a note found in Done again may be an old copy come back.
+        // Any other change of folder ends that.
+        const left = from === 'done' && text !== doneText ? doneText : baseline.note === text ? baseline.replaced : null;
         fields.put(project.id, 'status', { note: text, value: project.status, seen: Math.max(mark, baseline.note === text ? baseline.seen : 0),
           hold: null, held: null, replaced: left });
       },

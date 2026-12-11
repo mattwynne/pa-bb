@@ -31,14 +31,17 @@ The rules from the owner's example map of 11 December, with his answers.
 9. **A copy is not a move.** Two notes declaring one Project ID change no status, and the existing `duplicate_id` hold stands.
 10. **A folder renamed around the note is not a move.** GTD takes a move in only if the folder it last knew the note in still exists. Otherwise it holds the note with `status_folder_renamed`. The hold is logged once per pass, as a count.
 11. **A difference from before waits.** A note that was already in another folder than its status when GTD started taking in moves is held with `note_differs_status`, and both sides are left alone. The hold ends when the note is moved again or the status is changed in GTD. The owner's data had no such note.
-12. **A note back in the folder GTD moved it out of is held** with `status_replaced`, because it may be an old copy come back. This was added after the review (finding 1); see [Review](#review).
+12. **A note found in Done again after the Project was reopened is held** with `status_replaced`, because it may be an old copy come back, and a wrong Done archives threads. Nothing is marked Done and nothing is archived. This was added after the review (finding 1) and narrowed at checkpoint 2; see [Review](#review).
+    - "Reopened" means GTD moved the note out of Done after a reopen in GTD, or GTD took in a move out of Done.
+    - It applies to Done only. In every other folder, a note found again in the folder GTD moved it out of is a move and is taken in. Dragging a note back to where it was is the most ordinary move there is, and a wrong take-in there is a status change he can see and undo.
+    - The memory ends at the Project's next status change, made on either side. A Project reopened in GTD, dragged to Someday, then dragged to Done is marked Done and its threads archived.
 13. **Commands, not copies.** Set status, defer and reopen are each taken in through GTD's commands, in one transaction with the record of what the note showed. Done uses the full operation, archive included. Request IDs start `obsidian:`.
 
 ### Words
 
 - `note_differs_status`: "The project note was in a different folder from the project's status before GTD took in notes moved in Obsidian. GTD keeps the project's status and leaves the note where it is until the note is moved again in Obsidian or the project's status is changed in GTD."
 - `status_folder_renamed`: "The folder the project note is in was renamed in Obsidian, so GTD did not take it as a move and changed no status. GTD leaves the note where it is until the folder is renamed back, the note is moved to a status folder, or the project's status is changed in GTD."
-- `status_replaced`: "The project note is back in the folder GTD moved it out of when the project's status last changed, which may be an old copy of the note. GTD keeps the project's status and leaves the note where it is until the note is moved to another folder in Obsidian or the project's status is changed in GTD."
+- `status_replaced`: "The project note is back in the Done folder after the project was reopened, which may be an old copy of the note. GTD keeps the project open and leaves the note where it is until the project is marked Done in GTD, if that is what is meant, or the note is moved out of the Done folder."
 - The `status` field of a replaced edit: "GTD moved the project note out of the *Someday* folder, because its own change to the project's status came later. To make the project *Someday*, change its status in GTD."
 
 ## How it works
@@ -53,9 +56,9 @@ The rules from the owner's example map of 11 December, with his answers.
 
 `features/note-moves.feature`, written first and failing, then passing, one `Rule:` per rule:
 
-- **The folder is the status:** a drag to Someday, with Actions leaving Next Actions; every pair of status folders; into the Projects folder itself; a note GTD moved itself is not taken back; a rename and a move in one go; looking again changes nothing.
-- **Out of Deferred:** to Active now and to Someday, each with the date off the note.
-- **Out of Done:** reopened, as the page's Reopen.
+- **The folder is the status:** a drag to Someday, with Actions leaving Next Actions; made Someday in GTD, then dragged back to Active; every pair of status folders; into the Projects folder itself; a note GTD moved itself is not taken back; a rename and a move in one go; looking again changes nothing.
+- **Out of Deferred:** to Active now and to Someday, each with the date off the note; deferred in GTD, then dragged back to Active.
+- **Out of Done:** reopened, as the page's Reopen, including after the Project was marked Done in GTD.
 - **Into Done:**
   - Linked threads are archived after two looks a minute apart.
   - The first look changes nothing and shows nothing.
@@ -73,7 +76,12 @@ The rules from the owner's example map of 11 December, with his answers.
   - His folder renamed to "Completed" marks nothing Done and says why, and renaming it back clears the hold.
   - A note dragged into another Project's folder of supplementary notes is shown as missing, as before.
 - **Later wins:** GTD's Done after the owner's drag stands and the move is listed; the owner's drag after GTD's Done stands.
-- **A copy is not a move:** a copy in Done changes nothing and archives nothing. A note back in the Done folder GTD moved it out of is held and archives nothing, and moving it again is taken in.
+- **A copy is not a move:** a copy in Done changes nothing and archives nothing.
+- **Back in Done after a reopen:**
+  - Reopened in GTD, then found in Done again: held, nothing archived.
+  - Dragged out of Done and back again: held, nothing archived.
+  - Reopened in GTD, dragged to Someday, then dragged to Done: Done, with its thread archived.
+  - Held, then marked Done in GTD: Done, with nothing held.
 - **Before this build:** a Project already Done with an open thread is left alone and nothing is written. A note already in a folder other than its status's is held with words. Moving it again is taken in, and a GTD status change moves it.
 
 The scenarios that check GTD's log lines also check that no line holds a name or a path. Unit tests pin the status decision table, the day after a date across months, years and clock changes, and the words.
@@ -83,6 +91,7 @@ The scenarios that check GTD's log lines also check that no line holds a name or
 - `features/projection.feature`: "A change made in Obsidian is not read back" is retitled "The projection alone never reads a change back from Obsidian". The steps are unchanged; the old title is no longer true of GTD as a whole.
 - `features/note-names.feature`: a note renamed and moved to Done in one go now keeps the new name and is Done, with its folder beside it. Before, it went back to Active. It now uses two looks a minute apart.
 - The rendered review's out-of-step states gain the three move notices and a replaced move: counts go from 12 to 15 and from 4 to 5.
+- None of the scenarios for Rules 1 to 3 changed meaning. Versions where GTD made the first move were added at checkpoint 2.
 
 ## What stayed the same
 
@@ -128,7 +137,7 @@ Non-test GTD source is 17,428 lines, against 17,161 at the slice's base (+267), 
 ## Known gaps
 
 - **"Later" is the order in which changes reached GTD,** as in plan 058. A move from a device that syncs late wins over a GTD change made after it.
-- **A note dragged back to the folder GTD just moved it out of is held, not taken in** (`status_replaced`), even when he means it. For example, an agent reopens a Project, GTD moves the note out of Done, and he drags it back. Moving it to any other folder, or changing the status in GTD, clears the hold. This is the price of the old-copy guard.
+- **A note dragged back into Done after the Project was reopened is held, not taken in** (`status_replaced`), even when he means it. That covers both a reopen in GTD and a drag out of Done. Marking it Done in GTD, or moving it out of Done, clears the hold. This is the price of the old-copy guard. Old copies landing in any other folder are taken in as moves.
 - **The folder-rename guard reads only whether the old folder is still listed:**
   - A rename that syncs in pieces, with the old folder removed last, can be taken as a move. For Done, the second look a minute later decides again and holds it. For another status, it needs a folder renamed to a status name that has no folder yet.
   - A note dragged out of a folder that he then deletes before GTD looks is held with the "folder renamed" words, although it was a move.
@@ -141,7 +150,10 @@ Non-test GTD source is 17,428 lines, against 17,161 at the slice's base (+267), 
 
 One independent, read-only review of the slice's code before going live. It found no blocker, and the first pass on the live data changes no status, archives nothing and holds nothing.
 
-1. **Should fix: an old copy of the note coming back into the folder GTD moved it out of was taken in as a move.** In Done, that could mark the Project Done and archive its threads, including threads opened since a reopen. Fixed: GTD records the folder it moved the note out of and holds a note found there again with `status_replaced` (decision 12). A scenario and a unit test cover it. This reverses the brief's "no guard" for status, as plan 058 guards Areas and dates; the cost is in [Known gaps](#known-gaps).
+1. **Should fix: an old copy of the note coming back into the folder GTD moved it out of was taken in as a move.** In Done, that could mark the Project Done and archive its threads, including threads opened since a reopen.
+   - First fix: held in any folder GTD had moved the note out of. At checkpoint 2 that was found to break Rules 1 to 3, because GTD moves the note on every status change made in GTD: a Project deferred, made Someday or marked Done in GTD and dragged back would be held.
+   - Narrowed to Done only (decision 12), with scenarios in which GTD makes the first move.
+   - This reverses the brief's "no guard" for Done only. The cost is in [Known gaps](#known-gaps).
 2. **Minor: the folder-rename guard is fooled both ways** by a rename that syncs in pieces, or by a folder deleted after a move. Recorded in Known gaps.
 3. **Minor: a move the owner never made could be listed.** This happened after GTD moved the note but could not move its folder of supplementary notes. Fixed: the note's folder is recorded once the note is moved.
 4. **Minor: a note of his own in his own folder, with an unrelated `id` property, would be listed as a note no Project follows.** Fixed: only notes with a GTD Project ID are followed there. The "Completed" folder side effect is recorded in Known gaps.
@@ -157,6 +169,14 @@ The reviewer found nothing in the other categories:
 - no ping-pong;
 - no folder of supplementary notes left behind or merged;
 - logs hold counts only.
+
+## The way back
+
+The previous build runs on a database this build has used:
+- It ignores the `found` column on GTD's Project table. The column stays, unread, and the next run of this build clears it on each Project's next successful pass.
+- It ignores the `status` rows in the per-field table, except in the catalog check. There, a held move would show as a problem under its reason code.
+- A replaced move listed under `status` would show the generic replaced-edit sentence until it expires after seven days.
+- It moves every note back to its status's folder, as before this slice.
 
 ## Go-live
 
