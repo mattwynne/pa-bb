@@ -147,4 +147,32 @@ The previous build runs unchanged on a database this build has used: this slice 
 
 ## Go-live
 
-To follow.
+Went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data. iCloud sync kept running and the Obsidian plugin was not touched. The live build was byte-identical to the one compared and tried. The build took under a second.
+
+Before the reload:
+- no Inbox Zero review was running, and GTD had been quiet for over 15 minutes;
+- the GTD database was backed up and checked, and the vault's Areas, Projects, People and Contexts folders were checksummed;
+- the catalog status, the catalog check and the out-of-step view were saved: in step, no holds, no owner waiting to be written, nothing overdue; the catalog check reported 156 Projects with no problems;
+- Obsidian reported no note in a sync conflict in the Projects and Areas folders.
+
+The first look found the folder counter available and, as the first look after a start always does, checked every note's version: that minute's TODO audit took 6.1 s, against 1.0 to 1.8 s on the minutes after. No owner was waiting, so nothing was written.
+
+The every-minute jobs, 13 minutes before and 20 after:
+
+| Job | Before | After |
+| --- | --- | --- |
+| Listings | 48–77 ms | 47–87 ms, and 132–208 ms on three minutes |
+| Projection | 102–175 ms, and 2.9 s once, its inventory refresh | 93–267 ms, and 2.7–3.0 s four times, its inventory refresh |
+| TODO audit | 0.95–1.8 s | 0.98–1.8 s, and 6.1 s on the first look |
+
+The start of every minute's run was recorded for 15 minutes before the reload and 20 after. Every run seen started 3.83 s past the minute, within 10 ms of each other, from 15 minutes before to 18 minutes after; none was skipped and none was late. The reload's own start-up run came between two minutes, and the next minute's run started on time. One run, 19 minutes after, was not seen: the recorder stopped at its time limit and GTD keeps only each job's latest run. The run after it started on time. Memory pressure stayed at or under 0.14 throughout. CPU pressure rose to about 10 % for a few seconds every five minutes, away from the minute's start, before and after the reload alike.
+
+After the reload, by reads only, over 20 minutes, more than one full rotation (11 minutes):
+- no Action, Project or Area changed, GTD's Project journal has no new entry, and no Action changed in GTD during the watch, so there was no change to time;
+- no vault file changed;
+- no BB thread's archived state changed;
+- the out-of-step view agrees, with nothing held, gone or waiting, and the catalog check reports 156 Projects with no problems;
+- every job that runs on its own ran, and none is overdue;
+- GTD logged three information lines, once each, at start, and no warnings; no minute wrote, so no write line;
+- Obsidian still reported no note in a sync conflict in the Projects and Areas folders;
+- a fresh agent session was offered the same 48 GTD tools.
