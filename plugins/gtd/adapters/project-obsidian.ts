@@ -265,8 +265,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
   /**
    * Make the landing note of a top-level Area that is only a folder, beside the folder and named as it is. The note
    * declares the Area's id; its Actions reach its TODO section through the Action owner. Nothing is made over another note
-   * or folder, or a path another Area has held. A note with this Area's id already there, from a create Obsidian could
-   * not confirm, is taken as made.
+   * or folder, or a path another Area has held. A note with this Area's id already at that name, in any letter case, is
+   * taken as its note: one Obsidian saved without confirming, or one the owner kept.
    */
   async function land({ area, generation, path: lastPath }: AreaProjectionItem, signal: AbortSignal) {
     const folder = lastPath.replace(/\/$/, ''), reserved = folder + '.md';
