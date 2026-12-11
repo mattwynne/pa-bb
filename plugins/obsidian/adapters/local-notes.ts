@@ -442,10 +442,14 @@ export class LocalNotes {
     const parent = await this.parent(root, path);
     try {
       const name = path.split('/').at(-1)!, key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
+      // The folder is GTD's only when it is the one entry with the name; anything else with it occupies the name.
       const existing = async () => {
-        for await (const entry of await opendir(fdPath(parent.folder.fd)))
-          if (key(entry.name) === key(name)) return entry.name === name && entry.isDirectory() ? 'exists' as const : 'occupied' as const;
-        return null;
+        let exact = false, other = false;
+        for await (const entry of await opendir(fdPath(parent.folder.fd))) {
+          if (key(entry.name) !== key(name)) continue;
+          if (entry.name === name && entry.isDirectory()) exact = true; else other = true;
+        }
+        return other ? 'occupied' as const : exact ? 'exists' as const : null;
       };
       const found = await existing();
       if (found) return found;
@@ -456,6 +460,9 @@ export class LocalNotes {
         throw error;
       }
       try { await parent.folder.sync(); } catch { throw new VaultError('uncertain'); }
+      // On a file system that tells letter cases apart, another entry with the name may have come between the check
+      // and the make: the folder is not counted as made, and nothing is removed.
+      if (await existing() !== 'exists') throw new VaultError('uncertain');
       return 'created';
     } finally { await parent.close(); }
   }

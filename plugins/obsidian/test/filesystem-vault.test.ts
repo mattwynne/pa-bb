@@ -1540,6 +1540,9 @@ test('GTD makes one empty folder in an existing folder, never over anything, and
     await writeFile(join(root, 'Areas', 'Shed'), 'A file with the name');
     await mkdir(join(root, 'Areas', 'beds'));
     await writeFile(join(root, 'Areas', 'beds', 'Kept.md'), 'Owner content');
+    // A folder with the exact name beside a file whose name differs only in letter case, as a case-sensitive disk allows.
+    await mkdir(join(root, 'Areas', 'Pond'));
+    await writeFile(join(root, 'Areas', 'pond'), 'Another entry with the name');
   });
   await writeFile(join(f.owner, 'Outside.md'), 'Private');
   await symlink(f.owner, join(f.directory, 'Escape'));
@@ -1557,17 +1560,18 @@ test('GTD makes one empty folder in an existing folder, never over anything, and
   assert.equal(await readFile(join(f.directory, 'Areas', 'Shed'), 'utf8'), 'A file with the name');
   assert.equal((await create('Areas/Beds')).outcome, 'occupied');
   assert.equal((await create('Areas/GARDEN')).outcome, 'occupied');
+  assert.equal((await create('Areas/Pond')).outcome, 'occupied');
   // Only one folder, in a folder that exists, inside the vault.
   assert.equal((await create('Missing/Garden')).outcome, 'not_created');
   assert.equal((await create('Escape/Made')).outcome, 'not_created');
   assert.equal((await create('Areas/Note.md')).outcome, 'not_created');
-  assert.deepEqual((await readdir(join(f.directory, 'Areas'))).sort(), ['Garden', 'Garden.md', 'Shed', 'beds']);
+  assert.deepEqual((await readdir(join(f.directory, 'Areas'))).sort(), ['Garden', 'Garden.md', 'Pond', 'Shed', 'beds', 'pond']);
   assert.deepEqual((await readdir(join(f.directory, 'Areas', 'beds'))), ['Kept.md']);
   assert.deepEqual((await readdir(f.owner)).sort(), ['Outside.md', 'vault']);
   assert.ok(!f.calls.some(call => call.method === 'mirrorWriteCheck'));
   const logs = JSON.stringify(f.harness.inspection.logEntries);
   assert.match(logs, /Obsidian folder_create outcome=created/);
-  assert.doesNotMatch(logs, /Garden|Areas|Shed|Beds|Escape|Missing|sentinel-private/);
+  assert.doesNotMatch(logs, /Garden|Areas|Shed|Beds|Pond|Escape|Missing|sentinel-private/);
 });
 
 test('a folder is not made in a vault whose local changes are paused', async t => {
