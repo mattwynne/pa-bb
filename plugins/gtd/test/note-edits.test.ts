@@ -129,6 +129,9 @@ test('an edit GTD replaced is shown as the owner reads it: Areas by name, a date
     'Garden, Kitchen, Garden, Budget, Yard work');
   assert.equal(shown('area', 'Areas/Garden/'), 'Garden');
   assert.equal(shown('area', '[[100% done]]'), '100% done');
+  assert.equal(shown('area', [['Garden']]), 'Garden');
+  assert.equal(shown('area', '[x](<Areas/Yard work.md>)'), 'Yard work');
+  assert.equal(Array.from(shown('area', '😀'.repeat(300))).length, 200);
   assert.equal(shown('area', undefined), '');
   assert.equal(shown('defer', ' 2027-05-01 '), '2027-05-01');
   assert.equal(shown('defer', { not: 'a date' }), '');
