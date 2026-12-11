@@ -24,6 +24,54 @@ test('the homepage switch mounts only in the verified New thread layout', () => 
   dom.window.close();
 });
 
+test('Simple filters only native homepage Recent rows and keeps the creating status', async () => {
+  const dom = new JSDOM(`
+    <div id="root-compose-main-panel" data-panel>
+      <div data-testid="root-compose-compact-home">
+        <div data-testid="root-compose-compact-scroll-content">
+          <section data-root-compose-mobile-recents id="recent">
+            <ul>
+              <li id="coding"><a href="/projects/proj_synthetic/threads/thr_coding">Coding</a></li>
+              <li id="personal"><a href="/threads/thr_personal">Personal</a></li>
+              <li id="unknown"><a href="/unrecognized">Unknown</a></li>
+            </ul>
+          </section>
+        </div>
+      </div>
+    </div>
+    <section data-root-compose-mobile-recents><ul>
+      <li id="outside"><a href="/projects/proj_synthetic/threads/thr_coding">Outside</a></li>
+    </ul></section>
+  `);
+  const doc = dom.window.document;
+  const controller = new AbortController();
+  let simple = true;
+  let change!: () => void;
+  const hiding = mountHiding(doc, {
+    isSimple: () => simple,
+    subscribe(listener) { change = listener; return () => {}; },
+  }, controller.signal);
+  assert.deepEqual(hidden(doc), ['coding', 'unknown']);
+  assert.ok(hiding.report().failed.includes('recent_thread_route_unrecognized'));
+  const section = doc.querySelector('#recent')!;
+  const link = doc.querySelector('#personal a')!;
+  link.setAttribute('href', '/projects/proj_synthetic/threads/thr_moved');
+  await Promise.resolve();
+  assert.deepEqual(hidden(doc), ['coding', 'personal', 'recent', 'unknown']);
+  section.insertAdjacentHTML('afterbegin', '<div role="status">Creating thread</div>');
+  await Promise.resolve();
+  assert.deepEqual(hidden(doc), ['coding', 'personal', 'unknown']);
+  simple = false;
+  change();
+  assert.deepEqual(hidden(doc), []);
+  assert.deepEqual(hiding.report().failed, []);
+  simple = true;
+  change();
+  controller.abort();
+  assert.deepEqual(hidden(doc), []);
+  dom.window.close();
+});
+
 function fixture() {
   return new JSDOM(`
     <style>[data-pa-mode-hidden] { display: none !important; }</style>

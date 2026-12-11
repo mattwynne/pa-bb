@@ -10,11 +10,83 @@ import { withCodingFixture } from './coding-fixture.mjs';
 const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? join(tmpdir(), 'pa-mode-evidence');
 await mkdir(artifacts, { recursive: true });
 
+async function reviewRecents({ browser, base, cli }, { project, thread }) {
+  const page = await browser.newPage({
+    viewport: { width: 390, height: 800 }, hasTouch: true, isMobile: true,
+  });
+  page.setDefaultTimeout(12000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const recent = page.locator('[data-root-compose-mobile-recents]');
+  const mode = name => page.locator('.pa-mode-homepage-switch').getByRole('radio', { name });
+  const links = () => recent.getByRole('link').evaluateAll(rows => rows.map(row => row.getAttribute('href')));
+  const codingPath = `/projects/${project.id}/threads/${thread.id}`;
+  try {
+    await page.route(/\/sidebar-bootstrap(?:\?.*)?$/, async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      const coding = data.projects.find(candidate => candidate.id === project.id);
+      const template = coding.threads.find(candidate => candidate.id === thread.id);
+      const latestAttentionAt = Math.max(template.latestAttentionAt,
+        ...data.personalProject.threads.map(candidate => candidate.latestAttentionAt));
+      // More coding rows than fit in the host's first-paint slice.
+      coding.threads.push(...Array.from({ length: 24 }, (_, index) => ({
+        ...template, id: `thr_synthetic_recent_${index}`, title: `Synthetic newer coding ${index}`,
+        latestAttentionAt: latestAttentionAt + 5000 + index,
+      })));
+      await route.fulfill({ response, json: data });
+    });
+    await page.goto(base);
+    await recent.locator(`a[href="${codingPath}"]`).waitFor({ state: 'attached' });
+    await recent.waitFor({ state: 'hidden' });
+    await page.screenshot({ path: join(artifacts, 'recent-empty-390.png') });
+    await mode('Builder').click();
+    await recent.getByRole('link', { name: /Open Synthetic coding thread/ }).waitFor();
+    const emptyBuilder = await links();
+    assert.ok(emptyBuilder.length > 24);
+    assert.ok(emptyBuilder.every(path => path.startsWith('/projects/')));
+
+    async function spawnPersonal(title) {
+      const personal = JSON.parse(await cli('thread', 'spawn', '--project', 'proj_personal',
+        '--provider', 'acp-pa-mode-review', '--title', title, '--prompt', 'Synthetic review', '--json'));
+      await cli('thread', 'wait', personal.id, '--status', 'idle', '--timeout', '20s');
+      return `/threads/${personal.id}`;
+    }
+    const older = await spawnPersonal('Synthetic older Personal');
+    const newer = await spawnPersonal('Synthetic newer Personal');
+    await page.reload();
+    await recent.locator(`a[href="${older}"]`).waitFor();
+    const full = await links();
+    assert.ok(full.indexOf(older) > 24);
+    assert.deepEqual(full.filter(path => path.startsWith('/threads/')), [newer, older]);
+    const beforeSwitch = page.url();
+    await mode('Builder').focus();
+    await page.keyboard.press('ArrowLeft');
+    await recent.locator(`a[href="${codingPath}"]`).waitFor({ state: 'hidden' });
+    assert.deepEqual(await links(), [newer, older]);
+    await page.screenshot({ path: join(artifacts, 'recent-simple-390.png') });
+    await mode('Builder').click();
+    await recent.locator(`a[href="${codingPath}"]`).waitFor();
+    assert.deepEqual(await links(), full);
+    assert.equal(page.url(), beforeSwitch);
+    await mode('Simple').click();
+    await recent.locator(`a[href="${older}"]`).click();
+    await page.waitForURL(new URL(older, base).href);
+    await recent.waitFor({ state: 'detached' });
+    assert.deepEqual(errors, []);
+    console.log('390px: empty and mixed Recent, native order and opening, live switching and older Personal rows verified');
+  } finally {
+    await page.close();
+  }
+}
+
 await withPreview(async setup => {
   const { browser, base, cli } = setup;
   await cli('plugin', 'install', fileURLToPath(new URL('../', import.meta.url)), '--yes', '--json');
   assert.deepEqual(JSON.parse(await cli('pa-mode', 'get')), { mode: 'simple' });
-  await withCodingFixture(setup, async ({ thread }) => {
+  await withCodingFixture(setup, async fixture => {
+    const { thread } = fixture;
+    await reviewRecents(setup, fixture);
     for (const width of process.env.BB_REVIEW_WIDTH ? [Number(process.env.BB_REVIEW_WIDTH)] : [1280, 390]) {
       const page = await browser.newPage({
         viewport: { width, height: 800 }, hasTouch: width < 500, isMobile: width < 500,

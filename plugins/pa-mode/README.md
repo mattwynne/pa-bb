@@ -16,6 +16,11 @@ is unsupported. Existing-thread composers hide it with their current
 selection intact. Each failed selector check leaves its control visible
 while recognized controls still hide.
 
+On the compact New thread homepage, Simple keeps only Personal threads
+in Recent and hides the section when it has no eligible rows. Builder
+shows the full native Recent list. Both modes use BB's native thread links
+and ordering.
+
 In the thread Info panel, Simple hides Project, Environment, Machine and
 Directory. Parent, Child threads, Thread storage and contributed sections
 stay available. Builder restores the rows in the open panel.

@@ -1,10 +1,11 @@
 import { checkNames, controlNames, type Check, type Control, type HidingReport } from './diagnostics.ts';
 
-// Private DOM in BB 0.50. Keep selectors scoped to the composer and panel chrome.
+// Private DOM in BB 0.50. Keep selectors scoped to their native surfaces.
 export const selectors = {
   rootComposePanel: '#root-compose-main-panel[data-panel]',
   rootComposeHome: '[data-testid="root-compose-compact-home"]',
   rootComposePrompt: '[data-testid="root-compose-compact-composer"]',
+  homepageRecents: '[data-testid="root-compose-compact-scroll-content"] section[data-root-compose-mobile-recents]',
   composer: '[data-app-composer-role="primary"][data-promptbox-shell]',
   newThread: '[data-new-thread-footer]',
   routing: '[data-pa-mode-routing]',
@@ -101,6 +102,25 @@ export function hidingTargets(doc: Document) {
   const add = (control: Control, elements: Iterable<Element>) => {
     for (const element of elements) targets.set(element, control);
   };
+
+  for (const section of doc.querySelectorAll(selectors.homepageRecents)) {
+    if (!section.closest(selectors.rootComposeHome)?.closest(selectors.rootComposePanel)) continue;
+    let hasPersonal = false;
+    for (const row of section.querySelectorAll(':scope > ul > li')) {
+      // BB uses /threads/:id only for proj_personal. Coding links include
+      // /projects/:projectId. Keep the native anchors and their row order.
+      const href = row.querySelector(':scope > a')?.getAttribute('href') ?? '';
+      if (/^\/threads\/[^/?#]+$/.test(href)) {
+        hasPersonal = true;
+      } else {
+        if (!/^\/projects\/[^/?#]+\/threads\/[^/?#]+$/.test(href)) failed.add('recent_thread_route_unrecognized');
+        targets.set(row, 'homepage_recents');
+      }
+    }
+    if (!hasPersonal && !section.querySelector(':scope > [role="status"]')) {
+      targets.set(section, 'homepage_recents');
+    }
+  }
 
   for (const marker of doc.querySelectorAll(selectors.routing)) {
     if (!marker.closest(selectors.composer)) failed.add('composer_shell_missing');
@@ -311,7 +331,7 @@ export function mountHiding(doc: Document, state: {
       'data-app-composer-role', 'data-promptbox-shell', 'data-icon', 'data-testid', 'id', 'role',
       'data-promptbox-shrinkable-control', 'data-promptbox-icon-only-control',
       'data-promptbox-hide-branch-compact', 'data-tab-pill', 'data-panel-new-tab-item', 'title',
-      'aria-hidden', 'data-bb-plugin-root', 'data-bb-plugin',
+      'aria-hidden', 'data-bb-plugin-root', 'data-bb-plugin', 'data-root-compose-mobile-recents', 'href',
     ],
   });
   const unsubscribe = state.subscribe(reconcile);
