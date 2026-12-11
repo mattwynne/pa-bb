@@ -16,6 +16,7 @@ import { bindingId, bindingOf, ownerKind, productionActionRegistry, sameIdentity
   type OwnerKind, type Registry } from './project-action-registry.ts';
 import { digest } from '../core/digest.ts';
 import { Hold, Later, reason } from './owner-holds.ts';
+import { isDeclaredAreaId, ownerInventory, stableProjectId, type Inventory, type Review } from './owner-inventory.ts';
 import { ownerNotes, type NoteSnapshot } from './owner-notes.ts';
 import { scopeOf, vaultAccess, type ObsidianCall, type Selected, type Selection } from './vault-access.ts';
 import { pathKey } from '../core/path-key.ts';
@@ -31,9 +32,6 @@ import { changeCheck, counterTime, sweepLimit, sweepTime } from '../application/
 import { normalizedTodo, observeTodo, plainTodo, renderTodo, todoNewline } from './todo-section.ts';
 
 const hash = noteEvidence.shape.hash;
-const declaredAreaId = /^area[-_][a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
-const isDeclaredAreaId = (value: unknown): value is string => typeof value === 'string' && declaredAreaId.test(value);
-const stableProjectId = z.string().refine(id => id.startsWith('project-') && z.uuid().safeParse(id.slice(8)).success);
 const pathInput = z.object({ vaultId: vaultIdSchema, path: relativeFolder, destination: relativeFolder.optional() });
 type Request = { id: string; generation: string; fingerprint: string; state: 'pending' | 'applied' | 'unchanged' | 'needs_attention' | 'local';
   action_id: string; effect: string; save_id: string | null };
@@ -43,14 +41,10 @@ type Change = ActionChange | { operation: 'editById'; actionId: string; status: 
   | { operation: 'undoCompletion'; line: number; sectionVersion: string; previousStatus?: 'todo' | 'in_progress' };
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
 type LegacyEvidence = { held: boolean; revision: string };
-type Review = { binding: Binding; note: NoteSnapshot; values: ActionValues[];
-  legacyRevision: string; identityRevision: string };
 /** How many owners a page of `status` and of `sync` on request shows. */
 export const ownershipBatchLimit = 16;
 /** Obsidian's count of changes under the Projects and Areas folders, kept by its desktop watch; null when it cannot say. */
 const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
-const inventoryLimit = 2000;
-const inventoryMaxAge = 5 * 60_000;
 const readMethods = new Set(['vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask',
   'noteEvidence', 'noteSaveReceipt', 'gtdVaultStatus', 'moveReceipt',
   'readPerson', 'listChildren', 'vaultDirectoryEvidence', 'gtdOwnershipScope']);
@@ -103,7 +97,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const tails = new Map<string, Promise<unknown>>();
   const enteredWrites = new Set<{ source: string; path: string; destination?: string }>();
   const identityHeldAt = new Map<string, number>();
-  const lastInventory = new Map<OwnerKind, { key: string; checkedAt: number; evidence: Inventory }>();
   function serial<T>(generation: string, run: () => Promise<T>) {
     const task = (tails.get(generation) ?? Promise.resolve()).then(run);
     const tail = task.catch(() => {});
@@ -127,80 +120,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const { selection, scope, refreshAccess, assertAccess, requireGrant, directory } =
     vaultAccess({ select, rpc, grants: { scopeAccess: registry.scopeAccess, recordScopeAccess: registry.recordScopeAccess }, warn: message => bb.log.warn(message) });
   const { snapshot, checkedSnapshot, checkedIdentity, verifyNext, readReceipt } = ownerNotes({ rpc, access: { scope, directory } });
-  async function inventory(selected: Selected, signal: AbortSignal, kind: OwnerKind = 'project', fields = ['id']) {
-    const projectRoot = posix.join(selected.root, selected.projectsFolder);
-    const folder = kind === 'area' ? posix.join(selected.root, selected.areasFolder) : projectRoot;
-    const value = await readVaultInventory(bb.sdk, { vaultId: selected.source, root: selected.root,
-      folders: [folder], metadataFolders: [folder], metadataDepth: kind === 'area' ? 16 : 2, fields }, signal);
-    if (value.incomplete || value.notes.length > inventoryLimit || value.folders.length > inventoryLimit ||
-        !value.folders.includes(folder)) throw new Hold('inventory');
-    const paths = new Map<string, typeof value.notes>();
-    const identities = new Map<string, typeof value.notes>();
-    // Where a Project note sits: a status folder, or a folder of the owner's own once GTD takes in moved notes (Plan 060).
-    const keys = new Set(value.notes.map(note => pathKey(note.path)));
-    const place = (path: string) => noteEdits ? projectPlace(folder, path, keys) : null;
-    for (const entry of value.notes) {
-      if (kind === 'project' && projectFromNote(folder, entry.path) === null &&
-        (place(entry.path) !== 'own' || !stableProjectId.safeParse(entry.properties.id).success)) continue;
-      const key = pathKey(entry.path);
-      paths.set(key, [...paths.get(key) ?? [], entry]);
-      const id = entry.properties.id;
-      if (typeof id !== 'string') continue;
-      const identity = projectIdKey(id);
-      identities.set(identity, [...identities.get(identity) ?? [], entry]);
-    }
-    const folders = new Map<string, string[]>();
-    for (const path of value.folders) {
-      const key = pathKey(path);
-      folders.set(key, [...folders.get(key) ?? [], path]);
-    }
-    return { kind, paths, identities, folders, folder, projectRoot, notes: value.notes, place };
-  }
-  type Inventory = Awaited<ReturnType<typeof inventory>>;
-  function identity(evidence: Inventory, path: string, expectedId?: string, undeclared = false) {
-    const rows = evidence.paths.get(pathKey(path));
-    const note = rows?.[0];
-    const id = note?.properties.id;
-    const valid = evidence.kind === 'area' ? isDeclaredAreaId(id) : stableProjectId.safeParse(id).success;
-    if (rows?.length !== 1 || note?.path !== path || note.malformed) throw new Hold('binding');
-    if (undeclared ? id !== undefined : typeof id !== 'string' || !valid || expectedId !== undefined && id !== expectedId ||
-        evidence.identities.get(projectIdKey(id))?.length !== 1) throw new Hold('binding');
-    const companion = path.slice(0, -3);
-    // One folder beside the note is its folder, in any letter case: the owner may rename it so (Plan 059).
-    const companions = evidence.folders.get(pathKey(companion));
-    if (companions && companions.length !== 1 || evidence.folders.has(pathKey(path))) throw new Hold('binding');
-    // An undeclared Area note has no id; its binding supplies the Area ID.
-    return { id: id as string, revision: digest([path, id, companions ?? []]) };
-  }
-  const guardEvidence = z.object({ fingerprint: hash, pending: z.boolean() });
-  const areaGuardEvidence = guardEvidence.extend({ areaIdentityExclusions: z.literal(true) });
-  const guard = async ({ source, root, path }: Pick<Binding, 'source' | 'root' | 'path'>, signal: AbortSignal, kind: OwnerKind = 'project') => {
-    const input = { vaultId: source, root, path };
-    return kind === 'area'
-      ? areaGuardEvidence.parse(await rpc('gtdOwnershipEvidence', { ...input, requireAreaIdentityExclusions: true }, signal))
-      : guardEvidence.parse(await rpc('gtdOwnershipEvidence', input, signal));
-  };
-  async function inspect(selected: Selected, evidence: Inventory, path: string, signal: AbortSignal): Promise<Review> {
-    const project = projectFromNote(evidence.projectRoot, path);
-    const projectLanding = !!project && project !== 'invalid';
-    const area = evidence.kind === 'area' && areaFromNote(evidence.folder, path);
-    const eligible = evidence.kind === 'area' ? !!area && area !== 'invalid' && !projectLanding
-      : projectLanding || evidence.place(path) === 'own';
-    if (!eligible || path !== path.normalize('NFC')) throw new Hold('binding');
-    const { id, revision: identityRevision } = identity(evidence, path);
-    const target = { ...selected, path };
-    const first = await guard(target, signal, evidence.kind);
-    if (first.pending) throw new Hold('legacy_pending');
-    const binding: Binding = evidence.kind === 'area'
-      ? { ...target, kind: 'area', areaId: id, fingerprint: first.fingerprint }
-      : { ...target, projectId: id, fingerprint: first.fingerprint };
-    const legacy = legacyEvidence(binding);
-    if (legacy.held) throw new Hold('legacy_pending');
-    const note = await snapshot(binding, signal);
-    if (note.properties.id !== id) throw new Hold('binding');
-    const values = observeTodo(note.section, note.sectionNewline).map(row => row.value);
-    return { binding, note, values, legacyRevision: legacy.revision, identityRevision };
-  }
+  const { inventory, identity, inspect, audit, forgetListing } =
+    ownerInventory({ readInventory: (input, signal) => readVaultInventory(bb.sdk, input, signal), rpc, snapshot, legacyEvidence, listed, notesTakenIn: !!noteEdits });
   function view(row: Registry) {
     const items = current(row);
     // Where GTD cannot place its actions in the note's text, the page lists them as GTD would write them anew.
@@ -571,7 +492,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     } else if (digest(bindingOf(row)) !== digest(bindingOf(bound)) || row.hold || row.identityHeld) put(bound);
     else return;
     identityHeldAt.delete(generation);
-    lastInventory.delete('project');
+    forgetListing('project');
     await syncOrHold(registry.generation(generation)!, signal);
   }
   /**
@@ -793,27 +714,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     plugins: { value: Object.create(bb.sdk.plugins, { callRpc: { value: guardedCall } }) },
   });
 
-  async function audit(selected: Selected, fingerprint: string, signal: AbortSignal, fresh: boolean, kind: OwnerKind, maxAge = inventoryMaxAge) {
-    const key = digest([selected, fingerprint]);
-    const startedAt = performance.now();
-    const previous = lastInventory.get(kind);
-    if (!fresh && previous?.key === key && startedAt - previous.checkedAt < maxAge) return previous;
-    lastInventory.delete(kind);
-    try {
-      // Leave time for checked delivery even when the catalog stalls.
-      const auditSignal = AbortSignal.any([signal, AbortSignal.timeout(fresh ? 60_000 : 12_000)]);
-      // A Project note's Area and defer date come with the listing, so an edit is looked at within the minute.
-      const evidence = await inventory(selected, auditSignal, kind, kind === 'project' && noteEdits ? ['id', 'area', 'defer-until'] : ['id']);
-      auditSignal.throwIfAborted();
-      const audited = { key, checkedAt: startedAt, evidence };
-      lastInventory.set(kind, audited);
-      // Each complete listing of the owner notes is GTD's copy of that folder.
-      listed?.(kind, { source: selected.source, folder: evidence.folder, items: [...evidence.paths.values()].flat().map(note => note.path) });
-      return audited;
-    } catch {
-      return undefined;
-    }
-  }
   /** The Project owners whose notes the minute's fresh listing shows with an Area or defer date GTD has not looked at. */
   async function editedNotes(signal: AbortSignal) {
     if (!noteEdits || !catalog) return [];
