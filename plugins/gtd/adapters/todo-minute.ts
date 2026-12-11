@@ -5,12 +5,11 @@ import { frontLimit, minuteBatch, rotationPage, rotationResumes } from '../appli
 import { ownWrites } from '../application/own-writes.ts';
 import { todoLook, type LookOwner } from '../application/todo-look.ts';
 import { digest } from '../core/digest.ts';
-import { noteEvidence, rpcDeclined } from './obsidian.ts';
+import { noteEvidence, rpcDeclined, type projectPlace } from './obsidian.ts';
 import type { OwnerActions } from './owner-actions.ts';
 import type { OwnerInventory } from './owner-inventory.ts';
 import type { NoteSnapshot, OwnerNotes } from './owner-notes.ts';
 import { ownerKind, type productionActionRegistry, type Registry } from './project-action-registry.ts';
-import type { NoteEditLook } from './project-action-ownership.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import type { TodoAudit } from './todo-audit.ts';
 import type { TodoDelivery } from './todo-delivery.ts';
@@ -24,6 +23,14 @@ import { scopeOf, type ObsidianCall, type Selected, type VaultAccess } from './v
  * memory is this process's: a reload starts it empty.
  */
 
+/** Taking in an Area or defer date typed into a Project note (Plan 058), which the scheduled look drives. */
+export type NoteEditLook = {
+  look(owner: { projectId: string; generation: string; source: string; root: string; path: string }, properties: Record<string, unknown>,
+    signal: AbortSignal): Promise<void>;
+  urgent(notes: { path: string; properties: Record<string, unknown> }[], limit: number,
+    place: (path: string) => ReturnType<typeof projectPlace>): string[];
+  passed(): void;
+};
 /** Obsidian's count of changes under the Projects and Areas folders, kept by its desktop watch; null when it cannot say. */
 const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
 type Registered = ReturnType<typeof productionActionRegistry>;

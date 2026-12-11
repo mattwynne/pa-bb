@@ -10,8 +10,8 @@ import { scopeOf, type VaultAccess } from './vault-access.ts';
 
 /**
  * The TODO audit of a batch of owners. A fresh or recent listing of their folders checks each owner's identity, then
- * each owner's delivery runs under its lock. A Project note GTD keeps that has gone, and any Area note that has gone, is
- * sent back to the projection. `sync` runs the audit for one owner or a page of owners on request, under the same
+ * each owner's delivery runs under its lock. The note of a Project or Area GTD keeps that has gone is sent back to the
+ * projection. `sync` runs the audit for one owner or a page of owners on request, under the same
  * 'audit' lock the scheduled minute takes.
  */
 

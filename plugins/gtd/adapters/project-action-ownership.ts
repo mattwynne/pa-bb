@@ -8,23 +8,19 @@ import { ownerInventory } from './owner-inventory.ts';
 import { ownerNotes } from './owner-notes.ts';
 import { todoAudit } from './todo-audit.ts';
 import { todoDelivery } from './todo-delivery.ts';
-import { todoMinute } from './todo-minute.ts';
+import { todoMinute, type NoteEditLook } from './todo-minute.ts';
 import { vaultAccess, type ObsidianCall, type Selection } from './vault-access.ts';
-import { readVaultInventory, vaultRpc, type projectPlace } from './obsidian.ts';
+import { readVaultInventory, vaultRpc } from './obsidian.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import type { SqliteAreas } from './area-sqlite.ts';
 
 type LegacyEvidence = { held: boolean; revision: string };
 
-/** Taking in an Area or defer date typed into a Project note (Plan 058), which the scheduled look drives. */
-export type NoteEditLook = {
-  look(owner: { projectId: string; generation: string; source: string; root: string; path: string }, properties: Record<string, unknown>,
-    signal: AbortSignal): Promise<void>;
-  urgent(notes: { path: string; properties: Record<string, unknown> }[], limit: number,
-    place: (path: string) => ReturnType<typeof projectPlace>): string[];
-  passed(): void;
-};
-
+/**
+ * GTD's ownership of the Actions in Project and Area notes, put together from its parts. This is the one place that
+ * holds the owner lock: each owner's work, and the 'audit' of a batch, runs one at a time through `serial`. Each part
+ * is given only what it uses; none reaches back here. Its memory lives in the parts and goes with a reload.
+ */
 export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Selection>,
   legacyEvidence: (binding: Binding) => LegacyEvidence,
   dispatch: <T>(run: () => Promise<T>) => Promise<T>,
