@@ -1,6 +1,6 @@
 # 9. Separate the GTD commit from local delivery
 
-Status: accepted for the disposable cohorts in Plan 033 Phases 3 and 4. Its `applied` contract is superseded for Projects in the GTD SQLite catalog by [ADR 0010](0010-apply-gtd-project-changes-at-commit.md).
+Status: accepted for the disposable cohorts in Plan 033 Phases 3 and 4. Its `applied` contract is superseded for Projects in the GTD SQLite catalog by [ADR 0010](0010-apply-gtd-project-changes-at-commit.md). Its Inbox Zero request handoff has no current door: GTD stopped accepting those requests in [Plan 057](../plans/057-gtd-retire-inbox-zero-rpcs.md) and removed their queue in [Plan 065](../plans/065-gtd-remove-the-unreachable-request-queue.md).
 
 This decision succeeds [ADR 0008](0008-transfer-responsibility-at-mutation-acceptance.md)
 within the explicitly selected cohort for its authoritative commands. The legacy

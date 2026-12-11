@@ -34,11 +34,9 @@ Use `gtd_change_project` with the exact source and project ID. Pass a status or 
 
 GTD saves the change at once and the project keeps its ID. Obsidian then catches up: GTD moves the landing note and any same-name support folder to the selected status folder, or updates its `area` property. Reuse a `requestId` to repeat a request safely. See the [GTD skill](skills/gtd-projects/SKILL.md#change-one-projects-area-or-status).
 
-## Accepted project and action commands
+## When a project or action change is applied
 
-Calling plugins can submit project creation, action creation and action status changes using a stable request ID. GTD records the command before acknowledging it and resumes pending work after restart. Dependent commands wait for the prerequisite to apply. Callers that need completion for an approved next step can ask GTD for the exact command's outcome.
-
-A Project or Action command is applied when GTD commits it, and Obsidian catches up afterwards. The Obsidian and iCloud plugins handle sync and file recovery.
+Other plugins create projects and change actions through GTD's agent tools, as any agent does; GTD has no separate queue for them. A Project or Action change is applied when GTD commits it, and Obsidian catches up afterwards. The Obsidian and iCloud plugins handle sync and file recovery.
 
 ## People and roles
 

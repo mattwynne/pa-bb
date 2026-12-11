@@ -1,6 +1,6 @@
 # 8. Transfer responsibility at mutation acceptance
 
-Status: accepted.
+Status: accepted. No current door: GTD stopped accepting these requests in [Plan 057](../plans/057-gtd-retire-inbox-zero-rpcs.md) and removed the queue that delivered them in [Plan 065](../plans/065-gtd-remove-the-unreachable-request-queue.md).
 
 Succeeded for authoritative commands in the disposable GTD cohorts by [ADR 0009](0009-confirm-cohort-action-delivery.md).
 
