@@ -1,5 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { actionEffectOutcome, checkedSaveOutcome, hasActionProjection, type ActionEffect } from '../application/action-delivery.ts';
+import type { MinuteReads } from '../application/minute-batch.ts';
 import { sectionSaveResult } from '../contract.ts';
 import { actionItemSource } from '../core/actions.ts';
 import { digest } from '../core/digest.ts';
@@ -8,15 +9,15 @@ import type { OwnerActions, Request } from './owner-actions.ts';
 import { Hold, Later, reason } from './owner-holds.ts';
 import type { Inventory } from './owner-inventory.ts';
 import type { NoteSnapshot, OwnerNotes } from './owner-notes.ts';
-import { sameIdentity, type Attempt, type HoldReason, type productionActionRegistry, type Registry } from './project-action-registry.ts';
+import { ownerKind, sameIdentity, type Attempt, type HoldReason, type productionActionRegistry, type Registry } from './project-action-registry.ts';
 import { normalizedTodo, observeTodo, renderTodo, todoNewline } from './todo-section.ts';
 import type { ObsidianCall, VaultAccess } from './vault-access.ts';
 
 /**
  * The delivery for one owner, run under its lock: take in an edit to its note's TODO section, write GTD's Action list
  * back, settle a save from its receipt, and hold the owner, with the reason, when any of that cannot be done exactly.
- * It also keeps what the scheduled minute needs to know of each delivery: the versions read while a minute is open,
- * and the owners left for the next look.
+ * It also keeps the owners the scheduled minute left for the next look. A delivery in the minute's batch is handed the
+ * minute's own record of what it read, and adds to it.
  */
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
@@ -27,8 +28,8 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
   notes: Pick<OwnerNotes, 'snapshot' | 'checkedSnapshot' | 'checkedIdentity' | 'verifyNext' | 'readReceipt'>;
   access: Pick<VaultAccess, 'scope' | 'directory' | 'assertAccess'>;
   owners: Pick<OwnerActions, 'actions' | 'owner' | 'current' | 'ownsProject'> & { requests: Pick<OwnerActions['requests'], 'pending' | 'settle' | 'recordSave'> };
-  /** Take in a Project note's Area and defer date (Plan 058), when the note is one GTD does that for; otherwise nothing. */
-  noteFields?: (row: Registry, properties: Record<string, unknown>, signal: AbortSignal) => Promise<void> | undefined }) {
+  /** Take in a Project note's Area and defer date (Plan 058), when the minute's record says the read does. */
+  noteFields?: (row: Registry & { kind?: 'project' }, properties: Record<string, unknown>, signal: AbortSignal) => Promise<void> }) {
   const { put } = registry;
   const { snapshot, checkedSnapshot, checkedIdentity, verifyNext, readReceipt } = notes;
   const { scope, directory, assertAccess } = access;
@@ -150,21 +151,10 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
   }
   /** Owners the minute left for the next look because their note changed after the look checked it. */
   const later = new Set<string>();
-  /** The version of each note read by a delivery while a scheduled minute is open, for the other sections GTD keeps in it. */
-  let openMinute: { generation: string; version: string }[] | undefined;
-  /**
-   * Add a version a delivery read to the open scheduled minute's record, and say whether a minute is open. Any delivery
-   * while one is open adds here, including one the minute did not start, such as a rebind by a projection that a page or
-   * tool woke: its version joins that minute's record, and it takes in the note's Area and defer date (Plan 058). Faults
-   * found and left in Plan 063.
-   */
-  function addToOpenMinute(generation: string, version: string) {
-    openMinute?.push({ generation, version });
-    return !!openMinute;
-  }
   /** When GTD's look first found each owner held for its identity, by this process's clock. */
   const identityHeldAt = new Map<string, number>();
-  async function syncDelivery(row: Registry, signal: AbortSignal, areaReceipt?: ReceiptCheck | Hold, expected?: string) {
+  async function syncDelivery(row: Registry, signal: AbortSignal, areaReceipt?: ReceiptCheck | Hold, expected?: string,
+    minute?: Pick<MinuteReads, 'read'>) {
     if (row.identityHeld) throw new Hold('binding');
     if (row.attempt) {
       if (areaReceipt instanceof Hold) throw areaReceipt;
@@ -177,9 +167,10 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
     row = registry.generation(row.generation)!;
     const observed = await checkedSnapshot(row, signal);
     if (expected !== undefined && observed.hash !== expected) throw new Later(row.generation);
-    const inMinute = addToOpenMinute(row.generation, observed.hash);
+    const takeIn = minute?.read({ generation: row.generation, kind: ownerKind(row) }, observed.hash);
     // The scheduled look takes in the note's Area and defer date under this owner's lock. It never holds up the actions.
-    const fields = inMinute ? noteFields?.(row, observed.properties, signal) : undefined;
+    // The record takes in only a Project's; the kind is checked again here for the Project's ID.
+    const fields = takeIn && row.kind !== 'area' ? noteFields?.(row, observed.properties, signal) : undefined;
     if (fields) await fields.catch(() => warn('GTD note_fields stage=take_in outcome=failed'));
     row = await observe(row, observed, signal);
     const request = pending(row.generation);
@@ -221,12 +212,13 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
     if (row.hold !== hold) warn(`GTD ownership stage=sync outcome=held reason=${hold}`);
   }
   async function syncOrHold(row: Registry, signal: AbortSignal,
-    checkInventory?: (row: Registry) => { incomplete: boolean; evidence?: Inventory }, expected?: string) {
+    checkInventory?: (row: Registry) => { incomplete: boolean; evidence?: Inventory }, expected?: string,
+    minute?: Pick<MinuteReads, 'read'>) {
     try {
       const areaReceipt = row.kind === 'area' && row.attempt
         ? await recoverAreaReceipt(row, row.attempt, signal).catch(error => new Hold(reason(error))) : undefined;
       const audit = checkInventory?.(registry.generation(row.generation)!);
-      await syncDelivery(registry.generation(row.generation)!, signal, areaReceipt, expected);
+      await syncDelivery(registry.generation(row.generation)!, signal, areaReceipt, expected, minute);
       const next = registry.generation(row.generation)!;
       if (audit?.incomplete) recordHold(next, 'inventory');
       else if (next.hold && next.hold !== 'inventory') put({ ...next, hold: undefined });
@@ -238,9 +230,6 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
     }
   }
   return { observe, recordHold, syncOrHold,
-    /** A scheduled minute begins: the record of versions read, which it reads and returns at its end. */
-    openScheduledMinute() { openMinute = []; return openMinute; },
-    closeScheduledMinute() { openMinute = undefined; },
     /** The minute's delivery begins: no owner is yet left for the next look. */
     forgetLeftForLater() { later.clear(); },
     leftForLater: (generation: string) => later.has(generation),

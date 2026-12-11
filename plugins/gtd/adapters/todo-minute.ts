@@ -1,7 +1,7 @@
 import { posix } from 'node:path';
 import { z } from 'zod';
 import { changeCheck, counterTime, sweepLimit, sweepTime } from '../application/change-check.ts';
-import { frontLimit, minuteBatch, rotationPage, rotationResumes } from '../application/minute-batch.ts';
+import { frontLimit, minuteBatch, minuteReads, rotationPage, rotationResumes } from '../application/minute-batch.ts';
 import { ownWrites } from '../application/own-writes.ts';
 import { todoLook, type LookOwner } from '../application/todo-look.ts';
 import { digest } from '../core/digest.ts';
@@ -43,9 +43,9 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
   access: Pick<VaultAccess, 'selection' | 'refreshAccess'>;
   listing: Pick<OwnerInventory, 'audit'>;
   audit: Pick<TodoAudit, 'syncRows'>;
-  delivery: Pick<TodoDelivery, 'openScheduledMinute' | 'closeScheduledMinute' | 'forgetLeftForLater' | 'leftForLater'>;
+  delivery: Pick<TodoDelivery, 'forgetLeftForLater' | 'leftForLater'>;
   owners: Pick<OwnerActions, 'undelivered' | 'ownsProject' | 'current'>;
-  catalog?: Pick<SqliteProjects, 'generation'>;
+  catalog?: Pick<SqliteProjects, 'generation' | 'imported'>;
   noteEdits?: Pick<NoteEditLook, 'urgent' | 'passed'>;
   log: Log; now: () => number }) {
   const { selection, refreshAccess } = access;
@@ -195,7 +195,8 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
   let observationOffset = 0;
   const syncScheduledPage = (signal: AbortSignal) => serial('audit', async () => {
     const page = registry.page(rotationPage + 1, observationOffset, true);
-    const seen = delivery.openScheduledMinute();
+    // The minute's own record of what its batch read; a Project GTD keeps takes in its Area and defer date from it.
+    const seen = minuteReads(generation => !!catalog?.imported(generation));
     try {
       // Notes whose listed Area or defer date changed go first, then notes whose TODO section changed, then notes GTD
       // has its own Action changes to write to; the rotation's page follows.
@@ -211,10 +212,10 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
       let inspected: Awaited<ReturnType<typeof syncRows>> = [];
       try {
         delivery.forgetLeftForLater();
-        inspected = rows.length ? await syncRows(rows, signal, false, writing) : [];
+        inspected = rows.length ? await syncRows(rows, signal, false, writing, seen) : [];
       } finally {
         for (const [generation, found] of fast) {
-          const version = [...seen].reverse().find(entry => entry.generation === generation)?.version;
+          const version = seen.versionRead(generation);
           const hold = registry.generation(generation)?.hold;
           look.afterRead(generation, found, { version, hold, reached: inspected.some(row => row.generation === generation) });
         }
@@ -234,9 +235,8 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
         `held=${read.filter(row => row.state !== 'owned').length} swept=${changed.swept} settling=${look.settlingCount()}`);
       observationOffset = rotationResumes(batch, { offset: observationOffset, pageLength: page.length, inspected: inspected.length,
         aborted: signal.aborted });
-      return seen;
+      return seen.reads();
     } finally {
-      delivery.closeScheduledMinute();
       noteEdits?.passed();
     }
   });

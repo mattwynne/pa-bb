@@ -4,6 +4,7 @@ import { ownershipBatchLimit } from './owner-binding.ts';
 import { Hold } from './owner-holds.ts';
 import type { OwnerInventory } from './owner-inventory.ts';
 import { bindingId, ownerKind, type OwnerKind, type productionActionRegistry, type Registry } from './project-action-registry.ts';
+import type { MinuteReads } from '../application/minute-batch.ts';
 import type { TodoDelivery } from './todo-delivery.ts';
 import { digest } from '../core/digest.ts';
 import { scopeOf, type VaultAccess } from './vault-access.ts';
@@ -32,7 +33,8 @@ export function todoAudit({ registry, serial, access, listing, delivery, binding
   const { audit, identity } = listing;
   const { syncOrHold, identityHeldSince, forgetIdentityHeld } = delivery;
   const { statusRow, status } = binding;
-  async function syncRows(rows: Registry[], signal: AbortSignal, fresh: boolean, expected?: Map<string, string>) {
+  async function syncRows(rows: Registry[], signal: AbortSignal, fresh: boolean, expected?: Map<string, string>,
+    minute?: Pick<MinuteReads, 'read'>) {
     const selected = await selection().catch(() => undefined);
     const selectedScope = selected && digest(selected);
     const inScope = (row: Registry) => selectedScope === digest(scopeOf(row));
@@ -73,7 +75,7 @@ export function todoAudit({ registry, serial, access, listing, delivery, binding
               }
             }
             return { incomplete: selected && !inventoryForScope, evidence: inventoryForScope?.evidence };
-          }, expected?.get(row.generation));
+          }, expected?.get(row.generation), minute);
           return statusRow(registry.generation(row.generation)!);
         });
       })));

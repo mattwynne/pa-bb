@@ -40,3 +40,27 @@ export function rotationResumes<T>(batch: { front: unknown[]; pageRows: T[]; res
   const more = at.pageLength > advanced && (advanced > 0 || front.length > 0);
   return more ? at.offset + advanced : at.aborted ? at.offset : 0;
 }
+
+/**
+ * The scheduled minute's own record of what its deliveries read (Plan 063): the version of each owner's note a delivery
+ * in its batch read, in order. Only the deliveries the minute hands it to add to it; a projection's rebind while the
+ * minute is open does not. Made fresh each minute.
+ */
+export function minuteReads(kept: (generation: string) => boolean) {
+  const reads: { generation: string; version: string }[] = [];
+  return {
+    /**
+     * A delivery in the minute's batch read this version of an owner's note. Says whether that delivery takes in the
+     * note's Area and defer date (Plan 058): only for a Project GTD keeps.
+     */
+    read(owner: { generation: string; kind: 'project' | 'area' }, version: string) {
+      reads.push({ generation: owner.generation, version });
+      return owner.kind === 'project' && kept(owner.generation);
+    },
+    /** The version of an owner's note the minute's delivery last read, if it read one. */
+    versionRead: (generation: string) => [...reads].reverse().find(entry => entry.generation === generation)?.version,
+    /** Every read, in order, for the other sections GTD keeps in the note. */
+    reads: () => reads,
+  };
+}
+export type MinuteReads = ReturnType<typeof minuteReads>;

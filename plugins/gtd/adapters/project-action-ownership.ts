@@ -48,9 +48,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const delivery = todoDelivery({ db, registry: { put, generation: registry.generation }, rpc, warn: message => bb.log.warn(message),
     notes: { snapshot, checkedSnapshot, checkedIdentity, verifyNext, readReceipt }, access: { scope, directory, assertAccess },
     owners: { actions, owner, current, ownsProject, requests: { pending, settle, recordSave } },
-    noteFields: noteEdits && ((row, properties, signal) => row.kind !== 'area' && catalog?.imported(row.generation)
-      ? noteEdits.look({ projectId: row.projectId, generation: row.generation, source: row.source, root: row.root, path: row.path },
-        properties, signal) : undefined) });
+    noteFields: noteEdits && ((row, properties, signal) =>
+      noteEdits.look({ projectId: row.projectId, generation: row.generation, source: row.source, root: row.root, path: row.path },
+        properties, signal)) });
   const { observe, recordHold, syncOrHold } = delivery;
   const { statusRow, status, activate, holdOwner, rebind, follow, attach } = ownerBinding({ db,
     registry: { put, generation: registry.generation, path: registry.path, page: registry.page }, info: message => bb.log.info(message),
@@ -69,8 +69,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const { sync } = audit;
   const { syncScheduledPage } = todoMinute({ registry: { generation: registry.generation, page: registry.page }, serial, rpc, snapshot,
     access: { selection, refreshAccess }, listing: { audit: listingAudit }, audit: { syncRows: audit.syncRows },
-    delivery: { openScheduledMinute: delivery.openScheduledMinute, closeScheduledMinute: delivery.closeScheduledMinute,
-      forgetLeftForLater: delivery.forgetLeftForLater, leftForLater: delivery.leftForLater },
+    delivery: { forgetLeftForLater: delivery.forgetLeftForLater, leftForLater: delivery.leftForLater },
     owners: { undelivered, ownsProject, current }, catalog, noteEdits,
     log: { info: message => bb.log.info(message), warn: message => bb.log.warn(message) }, now });
   return { request: find, status, guardedSdk, undelivered,

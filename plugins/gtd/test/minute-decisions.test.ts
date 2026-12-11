@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { changeCheck, counterPatience, sweepLimit } from '../application/change-check.ts';
-import { frontLimit, minuteBatch, rotationPage, rotationResumes } from '../application/minute-batch.ts';
+import { frontLimit, minuteBatch, minuteReads, rotationPage, rotationResumes } from '../application/minute-batch.ts';
 import { ownWriteLimit, ownWrites } from '../application/own-writes.ts';
 import { settleTime, todoLook, type LookOwner } from '../application/todo-look.ts';
 import { auditPage } from '../application/checks.ts';
@@ -55,6 +55,29 @@ test('the rotation resumes where it stopped, restarts after its last page, and k
   const crowded = minuteBatch(rows('e', 16), [], [], () => { throw new Error('unused'); }, page);
   assert.equal(rotationResumes(crowded, { offset: 32, pageLength: 17, inspected: 16, aborted: false }), 32);
   assert.equal(rotationResumes(crowded, { offset: 32, pageLength: 17, inspected: 20, aborted: false }), 36);
+});
+
+// The minute's own record of what it read (Plan 063, fault 2).
+
+test('the minute\'s record holds only the reads handed it, remembers the last version of each owner, and a fresh one knows nothing', () => {
+  const minute = minuteReads(() => true);
+  assert.deepEqual(minute.reads(), []);
+  assert.equal(minute.versionRead('a'), undefined);
+  minute.read({ generation: 'a', kind: 'project' }, 'v1');
+  minute.read({ generation: 'b', kind: 'area' }, 'v2');
+  minute.read({ generation: 'a', kind: 'project' }, 'v3');
+  assert.deepEqual(minute.reads(), [{ generation: 'a', version: 'v1' }, { generation: 'b', version: 'v2' }, { generation: 'a', version: 'v3' }]);
+  assert.equal(minute.versionRead('a'), 'v3');
+  assert.equal(minute.versionRead('c'), undefined);
+  // The next minute's record starts empty.
+  assert.deepEqual(minuteReads(() => true).reads(), []);
+});
+
+test('a read by the minute takes in the Area and defer date only for a Project GTD keeps', () => {
+  const minute = minuteReads(generation => generation === 'kept');
+  assert.equal(minute.read({ generation: 'kept', kind: 'project' }, 'v1'), true);
+  assert.equal(minute.read({ generation: 'other', kind: 'project' }, 'v1'), false);
+  assert.equal(minute.read({ generation: 'kept', kind: 'area' }, 'v1'), false);
 });
 
 // The look: settle, read again, remember (Plans 061, 062).
