@@ -68,7 +68,10 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
         const path = project ?? area;
         if (project && area || !path && source || path && offset)
           throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
-        const result = await syncOwners({ path, source, offset, kind: area ? 'area' : 'project' }, context.signal);
+        const result = await syncOwners({ path, source, offset, kind: area ? 'area' : 'project' }, context.signal).catch(error => {
+          if (!refusedWhileStopping(error)) throw error;
+          throw new PluginCliError(shuttingDown('no owner was checked or delivered', 'Run it again once GTD is running.'), { code: 'cancelled' });
+        });
         return { exitCode: result.state === 'held' || result.state === 'multiple' && result.owners.some(row => row.state === 'held') ? 2 : 0,
           stdout: JSON.stringify(result) };
       } }),

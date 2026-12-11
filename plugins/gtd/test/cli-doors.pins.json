@@ -1332,13 +1332,13 @@
   "ownership sync": {
    "exitCode": 1,
    "stdout": "",
-   "stderr": "bb gtd failed: GTD cancelled.",
+   "stderr": "GTD is shutting down, so no owner was checked or delivered. Run it again once GTD is running.\n",
    "logs": []
   },
   "ownership sync, all": {
    "exitCode": 1,
    "stdout": "",
-   "stderr": "bb gtd failed: GTD cancelled.",
+   "stderr": "GTD is shutting down, so no owner was checked or delivered. Run it again once GTD is running.\n",
    "logs": []
   },
   "actions list": {
