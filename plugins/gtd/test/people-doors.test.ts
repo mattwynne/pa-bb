@@ -58,6 +58,8 @@ class Outside {
   /** Gravatar's and the image search's answers. */
   gravatar: 'match' | 'none' | 'fail' = 'match';
   brave: 'results' | 'none' | 'fail' = 'results';
+  /** A held call answers even if its signal was aborted while it waited, as an answer already on its way does. */
+  answerAfterAbort = false;
   /** Runs as each Obsidian call arrives; an answer other than undefined replaces the vault's. */
   obsidian?: (call: Call) => unknown;
   /** Runs before each photo fetch, to change something while GTD waits for it. */
@@ -78,7 +80,7 @@ class Outside {
     this.abortedAtCall.push(!!call.signal?.aborted);
     if (this.held?.method === call.method) await this.held.until;
     // As BB's callRpc does, an aborted call rejects.
-    if (call.signal?.aborted) throw new DOMException('This operation was aborted', 'AbortError');
+    if (call.signal?.aborted && !this.answerAfterAbort) throw new DOMException('This operation was aborted', 'AbortError');
     const replaced = this.obsidian?.(call);
     if (replaced !== undefined) { if (replaced instanceof Error) throw replaced; return replaced; }
     if (call.method === 'savePersonAvatar' && Buffer.from(call.input.base64, 'base64').subarray(8, 12).toString('latin1') === 'WEBP') {
@@ -967,6 +969,42 @@ test('a photo search running when GTD begins to shut down sends nothing more and
   // Nothing was sent after that moment: no portrait from the page, no other request.
   assert.deepEqual({ pages: out.pages.length, fetched: out.fetched.length, obsidian: out.calls.length }, sent);
   assert.deepEqual(out.pages.map(page => page.kind), ['html', 'html']);
+});
+
+test('a bio draft or photo search while GTD shuts down leaves GTD\'s copy of the profile as it was', held, async t => {
+  const { d, out, id, fence } = await people(t);
+  const A = { source, id: id(avery) };
+  const before = await d.rpc('readPerson', A);
+  // The note changed in Obsidian since GTD copied it: a read of it now would bring the copy up to date.
+  d.installation.notes.set(avery, averyNote.replace('Example Guild', 'Example Rowing Club'));
+  out.research = async () => ({ outcome: 'draft', text: 'A synthetic draft.', sources: [{ title: 'Board', url: 'https://example.org/profile/avery' }] });
+  // Both read the note, and Obsidian's answers arrive just as GTD has begun to shut down.
+  out.hold('readPerson');
+  out.answerAfterAbort = true;
+  const search = answer(d, d.tool('gtd_lookup_person_avatar', { ...A, organization: '' }));
+  const draft = answer(d, d.tool('gtd_draft_person_bio', A));
+  for (let tries = 0; tries < 200 && out.calls.filter(call => call.method === 'readPerson').length < 2; tries++) await setImmediate();
+  // A thread start holds GTD's drain open, so its copy can be read after.
+  let releaseWrite!: () => void, reached!: () => void;
+  const writing = new Promise<void>(resolve => { releaseWrite = resolve; });
+  const arrived = new Promise<void>(resolve => { reached = resolve; });
+  d.threads.onSpawn = async () => { reached(); await writing; };
+  const holding = d.rpc('newThread', { source, id: fence, requestId: randomUUID() });
+  await arrived;
+  const disposing = d.dispose();
+  await setImmediate();
+  out.release();
+  const stopped = { search: await search, draft: await draft };
+  const after = await d.rpc('readPerson', A);
+  releaseWrite();
+  await holding;
+  await disposing;
+  assert.deepEqual(stopped, {
+    search: quiet({ isError: true, answer: 'GTD is shutting down, so the photo search was stopped. Search again once GTD is running.' }),
+    draft: quiet({ isError: true, answer: 'GTD is shutting down, so no bio was drafted. Try again once GTD is running.' }) });
+  // GTD's copy is the one it had: the same organisation and version.
+  assert.deepEqual(after, before);
+  assert.equal(before.organization, 'Example Guild');
 });
 
 test('the bio research GTD runs: what its hidden thread is given, and each call\'s time', async t => {

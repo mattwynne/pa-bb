@@ -113,12 +113,15 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
     if (!located) throw new GtdError('invalid_source');
     return located;
   };
-  /** A command reads the person's note now; a version newer than GTD's copy brings the copy up to it. */
+  /**
+   * A command reads the person's note now; a version newer than GTD's copy brings the copy up to it, unless GTD has begun to
+   * shut down by the time the note arrives.
+   */
   const readNote = async (ref: Ref, config: C, signal: AbortSignal) => {
     const located = target(ref, config);
     const read = await ports.notes.read(config, located.path, signal);
     const personId = findPerson(ref.id)?.id;
-    if (personId) profiles.seen(personId, located.path, read.profile);
+    if (personId && !ports.writes.closing()) profiles.seen(personId, located.path, read.profile);
     const photoContext = bioAffiliation(read.profile.bio ?? undefined) ?? read.profile.organization ?? undefined;
     return { ...read, photoContext };
   };
