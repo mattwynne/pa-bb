@@ -281,6 +281,8 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     const taken = [...scan.folders, ...scan.notes.map(note => note.path)].some(path => pathKey(path) === pathKey(reserved));
     if (!made && (taken || (areas?.aliasOwner(reserved) ?? area.id) !== area.id || areas && !areas.claim(reserved, area.id)))
       throw new ProjectionHold('destination_occupied');
+    // Obsidian reports an unresolved sync conflict on the reserved path when it is read, before any create is tried.
+    if (!made && await vault.note(reserved, signal)) throw new ProjectionHold('destination_occupied');
     if (!made) await vault.create(reserved, `---\nid: ${area.id}\n---\n`, signal);
     areas?.landed(area.id, destination);
     await owners.attach(generation, destination, signal);
