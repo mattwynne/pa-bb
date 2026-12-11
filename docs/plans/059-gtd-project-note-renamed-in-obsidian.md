@@ -1,6 +1,6 @@
 # 059 — Renaming a Project's note in Obsidian renames the Project
 
-**Status** · Built and reviewed; going live on local-path BB.
+**Status** · Delivered and running on local-path BB.
 
 The owner's direction: "When I rename a Project's note in Obsidian, the Project is renamed in GTD, so I can name things from either place."
 
@@ -143,4 +143,18 @@ The reviewer found nothing in the other categories:
 
 ## Go-live
 
-To follow.
+Went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data. The live build was byte-identical to the one compared, tried and rendered.
+
+Before the reload:
+- no Inbox Zero review was running, and GTD had made no change for about four hours and logged nothing for over an hour;
+- the GTD database was backed up and checked, and the vault's Areas, Projects, People and Contexts folders were checksummed;
+- the catalog status, the catalog check and the out-of-step view were saved: in step, no holds, nothing waiting to be written, nothing listed;
+- counts on fresh copies, just before: 156 notes, every name the same as its Project's, nothing pending or failed, no duplicates.
+
+After the reload, by reads only, over one full rotation:
+- all 156 names were adopted, with nothing held, renamed, dropped or listed, and no Project's title, status or path changed;
+- no vault file or folder changed;
+- the out-of-step view agrees, and the catalog check reports 156 Projects with no problems;
+- every job that runs on its own ran, none overdue;
+- GTD logged two information lines, once each, and no warnings;
+- a fresh agent session was offered the same 48 GTD tools, with `gtd_read_in_step`'s new description sentence.
