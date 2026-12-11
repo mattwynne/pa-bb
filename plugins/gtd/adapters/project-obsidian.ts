@@ -495,7 +495,10 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
   async function fields(project: ProjectState, path: string, scanned: Record<string, unknown>, scan: Scan, areasRead: boolean,
     signal: AbortSignal) {
     const resolve = areaResolver(scan);
-    if (!differences(project, path, scanned, resolve, areasRead)) return 0;
+    const listed = differences(project, path, scanned, resolve, areasRead);
+    if (edits && areas) edits.inStep(project, scanned, (['area', 'defer'] as NoteField[])
+      .filter(field => (field !== 'area' || areasRead) && !(listed && touched(listed).includes(field))));
+    if (!listed) return 0;
     const mark = edits?.mark();
     const note = await vault.note(path, signal);
     if (note?.properties.id !== project.id) throw new ProjectionHold('changed');
@@ -510,7 +513,7 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     }
     await vault.setProperties(path, note.hash, change.set, change.remove, signal);
     if (edits && areas) edits.written(project, Object.fromEntries(touched(change).map(field =>
-      [field, change.set[noteKey[field]]])), mark!);
+      [field, change.set[noteKey[field]]])), mark!, note.properties);
     return 1;
   }
   /** Why projecting each just-read Project would change its note. Import refuses rather than coercing a GTD-owned field. */

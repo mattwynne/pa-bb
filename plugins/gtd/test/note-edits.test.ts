@@ -5,7 +5,7 @@ import type { ProjectState } from '../application/projects.ts';
 import { holdWords } from '../domain/hold-words.ts';
 
 const baseline = (value: string, note: string | null, rest: Partial<Baseline> = {}): Baseline =>
-  ({ note, value, seen: 5, hold: null, held: null, ...rest });
+  ({ note, value, seen: 5, hold: null, held: null, replaced: null, ...rest });
 const look = (field: NoteField, raw: unknown, meaning: string, base: Baseline, rest: Partial<Parameters<typeof decide>[0]> = {}) =>
   decide({ field, text: canonical(field, raw), meaning, baseline: base, gtd: base.value, changed: 0, status: 'active', today: '2026-12-11', ...rest });
 
@@ -17,6 +17,12 @@ test('a note field is an edit only when its text and its meaning both differ fro
   // The note's edit and GTD's change: the one that reached GTD later wins.
   assert.equal(look('area', '[[Budget]]', '["b"]', kitchen, { changed: 6 }).kind, 'gtd');
   assert.deepEqual(look('area', '[[Kitchne]]', 'unmatched', kitchen), { kind: 'hold', reason: 'area_unmatched' });
+  // The text GTD replaced in its last write, back in the note, may be an old copy: held, never taken in.
+  const replaced = { ...kitchen, replaced: canonical('area', 'Areas/Yard.md') };
+  assert.deepEqual(look('area', 'Areas/Yard.md', '["y"]', replaced), { kind: 'hold', reason: 'area_replaced' });
+  assert.deepEqual(look('defer', '2027-03-01', '2027-03-01', baseline('2027-04-01', canonical('defer', '2027-04-01'), { replaced: canonical('defer', '2027-03-01') }),
+    { status: 'deferred' }), { kind: 'hold', reason: 'defer_replaced' });
+  assert.deepEqual(look('area', '[[Budget]]', '["b"]', replaced), { kind: 'file', areaIds: ['b'] });
   assert.equal(look('area', '[[Kitchne]]', 'unmatched', { ...kitchen, hold: 'area_unmatched', held: canonical('area', '[[Kitchne]]') }).kind, 'standing');
   assert.equal(look('area', 'Areas/Kitchen.md', '["k"]', { ...kitchen, hold: 'area_unmatched', held: '["x"]' }).kind, 'clear');
 });
@@ -103,13 +109,13 @@ test('a take-in GTD refuses is held with words, once, and the note is left as ty
   const owner = { projectId: 'p1', generation: 'g', path: 'p.md' };
   await edits.look(owner, { id: 'p1', area: many }, names);
   await edits.look(owner, { id: 'p1', area: many }, names);
-  assert.deepEqual(rows.get('p1:area'), { ...baseline('["k"]', canonical('area', 'Areas/Kitchen.md')), hold: 'area_refused', held: canonical('area', many) });
+  assert.deepEqual(rows.get('p1:area'), { ...baseline('["k"]', canonical('area', 'Areas/Kitchen.md')), hold: 'area_refused', held: canonical('area', many), replaced: null });
   assert.equal(warned.filter(line => /outcome=held field=area reason=area_refused/.test(line)).length, 1);
   assert.ok(warned.every(line => !/A\d/.test(line)));
 });
 
 test('each field hold says what clears it, and a note held for several reasons says each', () => {
-  for (const reason of ['area_unmatched', 'area_refused', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer'])
+  for (const reason of ['area_unmatched', 'area_refused', 'area_replaced', 'defer_replaced', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer'])
     assert.match(holdWords('project', 'note', reason), / until .+ (?:in Obsidian|in GTD)\.$/, reason);
   assert.equal(holdWords('project', 'note', 'save_refused,area_unmatched'),
     `${holdWords('project', 'note', 'save_refused')} ${holdWords('project', 'note', 'area_unmatched')}`);

@@ -2,7 +2,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Baseline, NoteField, NoteFieldStore } from '../application/note-edits.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
-type Row = { note: string | null; value: string; seen: number; hold: string | null; held: string | null };
+type Row = { note: string | null; value: string; seen: number; hold: string | null; held: string | null; replaced: string | null };
 
 /**
  * Each Project's Area and defer date as its note had them when GTD last wrote or took them in, and the last GTD change
@@ -11,7 +11,7 @@ type Row = { note: string | null; value: string; seen: number; hold: string | nu
 export function sqliteNoteFields(db: Db): NoteFieldStore {
   db.exec('CREATE INDEX IF NOT EXISTS gtd_project_journal_project ON gtd_project_journal(project_id, sequence)');
   const sequence = () => db.prepare<[], { value: number }>('SELECT coalesce(max(sequence), 0) AS value FROM gtd_project_journal').get()!.value;
-  const read = db.prepare<[string, string], Row>('SELECT note, value, seen, hold, held FROM gtd_project_fields WHERE project_id = ? AND field = ?');
+  const read = db.prepare<[string, string], Row>('SELECT note, value, seen, hold, held, replaced FROM gtd_project_fields WHERE project_id = ? AND field = ?');
   const project = db.prepare<[string], { area_ids: string; defer_until: string | null }>('SELECT area_ids, defer_until FROM gtd_projects WHERE id = ?');
   // A change counts when GTD made it: not a take-in from the note, and not the Project's creation, which GTD writes whole.
   const changed = {
@@ -32,11 +32,11 @@ export function sqliteNoteFields(db: Db): NoteFieldStore {
       const state = project.get(id);
       if (!state) throw new Error('Project unknown');
       const value = field === 'area' ? JSON.stringify((JSON.parse(state.area_ids) as string[]).sort()) : state.defer_until ?? '';
-      return { note: null, value, seen: 0, hold: null, held: null };
+      return { note: null, value, seen: 0, hold: null, held: null, replaced: null };
     },
     put(id: string, field: NoteField, baseline: Baseline) {
-      db.prepare('INSERT OR REPLACE INTO gtd_project_fields VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(id, field, baseline.note, baseline.value, baseline.seen, baseline.hold, baseline.held);
+      db.prepare('INSERT OR REPLACE INTO gtd_project_fields VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, field, baseline.note, baseline.value, baseline.seen, baseline.hold, baseline.held, baseline.replaced);
     },
     changed: (id: string, field: NoteField) => changed[field].get(id)?.value ?? 0,
     holds: () => db.prepare<[], { id: string; field: NoteField; hold: string }>(

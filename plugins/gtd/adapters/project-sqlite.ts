@@ -48,7 +48,7 @@ export function sqliteProjectStore(db: Db) {
       before_value TEXT, after_value TEXT NOT NULL, at INTEGER NOT NULL
     ) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_project_fields (
-      project_id TEXT NOT NULL, field TEXT NOT NULL, note TEXT, value TEXT NOT NULL, seen INTEGER NOT NULL, hold TEXT, held TEXT,
+      project_id TEXT NOT NULL, field TEXT NOT NULL, note TEXT, value TEXT NOT NULL, seen INTEGER NOT NULL, hold TEXT, held TEXT, replaced TEXT,
       PRIMARY KEY (project_id, field)
     ) STRICT;
   `);

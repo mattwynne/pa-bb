@@ -7,9 +7,10 @@ export const noteKey: Record<NoteField, string> = { area: 'area', defer: 'defer-
 /**
  * A field as GTD last wrote it to the note or took it in: the note's text for it (`null` before GTD first looked) and
  * what it meant. `seen` is the last GTD change GTD knew of when it last found the note unedited. A hold names why an
- * edit was not taken in, and `held` the note's text it is about.
+ * edit was not taken in, and `held` the note's text it is about. `replaced` is the note's text GTD replaced when it last
+ * wrote the field, until an edit is taken in.
  */
-export type Baseline = { note: string | null; value: string; seen: number; hold: string | null; held: string | null };
+export type Baseline = { note: string | null; value: string; seen: number; hold: string | null; held: string | null; replaced: string | null };
 export interface NoteFieldStore {
   /** The latest GTD change, as a number that only grows. */
   sequence(): number;
@@ -91,6 +92,8 @@ export function decide({ field, text, meaning, baseline, gtd, changed, status, t
   // Both changed it: the change that reached GTD later wins.
   if (changed > baseline.seen) return { kind: 'gtd' };
   if (baseline.hold && baseline.held === text) return { kind: 'standing' };
+  // The text GTD replaced may be an old copy of the note come back: GTD changes nothing until one side says which.
+  if (baseline.replaced !== null && text === baseline.replaced) return field === 'area' ? hold('area_replaced') : hold('defer_replaced');
   if (baseline.note === null && baseline.held === null) return field === 'area' ? hold('note_differs_area') : hold('note_differs_defer');
   if (field === 'area') return meaning !== 'unmatched' ? { kind: 'file', areaIds: JSON.parse(meaning) as string[] } : hold('area_unmatched');
   if (meaning === 'unreadable') return hold('defer_unreadable');
@@ -148,7 +151,8 @@ export function noteEdits(ports: NoteEditPorts) {
         const baseline = fields.get(project.id, field), text = canonical(field, properties[noteKey[field]]);
         const decision = decide({ field, text, meaning: meaning[field].value, baseline, gtd: gtdMeaning(field, project),
           changed: fields.changed(project.id, field), status: project.status, today: ports.today() });
-        const settled = (value = meaning[field].value) => fields.put(project.id, field, { note: text, value, seen: fields.sequence(), hold: null, held: null });
+        const settled = (replaced = baseline.replaced) =>
+          fields.put(project.id, field, { note: text, value: meaning[field].value, seen: fields.sequence(), hold: null, held: null, replaced });
         const held = (reason: string) => {
           fields.put(project.id, field, { ...baseline, hold: reason, held: text });
           // A hold that stands is logged once.
@@ -172,7 +176,7 @@ export function noteEdits(ports: NoteEditPorts) {
               held(refused(field).reason);
               break;
             }
-            settled();
+            settled(null);
             counts.taken_in++;
           }
         }
@@ -245,9 +249,19 @@ export function noteEdits(ports: NoteEditPorts) {
           return true;
         });
       },
-      written(project: ProjectState, written: Partial<Record<NoteField, unknown>>, mark: number) {
+      /** Record what GTD wrote, and the note's text it replaced (`before`, for a note that was there). */
+      written(project: ProjectState, written: Partial<Record<NoteField, unknown>>, mark: number, before?: Record<string, unknown>) {
         for (const field of noteFields) if (field in written)
-          fields.put(project.id, field, { note: canonical(field, written[field]), value: gtdMeaning(field, project), seen: mark, hold: null, held: null });
+          fields.put(project.id, field, { note: canonical(field, written[field]), value: gtdMeaning(field, project), seen: mark, hold: null,
+            held: null, replaced: before ? canonical(field, before[noteKey[field]]) : null });
+      },
+      /** A held field the note already shows as GTD has it is in step again, so its notice clears without a look. */
+      inStep(project: ProjectState, properties: Record<string, unknown>, inStep: NoteField[]) {
+        for (const field of inStep) {
+          const baseline = fields.get(project.id, field);
+          if (baseline.hold) fields.put(project.id, field, { ...baseline, note: canonical(field, properties[noteKey[field]]),
+            value: gtdMeaning(field, project), seen: fields.sequence(), hold: null, held: null });
+        }
       },
       /** Each held field's reason, by Project. */
       holds() {
