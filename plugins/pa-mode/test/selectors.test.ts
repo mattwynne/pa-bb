@@ -1,7 +1,28 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
-import { hidingTargets, hiddenAttribute, mountHiding } from '../selectors.ts';
+import { findHomepageSwitchHost, hidingTargets, hiddenAttribute, mountHiding } from '../selectors.ts';
+
+test('the homepage switch mounts only in the verified New thread layout', () => {
+  const dom = new JSDOM(`
+    <div id="root-compose-main-panel" data-panel>
+      <div data-testid="root-compose-compact-home">
+        <div data-testid="root-compose-compact-composer"><span id="home"></span></div>
+      </div>
+    </div>
+    <div data-testid="root-compose-compact-home">
+      <div data-testid="root-compose-compact-composer"><span id="other"></span></div>
+    </div>
+  `);
+  const doc = dom.window.document;
+  const home = doc.querySelector<HTMLElement>('#home')!;
+  const host = findHomepageSwitchHost(home);
+  assert.equal(host, home.parentElement?.parentElement);
+  assert.equal(findHomepageSwitchHost(doc.querySelector<HTMLElement>('#other')!), null);
+  host?.removeAttribute('data-testid');
+  assert.equal(findHomepageSwitchHost(home), null);
+  dom.window.close();
+});
 
 function fixture() {
   return new JSDOM(`

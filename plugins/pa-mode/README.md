@@ -1,6 +1,7 @@
 # PA Mode
 
-Use the sidebar header to switch this BB window between Simple and Builder.
+Use the switch at the top of New thread or in the sidebar header to switch
+this BB window between Simple and Builder.
 New windows start in Simple. The choice survives reloads of the same window.
 Settings → Appearance → Navigation can select PA Mode if you use an explicit
 navigation provider.

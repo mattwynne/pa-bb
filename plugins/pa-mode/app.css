@@ -27,7 +27,8 @@
 }
 
 .pa-mode-header button,
-.pa-mode-rail button {
+.pa-mode-rail button,
+.pa-mode-switch button {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -40,13 +41,15 @@
 }
 
 .pa-mode-header button:focus-visible,
-.pa-mode-rail button:focus-visible {
+.pa-mode-rail button:focus-visible,
+.pa-mode-switch button:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
 
 .pa-mode-header button:hover,
-.pa-mode-rail button:hover {
+.pa-mode-rail button:hover,
+.pa-mode-switch button:hover {
   background: var(--state-hover);
 }
 
@@ -69,6 +72,7 @@
 }
 
 .pa-mode-header [data-icon-root],
+.pa-mode-switch [data-icon-root],
 .pa-mode-rail [data-icon-root],
 .pa-mode-menu [data-icon-root] {
   width: var(--bb-sidebar-control-icon-size, 16px);
@@ -113,6 +117,27 @@
 .pa-mode-switch button {
   height: calc(var(--bb-sidebar-control-size, 28px) - 2px);
   color: var(--muted-foreground);
+}
+
+.pa-mode-homepage-switch {
+  align-self: center;
+  margin-block-end: 12px;
+}
+
+/* Compact New thread has its own top chrome and a bottom-docked composer. */
+[data-testid='root-compose-compact-home']:has(> [data-testid='root-compose-compact-scroll-viewport'])
+  > .pa-mode-homepage-switch {
+  position: absolute;
+  z-index: 1;
+  inset-block-start: 8px;
+  inset-inline: 0;
+  width: max-content;
+  margin: 0 auto;
+}
+
+.pa-mode-homepage-switch .pa-mode-switch button {
+  width: 44px;
+  height: 36px;
 }
 
 .pa-mode-menu {

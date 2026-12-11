@@ -1,7 +1,8 @@
 import { definePluginApp, experimental_useProviders, useComposer } from '@get-bb/plugin-sdk/app';
-import { useEffect, useState, useSyncExternalStore } from 'react';
-import { Header, Rail } from './navigation.tsx';
-import { mountHiding } from './selectors.ts';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
+import { Header, ModeSwitch, Rail } from './navigation.tsx';
+import { findHomepageSwitchHost, mountHiding } from './selectors.ts';
 import { createWindowMode } from './window-mode.ts';
 import './app.css';
 
@@ -10,6 +11,28 @@ const personalProject = 'proj_personal';
 
 export default definePluginApp(app => {
   const state = createWindowMode();
+  function HomepageSwitch() {
+    const anchor = useRef<HTMLSpanElement>(null);
+    const [mount, setMount] = useState<HTMLDivElement | null>(null);
+
+    useLayoutEffect(() => {
+      const host = anchor.current && findHomepageSwitchHost(anchor.current);
+      if (!host) return;
+      const node = host.ownerDocument.createElement('div');
+      node.className = 'pa-mode-homepage-switch';
+      host.prepend(node);
+      setMount(node);
+      return () => node.remove();
+    }, []);
+
+    // The homepage section slot sits below the composer or recents. Keep
+    // ownership in the composer banner and render into its verified page.
+    return <>
+      <span ref={anchor} hidden />
+      {mount && createPortal(<ModeSwitch state={state} />, mount)}
+    </>;
+  }
+
   function PersonalSelection() {
     const composer = useComposer();
     const mode = useSyncExternalStore(state.subscribe, state.get);
@@ -48,7 +71,10 @@ export default definePluginApp(app => {
   app.composer.customize({
     id: 'personal-project',
     scopes: ['new-thread'],
-    banners: [{ id: 'route-personal', chrome: 'bare', component: PersonalSelection }],
+    banners: [
+      { id: 'home-mode-switch', chrome: 'bare', component: HomepageSwitch },
+      { id: 'route-personal', chrome: 'bare', component: PersonalSelection },
+    ],
   });
   app.slots.experimental_sidebarNavigation({
     id: 'rail',

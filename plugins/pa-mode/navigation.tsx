@@ -130,36 +130,42 @@ function NewThread() {
   </button>;
 }
 
-export function Header({ state, width, controlSize }: ExperimentalSidebarHeaderProps & {
+export function ModeSwitch({ state }: {
   state: ReturnType<typeof createWindowMode>;
 }) {
   const mode = useSyncExternalStore(state.subscribe, state.get);
   const unavailable = useSyncExternalStore(state.subscribe, state.unavailable);
-  const iconOnly = width > 0 && width < controlSize * 3 + 85;
   return <Tooltip.Provider>
-    <div className="pa-mode-header" data-icon-only={iconOnly || undefined}>
-      <NewThread />
-      <div className="pa-mode-switch" role="radiogroup" aria-label="PA Mode"
-        onKeyDown={event => {
-          if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
-          event.preventDefault();
-          const next = event.key === 'Home' ? 'simple' : event.key === 'End' ? 'builder'
-            : mode === 'simple' ? 'builder' : 'simple';
-          state.set(next);
-          event.currentTarget.querySelector<HTMLButtonElement>(`[data-mode="${next}"]`)?.focus();
-        }}>
-        {(['simple', 'builder'] as const).map(value => {
-          const label = value === 'simple' ? 'Simple' : 'Builder';
-          return <Tip key={value} label={unavailable ? `${label}. Device sync unavailable.` : label}>
-            <button type="button" role="radio" aria-label={label} aria-checked={mode === value}
-              tabIndex={mode === value ? 0 : -1} data-mode={value}
-              onClick={() => state.set(value)}>
-              <Icon name={value === 'simple' ? 'MessageSquare' : 'Code'} aria-hidden="true" />
-            </button>
-          </Tip>;
-        })}
-      </div>
-      {unavailable && <span className="sr-only" role="status">PA Mode device sync is unavailable.</span>}
+    <div className="pa-mode-switch" role="radiogroup" aria-label="PA Mode"
+      onKeyDown={event => {
+        if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 'simple' : event.key === 'End' ? 'builder'
+          : mode === 'simple' ? 'builder' : 'simple';
+        state.set(next);
+        event.currentTarget.querySelector<HTMLButtonElement>(`[data-mode="${next}"]`)?.focus();
+      }}>
+      {(['simple', 'builder'] as const).map(value => {
+        const label = value === 'simple' ? 'Simple' : 'Builder';
+        return <Tip key={value} label={unavailable ? `${label}. Device sync unavailable.` : label}>
+          <button type="button" role="radio" aria-label={label} aria-checked={mode === value}
+            tabIndex={mode === value ? 0 : -1} data-mode={value}
+            onClick={() => state.set(value)}>
+            <Icon name={value === 'simple' ? 'MessageSquare' : 'Code'} aria-hidden="true" />
+          </button>
+        </Tip>;
+      })}
     </div>
+    {unavailable && <span className="sr-only" role="status">PA Mode device sync is unavailable.</span>}
   </Tooltip.Provider>;
+}
+
+export function Header({ state, width, controlSize }: ExperimentalSidebarHeaderProps & {
+  state: ReturnType<typeof createWindowMode>;
+}) {
+  const iconOnly = width > 0 && width < controlSize * 3 + 85;
+  return <div className="pa-mode-header" data-icon-only={iconOnly || undefined}>
+    <NewThread />
+    <ModeSwitch state={state} />
+  </div>;
 }

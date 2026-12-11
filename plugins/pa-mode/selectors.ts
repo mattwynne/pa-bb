@@ -2,6 +2,9 @@ import { checkNames, controlNames, type Check, type Control, type HidingReport }
 
 // Private DOM in BB 0.50. Keep selectors scoped to the composer and panel chrome.
 export const selectors = {
+  rootComposePanel: '#root-compose-main-panel[data-panel]',
+  rootComposeHome: '[data-testid="root-compose-compact-home"]',
+  rootComposePrompt: '[data-testid="root-compose-compact-composer"]',
   composer: '[data-app-composer-role="primary"][data-promptbox-shell]',
   newThread: '[data-new-thread-footer]',
   routing: '[data-pa-mode-routing]',
@@ -43,6 +46,14 @@ export const selectors = {
   terminalActionAnchor: '[id="file-search-result-start-terminal"], button[title="Start terminal"]',
   terminalAction: 'button[data-panel-new-tab-item][id="file-search-result-start-terminal"]',
 } as const;
+
+export function findHomepageSwitchHost(anchor: HTMLElement) {
+  const prompt = anchor.closest(selectors.rootComposePrompt);
+  const home = prompt?.parentElement;
+  return home?.matches(selectors.rootComposeHome) && home.closest(selectors.rootComposePanel)
+    ? home
+    : null;
+}
 
 export const hiddenAttribute = 'data-pa-mode-hidden';
 

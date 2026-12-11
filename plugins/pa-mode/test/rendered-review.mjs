@@ -22,7 +22,10 @@ await withPreview(async setup => {
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
       await page.goto(base);
-      const group = page.getByRole('radiogroup', { name: 'PA Mode' });
+      const group = page.locator('.pa-mode-header').getByRole('radiogroup', { name: 'PA Mode' });
+      const homepage = page.locator('.pa-mode-homepage-switch').getByRole('radiogroup', { name: 'PA Mode' });
+      const homeSimple = homepage.getByRole('radio', { name: 'Simple' });
+      const homeBuilder = homepage.getByRole('radio', { name: 'Builder' });
       const simple = group.getByRole('radio', { name: 'Simple', checked: true });
       const builder = group.getByRole('radio', { name: 'Builder', checked: true });
       const mobileDrawer = page.locator('[data-sidebar="panel"][data-state="open"]');
@@ -39,14 +42,56 @@ await withPreview(async setup => {
         await page.mouse.click(width - 12, 100);
         await mobileDrawer.waitFor({ state: 'detached' });
       }
+      const projectPicker = page.getByRole('button', { name: /Project:/, includeHidden: true }).first();
+      const environmentPicker = page.locator('[data-new-thread-footer] button[aria-label="Environment"]');
+      const permissionPicker = page.locator('[data-new-thread-footer] button[aria-label="Permission mode"]');
+      const executionControls = page.getByRole('button', { name: /Provider, model and reasoning/ });
+      await homeSimple.waitFor();
+      const switchBounds = await homepage.boundingBox();
+      const composerBounds = await page.getByTestId('root-compose-compact-composer').boundingBox();
+      assert.ok(switchBounds.y < 100 && switchBounds.y + switchBounds.height <= composerBounds.y);
+      assert.ok(switchBounds.x >= 0 && switchBounds.x + switchBounds.width <= width);
+
+      let navigations = 0;
+      page.on('framenavigated', frame => { if (frame === page.mainFrame()) navigations++; });
+      const beforeSwitch = page.url();
+      await homeSimple.focus();
+      await page.keyboard.press('ArrowRight');
+      await projectPicker.waitFor();
+      assert.equal(await homeBuilder.getAttribute('aria-checked'), 'true');
+      assert.equal(await homeBuilder.getAttribute('tabindex'), '0');
+      assert.ok(await homeBuilder.evaluate(element => element.matches(':focus-visible')));
+      await executionControls.waitFor();
+      await permissionPicker.waitFor();
+      await projectPicker.click();
+      await page.getByRole('option', { name: /Synthetic project/ }).click();
+      await environmentPicker.waitFor();
+      await page.screenshot({ path: join(artifacts, `homepage-builder-${width}.png`) });
+      await openSidebar();
+      await builder.waitFor();
+      await closeSidebar();
+
+      await homeSimple.click();
+      await page.locator('[data-pa-mode-hidden][data-promptbox-project-control][aria-label="Project: No project"]').waitFor({ state: 'attached' });
+      await environmentPicker.waitFor({ state: 'hidden' });
+      await executionControls.waitFor();
+      await page.locator('[data-pa-mode-permission="unavailable"]').waitFor({ state: 'attached' });
+      await permissionPicker.waitFor();
+      assert.equal(await homeSimple.getAttribute('aria-checked'), 'true');
+      assert.equal(await homeBuilder.getAttribute('tabindex'), '-1');
+      assert.equal(page.url(), beforeSwitch);
+      assert.equal(navigations, 0);
+      await page.screenshot({ path: join(artifacts, `homepage-simple-${width}.png`) });
+      console.log(`${width}px: homepage placement, keyboard focus, both mode changes, composer and sidebar sync verified`);
+
       await openSidebar();
       await simple.waitFor();
       await simple.focus();
       await page.keyboard.press('ArrowRight');
       await builder.waitFor();
+      assert.equal(await homeBuilder.getAttribute('aria-checked'), 'true');
       await group.getByRole('radio', { name: 'Simple' }).click();
       await simple.waitFor();
-      const projectPicker = page.getByRole('button', { name: /Project:/, includeHidden: true }).first();
       await page.locator('[data-pa-mode-hidden][data-promptbox-project-control]').waitFor({ state: 'attached' });
       await page.screenshot({ path: join(artifacts, `simple-${width}.png`) });
 
@@ -99,6 +144,7 @@ await withPreview(async setup => {
       await builder.waitFor();
       await closeSidebar();
       await page.goto(`${base}/projects/${thread.projectId}/threads/${thread.id}`);
+      assert.equal(await homepage.count(), 0);
       const existingPermission = page.locator('[data-follow-up-composer-footer] button[aria-label="Permission mode"]');
       const existingProject = page.locator('[data-follow-up-composer-footer] [data-option-display][title^="Project: "]');
       if (width >= 500) {
@@ -178,6 +224,7 @@ await withPreview(async setup => {
         await page.locator('[data-pa-mode-hidden][data-promptbox-project-control]').waitFor({ state: 'attached' });
         await cli('plugin', 'disable', 'pa-mode', '--json');
         await projectPicker.waitFor();
+        await page.locator('.pa-mode-homepage-switch').waitFor({ state: 'detached' });
       }
       assert.deepEqual(errors, []);
       await page.close();

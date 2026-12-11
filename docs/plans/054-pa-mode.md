@@ -80,3 +80,20 @@ device and its report and rejects later check-ins from that ID. The most recent
 1,000 forgotten IDs are retained. The automated review uses a disposable BB
 registry. When checking the live UI, forget the test window by its exact ID
 after closing it.
+
+## New thread homepage switch
+
+New thread shows the same Simple and Builder control at the top of the page
+at desktop and phone widths. Both switches use the same window mode and
+update the open composer without navigating or reloading. The same CLI and
+agent device operations apply. The checked segment is the tab stop, and
+arrow keys move focus and select the other segment.
+
+BB's homepage section slot renders below the main content. The plugin uses
+a bare new-thread composer banner for React ownership and mounts the switch
+at the top of its verified New thread layout. This placement depends on
+private BB DOM. If those anchors are absent, the homepage switch is omitted
+and the sidebar switch remains available. A supported top-of-New-thread slot
+would remove this DOM dependency. The rendered review covers both directions
+on the same open page, including project routing, permission behavior,
+keyboard focus and sidebar synchronization.
