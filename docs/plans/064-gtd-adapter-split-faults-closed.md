@@ -1,6 +1,6 @@
 # 064 — The three faults the adapter split left, closed
 
-**Status** · Built and reviewed; going live.
+**Status** · Delivered and running on local-path BB.
 
 [Plan 063](063-gtd-note-syncing-adapter-split.md) split GTD's note-syncing adapter without changing behaviour, and left three faults it found. This slice closes them. The third needed one small change of behaviour, a bounded second read, and that change comes first below because it is the one thing the owner could notice.
 
@@ -102,3 +102,35 @@ The same reviewer read the fixes. It found that a retried note cannot be strande
 ## The way back
 
 The previous build runs unchanged on a database this build has used. This slice adds no table, column or setting, and its memory goes with the reload.
+
+## Go-live
+
+Went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data. iCloud sync kept running and the Obsidian plugin was not touched. The live build was byte-identical to the one compared and tried.
+
+Before the reload:
+- no Inbox Zero review was running, and GTD had been quiet for over an hour;
+- the GTD database was backed up and checked, and the vault's Areas, Projects, People and Contexts folders were checksummed;
+- the catalog status, the catalog check and the out-of-step view were saved: in step, no holds, no owner with Action changes waiting to be written, nothing overdue; the catalog check reported 156 Projects with no problems.
+
+The every-minute jobs, 15 minutes before and 20 after (milliseconds):
+
+| Job | Before | After |
+| --- | --- | --- |
+| Listings | 49–80, median 53 | 50–89, median 56 |
+| Projection | 99–119, and about 3 s three times, its inventory refresh | 100–135, and about 3 s three times, its inventory refresh |
+| TODO audit | 1,001–1,829, median 1,434 | 1,097–1,914, median 1,426, and 6.3 s on the first look, which checks every note's version as the first look after a start always does |
+
+The start of every minute's run was recorded for 15 minutes before the reload and 20 after. Two things stood out:
+- **Five minutes before the reload, under the build before, the runs moved from 4.5 s to 8.1 s past the minute.** They then kept that new place every minute, 60 s apart. The backup of GTD's database had just started, which is the likely cause.
+- **The reload came 5 s before a minute's run.** GTD's start-up run took that minute's place, so its request check did not run in that one minute. The next minute's run started on time.
+
+No other run was skipped or late. Memory pressure stayed under 1.
+
+After the reload, by reads only, over 21 minutes, more than one full rotation (11 minutes):
+- no Action, Project or Area changed, and GTD's Project journal has no new entry;
+- no vault file changed, as no owner had Action changes waiting;
+- no BB thread's archived state changed;
+- the out-of-step view agrees, with nothing held, gone or waiting, and the catalog check reports 156 Projects with no problems;
+- every job that runs each minute ran, and none is overdue; the hourly history job is not due;
+- GTD logged its three start-up information lines, once each, and no warnings;
+- a fresh agent session was offered the same 48 GTD tools.
