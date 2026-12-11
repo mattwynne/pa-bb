@@ -9,7 +9,7 @@ type Call = { method: string; path?: string; section: boolean };
 type Action = { text: string; status: string; id: string };
 type ArrivalWorld = GtdWorld & { installation?: Installation; calls: Call[]; paths: Map<string, string>;
   /** Each action's ID by owner and text, as the last edit found them. */
-  ids: Map<string, Map<string, string>>; loggedAt: number; perLook: Call[][] };
+  actionIds: Map<string, Map<string, string>>; loggedAt: number; perLook: Call[][] };
 
 const todo = (titles: string[]) => `## TODO\n\n${titles.map(title => `- [ ] ${title}\n`).join('')}`;
 const db = (world: ArrivalWorld) => world.installation!.host.bb.storage.database();
@@ -27,7 +27,7 @@ const kindOf = (path: string) => path.startsWith('Areas/') ? 'area' : 'project';
 const read = async (world: ArrivalWorld, path: string) => await world.installation!.rpcCall('readNoteActions',
   { kind: kindOf(path), source: 'vault', id: path }) as { version: string; actions: Action[]; notUpdated?: { reason: string } };
 const remember = async (world: ArrivalWorld, path: string) =>
-  world.ids.set(path, new Map((await read(world, path)).actions.map(action => [action.text, action.id])));
+  world.actionIds.set(path, new Map((await read(world, path)).actions.map(action => [action.text, action.id])));
 const setNote = (world: ArrivalWorld, path: string, change: (text: string) => string) => {
   const before = world.installation!.notes.get(path)!, after = change(before);
   assert.notEqual(after, before);
@@ -38,6 +38,9 @@ const range = (from: string, to: string) => {
   const [, stem, first] = /^(.*?)(\d+)$/.exec(from)!, last = Number(/(\d+)$/.exec(to)![1]);
   return Array.from({ length: last - Number(first) + 1 }, (_, i) => `${stem}${Number(first) + i}`);
 };
+/** The parts of an owner the out-of-step view holds. */
+const held = async (world: ArrivalWorld, name: string) => ((await world.installation!.rpcCall('readInStep', {})) as
+  { holds: { name: string; part: string }[] }).holds.filter(hold => hold.name === name).map(hold => hold.part);
 const messages = (world: ArrivalWorld) => (world.installation!.host.harness.inspection.logEntries as { message: string; level?: string }[]);
 
 /** One pass of GTD's minute job, then the projection it wakes, recording the calls it made to Obsidian. */
@@ -67,7 +70,7 @@ async function addProjects(world: ArrivalWorld, from: number, count: number) {
 
 Given('GTD keeps {int} Projects and the Areas {string} and {string}, each note listing {string} and {string}',
   async function (this: ArrivalWorld, count: number, home: string, garden: string, a: string, b: string) {
-    this.calls = []; this.perLook = []; this.paths = new Map(); this.ids = new Map(); this.loggedAt = 0;
+    this.calls = []; this.perLook = []; this.paths = new Map(); this.actionIds = new Map(); this.loggedAt = 0;
     this.installation = new Installation({ sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } },
       dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } },
       rpc: ({ pluginId, method, input }) => {
@@ -202,17 +205,17 @@ Then('{string} is done in each of {string} to {string}', async function (this: A
     assert.equal((await read(this, pathOf(this, name))).actions.find(action => action.text === title)?.status, 'done', name);
 });
 Then(/^the actions of "([^"]+)" are (.+)$/, async function (this: ArrivalWorld, name: string, expected: string) {
+  if (expected === 'held') return assert.deepEqual(await held(this, name), ['todo']);
   const { actions, notUpdated } = await read(this, pathOf(this, name));
-  if (expected === 'held') return assert.ok(notUpdated);
   assert.deepEqual(actions.map(action => action.text), titles(expected));
   assert.equal(notUpdated, undefined);
 });
 Then('nothing is held for {string}', async function (this: ArrivalWorld, name: string) {
-  assert.equal((await read(this, pathOf(this, name))).notUpdated, undefined);
+  assert.deepEqual(await held(this, name), []);
 });
 Then('{string} in {string} is the action that was {string}', async function (this: ArrivalWorld, now: string, name: string, before: string) {
   const path = pathOf(this, name);
-  assert.equal((await read(this, path)).actions.find(action => action.text === now)?.id, this.ids.get(path)!.get(before));
+  assert.equal((await read(this, path)).actions.find(action => action.text === now)?.id, this.actionIds.get(path)!.get(before));
 });
 Then('GTD asked Obsidian once whether its folders changed, and checked no note\'s version', function (this: ArrivalWorld) {
   const [calls] = this.perLook;

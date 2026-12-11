@@ -93,7 +93,7 @@ export async function answer(vault: StandInVault, method: string, input: any): P
     case 'gtdOwnershipScope': return { state: 'granted', fingerprint };
     case 'gtdOwnershipEvidence': return { fingerprint, pending: false, ...(input.requireAreaIdentityExclusions && { areaIdentityExclusions: true }) };
     case 'inventoryRevision': {
-      if (vault.folderCounter === 'refused') throw new experimental_PluginRpcCallError({ code: 'unavailable', message: 'Synthetic counter refused' });
+      if (vault.folderCounter === 'refused') throw new experimental_PluginRpcCallError({ code: 'transport_error', message: 'Synthetic counter refused' });
       if (vault.folderCounter === 'unanswered') return null;
       if (vault.folderCounter === 'frozen') return `${counterEpoch}:0`;
       // The stand-in derives the count from what the folders hold, so it moves whenever anything under them changes.
@@ -147,7 +147,7 @@ export async function answer(vault: StandInVault, method: string, input: any): P
   }
   if (method === 'noteEvidence') await vault.gate?.();
   if (method === 'noteEvidence' && vault.versionsRefused && !input.requiredSection)
-    throw new experimental_PluginRpcCallError({ code: 'unavailable', message: 'Synthetic version refused' });
+    throw new experimental_PluginRpcCallError({ code: 'transport_error', message: 'Synthetic version refused' });
   // Obsidian answers a checked read of a path with an unresolved sync conflict with a refusal, not as missing.
   if (method === 'noteEvidence' && input.requireUnconflicted && vault.conflictedNotes?.has(input.path)) {
     vault.conflictReads?.push(input.path);
