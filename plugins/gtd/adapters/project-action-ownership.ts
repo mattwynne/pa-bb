@@ -16,6 +16,7 @@ import { bindingId, bindingOf, ownerKind, productionActionRegistry, sameIdentity
   type OwnerKind, type Registry } from './project-action-registry.ts';
 import { digest } from '../core/digest.ts';
 import { Hold, Later, reason } from './owner-holds.ts';
+import { scopeOf, vaultAccess, type ObsidianCall, type Selected, type Selection } from './vault-access.ts';
 import { pathKey } from '../core/path-key.ts';
 import { areaFromNote, noteEvidence, rpcDeclined, projectFromNote, projectPlace, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
 import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from './project-sqlite.ts';
@@ -33,14 +34,10 @@ const declaredAreaId = /^area[-_][a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f
 const isDeclaredAreaId = (value: unknown): value is string => typeof value === 'string' && declaredAreaId.test(value);
 const stableProjectId = z.string().refine(id => id.startsWith('project-') && z.uuid().safeParse(id.slice(8)).success);
 const pathInput = z.object({ vaultId: vaultIdSchema, path: relativeFolder, destination: relativeFolder.optional() });
-const scopeEvidence = z.discriminatedUnion('state', [
-  z.strictObject({ state: z.literal('granted'), fingerprint: hash }), z.strictObject({ state: z.literal('denied') }),
-]);
 const noteSnapshot = noteEvidence.extend({ section: z.string().max(16000), sectionMissing: z.literal(true).optional(),
   sectionNewline: z.enum(['\n', '\r\n']).optional(),
 }).refine(note => !note.sectionMissing || note.section === '' && note.sectionNewline !== undefined);
 const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unwrap(), hash, previousHash: hash.nullable() });
-type Selection = { vaultId: string; projectsFolder: string; areasFolder: string };
 type Request = { id: string; generation: string; fingerprint: string; state: 'pending' | 'applied' | 'unchanged' | 'needs_attention' | 'local';
   action_id: string; effect: string; save_id: string | null };
 type Status = 'todo' | 'in_progress' | 'done';
@@ -49,7 +46,6 @@ type Change = ActionChange | { operation: 'editById'; actionId: string; status: 
   | { operation: 'undoCompletion'; line: number; sectionVersion: string; previousStatus?: 'todo' | 'in_progress' };
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
 type LegacyEvidence = { held: boolean; revision: string };
-type Selected = Pick<Binding, 'source' | 'root' | 'projectsFolder' | 'areasFolder'>;
 type Review = { binding: Binding; note: z.infer<typeof noteSnapshot>; values: ActionValues[];
   legacyRevision: string; identityRevision: string };
 /** How many owners a page of `status` and of `sync` on request shows. */
@@ -58,7 +54,6 @@ export const ownershipBatchLimit = 16;
 const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
 const inventoryLimit = 2000;
 const inventoryMaxAge = 5 * 60_000;
-const scopeOf = ({ source, root, projectsFolder, areasFolder }: Selected) => ({ source, root, projectsFolder, areasFolder });
 const readMethods = new Set(['vaultLocations', 'vaultInventory', 'inventoryRevision', 'readNoteSection', 'readSectionTask',
   'noteEvidence', 'noteSaveReceipt', 'gtdVaultStatus', 'moveReceipt',
   'readPerson', 'listChildren', 'vaultDirectoryEvidence', 'gtdOwnershipScope']);
@@ -131,61 +126,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const row = activePath(target);
     return row?.path === target.id && target.kind === ownerKind(row) && !row.move ? row : undefined;
   };
-  const rpc = (method: string, input: Parameters<typeof vaultRpc>[2], signal: AbortSignal) => vaultRpc(bb.sdk, method, input, signal);
-  async function selection() {
-    const { vaultId, projectsFolder, areasFolder } = await select();
-    const [source, ...parts] = vaultId.split('/');
-    const root = parts.join('/');
-    if (!vaultIdSchema.safeParse(source).success || vaultId === '__none__' || root && !relativeFolder.safeParse(root).success ||
-        !relativeFolder.safeParse(projectsFolder).success || !relativeFolder.safeParse(areasFolder).success) throw new Hold('scope');
-    return { source, root, projectsFolder, areasFolder };
-  }
-  async function scope(binding: Binding) {
-    if (digest(await selection()) !== digest(scopeOf(binding))) throw new Hold('scope');
-  }
-  type ScopeAccess = string | null | undefined;
-  const accessChecks = new Map<string, Promise<ScopeAccess>>();
-  let lastAccess: { key: string; checkedAt: number; state: ScopeAccess } | undefined;
-  function refreshAccess({ source, root }: Pick<Binding, 'source' | 'root'>, fresh: boolean) {
-    const key = JSON.stringify([source, root]);
-    const running = accessChecks.get(key);
-    if (running) return running;
-    if (!fresh && lastAccess?.key === key && performance.now() - lastAccess.checkedAt < 5000)
-      return Promise.resolve(lastAccess.state);
-    const check = rpc('gtdOwnershipScope', { vaultId: source, root }, AbortSignal.timeout(5000)).then(raw => {
-      const parsed = scopeEvidence.safeParse(raw);
-      if (!parsed.success) return undefined;
-      const grant = parsed.data;
-      const fingerprint = grant.state === 'denied' ? null : grant.fingerprint;
-      const previous = registry.scopeAccess(source, root);
-      registry.recordScopeAccess(source, root, fingerprint);
-      if (previous?.fingerprint !== fingerprint && (fingerprint === null || previous?.fingerprint))
-        bb.log.warn('GTD ownership stage=access outcome=changed reason=scope');
-      return fingerprint;
-    }, () => undefined).then(state => {
-      lastAccess = { key, state, checkedAt: performance.now() };
-      return state;
-    }).finally(() => accessChecks.delete(key));
-    accessChecks.set(key, check);
-    return check;
-  }
-  function assertAccess(binding: Binding) {
-    if (registry.scopeAccess(binding.source, binding.root)?.fingerprint !== binding.fingerprint) throw new Hold('scope');
-  }
-  function requireGrant(binding: Binding, access: ScopeAccess) {
-    if (access === undefined) {
-      if (registry.scopeAccess(binding.source, binding.root)) assertAccess(binding);
-      throw new Hold('unavailable');
-    }
-    if (access !== binding.fingerprint) throw new Hold('scope');
-    assertAccess(binding);
-  }
-  async function directory(binding: Binding, signal: AbortSignal) {
-    signal.throwIfAborted();
-    const access = await refreshAccess(binding, true);
-    signal.throwIfAborted();
-    requireGrant(binding, access);
-  }
+  const rpc: ObsidianCall = (method, input, signal) => vaultRpc(bb.sdk, method, input, signal);
+  const { selection, scope, refreshAccess, assertAccess, requireGrant, directory } =
+    vaultAccess({ select, rpc, grants: { scopeAccess: registry.scopeAccess, recordScopeAccess: registry.recordScopeAccess }, warn: message => bb.log.warn(message) });
   const noteInput = ({ source, path }: Pick<Binding, 'source' | 'path'>) =>
     ({ vaultId: source, path, requireUnconflicted: true, reportMissing: true });
   async function snapshot(binding: Pick<Binding, 'source' | 'path'>, signal: AbortSignal) {
