@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { holdWords, type HoldOwner, type HoldPart } from '../domain/hold-words.ts';
-import { retriedHolds } from '../application/todo-look.ts';
+import { readAgainHolds } from '../application/todo-look.ts';
 
 const root = new URL('../', import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), 'utf8');
@@ -50,7 +50,7 @@ test('every TODO hold says that GTD tries again, what the owner does, or that th
   }
   // The minute's look reads a held note again once for the holds GTD says it tries again, except an incomplete listing,
   // which another read of the note does not clear, and the legacy hold, which the TODO take-in no longer records.
-  assert.deepEqual([...retriedHolds].sort(), clears.filter(reason => reason !== 'inventory' && reason !== 'legacy_pending').sort());
+  assert.deepEqual([...readAgainHolds].sort(), clears.filter(reason => reason !== 'inventory' && reason !== 'legacy_pending').sort());
 });
 test('a Project filed in an Area that Obsidian has neither as a note nor as a folder says so, and what clears it', () => {
   assert.equal(holdWords('project', 'note', 'area_unresolved'), 'An Area this project is filed in has no note or folder in Obsidian. ' +

@@ -11,12 +11,16 @@
 export const settleTime = 45_000;
 
 /**
- * The holds a settled note's read may meet that another read can clear, so the note is read again at the next look, once:
- * the note changed while GTD read it, Obsidian did not answer, or a save's outcome was not yet certain. Every other hold
- * waits for the rotation or for the owner's next change to the TODO section (Plan 061), as does an incomplete listing,
- * which reading the note again does not clear.
+ * The holds a settled note's read may meet once the delivery has read the note, for which it is read again at the next
+ * look, once. 'observation': the note changed while GTD read it, or GTD's write to it was refused because it changed,
+ * or a note GTD does not keep differs from GTD's Actions with no request waiting, which another read does not clear.
+ * 'unavailable': Obsidian did not answer, or anything else failed. 'receipt': a save's outcome was not yet certain. The
+ * once-only bound keeps a hold another read does not clear to one wasted read per settled edit. Every other hold waits
+ * for the rotation or for the owner's next change to the TODO section (Plan 061), as does an incomplete listing, which
+ * reading the note again does not clear. GTD's own writes have their own set (own-writes.ts) without 'receipt': a save
+ * whose outcome is uncertain is settled by reading the note, not by writing again.
  */
-export const retriedHolds: ReadonlySet<string> = new Set(['observation', 'unavailable', 'receipt']);
+export const readAgainHolds: ReadonlySet<string> = new Set(['observation', 'unavailable', 'receipt']);
 
 /** An owner as the look needs it: whether it is held, and the version of its note GTD last read or wrote. */
 export type LookOwner = { generation: string; held: boolean; record: string };
@@ -38,7 +42,7 @@ export function todoLook() {
   const held = new Map<string, string>();
   /** A version whose TODO section was compared and found as GTD last read or wrote it, with that record, by generation. */
   const matched = new Map<string, { version: string; record: string }>();
-  /** Settled notes queued again after a read met a hold in `retriedHolds`: each is read again once, then left. */
+  /** Settled notes queued again after a read met a hold in `readAgainHolds`: each is read again once, then left. */
   const retried = new Set<string>();
 
   /** Stop waiting for an owner's note: it has gone, Obsidian declines it, or it is as GTD last read it. */
@@ -64,6 +68,13 @@ export function todoLook() {
     waiting(generation: string) { return settling.has(generation) || queued.has(generation); },
     /** The owners whose settled notes wait to be read, in the order found. */
     queuedOwners() { return [...queued.keys()]; },
+    /**
+     * The settled notes this look may read, in the order found. A note queued again for its one retry is read only at a
+     * look that compared it, so a TODO section changed since its first read settles before it is taken in.
+     */
+    toRead(compared: ReadonlySet<string>) {
+      return [...queued.keys()].filter(generation => !retried.has(generation) || compared.has(generation));
+    },
     settlingCount() { return settling.size; },
     stopWaiting,
     /** A settled note no longer in the selected vault, or no longer GTD's to read, leaves the queue. */
@@ -144,7 +155,7 @@ export function todoLook() {
      */
     afterRead(generation: string, found: Queued, read: { version?: string; section?: string; reached: boolean; hold?: string }) {
       if (!read.version && (read.hold === 'unavailable' || !read.reached)) return void queued.set(generation, found);
-      if (read.version && read.hold && retriedHolds.has(read.hold) && !retried.has(generation)) {
+      if (read.version && read.hold && readAgainHolds.has(read.hold) && !retried.has(generation)) {
         retried.add(generation);
         held.delete(generation);
         return void queued.set(generation, found);

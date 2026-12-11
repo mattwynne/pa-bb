@@ -4,7 +4,7 @@ import test from 'node:test';
 import { changeCheck, counterPatience, sweepLimit } from '../application/change-check.ts';
 import { frontLimit, minuteBatch, minuteReads, rotationPage, rotationResumes } from '../application/minute-batch.ts';
 import { ownWriteLimit, ownWrites } from '../application/own-writes.ts';
-import { retriedHolds, settleTime, todoLook, type LookOwner } from '../application/todo-look.ts';
+import { readAgainHolds, settleTime, todoLook, type LookOwner } from '../application/todo-look.ts';
 import { auditPage } from '../application/checks.ts';
 
 const owner = (generation: string, record = 'v0', held = false): LookOwner => ({ generation, record, held });
@@ -213,8 +213,8 @@ function picked(look = todoLook()) {
 }
 
 test('a picked note held by a change under the read, no answer or an uncertain save is queued again once, read at the next look without settling again, then left', () => {
-  assert.deepEqual([...retriedHolds].sort(), ['observation', 'receipt', 'unavailable']);
-  for (const hold of retriedHolds) {
+  assert.deepEqual([...readAgainHolds].sort(), ['observation', 'receipt', 'unavailable']);
+  for (const hold of readAgainHolds) {
     const { look, found } = picked();
     const held = owner('a', 'v0', true);
     look.afterRead('a', found, { version: 'v2', reached: true, hold });
@@ -231,6 +231,22 @@ test('a picked note held by a change under the read, no answer or an uncertain s
     look.sectionFound(held, look.versionFound(held, 'v4', t0 + 180_000)!, 'v4', 's1', false, t0 + 180_000);
     assert.equal(look.waiting('a'), false, hold);
   }
+});
+
+test('a note queued again for its one retry is read only at a look that compared it; other settled notes wait as before', () => {
+  const { look, found } = picked();
+  look.afterRead('a', found, { version: 'v2', reached: true, hold: 'unavailable' });
+  // The next look could not compare it (Obsidian slow, or the look ran out of time): it waits, still queued.
+  look.nextLook();
+  assert.deepEqual(look.toRead(new Set()), []);
+  assert.deepEqual(look.queuedOwners(), ['a']);
+  // A look that compared it, with TODO as it settled, reads it.
+  assert.deepEqual(look.toRead(new Set(['a'])), ['a']);
+  // A settled note the batch did not reach is read at the next minute whether or not that look compared it.
+  const other = picked();
+  other.look.afterRead('a', other.found, { reached: false });
+  other.look.nextLook();
+  assert.deepEqual(other.look.toRead(new Set()), ['a']);
 });
 
 test('the one retry is given back by a read that does not hold, or by a new section starting to settle; a fresh look has it', () => {

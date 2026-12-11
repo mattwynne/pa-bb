@@ -189,7 +189,7 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
     }
     for (const generation of look.queuedOwners())
       if (!ready(registry.generation(generation), selected, access)) look.unqueue(generation);
-    return { rows: look.queuedOwners().map(generation => registry.generation(generation)!), swept, own };
+    return { rows: look.toRead(compared).map(generation => registry.generation(generation)!), swept, own };
   }
   let observationOffset = 0;
   const syncScheduledPage = (signal: AbortSignal) => serial('audit', async () => {
