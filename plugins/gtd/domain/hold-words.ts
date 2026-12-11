@@ -93,10 +93,10 @@ export const resultWords: Record<string, string> = {
  */
 const dropped: Record<string, { label: string; words: (typed: string) => string }> = {
   area: { label: 'Areas', words: typed => typed
-    ? `GTD replaced the Areas typed in the project note, ${typed}, because its own change came later. To keep them, file the project under them in GTD.`
+    ? `GTD replaced the Areas in the project note, ${typed}, because its own change came later. To keep them, file the project under them in GTD.`
     : 'GTD wrote its Areas back into the project note after they were removed there, because its own change came later. To keep the project with no Area, remove its Areas in GTD.' },
   defer_date: { label: 'Defer date', words: typed => typed
-    ? `GTD replaced the defer date typed in the project note, ${typed}, because its own change came later. To keep it, defer the project to that date in GTD.`
+    ? `GTD replaced the defer date in the project note, ${typed}, because its own change came later. To keep it, defer the project to that date in GTD.`
     : 'GTD wrote its defer date back into the project note after it was removed there, because its own change came later. To keep the project with no date, change its status in GTD.' },
 };
 export const droppedWords = (field: string, typed: string) => dropped[field]?.words(typed)

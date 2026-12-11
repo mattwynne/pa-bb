@@ -27,10 +27,15 @@ export interface NoteFieldStore {
 export const droppedMs = 7 * 86_400_000;
 /** A field's name in the out-of-step view's list of replaced edits: an open list of words, for the fields to come too. */
 const droppedField: Record<NoteField, string> = { area: 'area', defer: 'defer_date' };
-/** What the note showed, as the owner reads it: each Area by its name, a date as written. */
-function shown(field: NoteField, raw: unknown) {
-  if (field === 'defer') return raw === undefined || raw === null ? '' : String(raw).trim();
-  return [raw ?? []].flat().map(ref => String(ref).replace(/^\[\[|\]\]$/g, '').split('|')[0]!.split('/').pop()!.replace(/\.md$/, '')).join(', ');
+const decode = (text: string) => { try { return decodeURIComponent(text); } catch { return text; } };
+/** What the note showed, as the owner reads it: each Area by its name, a date as written, within a short line. */
+export function shown(field: NoteField, raw: unknown) {
+  const text = field === 'defer' ? (typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim() : '')
+    : [raw ?? []].flat().filter((ref): ref is string => typeof ref === 'string').map(ref => {
+      const target = /^\[[^\]]*\]\(([^)]*)\)$/.exec(ref.trim())?.[1] ?? ref.trim().replace(/^\[\[|\]\]$/g, '');
+      return decode(target.split('|')[0]!.split('#')[0]!).replace(/\/+$/, '').split('/').pop()!.replace(/\.md$/, '').trim();
+    }).filter(name => name).join(', ');
+  return text.length > 200 ? `${text.slice(0, 199)}…` : text;
 }
 /** How a field's references name Areas: by the notes and folders Obsidian has now, and by paths Areas once had. */
 export type AreaNames = {
@@ -262,7 +267,8 @@ export function noteEdits(ports: NoteEditPorts) {
           if (!edited) return true;
           if (fields.changed(project.id, field) <= baseline.seen) return false;
           ports.log.info(`GTD note_fields stage=projection outcome=dropped field=${field}`);
-          dropped.push(field);
+          // Listed only when GTD knows what it last wrote and the note shows something else: not GTD's own unwritten value.
+          if (baseline.note !== null && text !== baseline.note) dropped.push(field);
           return true;
         });
         return { allowed, dropped };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { areaMeaning, canonical, decide, deferMeaning, noteEdits, type AreaNames, type Baseline, type NoteField } from '../application/note-edits.ts';
+import { areaMeaning, canonical, decide, deferMeaning, noteEdits, shown, type AreaNames, type Baseline, type NoteField } from '../application/note-edits.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { droppedWords, holdWords } from '../domain/hold-words.ts';
 
@@ -122,4 +122,15 @@ test('each field hold says what clears it, and a note held for several reasons s
     assert.match(droppedWords(field, typed), typed ? /, Budget, .* in GTD\.$/ : /^GTD wrote its .* in GTD\.$/, `${field}:${typed}`);
   assert.equal(holdWords('project', 'note', 'save_refused,area_unmatched'),
     `${holdWords('project', 'note', 'save_refused')} ${holdWords('project', 'note', 'area_unmatched')}`);
+});
+
+test('an edit GTD replaced is shown as the owner reads it: Areas by name, a date as written', () => {
+  assert.equal(shown('area', ['[[Garden]]', 'Areas/Kitchen.md', '[[Areas/Garden/]]', '[[Budget#Plans|money]]', '[Yard](Areas/Yard%20work.md)', null, '']),
+    'Garden, Kitchen, Garden, Budget, Yard work');
+  assert.equal(shown('area', 'Areas/Garden/'), 'Garden');
+  assert.equal(shown('area', '[[100% done]]'), '100% done');
+  assert.equal(shown('area', undefined), '');
+  assert.equal(shown('defer', ' 2027-05-01 '), '2027-05-01');
+  assert.equal(shown('defer', { not: 'a date' }), '');
+  assert.equal(shown('area', 'x'.repeat(300)).length, 200);
 });

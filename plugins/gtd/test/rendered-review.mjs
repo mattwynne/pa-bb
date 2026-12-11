@@ -412,7 +412,7 @@ try {
       const method = new URL(route.request().url()).pathname.split('/').at(-1), input = route.request().postDataJSON();
       if (method === 'readInStep') return inStep.value === 'error'
         ? route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } })
-        : route.fulfill({ json: { ok: true, result: inStepView(['holds', 'long', 'note-edits'].includes(inStep.value) ? inStep.value : 'agree') } });
+        : route.fulfill({ json: { ok: true, result: inStepView(['holds', 'long', 'note-edits', 'replaced'].includes(inStep.value) ? inStep.value : 'agree') } });
       if (method === 'readThreadLinks') return route.fulfill({ json: { ok: true,
         result: Object.fromEntries(input.threadIds.map(id => [id, threadLink(id)])) } });
       if (native) return route.continue();

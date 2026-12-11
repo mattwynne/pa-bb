@@ -199,7 +199,7 @@ export const inStepView = z.object({
   notListed: z.array(z.enum(['projects', 'areas', 'people'])),
   overdue: z.array(z.object({ job: z.string(), okAt: time.nullable(), words: z.string() }).strict()),
   // Information, not holds: an edit typed in a note that GTD's own later change replaced, listed for seven days.
-  dropped: z.array(z.object({ owner: z.literal('project'), id: z.string(), name: z.string(), field: z.string().max(64), typed: z.string(),
+  dropped: z.array(z.object({ owner: z.literal('project'), id: z.string(), name: z.string(), field: z.string().max(64), typed: z.string().max(256),
     at: time, words: z.string(), href: z.string() }).strict()),
   jobs: z.array(z.object({ job: z.string(), intervalMs: time, startedAt: time.nullable(), finishedAt: time.nullable(),
     covered: z.number().int().nullable(), ms: time.nullable(), result: z.string().nullable(), okAt: time.nullable(), overdue: z.boolean() }).strict()),

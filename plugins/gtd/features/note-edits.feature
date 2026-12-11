@@ -236,6 +236,7 @@ Feature: An Area or defer date typed into a Project note is taken in
       Then "Replace the dishwasher" is filed under "Garden"
       And its note says "Areas/Garden.md"
       And the out-of-step view shows nothing for "Replace the dishwasher"
+      And the out-of-step view lists no replaced edit for "Replace the dishwasher"
 
   Rule: A value GTD replaced, back in the note, is held in case it is an old copy of the note
 
@@ -366,7 +367,7 @@ Feature: An Area or defer date typed into a Project note is taken in
       And GTD has looked at the note
       Then the out-of-step view lists the Areas typed in "Replace the dishwasher"'s note, "Budget", as replaced today, saying:
         """
-        GTD replaced the Areas typed in the project note, Budget, because its own change came later. To keep them, file the project under them in GTD.
+        GTD replaced the Areas in the project note, Budget, because its own change came later. To keep them, file the project under them in GTD.
         """
       And GTD and Obsidian still agree
 
@@ -376,7 +377,7 @@ Feature: An Area or defer date typed into a Project note is taken in
       And GTD has looked at the note
       Then the out-of-step view lists the defer date typed in "Book summer camp"'s note, "2027-05-01", as replaced today, saying:
         """
-        GTD replaced the defer date typed in the project note, 2027-05-01, because its own change came later. To keep it, defer the project to that date in GTD.
+        GTD replaced the defer date in the project note, 2027-05-01, because its own change came later. To keep it, defer the project to that date in GTD.
         """
 
     Scenario: The entry clears itself after seven days
