@@ -38,7 +38,7 @@ import { sqliteCheckStore } from '../adapters/check-sqlite.ts';
 import { inStep } from '../application/in-step.ts';
 import { sqliteInStepStore } from '../adapters/in-step-sqlite.ts';
 import { GtdError } from '../core/model.ts';
-import { linkedThreads, perThread, threadLinkRecord } from '../application/thread-links.ts';
+import { linkedThreadList, linkedThreads, perThread, threadLinkRecord, type ThreadLinkTarget } from '../application/thread-links.ts';
 import { bbThreads, copyOf } from '../core/thread-references.ts';
 import { sqliteThreadLinkStore, sqliteThreadStarts } from '../adapters/thread-link-sqlite.ts';
 import type { BackendSelection } from '../core/model.ts';
@@ -121,12 +121,15 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const threadStarts = sqliteThreadStarts(db);
   const threadLock = perThread();
   const threadBb = bbThreads(guarded.sdk, bb.pluginId);
-  const changedLinks = (threadIds: string[]) => bb.rpc.experimental_invalidate(threadIds.map(id => `thread-link:${id}`));
-  /** The threads linked to a Project or Area, from GTD's record. */
-  const linked = linkedThreads({ record: threadLinks, references: target => {
+  // A change to a thread's link or copy changes that thread's link and the lists of threads on the pages.
+  const changedLinks = (threadIds: string[]) => bb.rpc.experimental_invalidate([...threadIds.map(id => `thread-link:${id}`), 'thread-links']);
+  const linkPorts = { record: threadLinks, references: (target: ThreadLinkTarget) => {
     const id = target.kind === 'project' ? localProject(target)?.project.id : localArea(target)?.area.id;
     return id ? [id, ...(target.kind === 'project' ? catalog.aliases(id) : areaCatalog.aliases(id))] : [];
-  } });
+  } };
+  /** The threads linked to a Project or Area, from GTD's record; and the list a page and its read tool show. */
+  const linked = linkedThreads(linkPorts);
+  const linkedList = linkedThreadList(linkPorts);
   const threadRecord = threadLinkRecord({ record: threadLinks, bb: threadBb, clock: Date.now, starts: threadStarts, changed: changedLinks, lock: threadLock,
     log: bb.log, known: link => !!(link.kind === 'project' ? localProject(link) : ready.areas() && localArea(link)) });
   const listening = writes.lifetime;
@@ -200,6 +203,6 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     projectList.stop();
     areas.stop();
   });
-  return { jobs, linked, threadLinks, threadStarts, threadLock, threadBb, threadRecord, changedLinks, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock };
+  return { jobs, linked, linkedList, threadLinks, threadStarts, threadLock, threadBb, threadRecord, changedLinks, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock };
 }
 export type Gtd = Awaited<ReturnType<typeof compose>>;

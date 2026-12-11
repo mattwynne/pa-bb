@@ -1,10 +1,12 @@
 type Ref = { source: string; id: string };
 type Target = Ref & { kind: LinkKind };
+/** A Project or Area, by the reference a caller gave. */
+export type ThreadLinkTarget = Target;
 type BeforeWrite = () => void | boolean | Promise<void | boolean>;
 
 /**
  * A Project's or Area's conversations are of two kinds: email correspondence and BB threads. GTD owns the link to each.
- * BB owns the thread itself; GTD keeps a copy of just enough of it to list it without asking BB (ADR 0016).
+ * BB owns the thread itself; GTD keeps a copy of just enough of it to list it without asking BB (ADR 0015).
  */
 export type LinkKind = 'project' | 'area';
 /** A thread's link to a Project or Area, by the reference GTD wrote or BB held when GTD imported its links. */
@@ -146,9 +148,10 @@ export function threadLinkOperations(ports: ThreadLinkPorts) {
         }, true);
       } catch { /* The association logs unconfirmed results. */ }
     }, true),
-    /** Link a thread to a Project, or remove its link. A manual change supersedes any suggestion. */
-    associate: ({ threadId, project }: { threadId: string; project: Ref | null }, signal: AbortSignal) =>
-      changeLink(threadId, () => associate(threadId, project && { ...project, kind: 'project' }, signal, () => suggestions().suppress(threadId))),
+    /** Link a thread to a Project or an Area, or remove its link with `project` null. A manual change supersedes any suggestion. */
+    associate: ({ threadId, project, area }: { threadId: string; project?: Ref | null; area?: Ref }, signal: AbortSignal) =>
+      changeLink(threadId, () => associate(threadId, area ? { ...area, kind: 'area' } : project ? { ...project, kind: 'project' } : null, signal,
+        () => suggestions().suppress(threadId))),
     /** Each thread's link, from GTD's record, by the ID GTD has for its Project or Area now. */
     read(threadIds: string[]) {
       if (!record.imported()) throw new Error('GTD has not recorded its thread links yet.');
@@ -215,6 +218,26 @@ export const linkedThreads = (ports: LinkedThreadPorts) => (target: Target) => {
   return { source: target.source, references, threads: ports.record.linkedTo(target.kind, target.source, references) };
 };
 export type LinkedThreads = ReturnType<typeof linkedThreads>;
+
+/** One of a Project's or Area's threads, as GTD's copy shows it. */
+export type LinkedThread = { threadId: string; title: string; archived: boolean; createdAt: number };
+/**
+ * The threads a Project's or Area's page lists, and its read tool answers: each once, open ones first, then archived, each
+ * newest first. An Area's list leaves out a thread that is also linked to a Project, which the Project lists.
+ */
+export const linkedThreadList = (ports: LinkedThreadPorts & { record: Pick<ThreadLinkStore, 'links'> }) => {
+  const linked = linkedThreads(ports);
+  return (target: Target): LinkedThread[] => {
+    const { threads } = linked(target);
+    const projects = new Set(target.kind === 'area'
+      ? ports.record.links(threads.map(thread => thread.threadId)).filter(link => link.kind === 'project').map(link => link.threadId) : []);
+    const list = new Map<string, LinkedThread>();
+    for (const { threadId, title, archived, createdAt } of threads)
+      if (!projects.has(threadId) && !list.has(threadId)) list.set(threadId, { threadId, title, archived, createdAt });
+    return [...list.values()].sort((left, right) => Number(left.archived) - Number(right.archived) || right.createdAt - left.createdAt
+      || (left.threadId < right.threadId ? -1 : 1));
+  };
+};
 
 const day = 24 * 60 * 60_000;
 /** How many recorded threads each scheduled pass refreshes: one BB call. */

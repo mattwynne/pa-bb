@@ -13,6 +13,12 @@ export const reference = z.object({
 }).strict();
 export const threadTarget = reference.extend({ kind: z.enum(['project', 'area']) });
 export const threadSuggestionInput = z.object({ threadId: z.string().min(1).max(128) }).strict();
+/** A Project or Area whose threads to list, by the exact kind, source and id GTD's inventory returned. */
+export const linkedThreadsInput = threadTarget.describe('The Project or Area, as gtd_list_projects or gtd_list_areas returned it.');
+/** One linked thread as GTD's copy shows it; BB owns the thread. */
+export const linkedThreadList = z.array(z.object({
+  threadId: z.string(), title: z.string(), archived: z.boolean(), createdAt: z.number(),
+}).strict());
 export const threadSuggestion = threadTarget.extend({ title: z.string().min(1).max(240) });
 export const decideThreadSuggestionInput = threadSuggestionInput.extend({
   target: threadTarget, decision: z.enum(['accept', 'dismiss']),
@@ -292,6 +298,9 @@ export const rpcContract = defineRpcContract({
     output: z.record(z.string(), z.object({ project: z.unknown().optional(), area: z.unknown().optional() })),
     tags: ({ threadIds }) => threadIds.map(id => `thread-link:${id}`),
   },
+  // The threads of a Project or Area, from GTD's record; until GTD has imported the links BB held, that it waits.
+  readLinkedThreads: { input: linkedThreadsInput, output: z.union([linkedThreadList, z.object({ waiting: z.literal('thread_links') }).strict()]),
+    tags: () => ['thread-links'] },
   readThreadSuggestion: { input: threadSuggestionInput, output: threadSuggestion.nullable(),
     tags: ({ threadId }) => [`thread-suggestion:${threadId}`] },
   decideThreadSuggestion: { input: decideThreadSuggestionInput, output: z.null() },

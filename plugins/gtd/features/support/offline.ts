@@ -82,6 +82,7 @@ export const classification: Record<string, Entry> = {
   'rpc:createProject': changes(fx => ({ source: fx.source, name: 'Offline project', operationId: randomUUID() })),
   'rpc:associate': needs('bb', THREAD, fx => ({ threadId: thread, project: project(fx) })),
   'rpc:readThreadLinks': needs('bb', THREAD, () => ({ threadIds: [thread] })),
+  'rpc:readLinkedThreads': shows(fx => ({ kind: 'project', ...project(fx) })),
   'rpc:readThreadSuggestion': needs('bb', 'reads the thread to suggest a Project', () => ({ threadId: thread })),
   'rpc:decideThreadSuggestion': needs('bb', THREAD, fx => ({ threadId: thread, target: { kind: 'project', ...project(fx) }, decision: 'dismiss' })),
   'rpc:changeProject': changes(fx => ({ ...project(fx), change: { kind: 'rename', name: 'Paint the gate' } })),
@@ -138,6 +139,7 @@ export const classification: Record<string, Entry> = {
   'tool:gtd_create_project_thread': needs('bb', 'starts a BB thread', fx => ({ ...project(fx), requestId: randomUUID() })),
   'tool:gtd_create_area_thread': needs('bb', 'starts a BB thread', fx => ({ ...area(fx), requestId: randomUUID() })),
   'tool:gtd_link_thread': needs('bb', THREAD, fx => ({ threadId: thread, project: project(fx) })),
+  'tool:gtd_list_linked_threads': shows(fx => ({ kind: 'project', ...project(fx) })),
   'tool:gtd_read_thread_suggestion': needs('bb', 'reads the thread to suggest a Project', () => ({ threadId: thread })),
   'tool:gtd_decide_thread_suggestion': needs('bb', THREAD, fx => ({ threadId: thread, target: { kind: 'project', ...project(fx) }, decision: 'dismiss' })),
 
