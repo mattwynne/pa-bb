@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
@@ -12,9 +12,12 @@ import { noteOperationId } from '../core/operation-id.ts';
 import { sameValues, type ActionValues, type BoundAction } from '../domain/action.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
-import { bindingId, productionActionRegistry, sameIdentity, projectIdKey, type Attempt, type Binding, type HoldReason, type Registry } from './project-action-registry.ts';
+import { bindingId, bindingOf, ownerKind, productionActionRegistry, sameIdentity, projectIdKey, type Attempt, type Binding, type HoldReason,
+  type OwnerKind, type Registry } from './project-action-registry.ts';
+import { digest } from '../core/digest.ts';
+import { Hold, Later, reason } from './owner-holds.ts';
 import { pathKey } from '../core/path-key.ts';
-import { areaFromNote, noteConflict, noteEvidence, rpcDeclined, projectFromNote, projectPlace, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
+import { areaFromNote, noteEvidence, rpcDeclined, projectFromNote, projectPlace, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
 import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from './project-sqlite.ts';
 import type { ImportedArea, SqliteAreas } from './area-sqlite.ts';
 import type { AreaState } from '../application/areas.ts';
@@ -23,7 +26,7 @@ import { frontLimit, minuteBatch, rotationPage, rotationResumes } from '../appli
 import { ownWrites } from '../application/own-writes.ts';
 import { todoLook, type LookOwner } from '../application/todo-look.ts';
 import { changeCheck, counterTime, sweepLimit, sweepTime } from '../application/change-check.ts';
-import { normalizedTodo, observeTodo, plainTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
+import { normalizedTodo, observeTodo, plainTodo, renderTodo, todoNewline } from './todo-section.ts';
 
 const hash = noteEvidence.shape.hash;
 const declaredAreaId = /^area[-_][a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
@@ -37,11 +40,7 @@ const noteSnapshot = noteEvidence.extend({ section: z.string().max(16000), secti
   sectionNewline: z.enum(['\n', '\r\n']).optional(),
 }).refine(note => !note.sectionMissing || note.section === '' && note.sectionNewline !== undefined);
 const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unwrap(), hash, previousHash: hash.nullable() });
-const digest = (input: unknown) => createHash('sha256').update(JSON.stringify(input)).digest('hex');
 type Selection = { vaultId: string; projectsFolder: string; areasFolder: string };
-class Hold extends Error { constructor(readonly reason: HoldReason) { super(reason); } }
-/** The note changed between the minute's look and GTD's read of it: left, with no hold, for the next look. */
-class Later extends Error { constructor(readonly generation: string) { super('later'); } }
 type Request = { id: string; generation: string; fingerprint: string; state: 'pending' | 'applied' | 'unchanged' | 'needs_attention' | 'local';
   action_id: string; effect: string; save_id: string | null };
 type Status = 'todo' | 'in_progress' | 'done';
@@ -51,8 +50,6 @@ type Change = ActionChange | { operation: 'editById'; actionId: string; status: 
 type Direct = Exclude<ActionCommand, { kind: 'reconcile' }>;
 type LegacyEvidence = { held: boolean; revision: string };
 type Selected = Pick<Binding, 'source' | 'root' | 'projectsFolder' | 'areasFolder'>;
-type OwnerKind = ActionTarget['kind'];
-const ownerKind = (binding: Binding): OwnerKind => binding.kind ?? 'project';
 type Review = { binding: Binding; note: z.infer<typeof noteSnapshot>; values: ActionValues[];
   legacyRevision: string; identityRevision: string };
 /** How many owners a page of `status` and of `sync` on request shows. */
@@ -78,19 +75,8 @@ const overlap = (a: string, b: string) => a === b || a.startsWith(b + '/') || b.
 function touches(ownerPath: string, path: string) {
   return [ownerPath, ownerPath.slice(0, -3)].some(value => overlap(pathKey(value), pathKey(path)));
 }
-function reason(error: unknown): HoldReason {
-  if (error instanceof Hold) return error.reason;
-  if (error instanceof TodoSectionError) return error.reason === 'gtd_fault' ? 'gtd_fault' : 'section';
-  return noteConflict(error) ? 'conflict' : 'unavailable';
-}
 function tryRender(base: Registry['baseline'], items: BoundAction[]) {
   try { return renderTodo(base, items); } catch { return plainTodo(items, base.newline); }
-}
-function bindingOf(row: Registry): Binding {
-  const { source, root, projectsFolder, areasFolder, path, fingerprint } = row;
-  const target = { source, root, projectsFolder, areasFolder, path };
-  return row.kind === 'area' ? { ...target, kind: 'area', areaId: row.areaId, fingerprint }
-    : { ...target, projectId: row.projectId, fingerprint };
 }
 
 /** Taking in an Area or defer date typed into a Project note (Plan 058), which the scheduled look drives. */

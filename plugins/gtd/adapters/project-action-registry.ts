@@ -7,6 +7,9 @@ type Db = ReturnType<BbPluginApi['storage']['database']>;
 export type Binding = { source: string; root: string; projectsFolder: string; areasFolder: string; path: string; fingerprint: string } &
   ({ kind?: 'project'; projectId: string } | { kind: 'area'; areaId: string; undeclared?: true });
 export const bindingId = (binding: Binding) => binding.kind === 'area' ? binding.areaId : binding.projectId;
+/** Whether an owner is a Project's or an Area's. Owners from before Areas had owners are Projects'. */
+export type OwnerKind = NonNullable<Binding['kind']>;
+export const ownerKind = (binding: Binding): OwnerKind => binding.kind ?? 'project';
 /** Whether a note's properties carry this binding's identity. An Area GTD identified without an `id` in its note has none. */
 export const sameIdentity = (binding: Binding, properties: Record<string, unknown>) =>
   binding.kind === 'area' && binding.undeclared ? properties.id === undefined : properties.id === bindingId(binding);
@@ -26,6 +29,13 @@ const pilot = (db: Db) => exists(db, 'gtd_production_owner')
   ? db.prepare<[], { checkpoint: string }>('SELECT checkpoint FROM gtd_production_owner WHERE slot = 1').get() : undefined;
 const decode = ({ checkpoint }: { checkpoint: string }) => JSON.parse(checkpoint) as Registry;
 export const projectIdKey = (id: string) => id.toLowerCase();
+/** The binding an owner row records: where its note is, and whose it is. */
+export function bindingOf(row: Registry): Binding {
+  const { source, root, projectsFolder, areasFolder, path, fingerprint } = row;
+  const target = { source, root, projectsFolder, areasFolder, path };
+  return row.kind === 'area' ? { ...target, kind: 'area', areaId: row.areaId, fingerprint }
+    : { ...target, projectId: row.projectId, fingerprint };
+}
 
 export function productionActionRegistry(db: Db) {
   const write = (row: Registry) => db.prepare(`INSERT INTO gtd_production_owners
