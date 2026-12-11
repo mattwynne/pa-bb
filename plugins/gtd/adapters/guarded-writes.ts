@@ -45,8 +45,6 @@ export function guardedWrites({ sdk, dispatch, registry, serial, pending, checke
   serial: <T>(generation: string, run: () => Promise<T>) => Promise<T>;
   pending: OwnerActions['requests']['pending']; checkedSnapshot: OwnerNotes['checkedSnapshot'];
   observe: TodoDelivery['observe']; recordHold: TodoDelivery['recordHold'] }) {
-  // Never read: a fault found and left in Plan 063.
-  const enteredWrites = new Set<{ source: string; path: string; destination?: string }>();
   const moveFence = (source: string, path: string, ownPlan?: string) =>
     registry.activeBindings(source).some(row => row.move_destination && row.move_plan !== ownPlan &&
       (touches(row.path, path) || touches(row.move_destination, path)));
@@ -66,11 +64,7 @@ export function guardedWrites({ sdk, dispatch, registry, serial, pending, checke
       const touching = bindings.filter(row => row.kind === 'area' && !destination
         ? pathKey(row.path) === pathKey(path) : touches(row.path, path) || destination && touches(row.path, destination));
       const signal = options.signal ?? AbortSignal.timeout(30_000);
-      if (!touching.length) {
-        const entered = { source: vaultId, path, destination };
-        enteredWrites.add(entered);
-        try { return await call(); } finally { enteredWrites.delete(entered); }
-      }
+      if (!touching.length) return await call();
       const row = touching.length === 1 ? registry.activePath(vaultId, pathKey(path)) : undefined;
       const allowed = options.method === 'writeProperties' && propertyWriter.safeParse(raw).success ||
         options.method === 'writeProperties' && deferDateWriter.safeParse(raw).success;
