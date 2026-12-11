@@ -1,4 +1,4 @@
-@installation @wip
+@installation
 Feature: A Project note moved to another status folder in Obsidian changes the Project's status
   When the owner moves a Project's note into another status folder in Obsidian, the Project's status changes in GTD, so he
   can do a review by dragging notes around. The folder is the status. GTD follows the note by the ID it declares and
@@ -198,7 +198,7 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
     Scenario: A folder of the owner's already beside the note's new place is never merged into
       Given the owner keeps a folder "Projects/Someday/Paint the fence" of his own
       When the owner moves the note "Paint the fence" to the Someday folder in Obsidian
-      And GTD has looked at the note
+      And GTD has looked at the note, which it holds
       Then "Paint the fence" is Someday
       And its folder of supplementary notes is "Projects/Active/Paint the fence"
       And the folder "Projects/Someday/Paint the fence" holds only the owner's own notes
@@ -274,7 +274,7 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
     Scenario: A note dragged into another Project's folder of supplementary notes is shown as missing, as before
       Given "Learn the ukulele" has a folder of supplementary notes
       When the owner moves the note "Paint the fence" into "Projects/Someday/Learn the ukulele" in Obsidian
-      And GTD has looked at the note
+      And GTD has looked at the note, which it holds
       Then "Paint the fence" is Active
       And its note is "Projects/Someday/Learn the ukulele/Paint the fence.md", as the owner left it
       And the out-of-step view says the note of "Paint the fence" is missing

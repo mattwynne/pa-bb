@@ -6,7 +6,7 @@ import { ConversationsUnreadable, LIMIT, sections, type Conversation, type Conve
 import { correspondenceSections, renderSection, sectionEntries } from '../core/correspondence.ts';
 import { shownInNote } from '../domain/conversation-note.ts';
 import type { ProjectState } from '../application/projects.ts';
-import { noteKey, noteName, type NoteField, type ProjectionEdits } from '../application/note-edits.ts';
+import { noteKey, noteName, type NoteField, type Place, type ProjectionEdits } from '../application/note-edits.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { relationshipTable, relationshipsHeading, renderRelationships, sameRelationships } from '../core/relationships.ts';
 import { pathKey } from '../core/path-key.ts';
@@ -14,7 +14,7 @@ import { standardText } from '../core/standard-section.ts';
 import type { SqliteAreas } from './area-sqlite.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import { noteSection } from '../contract.ts';
-import { areaLookup, areaNames, noteConflict, noteEvidence, projectFromNote, readVaultInventory, unknownMethod, vaultRpc } from './obsidian.ts';
+import { areaLookup, areaNames, noteConflict, noteEvidence, projectFromNote, projectPlace, readVaultInventory, unknownMethod, vaultRpc } from './obsidian.ts';
 
 /** The vault operations the projection needs. Paths are vault-relative. */
 export interface ProjectVault {
@@ -49,7 +49,8 @@ export interface ProjectOwners {
 export type Layout = { root: string; projectsFolder: string; areasFolder: string };
 export type ProjectionItem = { project: ProjectState; generation: string; path: string | null; body?: string | null; areasRead?: boolean };
 export type AreaProjectionItem = { area: AreaState; generation: string; path: string };
-export type ProjectionResult = { id: string; path: string; changed: number } | { id: string; failure: string };
+/** A held Project's `found` is where the projector found its note when that is not where GTD last knew it. */
+export type ProjectionResult = { id: string; path: string; changed: number } | { id: string; failure: string; found?: string };
 /** An Area whose companion folder GTD has still to make, beside its note. */
 export type FolderProjectionItem = { id: string; path: string };
 /** A Project or Area whose roles changed: the table GTD last wrote or imported, and its rows now. */
@@ -139,10 +140,13 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
   areas?: Pick<SqliteAreas, 'pathOf' | 'aliasOwner' | 'claim' | 'landed' | 'areaAt' | 'formerPaths' | 'isArea'>, edits?: ProjectionEdits) {
   const projectRoot = posix.join(layout.root, layout.projectsFolder);
   const areaRoot = posix.join(layout.root, layout.areasFolder);
+  // Where the Project being projected has its note, when the owner moved it from where GTD last knew it.
+  let found: string | undefined;
   return Object.assign(async function project(items: ProjectionItem[], signal: AbortSignal): Promise<ProjectionResult[]> {
     const results: ProjectionResult[] = [];
     // One scan serves every Project that needs no change. Any write refreshes it.
     let scan: Scanned | undefined;
+    found = undefined;
     // The latest GTD change when the scan was read: a name the scan shows was on the note after GTD's changes up to it.
     const scanned = async (): Promise<Scanned> => {
       const mark = edits?.mark();
@@ -150,15 +154,17 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     };
     for (const item of items) {
       if (signal.aborted) break;
+      found = undefined;
       try {
         const result = await owners.hold(item.generation, async () => projectOne(item, scan ??= await scanned(), signal));
         if (result.changed) scan = undefined;
         results.push({ id: item.project.id, ...result });
       } catch (error) {
         scan = undefined;
-        results.push({ id: item.project.id, failure: error instanceof ProjectionHold ? error.reason : 'unavailable' });
+        results.push({ id: item.project.id, failure: error instanceof ProjectionHold ? error.reason : 'unavailable', ...(found ? { found } : {}) });
       }
     }
+    edits?.flush();
     return results;
   }, { check, areas: projectAreas, folders: projectFolders, roles: projectRoles, people: projectPeople, standards: projectStandards,
     conversations: projectConversations });
@@ -395,7 +401,10 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     const notes = new Map(scan.notes.map(note => [note.path, note]));
     const entries = new Set([...scan.folders, ...scan.notes.map(note => note.path)]);
     const keys = new Set([...entries].map(pathKey));
+    // Once GTD takes in moved notes (Plan 060), a note in a folder of the owner's own directly in Projects is followed too.
+    const placeOf = (path: string) => projectPlace(projectRoot, path, keys);
     const projectNotes = scan.notes.filter(note => {
+      if (edits) return placeOf(note.path) !== null;
       const parsed = projectFromNote(projectRoot, note.path);
       return parsed && parsed !== 'invalid';
     });
@@ -404,12 +413,37 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     let current = lastPath && notes.get(lastPath)?.properties.id === project.id ? lastPath : matches[0]?.path;
     // A projected note that cannot be found is held, never recreated beside a moved original.
     if (!current && lastPath) throw new ProjectionHold('note_missing');
+    if (current && lastPath && current !== lastPath) found = current;
     // A path is taken by another note, its companion folder, or an earlier link to another Project.
     // Changing only letter case keeps the note's own path.
     const own = new Set([current, lastPath].filter(path => !!path).flatMap(path => [pathKey(path!), pathKey(stem(path!))]));
     const occupied = (path: string) => keys.has(pathKey(path)) && !own.has(pathKey(path)) ||
       (aliasOwner(path) ?? project.id) !== project.id;
     const mark = edits?.mark();
+    // The note's folder is the Project's status (Plan 060): a status folder the owner moved it to is taken in, and a
+    // folder of the owner's own, a held move, or a first look in Done keeps the note where it is.
+    let keepFolder: string | undefined, replacedStatus: Place | undefined, settled = true;
+    const place = current && edits ? placeOf(current) : null;
+    if (current && edits && place) {
+      const folder = lastPath && posix.dirname(lastPath);
+      const folderKept = !folder || folder === projectRoot || scan.folders.some(path => pathKey(path) === pathKey(folder));
+      const decision = edits.status(project, place, folderKept);
+      if (decision.kind === 'take_in') {
+        const note = await vault.note(current, signal);
+        if (note?.properties.id !== project.id) throw new ProjectionHold('changed');
+        const taken = await edits.takeStatus(project, decision.status, current, note.properties, signal);
+        if (taken === 'changed') throw new ProjectionHold('changed');
+        if (taken === 'waiting') settled = false;
+        else project = taken;
+      } else if (decision.kind === 'hold') {
+        edits.holdStatus(project, place, decision.reason);
+        settled = false;
+      } else if (decision.kind === 'own' || decision.kind === 'standing') settled = false;
+      else if (decision.kind === 'same') edits.sawStatus(project, scan.mark);
+      else if (decision.kind === 'gtd' && decision.listed) replacedStatus = place;
+      if (!settled) keepFolder = posix.dirname(current);
+    }
+    const placed = project;
     // The note's name is the Project's (Plan 059): a name the owner gave it is taken in, or kept as it is while held.
     let keep: string | undefined, replaced: string | undefined;
     if (current && edits) {
@@ -417,12 +451,12 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       if (decision.kind === 'take_in') {
         const note = await vault.note(current, signal);
         if (note?.properties.id !== project.id) throw new ProjectionHold('changed');
-        const folder = posix.dirname(target(project, current, scan.folders));
+        const folder = posix.dirname(target(project, current, scan.folders, undefined, keepFolder));
         const taken = edits.takeName(project, name, title => !occupied(`${folder}/${title}.md`) && !occupied(`${folder}/${title}`));
         // GTD renamed the Project while the note was read: the next pass decides again, and the later change wins.
         if (taken === 'changed') throw new ProjectionHold('changed');
         project = taken ?? project;
-        if (project === item) keep = current;
+        if (project === placed) keep = current;
       } else if (decision.kind === 'hold') {
         edits.holdName(project, name, decision.reason);
         keep = current;
@@ -431,13 +465,14 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       else if (decision.kind === 'same') edits.saw(project, scan.mark);
       else if (decision.kind === 'gtd' && decision.listed) replaced = name;
     }
-    const destination = target(project, current, scan.folders, keep);
+    const destination = target(project, current, scan.folders, keep, keepFolder);
     if (current !== destination && (occupied(destination) || occupied(stem(destination))))
       throw new ProjectionHold('destination_occupied');
     if (!current) {
       await vault.create(destination, noteText(project, body), signal);
       if (edits && areas) edits.written(project, { area: areaField(project), defer: project.deferUntil ?? undefined }, mark!);
       edits?.named(project, project.title, mark!);
+      edits?.placed(project, placeOf(destination), mark!);
       await owners.rebind(generation, destination, signal);
       return { path: destination, changed: 1 };
     }
@@ -453,24 +488,36 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     // The folder beside the path GTD last knew is the Project's; one beside the note's new name is only when no other
     // Project has, or had, that name there.
     const ownFolder = (path: string | null | undefined): path is string => !!path && (path === lastPath || (aliasOwner(path) ?? project.id) === project.id);
-    const exact = [current, lastPath].find(path => ownFolder(path) && entries.has(stem(path)));
-    const companion = exact ? stem(exact) : scan.folders.find(folder => [current, lastPath].some(path => ownFolder(path) &&
+    // The folder beside where GTD last knew the note comes first: a folder already beside the note where the owner moved
+    // it is someone else's, and stays as it is.
+    const exact = [lastPath, current].find(path => ownFolder(path) && entries.has(stem(path)));
+    const companion = exact ? stem(exact) : scan.folders.find(folder => [lastPath, current].some(path => ownFolder(path) &&
       pathKey(folder) === pathKey(stem(path))));
     if (companion && (exact ? companion !== stem(destination) : pathKey(companion) !== pathKey(stem(destination)))) {
-      if (occupied(stem(destination)) && pathKey(companion) !== pathKey(stem(destination))) throw new ProjectionHold('destination_occupied');
+      if ((occupied(stem(destination)) || keys.has(pathKey(stem(destination)))) && pathKey(companion) !== pathKey(stem(destination)))
+        throw new ProjectionHold('destination_occupied');
       await vault.move(companion, stem(destination), 'folder', undefined, signal);
       changed++;
     }
     if (!keep) edits?.named(project, posix.basename(destination, '.md'), mark!, replaced);
+    if (settled) edits?.placed(project, placeOf(destination), mark!, replacedStatus);
     changed += await fields(project, destination, notes.get(current)!.properties, scan, areasRead, signal);
     await owners.rebind(generation, destination, signal);
     return { path: destination, changed };
   }
 
-  /** Where a Project's note belongs: its status folder, under its title, or under the note's own name when `keep` names it. */
-  function target(project: ProjectState, current: string | undefined, folders: string[], keep?: string) {
+  /**
+   * Where a Project's note belongs: its status folder, or `keepFolder`, under its title, or under the note's own name
+   * when `keep` names it.
+   */
+  function target(project: ProjectState, current: string | undefined, folders: string[], keep?: string, keepFolder?: string) {
     const parsed = current ? projectFromNote(projectRoot, current) : null;
     const name = keep ? posix.basename(keep, '.md') : project.title;
+    if (keepFolder !== undefined && current) {
+      const same = keep ? keep === current : parsed && parsed !== 'invalid' ? parsed.title === project.title
+        : posix.basename(current, '.md') === project.title;
+      return same ? current : `${keepFolder}/${name}.md`;
+    }
     if (parsed && parsed !== 'invalid' && parsed.status === project.status && (keep ? keep === current : parsed.title === project.title)) return current!;
     const folder = parsed && parsed !== 'invalid' && parsed.status === project.status ? posix.dirname(current!) : statusFolder(project.status, folders);
     return `${folder}/${name}.md`;
@@ -574,6 +621,7 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     // Once GTD takes in note edits, a note's Area or defer date that differs from GTD's is an edit: taken in on the next
     // look, or held for a reason the out-of-step view shows. It is reported only by that reason.
     const held = edits && areas ? edits.holds() : undefined;
+    const keys = new Set([...scan.folders, ...scan.notes.map(note => note.path)].map(pathKey));
     for (const { project, path, areasRead } of projects) {
       const note = notes.get(path);
       const add = (reason: string) => problems.push({ id: project.id, reason });
@@ -583,7 +631,10 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       // A companion folder away from its note means an earlier move stopped part-way. One beside the note in another
       // letter case is the note's own, and a note whose name GTD holds keeps that name.
       const besideNote = scan.folders.some(folder => pathKey(folder) === pathKey(stem(path)));
-      if (target(project, path, scan.folders, held?.get(project.id)?.name ? path : undefined) !== path ||
+      // A note in another folder than its status's is a move: taken in on the next look, or held for its reason.
+      const place = held ? projectPlace(projectRoot, path, keys) : null;
+      const keepFolder = place !== null && place !== project.status ? posix.dirname(path) : undefined;
+      if (target(project, path, scan.folders, held?.get(project.id)?.name ? path : undefined, keepFolder) !== path ||
           unique && !besideNote && companions.has(pathKey(project.title)))
         add('note_layout');
       const raw = note.properties['defer-until'];
@@ -659,7 +710,7 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
       marks.projected(result.id, items.find(row => row.project.id === result.id)!.revision, result.path);
       changed += result.changed;
     } else {
-      marks.failed(result.id, result.failure);
+      marks.failed(result.id, result.failure, result.found);
       reasons.add(result.failure);
       failed++;
     }

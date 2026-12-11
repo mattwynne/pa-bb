@@ -14,7 +14,7 @@ import type { ProjectState } from '../application/projects.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
 import { bindingId, productionActionRegistry, sameIdentity, projectIdKey, type Attempt, type Binding, type HoldReason, type Registry } from './project-action-registry.ts';
 import { pathKey } from '../core/path-key.ts';
-import { areaFromNote, noteConflict, noteEvidence, projectFromNote, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
+import { areaFromNote, noteConflict, noteEvidence, projectFromNote, projectPlace, readVaultInventory, relativeFolder, vaultIdSchema, vaultRpc } from './obsidian.ts';
 import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from './project-sqlite.ts';
 import type { ImportedArea, SqliteAreas } from './area-sqlite.ts';
 import type { AreaState } from '../application/areas.ts';
@@ -88,7 +88,8 @@ function bindingOf(row: Registry): Binding {
 export type NoteEditLook = {
   look(owner: { projectId: string; generation: string; source: string; root: string; path: string }, properties: Record<string, unknown>,
     signal: AbortSignal): Promise<void>;
-  urgent(notes: { path: string; properties: Record<string, unknown> }[], limit: number): string[];
+  urgent(notes: { path: string; properties: Record<string, unknown> }[], limit: number,
+    place: (path: string) => ReturnType<typeof projectPlace>): string[];
   passed(): void;
 };
 
@@ -238,8 +239,12 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         !value.folders.includes(folder)) throw new Hold('inventory');
     const paths = new Map<string, typeof value.notes>();
     const identities = new Map<string, typeof value.notes>();
+    // Where a Project note sits: a status folder, or a folder of the owner's own once GTD takes in moved notes (Plan 060).
+    const keys = new Set(value.notes.map(note => pathKey(note.path)));
+    const place = (path: string) => noteEdits ? projectPlace(folder, path, keys) : null;
     for (const entry of value.notes) {
-      if (kind === 'project' && projectFromNote(folder, entry.path) === null) continue;
+      if (kind === 'project' && projectFromNote(folder, entry.path) === null &&
+        (place(entry.path) !== 'own' || typeof entry.properties.id !== 'string')) continue;
       const key = pathKey(entry.path);
       paths.set(key, [...paths.get(key) ?? [], entry]);
       const id = entry.properties.id;
@@ -252,7 +257,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       const key = pathKey(path);
       folders.set(key, [...folders.get(key) ?? [], path]);
     }
-    return { kind, paths, identities, folders, folder, projectRoot, notes: value.notes };
+    return { kind, paths, identities, folders, folder, projectRoot, notes: value.notes, place };
   }
   type Inventory = Awaited<ReturnType<typeof inventory>>;
   function identity(evidence: Inventory, path: string, expectedId?: string, undeclared = false) {
@@ -282,7 +287,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const project = projectFromNote(evidence.projectRoot, path);
     const projectLanding = !!project && project !== 'invalid';
     const area = evidence.kind === 'area' && areaFromNote(evidence.folder, path);
-    const eligible = evidence.kind === 'area' ? !!area && area !== 'invalid' && !projectLanding : projectLanding;
+    const eligible = evidence.kind === 'area' ? !!area && area !== 'invalid' && !projectLanding
+      : projectLanding || evidence.place(path) === 'own';
     if (!eligible || path !== path.normalize('NFC')) throw new Hold('binding');
     const { id, revision: identityRevision } = identity(evidence, path);
     const target = { ...selected, path };
@@ -913,7 +919,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const access = selected && await refreshAccess(selected, true);
     const audited = selected && access ? await audit(selected, access, signal, false, 'project', 0) : undefined;
     if (!audited) return [];
-    return noteEdits.urgent(audited.evidence.notes, ownershipBatchLimit).flatMap(id => {
+    return noteEdits.urgent(audited.evidence.notes, ownershipBatchLimit, audited.evidence.place).flatMap(id => {
       const generation = catalog.generation(id);
       const row = generation ? registry.generation(generation) : undefined;
       return row && row.active && !row.localOnly && ownerKind(row) === 'project' ? [row] : [];

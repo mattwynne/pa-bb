@@ -150,9 +150,11 @@ export function projectOperations(ports: ProjectPorts) {
     }),
     /**
      * Rename, file or change the status of a Project. When it is Done, archive its linked threads; `archive.keep` names the
-     * calling thread, which is never archived, and a caller that names one leaves running turns alone.
+     * calling thread, which is never archived, and a caller that names one leaves running turns alone. `leaveRunning`
+     * leaves running turns alone with no caller to keep: a note moved into Done in Obsidian, with nobody at the keyboard.
      */
-    async change(ref: Ref & { requestId?: string }, change: ProjectChange, signal: AbortSignal, archive?: { keep?: string }) {
+    async change(ref: Ref & { requestId?: string }, change: ProjectChange, signal: AbortSignal,
+      archive?: { keep?: string; leaveRunning?: boolean }) {
       writes.admit(signal);
       if (!catalog.scope()) return ports.blocked();
       return writes.withWrite(async (): Promise<ProjectOutcome & { threads?: ThreadsArchived | 'unconfirmed' }> => {
@@ -162,7 +164,9 @@ export function projectOperations(ports: ProjectPorts) {
         const { id } = outcome.project;
         // A replayed request answers what it did then: archive only a Project that is Done now.
         if (catalog.store.get(id)?.status !== 'done') return outcome;
-        try { return { ...outcome, threads: await ports.archiveThreads({ source: ref.source, id }, signal, archive.keep) }; }
+        try { return { ...outcome, threads: await ports.archiveThreads({ source: ref.source, id }, signal,
+          // No thread has an empty ID: the careful archive, keeping no caller.
+          archive.keep ?? (archive.leaveRunning ? '' : undefined)) }; }
         catch {
           ports.warn('GTD project_done thread_archive_unconfirmed');
           return { ...outcome, threads: 'unconfirmed' };

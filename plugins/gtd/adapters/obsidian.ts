@@ -127,6 +127,20 @@ export function projectFromNote(folder: string, path: string): Project | 'invali
   return text(title) ? { id: path, status, title: title.trim() } : 'invalid';
 }
 
+/**
+ * Where a Project note sits (Plan 060): the status its folder means, or 'own' for a folder of the owner's directly inside
+ * the Projects folder that is neither a status nor a Project's folder of supplementary notes (a note of the same name
+ * beside it). `null` anywhere else: deeper, or inside another Project's folder.
+ */
+export function projectPlace(folder: string, path: string, notes: ReadonlySet<string>): ProjectStatus | 'own' | null {
+  const project = projectFromNote(folder, path);
+  if (project === 'invalid') return null;
+  if (project) return project.status;
+  const directory = posix.dirname(path);
+  if (!immediate(directory, folder) || notes.has(pathKey(directory + '.md')) || !text(posix.basename(path, '.md'))) return null;
+  return 'own';
+}
+
 export function areaFromNote(folder: string, path: string): Area | 'invalid' | null {
   if (!relativeFolder.safeParse(path).success || !path.endsWith('.md') || !within(path, folder)) return 'invalid';
   if (!immediate(path, folder)) return null;

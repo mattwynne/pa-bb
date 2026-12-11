@@ -1,11 +1,14 @@
-import type { ProjectOutcome, ProjectState } from './projects.ts';
+import type { ProjectOutcome, ProjectState, ProjectStatus } from './projects.ts';
 
 /** The two Project fields the owner can change in the note: its Areas and its defer date. */
 export type NoteField = 'area' | 'defer';
 export const noteFields: NoteField[] = ['area', 'defer'];
 export const noteKey: Record<NoteField, string> = { area: 'area', defer: 'defer-until' };
-/** Every field GTD keeps a baseline for: the two the owner types into the note, and the note's name (Plan 059). */
-export type BaselineField = NoteField | 'name';
+/**
+ * Every field GTD keeps a baseline for: the two the owner types into the note, the note's name (Plan 059), and the
+ * status folder it is in (Plan 060).
+ */
+export type BaselineField = NoteField | 'name' | 'status';
 /**
  * A field as GTD last wrote it to the note or took it in: the note's text for it (`null` before GTD first looked) and
  * what it meant. `seen` is the last GTD change GTD knew of when it last found the note unedited. A hold names why an
@@ -30,7 +33,7 @@ export interface NoteFieldStore {
 /** How long the out-of-step view lists an edit GTD's later change replaced. */
 export const droppedMs = 7 * 86_400_000;
 /** A field's name in the out-of-step view's list of replaced edits: an open list of words, for the fields to come too. */
-const droppedField: Record<BaselineField, string> = { area: 'area', defer: 'defer_date', name: 'name' };
+const droppedField: Record<BaselineField, string> = { area: 'area', defer: 'defer_date', name: 'name', status: 'status' };
 const decode = (text: string) => { try { return decodeURIComponent(text); } catch { return text; } };
 /** What the note showed, as the owner reads it: each Area by its name, a date as written, within a short line. */
 export function shown(field: NoteField, raw: unknown) {
@@ -142,6 +145,41 @@ export function decideName({ name, baseline, title, changed }: { name: string; b
   if (baseline.note === null && baseline.held === null) return hold('note_differs_name');
   return { kind: 'take_in' };
 }
+/** Where a Project note sits (Plan 060): the status its folder means, or a folder of the owner's own. */
+export type Place = ProjectStatus | 'own';
+/**
+ * Rule 7's open question, in one place: after the owner puts a note in a folder of his own, a later status change in GTD
+ * moves the note to that status's folder. `false` would leave the note in his folder.
+ */
+export const statusMovesOwnFolder = true;
+type StatusDecision = { kind: 'same' | 'clear' | 'adopt' | 'own' | 'standing' } | { kind: 'hold'; reason: string }
+  | { kind: 'gtd'; listed: boolean } | { kind: 'take_in'; status: ProjectStatus };
+/**
+ * What to do with the folder a Project note is in (Plan 060), by slice 19's rules: the folder GTD last put the note in or
+ * took in is no move, nor is the folder for GTD's own status; when both sides changed the status, the change that
+ * reached GTD later wins. A folder of the owner's own is no status. A move is taken in only when the folder GTD last knew
+ * the note in is still there: otherwise that folder was renamed around the note.
+ */
+export function decideStatus({ place, baseline, status, changed, folderKept }: { place: Place; baseline: Baseline; status: ProjectStatus;
+  changed: number; folderKept: boolean }): StatusDecision {
+  if (place === 'own') return changed > baseline.seen && statusMovesOwnFolder ? { kind: 'gtd', listed: false } : { kind: 'own' };
+  const text = JSON.stringify(place);
+  if (baseline.note !== null && text === baseline.note) return baseline.hold ? { kind: 'clear' } : { kind: 'same' };
+  if (place === status) return { kind: 'adopt' };
+  if (changed > baseline.seen) return { kind: 'gtd', listed: baseline.note !== null };
+  if (baseline.hold && baseline.held === text) return { kind: 'standing' };
+  // A folder renamed is not a move, whenever it happened.
+  if (!folderKept) return hold('status_folder_renamed');
+  if (baseline.note === null && baseline.held === null) return hold('note_differs_status');
+  return { kind: 'take_in', status: place };
+}
+/** The day after a local calendar date. */
+export const dayAfter = (date: string) => new Date(Date.parse(`${date}T12:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+/** A status as the owner reads it, for a move GTD replaced. */
+const statusLabel: Record<ProjectStatus, string> = { active: 'Active', deferred: 'Deferred', someday: 'Someday', done: 'Done' };
+/** How long a note must stay in the Done folder, seen on two looks, before GTD marks its Project Done. */
+export const doneLookMs = 60_000;
+
 /** The title a renamed note gives its Project: its name, or with the lowest number from 2 that is free. */
 export function freeTitle(name: string, free: (title: string) => boolean) {
   for (let n = 1; n < 1000; n++) {
@@ -156,6 +194,13 @@ export type NoteEditPorts = {
   transaction<T>(run: () => T): T;
   defer(input: { requestId: string; id: string; date: string }): ProjectOutcome;
   wake(input: { requestId: string; id: string; status: 'active' }): ProjectOutcome;
+  /** GTD's status command, as the page's status change and Reopen use it. */
+  setStatus(input: { requestId: string; id: string; status: 'active' | 'someday' }): ProjectOutcome;
+  /**
+   * The page's Done operation, archiving the Project's linked threads with it, except a thread with a running turn.
+   * Resolves once the archive has run or failed.
+   */
+  done(input: { requestId: string; id: string }, signal: AbortSignal): Promise<{ state: string }>;
   file(input: { requestId: string; projectId: string; areaIds: string[] }): ProjectOutcome;
   reproject(generation: string): void;
   /** A Project's generation, to send it to be projected. */
@@ -253,13 +298,19 @@ export function noteEdits(ports: NoteEditPorts) {
     }
   }
 
-  // The name each Project's note was last sent to be looked at under, so a name that stands is not looked at every minute.
-  const named = new Map<string, string>();
+  // The name, and the folder, each Project's note was last sent to be looked at under, so one that stands is not looked
+  // at every minute.
+  const named = new Map<string, string>(), placed = new Map<string, string>();
+  // A note GTD has seen in the Done folder once, and when: it marks the Project Done only on a later look, a minute on
+  // (Plan 060). Kept in memory, so the first look after GTD starts never marks a Project Done.
+  const doneSeen = new Map<string, { path: string; at: number }>();
   /**
-   * A note listed under a name GTD did not write or take in is sent to the projector, which decides on the note itself.
-   * A note listed under GTD's own name, never looked at before, is adopted. A copy sharing the ID is the projector's to hold.
+   * A note listed under a name, or in a folder, GTD did not write or take in is sent to the projector, which decides on
+   * the note itself. A note listed under GTD's own name, or in its own status's folder, never looked at before, is
+   * adopted. A note waiting for its second look in the Done folder is sent each minute. A copy sharing the ID is the
+   * projector's to hold.
    */
-  function renamed(notes: { path: string; properties: Record<string, unknown> }[]) {
+  function renamed(notes: { path: string; properties: Record<string, unknown> }[], place: (path: string) => Place | null) {
     const listed = new Map<string, string[]>();
     for (const { path, properties } of notes) if (typeof properties.id === 'string')
       listed.set(properties.id, [...listed.get(properties.id) ?? [], path]);
@@ -267,18 +318,48 @@ export function noteEdits(ports: NoteEditPorts) {
       for (const [id, paths] of listed) {
         const project = ports.project(id);
         if (!project || paths.length !== 1) continue;
+        let send = false;
         const name = noteName(paths[0]!), text = JSON.stringify(name), baseline = fields.get(id, 'name');
-        if (text === baseline.note || text === baseline.held) { named.delete(id); continue; }
-        if (baseline.note === null && baseline.held === null && name === project.title.normalize('NFC')) {
+        if (text === baseline.note || text === baseline.held) named.delete(id);
+        else if (baseline.note === null && baseline.held === null && name === project.title.normalize('NFC'))
           fields.put(id, 'name', { note: text, value: project.title, seen: fields.sequence(), hold: null, held: null, replaced: null });
-          continue;
+        else if (named.get(id) !== text) {
+          named.set(id, text);
+          send = true;
         }
-        if (named.get(id) === text) continue;
-        named.set(id, text);
-        const generation = ports.generation(id);
+        const where = place(paths[0]!), status = fields.get(id, 'status'), at = JSON.stringify(where);
+        if (doneSeen.has(id)) send = true;
+        else if (where === null || at === status.note || at === status.held) placed.delete(id);
+        else if (status.note === null && status.held === null && where === project.status)
+          fields.put(id, 'status', { note: at, value: project.status, seen: fields.sequence(), hold: null, held: null, replaced: null });
+        else if (placed.get(id) !== at) {
+          placed.set(id, at);
+          send = true;
+        }
+        const generation = send ? ports.generation(id) : undefined;
         if (generation) ports.reproject(generation);
       }
     });
+  }
+  const statusCounts = { held: 0, note_differs_status: 0, status_folder_renamed: 0 };
+  /** Record a folder GTD did not take as a move, counting a hold once when it starts. */
+  function holdStatus(project: ProjectState, place: Place, reason: string) {
+    const baseline = fields.get(project.id, 'status');
+    fields.put(project.id, 'status', { ...baseline, hold: reason, held: JSON.stringify(place) });
+    if (baseline.hold === reason) return;
+    statusCounts.held++;
+    if (reason in statusCounts) statusCounts[reason as keyof typeof statusCounts]++;
+  }
+  /** Record the folder a moved note is in as taken in, and the note's defer date as GTD's starting point for that field. */
+  function settleStatus(id: string, status: ProjectStatus, properties: Record<string, unknown>) {
+    fields.undrop(id, droppedField.status);
+    fields.put(id, 'status', { note: JSON.stringify(status), value: status, seen: fields.sequence(), hold: null, held: null, replaced: null });
+    // The status writes or removes the date: whatever the note shows for it now is GTD's to change.
+    const raw = properties[noteKey.defer];
+    fields.undrop(id, droppedField.defer);
+    fields.put(id, 'defer', { note: canonical('defer', raw), value: deferMeaning(raw, ports.date), seen: fields.sequence(), hold: null,
+      held: null, replaced: null });
+    ports.log.info(`GTD note_fields stage=projection outcome=taken_in field=status to=${status}`);
   }
   /** Record a name GTD could not take in, logging a hold once when it starts. */
   function holdName(project: ProjectState, name: string, reason: string) {
@@ -293,7 +374,7 @@ export function noteEdits(ports: NoteEditPorts) {
      * The Projects whose listed fields differ from what GTD last wrote, took in or held, and that GTD has not looked at
      * for these values yet, up to `limit`. The listing only says where to look: the decision is made on the note itself.
      */
-    urgent(notes: { path: string; properties: Record<string, unknown> }[], limit: number) {
+    urgent(notes: { path: string; properties: Record<string, unknown> }[], limit: number, place: (path: string) => Place | null = () => null) {
       // Every note listed with a Project's ID counts, so a copy that shares the ID is looked at once, not every minute.
       const listed = new Map<string, string[][]>();
       for (const { properties } of notes) {
@@ -301,7 +382,7 @@ export function noteEdits(ports: NoteEditPorts) {
         if (typeof id === 'string' && ports.project(id))
           listed.set(id, [...listed.get(id) ?? [], noteFields.map(field => canonical(field, properties[noteKey[field]]))]);
       }
-      renamed(notes);
+      renamed(notes, place);
       const found: string[] = [];
       for (const [id, copies] of listed) {
         if (found.length >= limit) break;
@@ -427,6 +508,84 @@ export function noteEdits(ports: NoteEditPorts) {
         if (replaced === undefined) fields.undrop(project.id, droppedField.name);
         fields.put(project.id, 'name', { note: text, value: project.title, seen: Math.max(mark, baseline.note === text ? baseline.seen : 0),
           hold: null, held: null, replaced: null });
+      },
+      /** What to do with the folder of a Project's note, found by its ID under the owner's lock. */
+      status(project: ProjectState, place: Place, folderKept: boolean) {
+        const decision = decideStatus({ place, baseline: fields.get(project.id, 'status'), status: project.status,
+          changed: fields.changed(project.id, 'status'), folderKept });
+        if (decision.kind !== 'take_in' || decision.status !== 'done') doneSeen.delete(project.id);
+        // A note back in a folder of the owner's own after a held move: the folder it is in is no longer held.
+        const baseline = fields.get(project.id, 'status');
+        if (decision.kind === 'own' && baseline.hold) fields.put(project.id, 'status', { ...baseline, hold: null, held: null });
+        return decision;
+      },
+      holdStatus,
+      /** The note is still in the folder GTD last put it in, as read when `mark` was the latest change: GTD's changes up to it are seen. */
+      sawStatus(project: ProjectState, mark: number | undefined) {
+        const baseline = fields.get(project.id, 'status');
+        if (mark !== undefined && mark > baseline.seen) fields.put(project.id, 'status', { ...baseline, seen: mark });
+      },
+      /**
+       * Take a note's folder in as its Project's status, through the commands the page's status change, Defer and Reopen
+       * use, or for Done through the page's Done operation, which archives the Project's linked threads. Into Deferred
+       * the date is the note's own when it is a future date GTD can read, and otherwise tomorrow. Done is taken in only
+       * on a look at least a minute after the first that found the note there. Returns the changed Project; 'waiting'
+       * for that later look; or 'changed' when the Project or the decision changed since, so the next pass decides again.
+       */
+      async takeStatus(project: ProjectState, status: ProjectStatus, path: string, properties: Record<string, unknown>,
+        signal: AbortSignal): Promise<ProjectState | 'waiting' | 'changed'> {
+        const id = project.id;
+        // Decided again just before the command, with nothing awaited in between.
+        const still = () => {
+          const now = ports.project(id);
+          const decision = now && decideStatus({ place: status, baseline: fields.get(id, 'status'), status: now.status,
+            changed: fields.changed(id, 'status'), folderKept: true });
+          return now?.status === project.status && decision?.kind === 'take_in';
+        };
+        if (status === 'done') {
+          const seen = doneSeen.get(id), now = ports.now();
+          if (!seen || seen.path !== path) { doneSeen.set(id, { path, at: now }); return 'waiting'; }
+          if (now - seen.at < doneLookMs) return 'waiting';
+          if (!still()) return 'changed';
+          doneSeen.delete(id);
+          const outcome = await ports.done({ requestId: `obsidian:${ports.newId()}`, id }, signal);
+          if (outcome.state !== 'applied' && outcome.state !== 'unchanged') return 'changed';
+          ports.transaction(() => settleStatus(id, 'done', properties));
+          return ports.project(id) ?? 'changed';
+        }
+        return ports.transaction(() => {
+          if (!still()) return 'changed' as const;
+          const requestId = `obsidian:${ports.newId()}`, today = ports.today();
+          const raw = properties[noteKey.defer], typed = typeof raw === 'string' ? raw.trim() : '';
+          const outcome = status === 'deferred'
+            ? ports.defer({ requestId, id, date: ports.date(typed) && typed > today ? typed : dayAfter(today) })
+            : ports.setStatus({ requestId, id, status });
+          if (outcome.state !== 'applied' && outcome.state !== 'unchanged') return 'changed' as const;
+          settleStatus(id, status, properties);
+          return outcome.project;
+        });
+      },
+      /**
+       * Record the folder GTD put the note in or found it already in. `replaced` is a status folder the owner moved the
+       * note to that GTD's later status change replaced, listed for seven days.
+       */
+      placed(project: ProjectState, place: Place | null, mark: number, replaced?: Place) {
+        const at = ports.now();
+        if (replaced !== undefined && replaced !== 'own') {
+          ports.log.info('GTD note_fields stage=projection outcome=dropped field=status');
+          fields.dropped(project.id, droppedField.status, statusLabel[replaced], at, at - droppedMs);
+        }
+        const baseline = fields.get(project.id, 'status'), text = JSON.stringify(place);
+        if (baseline.note === text && !baseline.hold && replaced === undefined) return;
+        if (replaced === undefined) fields.undrop(project.id, droppedField.status);
+        fields.put(project.id, 'status', { note: text, value: project.status, seen: Math.max(mark, baseline.note === text ? baseline.seen : 0),
+          hold: null, held: null, replaced: null });
+      },
+      /** One line for the projector's pass, with counts only, when a folder began to be held. */
+      flush() {
+        if (statusCounts.held) ports.log.warn(`GTD note_fields stage=projection outcome=held field=status ${Object.entries(statusCounts)
+          .map(([key, value]) => `${key}=${value}`).join(' ')}`);
+        for (const key of Object.keys(statusCounts) as (keyof typeof statusCounts)[]) statusCounts[key] = 0;
       },
       /** Each held field's reason, by Project. */
       holds() {

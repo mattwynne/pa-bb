@@ -105,6 +105,17 @@ When('the owner renames the folder {string} to {string} in Obsidian', function (
   mark(this);
 });
 
+// A note GTD holds keeps its Project waiting for Obsidian: the look ends when nothing but held Projects waits.
+When('GTD has looked at the note, which it holds', async function (this: MoveWorld) {
+  const installation = this.installation!;
+  for (let i = 0; i < 3; i++) await installation.host.harness.behavior.runSchedule('production-action-delivery');
+  for (let attempt = 0; attempt < 400; attempt++) {
+    const status = await installation.cli('catalog', 'status') as { awaitingObsidian: number; notUpdated: unknown[] };
+    if (status.awaitingObsidian <= status.notUpdated.length && status.notUpdated.length) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw new Error('GTD did not hold the note');
+});
 When('GTD has looked at the note twice, a minute apart', async function (this: MoveWorld) {
   await looked(this as never);
   this.now += 60_000;
@@ -231,6 +242,8 @@ Then('GTD logged one held move, with no names', function (this: MoveWorld) {
 Then('the out-of-step view lists the status {string} as replaced today for {string}, saying:',
   async function (this: MoveWorld, typed: string, name: string, words: string) {
     const view = await this.installation!.rpcCall('readInStep', {}) as { dropped: { id: string; field: string; typed: string; at: number; words: string }[] };
-    assert.deepEqual(view.dropped.filter(entry => entry.id === project(this, name)).map(({ field, typed, at, words }) => ({ field, typed, at, words })),
-      [{ field: 'status', typed, at: this.now, words }]);
+    assert.deepEqual(view.dropped.filter(entry => entry.id === project(this, name)).map(({ field, typed, at, words }) => ({ field, typed,
+      // Replaced on one of the looks just taken.
+      at: at <= this.now && at >= this.now - 120_000, words })),
+      [{ field: 'status', typed, at: true, words }]);
   });

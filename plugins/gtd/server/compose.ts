@@ -3,7 +3,7 @@ import { sqliteConversationStore } from '../adapters/conversation-sqlite.ts';
 import { projectConversations } from '../application/correspondence.ts';
 import { sqliteProjectStore } from '../adapters/project-sqlite.ts';
 import { sqliteNoteFields } from '../adapters/note-field-sqlite.ts';
-import { ListingBehind, noteEdits, type NoteEdits } from '../application/note-edits.ts';
+import { ListingBehind, noteEdits, type NoteEditPorts, type NoteEdits } from '../application/note-edits.ts';
 import { areaNames } from '../adapters/obsidian.ts';
 import { obsidianVault } from '../adapters/project-obsidian.ts';
 import { pacificCalendar } from '../core/project-changes.ts';
@@ -89,6 +89,8 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   // through this adapter. The queue registers its schedule after flow's, so it is built later.
   // Cycle: the TODO audit's scheduled look takes in a note's Area and defer date through the Project commands built below.
   let edits: NoteEdits | undefined;
+  // The page's Done operation, archive included, for a note moved into Done in Obsidian: the Project surface sets it.
+  const doneFromNote: { run?: NoteEditPorts['done'] } = {};
   const production = projectActionOwnership(bb, () => settings.get(), late.ownershipEvidence, writes.withWrite, catalog, areaCatalog,
     (kind, copy) => kind === 'project' && listings.copyNotes('projects', copy), {
       async look(owner, properties, signal) {
@@ -104,7 +106,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
           });
         await edits.look(owner, properties, names);
       },
-      urgent: (notes, limit) => edits && areaCatalog.imported() ? edits.urgent(notes, limit) : [],
+      urgent: (notes, limit, place) => edits && areaCatalog.imported() ? edits.urgent(notes, limit, place) : [],
       passed: () => edits?.passed(),
     });
   const projectActions = {
@@ -126,7 +128,8 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     { create: (id, path) => production.initializeLocalActions(catalog.scope()!, id, id, 'area', path) },
     projectRules, () => 'area-' + randomUUID(), wakeProjection);
   edits = noteEdits({ fields: noteFieldStore, project: id => catalog.store.get(id), transaction: catalog.store.transaction,
-    defer: projects.defer, wake: projects.setStatus, file: areaCmds.fileProject, reproject: generation => { catalog.reproject(generation); wakeProjection(); }, areaPath: areaCatalog.pathOf,
+    defer: projects.defer, wake: projects.setStatus, setStatus: projects.setStatus,
+    done: (input, signal) => doneFromNote.run ? doneFromNote.run(input, signal) : Promise.resolve({ state: 'blocked' }), file: areaCmds.fileProject, reproject: generation => { catalog.reproject(generation); wakeProjection(); }, areaPath: areaCatalog.pathOf,
     generation: catalog.generation, rename: projects.rename,
     taken: (title, except) => catalog.store.list().some(other => other.id !== except && titleKey(other.title) === titleKey(title)),
     today: () => pacificCalendar.format(reactivationClock()), now: reactivationClock, date: projectRules.date, newId: randomUUID, log: bb.log });
@@ -234,6 +237,6 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     projectList.stop();
     areas.stop();
   });
-  return { jobs, linked, linkedList, threadLinks, threadStarts, threadLock, threadBb, threadRecord, changedLinks, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock };
+  return { jobs, linked, linkedList, threadLinks, threadStarts, threadLock, threadBb, threadRecord, changedLinks, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock, doneFromNote };
 }
 export type Gtd = Awaited<ReturnType<typeof compose>>;

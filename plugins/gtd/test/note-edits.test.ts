@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { areaMeaning, canonical, decide, decideName, deferMeaning, freeTitle, noteEdits, noteName, shown, type AreaNames, type Baseline,
+import { areaMeaning, canonical, dayAfter, decide, decideName, decideStatus, deferMeaning, freeTitle, noteEdits, noteName, shown, type AreaNames, type Baseline,
   type NoteField } from '../application/note-edits.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { droppedWords, holdWords } from '../domain/hold-words.ts';
@@ -76,7 +76,7 @@ test('the minute\'s listing sends a note to be looked at once for each new value
     ['p2:area', baseline('[]', null)], ['p2:defer', baseline('', null)], ['p1:name', baseline('t', '"t"')], ['p2:name', baseline('t', '"t"')]]);
   const project: ProjectState = { id: 'p1', title: 't', status: 'active', areaIds: ['k'], deferUntil: null };
   const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: () => {}, changed: () => 0, gave: () => false, holds: () => [], dropped: () => {}, undrop: () => {} },
-    project: id => ({ ...project, id }), transaction: run => run(), defer: () => ({ state: 'invalid' }), wake: () => ({ state: 'invalid' }),
+    project: id => ({ ...project, id }), transaction: run => run(), defer: () => ({ state: 'invalid' }), wake: () => ({ state: 'invalid' }), setStatus: () => ({ state: 'invalid' }), done: async () => ({ state: 'invalid' }),
     file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined, rename: () => ({ state: 'invalid' }), taken: () => false, areaPath: () => undefined, today: () => '2026-12-11', now: () => 0, date: () => true, newId: () => 'n',
     log: { info() {}, warn() {} } });
   const listed = (area: unknown, id = 'p1') => [{ path: 'Projects/t.md', properties: { id, area } }];
@@ -104,7 +104,7 @@ test('a take-in GTD refuses is held with words, once, and the note is left as ty
   const project: ProjectState = { id: 'p1', title: 't', status: 'active', areaIds: ['k'], deferUntil: null };
   const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: (id, field, row) => { rows.set(`${id}:${field}`, row); },
     changed: () => 0, gave: () => false, holds: () => [], dropped: () => {}, undrop: () => {} }, project: () => project, transaction: run => run(), defer: () => ({ state: 'invalid' }),
-    wake: () => ({ state: 'invalid' }), file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined, rename: () => ({ state: 'invalid' }), taken: () => false, areaPath: () => undefined, today: () => '2026-12-11',
+    wake: () => ({ state: 'invalid' }), setStatus: () => ({ state: 'invalid' }), done: async () => ({ state: 'invalid' }), file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined, rename: () => ({ state: 'invalid' }), taken: () => false, areaPath: () => undefined, today: () => '2026-12-11',
     now: () => 0, date: () => true, newId: () => 'n', log: { info() {}, warn: line => { warned.push(line); } } });
   const many = Array.from({ length: 9 }, (_, i) => `[[A${i}]]`);
   const names: AreaNames = { lookup: ref => String(ref), live: () => true, areaAt: path => path, declared: async () => undefined, former: () => [], isArea: () => true };
@@ -184,7 +184,7 @@ test('the name projection decides again when it takes in, sees GTD\'s renames th
   const renamed: string[] = [];
   const edits = noteEdits({ fields: { sequence: () => 9, get: (id, field) => rows.get(`${id}:${field}`)!, put: (id, field, row) => { rows.set(`${id}:${field}`, row); },
     changed: () => changed, gave: (_id, title) => title === 'C', holds: () => [], dropped: () => {}, undrop: () => {} }, project: () => stored, transaction: run => run(),
-    defer: () => ({ state: 'invalid' }), wake: () => ({ state: 'invalid' }), file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined,
+    defer: () => ({ state: 'invalid' }), wake: () => ({ state: 'invalid' }), setStatus: () => ({ state: 'invalid' }), done: async () => ({ state: 'invalid' }), file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined,
     rename: ({ title }) => { renamed.push(title); return { state: 'applied', project: { ...stored, title } }; }, taken: () => false, areaPath: () => undefined,
     today: () => '2026-12-11', now: () => 0, date: () => true, newId: () => 'n', log: { info() {}, warn() {} } }).projection;
   const seen = { ...stored };
@@ -202,4 +202,39 @@ test('the name projection decides again when it takes in, sees GTD\'s renames th
   changed = 8;
   assert.deepEqual(edits.name({ ...stored, title: 'D' }, 'C'), { kind: 'gtd', listed: false });
   assert.deepEqual(edits.name({ ...stored, title: 'D' }, 'B'), { kind: 'gtd', listed: true });
+});
+
+test('a note\'s folder is a move only when it is neither the folder GTD last put it in nor its status\'s, and the later change wins', () => {
+  const active = baseline('active', JSON.stringify('active'));
+  const status = (place: Parameters<typeof decideStatus>[0]['place'], base: Baseline, rest: Partial<Parameters<typeof decideStatus>[0]> = {}) =>
+    decideStatus({ place, baseline: base, status: 'active', changed: 0, folderKept: true, ...rest });
+  assert.equal(status('active', active).kind, 'same');
+  assert.deepEqual(status('someday', active), { kind: 'take_in', status: 'someday' });
+  assert.deepEqual(status('done', active), { kind: 'take_in', status: 'done' });
+  // GTD changed the status after it last found the note unmoved: GTD's change came later, and the move is listed.
+  assert.deepEqual(status('someday', active, { changed: 6 }), { kind: 'gtd', listed: true });
+  // A note already in its Project's status folder, however it got there, is adopted.
+  assert.equal(status('someday', active, { status: 'someday' }).kind, 'adopt');
+  // A folder renamed is never a move; a folder of the owner's own is left alone until GTD changes the status.
+  assert.deepEqual(status('done', active, { folderKept: false }), { kind: 'hold', reason: 'status_folder_renamed' });
+  assert.equal(status('own', active).kind, 'own');
+  assert.deepEqual(status('own', active, { changed: 6 }), { kind: 'gtd', listed: false });
+  // Before GTD took in moves: a note in another folder is held until one side changes, then a further move is taken in.
+  const seeded = baseline('active', null);
+  assert.deepEqual(status('someday', seeded), { kind: 'hold', reason: 'note_differs_status' });
+  const held = { ...seeded, hold: 'note_differs_status', held: JSON.stringify('someday') };
+  assert.equal(status('someday', held).kind, 'standing');
+  assert.deepEqual(status('done', held), { kind: 'take_in', status: 'done' });
+  assert.equal(status('active', { ...active, hold: 'status_folder_renamed', held: JSON.stringify('done') }).kind, 'clear');
+});
+
+test('the day after a date crosses months, years and the change of clocks', () => {
+  assert.deepEqual(['2026-12-11', '2026-12-31', '2027-02-28', '2028-02-28', '2026-03-07', '2026-11-01'].map(dayAfter),
+    ['2026-12-12', '2027-01-01', '2027-03-01', '2028-02-29', '2026-03-08', '2026-11-02']);
+});
+
+test('a move GTD replaced says which folder it moved the note out of and what keeps that status', () => {
+  assert.equal(droppedWords('status', 'Someday'), 'GTD moved the project note out of the Someday folder, because its own change to the project\'s status came later. To make the project Someday, change its status in GTD.');
+  for (const reason of ['note_differs_status', 'status_folder_renamed'])
+    assert.match(holdWords('project', 'note', reason), /until .*the project's status is changed in GTD\.$/);
 });

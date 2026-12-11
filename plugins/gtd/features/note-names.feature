@@ -102,7 +102,6 @@ Feature: A Project note renamed in Obsidian renames the Project
       And the Project that was "Passport stuff" is called "Passport papers"
       And its folder of supplementary notes is "Projects/Active/Passport papers"
 
-    @wip
     Scenario: A note renamed and moved to Done in one go keeps the new name and is Done, with its folder beside it
       When the owner renames the note "Passport stuff" to "Renew both passports" and moves it to the Done folder in Obsidian
       And GTD has looked at the note twice, a minute apart
