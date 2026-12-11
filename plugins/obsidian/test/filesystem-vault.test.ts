@@ -1532,3 +1532,48 @@ test('GTD can opt into evidence of a genuinely absent section and the writer new
   await writeFile(file + '.icloud-conflict1', 'Incoming');
   await assert.rejects(() => read(), { code: 'conflict' });
 });
+
+test('GTD makes one empty folder in an existing folder, never over anything, and logs no name or path', async t => {
+  const f = await fixture(t, 'ready', async root => {
+    await mkdir(join(root, 'Areas'));
+    await writeFile(join(root, 'Areas', 'Garden.md'), 'Area note');
+    await writeFile(join(root, 'Areas', 'Shed'), 'A file with the name');
+    await mkdir(join(root, 'Areas', 'beds'));
+    await writeFile(join(root, 'Areas', 'beds', 'Kept.md'), 'Owner content');
+  });
+  await writeFile(join(f.owner, 'Outside.md'), 'Private');
+  await symlink(f.owner, join(f.directory, 'Escape'));
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const create = (path: string, caller: unknown = gtd) =>
+    f.harness.behavior.callRpc('createFolder', { vaultId: 'one', path, operationId: randomUUID() }, caller as typeof gtd) as Promise<{ outcome: string }>;
+  await assert.rejects(create('Areas/Garden', { experimental_caller: { kind: 'plugin', pluginId: 'verifier' } }), { code: 'forbidden' });
+  await assert.rejects(create('Areas/Garden', { experimental_caller: { kind: 'client' } }), { code: 'forbidden' });
+  assert.equal((await create('Areas/Garden')).outcome, 'created');
+  assert.ok((await stat(join(f.directory, 'Areas', 'Garden'))).isDirectory());
+  assert.deepEqual(await readdir(join(f.directory, 'Areas', 'Garden')), []);
+  assert.equal((await create('Areas/Garden')).outcome, 'exists');
+  // A file with the name, or a folder whose name differs only in letter case, is left as it is.
+  assert.equal((await create('Areas/Shed')).outcome, 'occupied');
+  assert.equal(await readFile(join(f.directory, 'Areas', 'Shed'), 'utf8'), 'A file with the name');
+  assert.equal((await create('Areas/Beds')).outcome, 'occupied');
+  assert.equal((await create('Areas/GARDEN')).outcome, 'occupied');
+  // Only one folder, in a folder that exists, inside the vault.
+  assert.equal((await create('Missing/Garden')).outcome, 'not_created');
+  assert.equal((await create('Escape/Made')).outcome, 'not_created');
+  assert.equal((await create('Areas/Note.md')).outcome, 'not_created');
+  assert.deepEqual((await readdir(join(f.directory, 'Areas'))).sort(), ['Garden', 'Garden.md', 'Shed', 'beds']);
+  assert.deepEqual((await readdir(join(f.directory, 'Areas', 'beds'))), ['Kept.md']);
+  assert.deepEqual((await readdir(f.owner)).sort(), ['Outside.md', 'vault']);
+  assert.ok(!f.calls.some(call => call.method === 'mirrorWriteCheck'));
+  const logs = JSON.stringify(f.harness.inspection.logEntries);
+  assert.match(logs, /Obsidian folder_create outcome=created/);
+  assert.doesNotMatch(logs, /Garden|Areas|Shed|Beds|Escape|Missing|sentinel-private/);
+});
+
+test('a folder is not made in a vault whose local changes are paused', async t => {
+  const f = await fixture(t, 'read_only', async root => { await mkdir(join(root, 'Areas')); });
+  const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
+  const reply = await f.harness.behavior.callRpc('createFolder', { vaultId: 'one', path: 'Areas/Garden', operationId: randomUUID() }, gtd) as { outcome: string };
+  assert.equal(reply.outcome, 'not_created');
+  assert.deepEqual(await readdir(join(f.directory, 'Areas')), []);
+});

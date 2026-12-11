@@ -1254,6 +1254,19 @@ export class Obsidian {
     return this.write(input.vaultId, input.path, null, () => input.text, true, signal, undefined, input.operationId);
   }
 
+  /** One empty folder in an existing folder, through local note access only, never over anything. */
+  async createFolder(input: { vaultId: string; path: string }, signal?: AbortSignal) {
+    validPath(input.path, true);
+    if (input.path.endsWith('.md')) throw new VaultError('invalid_path');
+    const { revision, catalog } = await this.source(input.vaultId);
+    if (catalog.filesystem?.[input.vaultId] !== 'ready' || !this.files.createFolder)
+      throw new VaultError('unsupported', 'Folders can be made only with local note access.');
+    if (signal?.aborted) throw new VaultError('cancelled');
+    const outcome = await this.files.createFolder(input.vaultId, revision, input.path, signal);
+    this.check(input.vaultId, revision);
+    return outcome;
+  }
+
   replayCreate(input: { vaultId: string; path: string; text: string; operationId: string }, signal: AbortSignal, revision: number) {
     return this.write(input.vaultId, input.path, null, () => input.text, true, signal, undefined, input.operationId,
       false, undefined, undefined, { revision });

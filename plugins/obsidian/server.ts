@@ -343,6 +343,24 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
         }
       }), context);
     },
+    createFolder(input, context) {
+      gtdOnly(context);
+      return writeEvidence(input, () => oneDelivery(input.operationId, async () => {
+        const { operationId } = input;
+        try {
+          const outcome = await service.createFolder(input, context.experimental_signal);
+          // Counts only: never the folder's name or path.
+          if (outcome === 'created') bb.log.info('Obsidian folder_create outcome=created');
+          return { operationId, outcome };
+        } catch (error) {
+          const category = error instanceof VaultError ? error.category : 'unavailable';
+          if (!(error instanceof VaultError && error.diagnosticReported)) diagnose('rpc', category);
+          if (['busy', 'capacity', 'cancelled', 'invalid_path', 'unsupported', 'not_connected', 'source_unavailable'].includes(category))
+            return { operationId, outcome: 'not_created' as const };
+          return { operationId, outcome: 'uncertain' as const };
+        }
+      }), context);
+    },
     writeProperties(input, context) { return writeEvidence(input, () => service.writeProperties(input, context.experimental_signal), context); },
     movePath(input, context) {
       if (input.expectedTree) gtdOnly(context);

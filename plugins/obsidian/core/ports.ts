@@ -55,6 +55,7 @@ export type DesktopLinkOperation =
 export type DesktopLinkResult = { kind: 'start' } | { kind: Exclude<DesktopLinkOperation['kind'], 'start'>; value: unknown };
 export type InventoryInput = { vaultId: string; root: string; folders?: string[]; metadataFolders?: string[]; metadataDepth?: number; fields: string[]; tags?: boolean; text?: string };
 export type Inventory = { notes: { path: string; properties: Record<string, unknown>; malformed: boolean; tags?: string[]; match?: { line: number; text: string } }[]; folders: string[]; incomplete: boolean };
+export type FolderOutcome = 'created' | 'exists' | 'occupied';
 export type PathMove = { vaultId: string; path: string; destination: string; operationId: string; expectedHash?: string; expectedTree?: string; kind: 'note' | 'folder' };
 export type PathMoveReceipt = Pick<PathMove, 'vaultId' | 'path' | 'destination' | 'operationId'> & {
   outcome: 'moved_locally_pending_sync' | 'not_moved' | 'uncertain';
@@ -105,6 +106,8 @@ export interface VaultFiles {
   // Cheap checks for sync conflict copies, so a moved-aside note is not reported missing.
   conflicted?(vaultId: string, revision: number, path: string, signal?: AbortSignal): Promise<boolean>;
   conflictedPaths?(vaultId: string, revision: number, signal?: AbortSignal): Promise<string[]>;
+  /** One empty folder in an existing folder. `exists` when that folder is there; `occupied` when anything else has the name in any letter case. */
+  createFolder?(vaultId: string, revision: number, path: string, signal?: AbortSignal): Promise<FolderOutcome>;
   commit(input: { mirrorId: string; revision: number; operationId: string; path: string; kind: 'create' | 'replace'; local?: boolean;
     expectedHash: string | null; expectedNoteIdentity?: string; text: string }, signal?: AbortSignal): Promise<Omit<SaveReceipt, 'kind'>>;
   resolve(input: Resolution, signal?: AbortSignal): Promise<Pick<ResolutionReceipt, 'outcome' | 'hash'>>;

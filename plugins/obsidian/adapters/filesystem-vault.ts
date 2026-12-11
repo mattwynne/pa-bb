@@ -378,6 +378,27 @@ export class FilesystemVault {
     return { ...receipt, automatic };
   }
 
+  /**
+   * One empty folder, made under the same authorization as a save and in turn with every recorded write. A folder is
+   * made whole or not at all, so no receipt is kept: the folder itself is the evidence.
+   */
+  createFolder(mirrorId: string, revision: number, path: string, signal?: AbortSignal) {
+    validateRelativePath(path);
+    if (path.endsWith('.md')) throw new VaultError('invalid_path');
+    return this.ledger.run(async () => {
+      try {
+        if (signal?.aborted) throw new VaultError('cancelled');
+        this.assertSelected(mirrorId, revision);
+        const grant = await this.grant(mirrorId, revision, signal);
+        const rootIdentity = await this.files.rootIdentity(grant.directory);
+        if (String(rootIdentity.dev) !== grant.rootDev || String(rootIdentity.ino) !== grant.rootIno)
+          throw new VaultError('source_unavailable', undefined, false, 'binding_changed');
+        this.ledger.assertFree(mirrorId, [path]);
+        return await this.files.makeFolder(grant.directory, path);
+      } catch (error) { throw this.report(error); }
+    }, signal);
+  }
+
   // Whether numbered sync copies sit beside a path, whatever their state.
   hasConflictCopies(mirrorId: string, revision: number, path: string, signal?: AbortSignal) {
     return this.access(mirrorId, revision, async root => {

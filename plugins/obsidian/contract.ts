@@ -234,6 +234,11 @@ export const rpcContract = defineRpcContract({
     input: createWrite,
     output: z.object({ operationId, outcome, reason: z.literal('conflict').optional() }).strict(),
   },
+  // GTD only: one empty folder in an existing folder, never over anything. There is no tool or panel control for it.
+  createFolder: {
+    input: noteInput.extend({ operationId }),
+    output: z.object({ operationId, outcome: z.enum(['created', 'exists', 'occupied', 'not_created', 'uncertain']) }).strict(),
+  },
   writeProperties: {
     input: noteInput.extend({ expectedHash: hash.optional(), operationId: operationId.optional(), set: z.record(z.string().min(1).max(128), property).optional(), remove: fields.optional() }),
     output: z.object({ operationId, outcome }).strict(),

@@ -88,6 +88,12 @@ export class ICloud implements MirrorCatalog, VaultFiles {
     return mode === 'ready' && this.filesystem ? this.filesystem.conflictPaths(mirrorId, revision, signal) : [];
   }
 
+  // Folders are made only through local note access; the older iCloud file route has no folder create.
+  createFolder(mirrorId: string, revision: number, path: string, signal?: AbortSignal) {
+    return this.route(mirrorId, files => files.createFolder(mirrorId, revision, path, signal),
+      async () => { throw new VaultError('unsupported', 'Folders can be made only with local note access.'); });
+  }
+
   async conflicted(mirrorId: string, revision: number, path: string, signal?: AbortSignal) {
     validateNotePath(path);
     const catalog = await this.snapshot();

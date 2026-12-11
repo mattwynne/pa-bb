@@ -1,7 +1,7 @@
 // Linux file primitives carried forward from the iCloud note store. All paths
 // below a host-authorized mirror are traversed with no-follow directory handles.
 import { constants, type BigIntStats, type Stats } from 'node:fs';
-import { open, opendir, lstat, rename, link, unlink } from 'node:fs/promises';
+import { open, opendir, lstat, mkdir, rename, link, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -431,6 +431,32 @@ export class LocalNotes {
       await this.verifyParent(root, copyPath, parent.folder);
       await rename(parent.path, join(fdPath(parent.folder.fd), path.split('/').at(-1)!));
       await parent.folder.sync();
+    } finally { await parent.close(); }
+  }
+
+  /**
+   * Make one empty folder in an existing folder. Anything already with the name, in any letter case as iCloud compares
+   * names, is left alone. The folder is made whole or not at all; a failure to sync its parent afterwards is uncertain.
+   */
+  async makeFolder(root: string, path: string): Promise<'created' | 'exists' | 'occupied'> {
+    const parent = await this.parent(root, path);
+    try {
+      const name = path.split('/').at(-1)!, key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');
+      const existing = async () => {
+        for await (const entry of await opendir(fdPath(parent.folder.fd)))
+          if (key(entry.name) === key(name)) return entry.name === name && entry.isDirectory() ? 'exists' as const : 'occupied' as const;
+        return null;
+      };
+      const found = await existing();
+      if (found) return found;
+      await this.verifyParent(root, path, parent.folder);
+      try { await mkdir(parent.path); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') return await existing() ?? 'occupied';
+        throw error;
+      }
+      try { await parent.folder.sync(); } catch { throw new VaultError('uncertain'); }
+      return 'created';
     } finally { await parent.close(); }
   }
 
