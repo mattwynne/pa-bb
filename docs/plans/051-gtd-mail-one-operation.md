@@ -134,7 +134,9 @@ Each is today's behaviour, pinned by a test, and moved unchanged:
 
 - **`add` answers a repeated operation ID with its first outcome, even for a different link.** It says the new link was added, under the new link's conversation ID, though nothing was saved. Archive and snooze answer `conflict` for the same mistake.
 - **An unsnooze or archive is saved during shutdown.** Changes that ask no provider do not pass write admission, so GTD saves them while it drains. For the owner, this means that an unsnooze or archive made in the seconds while GTD is reloading or BB is stopping is still saved, where a snooze, add or refresh made then is refused and has to be repeated.
+  - **2026-12-11:** kept as it is, and proven in [066](066-gtd-stopping-answers-and-time-limits.md#changes-taken-while-stopping-proven): the change is in GTD's database when it answers and reaches the note after the next start.
 - **MsgVault is asked during shutdown, and has no timeout of its own.** Its calls carry the caller's signal only; during shutdown that signal is already aborted, so the call is refused at once and no line is written. For the owner, this means that if MsgVault stops answering, Find and attach on a Project's conversations keeps searching until MsgVault answers or the owner leaves the page, at any time, rather than saying after 20 seconds that the archive is unavailable. Fastmail and Google Workspace lookups have their 20-second limit and are not made during shutdown.
+  - **2026-12-11:** closed in [066](066-gtd-stopping-answers-and-time-limits.md#time-limits): not asked once GTD is stopping, and a limit of its own (30 seconds for a search, 35 for a check).
 
 ## Review
 

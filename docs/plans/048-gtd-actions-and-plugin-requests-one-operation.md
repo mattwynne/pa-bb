@@ -112,7 +112,9 @@ Handlers holding logic other than parse, call one operation, format. This update
 Each is today's behaviour, pinned by a test, and moved unchanged:
 
 - **Four tools throw during shutdown instead of answering their refusal words:** `gtd_create_project`, `gtd_create_project_in_area`, `gtd_create_project_note` and `gtd_prefix_project_emoji`.
+  - **2026-12-11:** closed in [066](066-gtd-stopping-answers-and-time-limits.md#faults-closed).
 - **`readThreadSuggestion` and its tool answer null during shutdown**, as if there were no suggestion.
+  - **2026-12-11:** closed in [066](066-gtd-stopping-answers-and-time-limits.md#faults-closed).
 - **Inbox Zero never reads the outcome after a request method throws.** During shutdown, `requestProjectCreation`, `addAction` and `changeAction` throw "GTD cancelled." Inbox Zero (`review-execution.ts`, `deliverGtd`) retries three times at once with the same request ID. Then a durable review delivers again later with the same ID, and any other review stops and marks the item for the owner ("GTD did not confirm receipt of the request."). It never reads `mutationOutcome` to learn whether the request was accepted. The reload rule "no Inbox Zero review in progress" is what keeps the owner from seeing this.
 - **An undo whose restore is not confirmed answers `unavailable`, and its token is spent.** If the restore comes back pending, needing attention, unchanged or changed, the person is told the undo is unavailable. On a list Obsidian owned, the restore might still have landed.
 - **An open undo window never holds the ownership import.** The import's ownership evidence compares the note's path with the undo window's owner, which is a GTD ID, so the two never match.

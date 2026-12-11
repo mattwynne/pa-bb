@@ -140,8 +140,11 @@ People is finished as a subject. Before this slice the row read "11 of 11" and "
 Each is today's behaviour, pinned by a test, and moved unchanged:
 
 - **An agent's photo search still asks outside services after shutdown begins.** Lookups do not pass write admission. The panel's lookup is refused because BB ends its call when GTD stops, but `gtd_lookup_person_avatar` runs under the agent's call, which goes on: it reads the person's note and asks Gravatar, the image search and the person's linked pages. For the owner, this means a photo search an agent starts in the seconds while GTD is reloading or BB is stopping can still send the person's email hash, name and affiliation to those services, though its answer may never be shown.
+  - **2026-12-11:** closed in [066](066-gtd-stopping-answers-and-time-limits.md#faults-closed).
 - **The Obsidian note read and the bio and photo saves have no time limit of their own.** They stop only when the caller gives up; the copy GTD takes after a save has 15 seconds. For the owner, this means that if Obsidian stops answering, drafting a bio, searching for a photo or saving either can wait until they leave the page or the agent's call ends, at any time, rather than saying it is unavailable.
+  - **2026-12-11:** closed in [066](066-gtd-stopping-answers-and-time-limits.md#time-limits).
 - **A lookup or a bio draft updates GTD's copy of the person's profile outside write admission, including during shutdown.** For the owner, this means a draft or photo search made while GTD is reloading can still refresh the name, organisation, bio or photo GTD shows for that person, where every other change made then is refused.
+  - **2026-12-11:** closed in [066](066-gtd-stopping-answers-and-time-limits.md#faults-closed).
 - **`readPersonPortrait` for a person GTD does not have throws "GTD invalid source." once People are imported, but answers no photo before the import.** For the owner, this means nothing visible: the page asks for a portrait only for a person it has listed.
 
 ## Review
