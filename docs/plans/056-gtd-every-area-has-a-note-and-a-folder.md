@@ -17,10 +17,11 @@ Each is made once and never forced back. Nothing is written over anything, the f
 3. **A note already there with the Area's own ID is its note.** A folder-only Area that finds a note at its reserved name carrying its ID adopts it: GTD records the path, the Area is no longer only a folder, and its Actions are bound to the note. The name is compared as GTD compares paths, so a difference of letter case alone is the same name. Nothing is created.
 4. **On adoption, GTD's Actions are the truth.** A task line with the words of an Action GTD holds is that Action, and GTD writes it as it holds it. A task line GTD does not hold is taken in as a new Action, as an edit made in Obsidian is ([044](044-gtd-todo-edit-taken-in.md)). Nothing in the note is deleted.
 5. **On adoption, the note's Standard is taken in.** GTD holds no Standard for a folder-only Area; the note's Standard becomes the Area's through the existing Standards take-in. GTD never writes an empty Standard or removes the section.
-6. **An unresolved sync conflict holds, in words the owner can act on.** When Obsidian has an unresolved sync conflict on the reserved name, GTD makes nothing and holds `conflict`: "Obsidian has an unresolved sync conflict on the Area note. GTD keeps its own copy and leaves the note alone until the conflict is resolved in Obsidian." GTD reads the name first, so no refused create is sent each pass.
+6. **An unresolved sync conflict holds, in words the owner can act on.** When Obsidian has an unresolved sync conflict on the reserved name, GTD makes nothing and holds `conflict`: "Obsidian has an unresolved sync conflict on the Area note. GTD keeps its own copy and leaves the note alone until the conflict is resolved in Obsidian." GTD reads the name first, so no refused create is sent each pass. Obsidian also refuses a create where a file already is, with the same reason; GTD reads the name again after such a refusal and holds `destination_occupied` when a note is there.
 7. **An Area whose folder has gone gets no note.** It holds `folder_missing`: "The Area's folder is missing in Obsidian. GTD keeps the Area and makes its note beside the folder if the folder returns."
 8. **Another note declaring the Area's ID holds `duplicate_id`.** GTD does not make a second note with that ID.
-9. **Obsidian-created Areas are not adopted, and nothing is renamed, moved, merged or deleted.** This slice only creates.
+9. **An Area note keeps a name that differs only in letter case.** As for a Project, GTD does not rename an Area note whose name differs from the Area's title only in letter case. An adopted note named in another case keeps its name, and so does a note whose Area is renamed by letter case only.
+10. **Obsidian-created Areas are not adopted, and nothing is renamed, moved, merged or deleted.** This slice only creates.
 
 ## 18a — the landing note
 
@@ -44,7 +45,8 @@ Written first and failing, then passing:
 - An Area that is only a folder gets its note, and nothing in the folder changes; a second pass changes nothing.
 - A Project filed in such an Area keeps its link to the folder; a new Project links to the note.
 - Nothing is made over a note without an ID, a note with another Area's ID, a name another Area once held, another note with the Area's ID (`duplicate_id`), or a name with an unresolved sync conflict (`conflict`).
-- A note with the Area's ID at the reserved name, differing only in letter case, becomes its note.
+- A note with the Area's ID at the reserved name, differing only in letter case, becomes its note and keeps its name when the Area is projected again.
+- A note with the Area's ID at a name another Area once held is not adopted (`destination_occupied`).
 - The note is made once Obsidian is back; a create Obsidian could not confirm is found by its ID and not made twice; a note GTD made and the owner then deleted is not made again; an Area whose folder has gone gets no note.
 - In an installation: the Actions appear in GTD's order once Obsidian takes new notes, with the out-of-step words while it refuses; the owner's TODO edits in the new note are taken in and a saved Standard reaches it.
 - In an installation: an Area whose note is held in a sync conflict shows the conflict words; once the conflict is resolved the note is adopted unchanged, nothing is created and its Standard is taken in.
@@ -58,6 +60,7 @@ Written first and failing, then passing:
 - **`people-upgrade.ts`:** the same first projection, from the People side.
 - **`actions.test.ts`, `standard-doors.test.ts`, `thread-doors.test.ts`:** each relies on an Area staying only a folder, so its stand-in Obsidian refuses new notes.
 - **`hold-words.test.ts`:** pins the new and changed words.
+- **No expectation changed for letter case:** no scenario renamed an Area by letter case only.
 - **The `area_unresolved` words** now say "has no note or folder in Obsidian"; an Area that is only a folder is not unresolved.
 
 ## What stayed the same
@@ -77,9 +80,9 @@ Inbox Zero's own tests were run unedited against this build and the build before
 
 ## Size
 
-Non-test GTD source is 15,551 lines, against 15,483 at the slice's base (+68), counted as `.ts` and `.tsx` under `plugins/gtd` outside `test/` and `features/`:
+Non-test GTD source is 15,558 lines, against 15,483 at the slice's base (+75), counted as `.ts` and `.tsx` under `plugins/gtd` outside `test/` and `features/`:
 
-- **New behaviour: +66.** Landing and adoption in the Area projection, the store's landing record and one-time pending mark, binding that takes in a note's task lines, the `conflict` reading of a refused create, and the words for `folder_missing`.
+- **New behaviour: +73.** Landing and adoption in the Area projection, the store's landing record and one-time pending mark, binding that takes in a note's task lines, telling a sync conflict from an existing note on a refused create, keeping a name that differs only in letter case, and the words for `folder_missing`.
 - **Port declarations and wiring: +2.** The `attach` declaration on the projector's owners port; the wiring in `server/sync.ts` is the same line.
 - **Everything else: 0.**
 
