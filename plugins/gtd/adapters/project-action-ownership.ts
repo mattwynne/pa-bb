@@ -19,6 +19,7 @@ import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from 
 import type { ImportedArea, SqliteAreas } from './area-sqlite.ts';
 import type { AreaState } from '../application/areas.ts';
 import { ProjectionHold } from './project-obsidian.ts';
+import { changeCheck, counterTime, sweepLimit, sweepTime } from '../application/change-check.ts';
 import { normalizedTodo, observeTodo, plainTodo, renderTodo, TodoSectionError, todoNewline } from './todo-section.ts';
 
 const hash = noteEvidence.shape.hash;
@@ -52,15 +53,8 @@ const ownerKind = (binding: Binding): OwnerKind => binding.kind ?? 'project';
 type Review = { binding: Binding; note: z.infer<typeof noteSnapshot>; values: ActionValues[];
   legacyRevision: string; identityRevision: string };
 export const ownershipBatchLimit = 16;
-/** How many owner notes' versions the minute's check compares at most; a longer check continues the next minute (Plan 061). */
-export const sweepLimit = 200;
 /** Obsidian's count of changes under the Projects and Areas folders, kept by its desktop watch; null when it cannot say. */
 const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
-/** Minutes without a counter before GTD says, once, that it is unavailable. */
-const counterPatience = 3;
-/** How long the folder counter, and each minute's check, may take before GTD moves on. */
-const counterTime = 5_000;
-const sweepTime = 10_000;
 /** How long a changed TODO section must stay the same, across two looks, before the minute's look takes it in. */
 const settleTime = 45_000;
 /** How many owners' notes the minute writes GTD's own Action changes to ahead of the rotation (Plan 062). */
@@ -960,10 +954,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
    * further change to the section starts the wait again. Only then is it queued. Kept in memory: a restart checks every
    * note once.
    */
+  const check = changeCheck();
   const changes = {
-    /** The counter when the last complete check began, while nothing in it failed. */
-    checkedAt: undefined as string | undefined,
-    check: undefined as { counter: string | null; offset: number; failed: boolean } | undefined,
     /** Versions already looked at, by generation: GTD's own other writes, edits outside TODO, notes that held. */
     examined: new Map<string, string>(),
     /** Changed TODO sections seen once, waiting to be found the same at a later look, with the look and time that saw them. */
@@ -982,18 +974,12 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     retry: new Set<string>(),
     /** A version whose TODO section was compared and found as GTD last read or wrote it, with that record, by generation. */
     matched: new Map<string, string>(),
-    misses: 0, unavailable: false, reported: false, failing: false,
   };
   async function readCounter(selected: Selected, signal: AbortSignal) {
     const folders = [...new Set([selected.projectsFolder, selected.areasFolder].map(folder => posix.join(selected.root, folder)))];
     const counter = await rpc('inventoryRevision', { vaultId: selected.source, folders }, AbortSignal.any([signal, AbortSignal.timeout(counterTime)]))
       .then(raw => folderCounter.parse(raw), () => null);
-    if (!changes.reported) bb.log.info(`GTD todo_changes stage=counter outcome=${counter === null ? 'unanswered' : 'available'}`);
-    else if (counter !== null && changes.unavailable) bb.log.info('GTD todo_changes stage=counter outcome=available');
-    changes.reported = true;
-    changes.misses = counter === null ? changes.misses + 1 : 0;
-    if (changes.misses === counterPatience) bb.log.warn('GTD todo_changes stage=counter outcome=unavailable');
-    changes.unavailable = changes.misses >= counterPatience;
+    for (const { level, outcome } of check.counterSeen(counter)) bb.log[level](`GTD todo_changes stage=counter outcome=${outcome}`);
     return counter;
   }
   /**
@@ -1116,9 +1102,9 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         else if (version !== undefined && own.size < ownWriteLimit) own.set(row.generation, version);
       }
     }
-    if (changes.check || counter === null || counter !== changes.checkedAt) {
-      const check = changes.check ??= { counter, offset: 0, failed: false };
-      const page = registry.page(sweepLimit + 1, check.offset, true);
+    const offset = check.due(counter);
+    if (offset !== undefined) {
+      const page = registry.page(sweepLimit + 1, offset, true);
       const limit = Math.min(page.length, sweepLimit);
       let done = 0;
       for (let i = 0; i < limit && !time.aborted; i += 4) {
@@ -1127,18 +1113,11 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         // A batch the time limit cut short is compared again next minute.
         if (outcomes.includes('stopped')) break;
         swept += outcomes.filter(outcome => outcome === 'compared').length;
-        if (outcomes.includes('failed')) check.failed = true;
+        if (outcomes.includes('failed')) check.failed();
         done = i + batch.length;
       }
-      if (done < limit) check.offset += done;
-      else if (page.length > sweepLimit) check.offset += sweepLimit;
-      else {
-        changes.checkedAt = check.failed || check.counter === null ? undefined : check.counter;
-        changes.check = undefined;
-        if (check.failed !== changes.failing)
-          bb.log[check.failed ? 'warn' : 'info'](`GTD todo_changes stage=check outcome=${check.failed ? 'failed' : 'recovered'}`);
-        changes.failing = check.failed;
-      }
+      const event = check.paged(done, limit, page.length);
+      if (event) bb.log[event.level](`GTD todo_changes stage=check outcome=${event.outcome}`);
     }
     for (const generation of changes.queued.keys())
       if (!ready(registry.generation(generation), selected, access)) changes.queued.delete(generation);
