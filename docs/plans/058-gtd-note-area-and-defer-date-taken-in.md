@@ -1,6 +1,6 @@
 # 058 — An Area or defer date typed into a Project note is taken in
 
-**Status** · Built, tried on copies and reviewed; going live.
+**Status** · Delivered and running on local-path BB.
 
 GTD keeps its own Projects, and Obsidian shows them. Before this slice, an Area or defer date the owner changed in a Project's note was not taken in, and the projector silently overwrote it the next time GTD changed anything else about the Project. Now GTD takes the edit in, through the same operations GTD's own pages and tools use, and never overwrites an edit it has not taken in. What GTD cannot take in, it says in the out-of-step view, with what clears it.
 
@@ -150,4 +150,10 @@ The first review found no way to change a Someday or Done Project's status, to c
 
 ## Go-live
 
-To follow.
+Went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data. Before it, no Inbox Zero review was running and GTD had written nothing for two hours. The GTD database and checksums of the Areas, Projects, People and Contexts folders were backed up. The catalog status, catalog check and out-of-step view were saved, and every page was captured. The trial on fresh copies, run just before, found no existing difference and no stale Area link. The live build was byte-identical to the one compared, tried and rendered.
+
+After the reload, reads only, over one full rotation:
+
+- Every Project's two fields were recorded from its note, 156 of each. Nothing was taken in, held, marked for projection or rewritten. The table GTD keeps its replaced values in is empty, as GTD has written no field since.
+- No vault file or folder changed. The out-of-step view agrees with no holds, all 323 Project, Area and person pages are identical, and the catalog check reports 156 Projects with no problems.
+- Every job ran, none overdue. GTD logged two information lines, once each, and no warnings; Obsidian logged nothing.
