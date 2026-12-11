@@ -941,7 +941,7 @@ test('every People door after GTD has begun to shut down', held, async t => {
     // The tool's lookup is refused before it asks anything, in words.
     gtd_lookup_person_avatar: quiet({ isError: true, answer: 'GTD is shutting down, so the photo search was stopped. Search again once GTD is running.' }),
     savePersonAvatar: quiet({ thrown: 'GTD cancelled.' }),
-    gtd_save_person_avatar: quiet({ isError: true, answer: 'GTD is shutting down. Check the People note before trying again.' }),
+    gtd_save_person_avatar: quiet({ isError: true, answer: 'GTD is shutting down, so the photo was not saved. Check the People note before trying again.' }),
     readRelationships: quiet({ state: 'ready', peopleFolder: 'People', relationships: [{ person: id(jo), name: 'Jo Example', notePath: jo, role: 'Builder' }] }),
     gtd_list_relationships: quiet({ state: 'ready', peopleFolder: 'People', relationships: [{ person: id(jo), name: 'Jo Example', notePath: jo, role: 'Builder' }] }),
     gtd_update_relationships: quiet({ isError: true, answer: 'GTD is shutting down, so the relationships were not changed. Repeat the request with the same request ID once GTD is running.' }),
