@@ -130,10 +130,10 @@ Inbox Zero's own tests, run unedited against this build and the build before, pa
 
 ## Size
 
-Non-test GTD source is 17,428 lines, against 17,161 at the slice's base (+267), counted as in plan 058:
+Non-test GTD source is 17,440 lines, against 17,161 at the slice's base (+279), counted as in plan 058:
 
-- **New behaviour: +238.** The status decision, the Done looks, the take-in and its re-check, the hold counts, the projector's handling of the folder, own folders and where a held note was found, the catalog check, the hold join in the out-of-step view, and the words.
-- **Port declarations and wiring: +29.** The baseline store's status field and query, its seeding and the `found` column, the audit's own-folder notes, the Done operation's `leaveRunning` option, and their wiring in `server/compose.ts` and `server/projects.ts`.
+- **New behaviour: +249.** The status decision, the Done looks, the take-in and its re-check, the hold counts, the projector's handling of the folder, own folders and where a held note was found, the catalog check, the hold join in the out-of-step view, and the words.
+- **Port declarations and wiring: +30.** The baseline store's status field and query, its seeding, the `found` column and its reading, the audit's own-folder notes, the Done operation's `leaveRunning` option, and their wiring in `server/compose.ts` and `server/projects.ts`.
 - **Everything else: 0.** One sentence of a tool description changed.
 
 ## Known gaps
