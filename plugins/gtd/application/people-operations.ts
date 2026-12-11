@@ -242,8 +242,10 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
     try {
       const config = await ports.settings();
       const located = target(input, config);
+      // A candidate's image is fetched from its photo service; once GTD is shutting down that request is not sent.
       const selection = input.selection.kind === 'image' ? input.selection : await ports.photos.selected(input.selection.candidateId,
-        { source: input.source, id: input.id, version: expectedHash, settings: ports.photoSettings(config) }, signal);
+        { source: input.source, id: input.id, version: expectedHash, settings: ports.photoSettings(config) },
+        AbortSignal.any([signal, ports.writes.lifetime]));
       if (!selection) return { ...ids, outcome: 'not_saved' as const, reason: 'expired' as const };
       if ('state' in selection && selection.state === 'unavailable') return { ...ids, outcome: 'not_saved' as const, reason: 'unavailable' as const };
       if (signal.aborted || ports.photoSettings(await ports.settings()) !== ports.photoSettings(config))

@@ -64,6 +64,8 @@ class Outside {
   obsidian?: (call: Call) => unknown;
   /** Runs before each photo fetch, to change something while GTD waits for it. */
   beforeFetch?: () => Promise<void>;
+  /** A photo fetch whose signal was aborted while it waited rejects, as fetch does. */
+  fetchHonoursAbort = false;
   private held?: { method: string; until: Promise<void> };
   private releaseHeld?: () => void;
   /** Keeps each call of this Obsidian method waiting until released. */
@@ -105,6 +107,7 @@ class Outside {
   avatarFetch = async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input.toString());
     await this.beforeFetch?.();
+    if (this.fetchHonoursAbort) init?.signal?.throwIfAborted();
     const headers: Record<string, string> = {};
     new Headers(init?.headers).forEach((value, key) => { headers[key] = value; });
     this.fetched.push({ url: url.href, headers, redirect: init?.redirect });
@@ -1005,6 +1008,30 @@ test('a bio draft or photo search while GTD shuts down leaves GTD\'s copy of the
   // GTD's copy is the one it had: the same organisation and version.
   assert.deepEqual(after, before);
   assert.equal(before.organization, 'Example Guild');
+});
+
+test('a photo save whose candidate image is being fetched when GTD begins to shut down is not saved, and nothing reaches Obsidian', held, async t => {
+  const { d, out, id } = await people(t);
+  const A = { source, id: id(avery) };
+  const found = await d.tool('gtd_lookup_person_avatar', { ...A, organization: '' });
+  const brave = found.candidates.find((candidate: { provider: string }) => candidate.provider === 'brave');
+  out.clear();
+  out.fetchHonoursAbort = true;
+  let reached!: () => void, release!: () => void;
+  const fetching = new Promise<void>(resolve => { reached = resolve; });
+  const fetched = new Promise<void>(resolve => { release = resolve; });
+  out.beforeFetch = async () => { reached(); await fetched; };
+  const ids = { operationId: '00000000-0000-4000-8000-000000000431', attachmentOperationId: '00000000-0000-4000-8000-000000000432' };
+  const saving = answer(d, d.tool('gtd_save_person_avatar', { ...A, ...ids, expectedHash: found.version,
+    selection: { kind: 'candidate', candidateId: brave.id } }));
+  await fetching;
+  // The save was admitted, so GTD's shutdown waits for it.
+  const disposing = d.dispose();
+  await setImmediate();
+  release();
+  assert.deepEqual(await saving, quiet({ ...ids, outcome: 'not_saved', reason: 'unavailable' }));
+  await disposing;
+  assert.deepEqual(out.made(), []);
 });
 
 test('the bio research GTD runs: what its hidden thread is given, and each call\'s time', async t => {
