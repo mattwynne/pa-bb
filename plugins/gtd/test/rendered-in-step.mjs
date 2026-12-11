@@ -41,7 +41,7 @@ export function inStepView(state, now = Date.now()) {
     return { ...view, agree: false, attention: holds.length + gone.length + unfollowed.length + 1 + overdue.length, holds, gone, unfollowed,
       writing: { count: 2, waiting: 1 }, overdue };
   }
-  // An Area, defer date or name typed into a Project note that GTD could not take in (Plans 058, 059): one of each, and one note held
+  // An Area, defer date, name or folder given to a Project note that GTD could not take in (Plans 058, 059): one of each, and one note held
   // for a projection failure and a field at once.
   if (state === 'note-edits') {
     const holds = [
@@ -57,6 +57,9 @@ export function inStepView(state, now = Date.now()) {
       // A Project note's name GTD could not take in (Plan 059).
       hold('project', 'project-passport', 'Renew passport', 'note', 'note_differs_name'),
       hold('project', 'project-garden', 'Plan the garden', 'note', 'name_unusable'),
+      // A Project note moved in Obsidian whose folder GTD did not take in as its status (Plan 060).
+      hold('project', 'project-shed', 'Build the shed', 'note', 'note_differs_status'),
+      hold('project', 'project-bikes', 'Sell the bikes', 'note', 'status_folder_renamed'),
       hold('project', 'project-garage', 'Tidy the garage', 'note', 'save_refused,area_unmatched'),
     ];
     return { ...view, agree: false, attention: holds.length, holds };
@@ -68,7 +71,8 @@ export function inStepView(state, now = Date.now()) {
     const dropped = [entry('project-dishwasher', 'Replace the dishwasher', 'area', 'Budget, Kitchen', 2 * 60 * minute),
       entry('project-camp', 'Book summer camp', 'defer_date', '2027-05-01', 26 * 60 * minute),
       entry('project-fence', 'Fix the fence', 'area', '', 3 * 24 * 60 * minute),
-      entry('project-passport', 'Renew passport', 'name', 'Passport stuff', 4 * 24 * 60 * minute)];
+      entry('project-passport', 'Renew passport', 'name', 'Passport stuff', 4 * 24 * 60 * minute),
+      entry('project-shed', 'Build the shed', 'status', 'Someday', 5 * 24 * 60 * minute)];
     return { ...view, attention: dropped.length, dropped };
   }
   // A long list: many holds with long names, as after a vault-wide edit.
@@ -146,20 +150,20 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
 
   state.value = 'note-edits';
   await refresh.click();
-  await nav.getByRole('heading', { name: 'Not shown in Obsidian (12)' }).waitFor();
-  await named('12 to check');
+  await nav.getByRole('heading', { name: 'Not shown in Obsidian (14)' }).waitFor();
+  await named('14 to check');
   for (const reason of ['area_unmatched', 'area_refused', 'area_replaced', 'defer_replaced', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer',
-    'note_differs_name', 'name_unusable', 'save_refused,area_unmatched']) await nav.getByText(holdWords('project', 'note', reason), { exact: true }).waitFor();
+    'note_differs_name', 'name_unusable', 'note_differs_status', 'status_folder_renamed', 'save_refused,area_unmatched']) await nav.getByText(holdWords('project', 'note', reason), { exact: true }).waitFor();
   assert.equal(await nav.locator('code').count(), 0, 'No category code is shown');
   await fits();
   await capture('note-edits');
 
   state.value = 'replaced';
   await refresh.click();
-  await nav.getByRole('heading', { name: 'Edits GTD replaced (4)' }).waitFor();
+  await nav.getByRole('heading', { name: 'Edits GTD replaced (5)' }).waitFor();
   await nav.getByRole('status').filter({ hasText: /^GTD and Obsidian agree\. Checked / }).waitFor();
-  await named('4 to check');
-  for (const [field, typed] of [['area', 'Budget, Kitchen'], ['defer_date', '2027-05-01'], ['area', ''], ['name', 'Passport stuff']])
+  await named('5 to check');
+  for (const [field, typed] of [['area', 'Budget, Kitchen'], ['defer_date', '2027-05-01'], ['area', ''], ['name', 'Passport stuff'], ['status', 'Someday']])
     await nav.getByText(droppedWords(field, typed), { exact: true }).waitFor();
   await fits();
   await capture('replaced');
