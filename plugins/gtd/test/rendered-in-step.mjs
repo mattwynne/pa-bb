@@ -46,6 +46,7 @@ export function inStepView(state, now = Date.now()) {
   if (state === 'note-edits') {
     const holds = [
       hold('project', 'project-dishwasher', 'Replace the dishwasher', 'note', 'area_unmatched'),
+      hold('project', 'project-reunion', 'Plan the reunion', 'note', 'area_refused'),
       hold('project', 'project-camp', 'Book summer camp', 'note', 'defer_unreadable'),
       hold('project', 'project-fence', 'Fix the fence', 'note', 'defer_passed'),
       hold('project', 'project-ukulele', 'Learn the ukulele', 'note', 'defer_status'),
@@ -130,9 +131,9 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
 
   state.value = 'note-edits';
   await refresh.click();
-  await nav.getByRole('heading', { name: 'Not shown in Obsidian (7)' }).waitFor();
-  await named('7 to check');
-  for (const reason of ['area_unmatched', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer',
+  await nav.getByRole('heading', { name: 'Not shown in Obsidian (8)' }).waitFor();
+  await named('8 to check');
+  for (const reason of ['area_unmatched', 'area_refused', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer',
     'save_refused,area_unmatched']) await nav.getByText(holdWords('project', 'note', reason), { exact: true }).waitFor();
   assert.equal(await nav.locator('code').count(), 0, 'No category code is shown');
   await fits();

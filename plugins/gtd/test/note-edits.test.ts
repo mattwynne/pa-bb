@@ -83,10 +83,33 @@ test('the minute\'s listing sends a note to be looked at once for each new value
   assert.deepEqual(edits.urgent(listed('[[Kitchne]]'), 16), []);
   assert.deepEqual(edits.urgent(listed('[[Budget]]', 'p2'), 16), []);
   assert.deepEqual(edits.urgent([...listed('[[A]]'), ...listed('[[B]]')], 1), ['p1']);
+  // A copy that shares a Project's ID is looked at once, not each minute its note is listed beside it.
+  rows.set('p1:area', baseline('["k"]', '["Areas/Kitchen.md"]'));
+  const copies = [...listed('Areas/Kitchen.md'), ...listed('[[Copy]]')];
+  assert.deepEqual(edits.urgent(copies, 16), ['p1']);
+  assert.deepEqual(edits.urgent(copies, 16), []);
+});
+
+test('a take-in GTD refuses is held with words, once, and the note is left as typed', async () => {
+  const rows = new Map<string, Baseline>([['p1:area', baseline('["k"]', canonical('area', 'Areas/Kitchen.md'))], ['p1:defer', baseline('', 'null')]]);
+  const warned: string[] = [];
+  const project: ProjectState = { id: 'p1', title: 't', status: 'active', areaIds: ['k'], deferUntil: null };
+  const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: (id, field, row) => { rows.set(`${id}:${field}`, row); },
+    changed: () => 0, holds: () => [] }, project: () => project, transaction: run => run(), defer: () => ({ state: 'invalid' }),
+    wake: () => ({ state: 'invalid' }), file: () => ({ state: 'invalid' }), reproject: () => {}, areaPath: () => undefined, today: () => '2026-12-11',
+    date: () => true, newId: () => 'n', log: { info() {}, warn: line => { warned.push(line); } } });
+  const many = Array.from({ length: 9 }, (_, i) => `[[A${i}]]`);
+  const names: AreaNames = { lookup: ref => String(ref), live: () => true, areaAt: path => path, declared: async () => undefined, former: () => [], isArea: () => true };
+  const owner = { projectId: 'p1', generation: 'g', path: 'p.md' };
+  await edits.look(owner, { id: 'p1', area: many }, names);
+  await edits.look(owner, { id: 'p1', area: many }, names);
+  assert.deepEqual(rows.get('p1:area'), { ...baseline('["k"]', canonical('area', 'Areas/Kitchen.md')), hold: 'area_refused', held: canonical('area', many) });
+  assert.equal(warned.filter(line => /outcome=held field=area reason=area_refused/.test(line)).length, 1);
+  assert.ok(warned.every(line => !/A\d/.test(line)));
 });
 
 test('each field hold says what clears it, and a note held for several reasons says each', () => {
-  for (const reason of ['area_unmatched', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer'])
+  for (const reason of ['area_unmatched', 'area_refused', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer'])
     assert.match(holdWords('project', 'note', reason), / until .+ (?:in Obsidian|in GTD)\.$/, reason);
   assert.equal(holdWords('project', 'note', 'save_refused,area_unmatched'),
     `${holdWords('project', 'note', 'save_refused')} ${holdWords('project', 'note', 'area_unmatched')}`);

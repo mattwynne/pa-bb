@@ -41,6 +41,7 @@ const words: Record<string, string> = {
   move_refused: refused('move'), create_refused: refused('create'), save_refused: refused('save'),
   // An Area or defer date typed into a project note that GTD did not take in (Plan 058).
   area_unmatched: 'The project note names an Area GTD does not have. GTD keeps the project filed where it is and leaves the note\'s Areas as they are until the Area is corrected in Obsidian or the project is filed in GTD.',
+  area_refused: 'GTD cannot file the project under the Areas the project note names; a project can be filed under eight at most. GTD keeps the project filed where it is and leaves the note\'s Areas as they are until they are changed in Obsidian or the project is filed in GTD.',
   defer_unreadable: 'GTD cannot read the defer date in the project note as a date. GTD keeps its own and leaves the note\'s date as it is until the date is corrected in Obsidian or the project is deferred in GTD.',
   defer_passed: 'The defer date in the project note has already passed, so GTD leaves the project Active. GTD leaves the note\'s date as it is until the date is changed in Obsidian or the project is deferred in GTD.',
   defer_status: 'The project note has a defer date, but the project is Someday or Done in GTD, and a date does not change that. GTD leaves the note\'s date as it is until it is removed in Obsidian or the project\'s status is changed in GTD.',

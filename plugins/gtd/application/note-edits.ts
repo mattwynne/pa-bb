@@ -78,7 +78,9 @@ export async function areaMeaning(raw: unknown, from: string, names: AreaNames, 
 
 type Decision = { kind: 'same' | 'clear' | 'adopt' | 'gtd' | 'standing' } | { kind: 'hold'; reason: string }
   | { kind: 'file'; areaIds: string[] } | { kind: 'defer'; date: string } | { kind: 'wake' };
-const hold = (reason: string): Decision => ({ kind: 'hold', reason });
+const hold = (reason: string) => ({ kind: 'hold' as const, reason });
+/** A field whose take-in GTD's command refused: more Areas than a Project can have, or a date it does not accept. */
+export const refused = (field: NoteField) => field === 'area' ? hold('area_refused') : hold('defer_unreadable');
 type Look = { field: NoteField; text: string; meaning: string; baseline: Baseline; gtd: string; changed: number; status: ProjectState['status']; today: string };
 
 /** What to do with one field of a note GTD has just read under its lock. */
@@ -147,19 +149,19 @@ export function noteEdits(ports: NoteEditPorts) {
         const decision = decide({ field, text, meaning: meaning[field].value, baseline, gtd: gtdMeaning(field, project),
           changed: fields.changed(project.id, field), status: project.status, today: ports.today() });
         const settled = (value = meaning[field].value) => fields.put(project.id, field, { note: text, value, seen: fields.sequence(), hold: null, held: null });
+        const held = (reason: string) => {
+          fields.put(project.id, field, { ...baseline, hold: reason, held: text });
+          // A hold that stands is logged once.
+          if (baseline.hold === reason) return;
+          counts.held++;
+          ports.log.warn(`GTD note_fields stage=take_in outcome=held field=${field} reason=${reason}`);
+        };
         switch (decision.kind) {
           case 'same': fields.put(project.id, field, { ...baseline, seen: fields.sequence() }); break;
           case 'clear': case 'adopt': settled(); break;
           case 'standing': break;
           case 'gtd': ports.reproject(owner.generation); counts.gtd_won++; break;
-          case 'hold':
-            fields.put(project.id, field, { ...baseline, hold: decision.reason, held: text });
-            // A hold that stands is logged once.
-            if (baseline.hold !== decision.reason) {
-              counts.held++;
-              ports.log.warn(`GTD note_fields stage=take_in outcome=held field=${field} reason=${decision.reason}`);
-            }
-            break;
+          case 'hold': held(decision.reason); break;
           default: {
             const requestId = `obsidian:${ports.newId()}`;
             const outcome = decision.kind === 'file' ? ports.file({ requestId, projectId: project.id, areaIds: decision.areaIds })
@@ -167,6 +169,7 @@ export function noteEdits(ports: NoteEditPorts) {
                 : ports.wake({ requestId, id: project.id, status: 'active' });
             if (outcome.state !== 'applied' && outcome.state !== 'unchanged') {
               ports.log.warn(`GTD note_fields stage=take_in outcome=refused field=${field} reason=${outcome.state}`);
+              held(refused(field).reason);
               break;
             }
             settled();
@@ -193,17 +196,22 @@ export function noteEdits(ports: NoteEditPorts) {
      * for these values yet, up to `limit`. The listing only says where to look: the decision is made on the note itself.
      */
     urgent(notes: { properties: Record<string, unknown> }[], limit: number) {
-      const found: string[] = [];
+      // Every note listed with a Project's ID counts, so a copy that shares the ID is looked at once, not every minute.
+      const listed = new Map<string, string[][]>();
       for (const { properties } of notes) {
         const id = properties.id;
-        if (typeof id !== 'string' || !ports.project(id) || found.length >= limit) continue;
-        const texts = noteFields.map(field => canonical(field, properties[noteKey[field]]));
-        const key = texts.join('|');
-        const differs = noteFields.some((field, i) => {
+        if (typeof id === 'string' && ports.project(id))
+          listed.set(id, [...listed.get(id) ?? [], noteFields.map(field => canonical(field, properties[noteKey[field]]))]);
+      }
+      const found: string[] = [];
+      for (const [id, copies] of listed) {
+        if (found.length >= limit) break;
+        const key = JSON.stringify(copies.map(texts => texts.join('|')).sort());
+        const differs = copies.some(texts => noteFields.some((field, i) => {
           const baseline = fields.get(id, field);
           // A note GTD has never looked at is the rotation's.
           return (baseline.note !== null || baseline.held !== null) && texts[i] !== baseline.note && texts[i] !== baseline.held;
-        });
+        }));
         if (!differs) { examined.delete(id); continue; }
         if (examined.get(id) === key) continue;
         examined.set(id, key);

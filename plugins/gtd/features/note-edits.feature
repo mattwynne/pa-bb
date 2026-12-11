@@ -226,6 +226,17 @@ Feature: An Area or defer date typed into a Project note is taken in
       Then "Replace the dishwasher" is filed under "Budget"
       And its note still says "[[Budget]]"
 
+    Scenario: A change GTD had not yet written when it started taking in note edits is still written
+      Given Obsidian refuses to save note properties
+      And an agent files "Replace the dishwasher" under "Garden"
+      And GTD has looked at the note
+      And GTD started taking in note edits
+      When Obsidian saves note properties again
+      And GTD has looked at the note
+      Then "Replace the dishwasher" is filed under "Garden"
+      And its note says "Areas/Garden.md"
+      And the out-of-step view shows nothing for "Replace the dishwasher"
+
   Rule: A difference from before GTD took in note edits waits until one side changes it
 
     Background:

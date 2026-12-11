@@ -152,13 +152,17 @@ When(agentStep, async function (this: NoteWorld, verb: string, name: string, to?
 Given('Obsidian refuses to save note properties', function (this: NoteWorld) { this.installation!.refuseProperties = true; });
 When('Obsidian saves note properties again', function (this: NoteWorld) { this.installation!.refuseProperties = false; });
 
+async function started(world: NoteWorld) {
+  // GTD from before this slice kept no record of what it wrote to each note.
+  db(world).exec('DELETE FROM gtd_project_fields');
+  await world.installation!.restart();
+  await world.installation!.ready;
+}
 Given(/^"([^"]+)"'s note already named (.+) when GTD started taking in note edits$/, async function (this: NoteWorld, name: string, value: string) {
   edit(this, project(this, name), 'area', typed(value));
-  // GTD from before this slice kept no record of what it wrote to each note.
-  db(this).exec('DELETE FROM gtd_project_fields');
-  await this.installation!.restart();
-  await this.installation!.ready;
+  await started(this);
 });
+Given('GTD started taking in note edits', function (this: NoteWorld) { return started(this); });
 Given(/^"([^"]+)"'s note links to its Area as (.+)$/, async function (this: NoteWorld, name: string, value: string) {
   edit(this, project(this, name), 'area', typed(value));
   await looked(this);

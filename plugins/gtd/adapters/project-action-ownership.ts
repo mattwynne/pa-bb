@@ -994,7 +994,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         const inspected = rows.length ? await syncRows(rows, signal, false) : [];
         const done = Math.max(0, inspected.length - urgent.length);
         const advanced = done === rest.length ? pageRows.length : pageRows.indexOf(rest[done]!);
-        const more = page.length > advanced && advanced > 0;
+        // A minute the edited notes used up resumes where it stopped; the rotation starts again only after its last page.
+        const more = page.length > advanced && (advanced > 0 || urgent.length > 0);
         observationOffset = more ? observationOffset + advanced : 0;
         return seen;
       } finally {
