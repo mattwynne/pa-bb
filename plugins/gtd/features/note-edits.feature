@@ -250,7 +250,7 @@ Feature: An Area or defer date typed into a Project note is taken in
       And its note still says "Areas/Kitchen.md"
       And the out-of-step view says of "Replace the dishwasher":
         """
-        The Areas in the project note are back to what they were before GTD last filed the project, which may be an old copy of the note. GTD keeps the project filed where it is and leaves the note's Areas as they are until the project is filed the same way in GTD, if that is what is meant, or the note is corrected in Obsidian.
+        The Areas in the project note are back to what they were before GTD last filed the project, which may be an old copy of the note. GTD keeps the project filed where it is and leaves the note's Areas as they are until the project is filed the same way in GTD, if that is what is meant, or the Areas are changed in Obsidian.
         """
 
     Scenario: Filing the Project the same way in GTD clears the notice, and the note is in step
@@ -277,8 +277,16 @@ Feature: An Area or defer date typed into a Project note is taken in
       And its note still says 2027-03-01
       And the out-of-step view says of "Book summer camp":
         """
-        The defer date in the project note is back to what it was before GTD last changed it, which may be an old copy of the note. GTD keeps its own and leaves the note's date as it is until the same date is set in GTD, if that is what is meant, or the note is corrected in Obsidian.
+        The defer date in the project note is back to the date GTD replaced when it last changed it, which may be an old copy of the note. GTD keeps its own and leaves the note's date as it is until the project is deferred to that date in GTD, if that is what is meant, or the date is changed in Obsidian.
         """
+
+    Scenario: Deleting a date GTD added to the note wakes the Project, as any deleted date does
+      Given an agent defers "Replace the dishwasher" until 2027-04-01
+      And GTD has looked at the note
+      When the owner deletes the defer date from "Replace the dishwasher"'s note
+      And GTD has looked at the note
+      Then "Replace the dishwasher" is Active
+      And the out-of-step view shows nothing for "Replace the dishwasher"
 
   Rule: A difference from before GTD took in note edits waits until one side changes it
 

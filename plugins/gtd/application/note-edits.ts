@@ -249,11 +249,18 @@ export function noteEdits(ports: NoteEditPorts) {
           return true;
         });
       },
-      /** Record what GTD wrote, and the note's text it replaced (`before`, for a note that was there). */
+      /**
+       * Record what GTD wrote, and the note's text it replaced (`before`, for a note that was there). A date GTD added or
+       * removed moved the note to another status folder, where an old copy cannot land, so only a date it changed counts.
+       */
       written(project: ProjectState, written: Partial<Record<NoteField, unknown>>, mark: number, before?: Record<string, unknown>) {
-        for (const field of noteFields) if (field in written)
+        for (const field of noteFields) if (field in written) {
+          const old = before?.[noteKey[field]];
+          const replaced = before && (field === 'area' || (old !== undefined && old !== null && old !== '' && written[field] !== undefined))
+            ? canonical(field, old) : null;
           fields.put(project.id, field, { note: canonical(field, written[field]), value: gtdMeaning(field, project), seen: mark, hold: null,
-            held: null, replaced: before ? canonical(field, before[noteKey[field]]) : null });
+            held: null, replaced });
+        }
       },
       /** A held field the note already shows as GTD has it is in step again, so its notice clears without a look. */
       inStep(project: ProjectState, properties: Record<string, unknown>, inStep: NoteField[]) {
