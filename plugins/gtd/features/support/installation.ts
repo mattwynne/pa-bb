@@ -67,6 +67,10 @@ export class Installation implements StandInVault {
   wokenCalls: string[] = [];
   /** Runs before each note read, to stop GTD part-way through an import. */
   gate?: () => Promise<void> | void;
+  /** How Obsidian answers its counter of changes under folders. */
+  folderCounter?: StandInVault['folderCounter'];
+  /** Obsidian refuses every check of a note's version. */
+  versionsRefused = false;
   host: ReturnType<Installation['start']>;
   ready: Promise<unknown>;
 

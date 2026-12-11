@@ -46,6 +46,14 @@ export type StandInVault = {
   createAttempts?: string[];
   /** Runs before each note evidence read, to stop GTD part-way through an import. */
   gate?: () => Promise<void> | void;
+  /**
+   * How Obsidian answers its counter of changes under folders: by default it moves whenever a note or folder under them
+   * changes, at any depth. `unanswered` answers null, as Obsidian does in its file-scan mode or while it indexes; `refused`
+   * fails the call; `frozen` never moves, as a watch that missed an event.
+   */
+  folderCounter?: 'unanswered' | 'refused' | 'frozen';
+  /** Obsidian refuses every note evidence read that asks for no section, such as a check of a note's version. */
+  versionsRefused?: boolean;
 };
 export type PersonWrite = { method: 'savePersonAvatar' | 'savePersonBio'; path: string; expectedHash: string;
   outcome: 'saved_locally_pending_sync' | 'not_saved'; photoSha?: string; sourceSha?: string | null; bioSha?: string };
@@ -76,6 +84,7 @@ const photoLine = /^!\[Avatar\]\(<\.\/([^>]+)>\)(?: (https:\/\/\S+))?$/m;
 const imageMime = (bytes: Uint8Array) => bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 ? 'image/gif'
   : bytes[0] === 0x89 && bytes[1] === 0x50 ? 'image/png' : bytes[0] === 0xff && bytes[1] === 0xd8 ? 'image/jpeg' : undefined;
 
+const counterEpoch = '00000000-0000-4000-8000-000000000000';
 export async function answer(vault: StandInVault, method: string, input: any): Promise<unknown> {
   const fingerprint = sha('synthetic vault');
   switch (method) {
@@ -83,7 +92,15 @@ export async function answer(vault: StandInVault, method: string, input: any): P
     case 'vaultDirectoryEvidence': return { fingerprint, legacyPending: false };
     case 'gtdOwnershipScope': return { state: 'granted', fingerprint };
     case 'gtdOwnershipEvidence': return { fingerprint, pending: false, ...(input.requireAreaIdentityExclusions && { areaIdentityExclusions: true }) };
-    case 'inventoryRevision': return null;
+    case 'inventoryRevision': {
+      if (vault.folderCounter === 'refused') throw new experimental_PluginRpcCallError({ code: 'unavailable', message: 'Synthetic counter refused' });
+      if (vault.folderCounter === 'unanswered') return null;
+      if (vault.folderCounter === 'frozen') return `${counterEpoch}:0`;
+      // The stand-in derives the count from what the folders hold, so it moves whenever anything under them changes.
+      const under = (path: string) => input.folders.some((folder: string) => path === folder || path.startsWith(folder + '/'));
+      const digest = sha(JSON.stringify([[...vault.notes].filter(([path]) => under(path)), vault.folders.filter(under)]));
+      return `${counterEpoch}:${Number.parseInt(digest.slice(0, 12), 16)}`;
+    }
     case 'vaultInventory': {
       const keep = (path: string) => !input.folders || input.folders.some((folder: string) => path === folder || path.startsWith(folder + '/'));
       const fields = new Set<string>(input.fields ?? []);
@@ -129,6 +146,8 @@ export async function answer(vault: StandInVault, method: string, input: any): P
     return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
   }
   if (method === 'noteEvidence') await vault.gate?.();
+  if (method === 'noteEvidence' && vault.versionsRefused && !input.requiredSection)
+    throw new experimental_PluginRpcCallError({ code: 'unavailable', message: 'Synthetic version refused' });
   // Obsidian answers a checked read of a path with an unresolved sync conflict with a refusal, not as missing.
   if (method === 'noteEvidence' && input.requireUnconflicted && vault.conflictedNotes?.has(input.path)) {
     vault.conflictReads?.push(input.path);

@@ -1,0 +1,250 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { Given, Then, When } from '@cucumber/cucumber';
+import type { GtdWorld } from '../support/world.ts';
+import { Installation } from '../support/installation.ts';
+
+/** One call GTD made to the Obsidian plugin: its method, the note it named, and whether it asked for a section. */
+type Call = { method: string; path?: string; section: boolean };
+type Action = { text: string; status: string; id: string };
+type ArrivalWorld = GtdWorld & { installation?: Installation; calls: Call[]; paths: Map<string, string>;
+  /** Each action's ID by owner and text, as the last edit found them. */
+  ids: Map<string, Map<string, string>>; loggedAt: number; perLook: Call[][] };
+
+const todo = (titles: string[]) => `## TODO\n\n${titles.map(title => `- [ ] ${title}\n`).join('')}`;
+const db = (world: ArrivalWorld) => world.installation!.host.bb.storage.database();
+const pathOf = (world: ArrivalWorld, name: string) => {
+  if (name === 'the note GTD checks last') return lastChecked(world);
+  const path = world.paths.get(name);
+  assert.ok(path, name);
+  return path;
+};
+/** The note the sweep and the rotation come to last: the oldest Action owner. */
+const lastChecked = (world: ArrivalWorld) => (db(world).prepare(
+  'SELECT path FROM gtd_production_owners WHERE active = 1 ORDER BY rowid ASC LIMIT 1').get() as { path: string }).path;
+const owners = (world: ArrivalWorld) => (db(world).prepare('SELECT count(*) AS n FROM gtd_production_owners WHERE active = 1').get() as { n: number }).n;
+const kindOf = (path: string) => path.startsWith('Areas/') ? 'area' : 'project';
+const read = async (world: ArrivalWorld, path: string) => await world.installation!.rpcCall('readNoteActions',
+  { kind: kindOf(path), source: 'vault', id: path }) as { version: string; actions: Action[]; notUpdated?: { reason: string } };
+const remember = async (world: ArrivalWorld, path: string) =>
+  world.ids.set(path, new Map((await read(world, path)).actions.map(action => [action.text, action.id])));
+const setNote = (world: ArrivalWorld, path: string, change: (text: string) => string) => {
+  const before = world.installation!.notes.get(path)!, after = change(before);
+  assert.notEqual(after, before);
+  world.installation!.notes.set(path, after);
+};
+const titles = (text: string) => [...text.matchAll(/"([^"]+)"/g)].map(([, title]) => title!);
+const range = (from: string, to: string) => {
+  const [, stem, first] = /^(.*?)(\d+)$/.exec(from)!, last = Number(/(\d+)$/.exec(to)![1]);
+  return Array.from({ length: last - Number(first) + 1 }, (_, i) => `${stem}${Number(first) + i}`);
+};
+const messages = (world: ArrivalWorld) => (world.installation!.host.harness.inspection.logEntries as { message: string; level?: string }[]);
+
+/** One pass of GTD's minute job, then the projection it wakes, recording the calls it made to Obsidian. */
+async function look(world: ArrivalWorld) {
+  world.calls = [];
+  await world.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+  await world.installation!.projected();
+  world.perLook.push(world.calls);
+}
+async function looks(world: ArrivalWorld, count: number) {
+  world.perLook = [];
+  for (let i = 0; i < count; i++) await look(world);
+}
+const lookedAt = (calls: Call[], path: string) => calls.some(call => call.method === 'noteEvidence' && call.section && call.path === path);
+/** A full read of a changed TODO section: GTD checks the first open task before it takes the section in. */
+const readsOf = (calls: Call[], path: string) => calls.filter(call => call.method === 'readSectionTask' && call.path === path).length;
+const versionChecks = (calls: Call[]) => calls.filter(call => call.method === 'noteEvidence' && !call.section).length;
+const rotation = (world: ArrivalWorld) => Math.ceil(owners(world) / 16) + 1;
+
+async function addProjects(world: ArrivalWorld, from: number, count: number) {
+  for (let i = from; i < from + count; i++) {
+    const path = `Projects/Errand ${i}.md`;
+    world.installation!.project(path, todo(['Buy paint', 'Call Alex']));
+    world.paths.set(`Errand ${i}`, path);
+  }
+}
+
+Given('GTD keeps {int} Projects and the Areas {string} and {string}, each note listing {string} and {string}',
+  async function (this: ArrivalWorld, count: number, home: string, garden: string, a: string, b: string) {
+    this.calls = []; this.perLook = []; this.paths = new Map(); this.ids = new Map(); this.loggedAt = 0;
+    this.installation = new Installation({ sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } },
+      dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } },
+      rpc: ({ pluginId, method, input }) => {
+        if (pluginId === 'obsidian') this.calls.push({ method, path: input?.path, section: !!input?.requiredSection });
+        return undefined;
+      } });
+    assert.deepEqual([a, b], ['Buy paint', 'Call Alex']);
+    await addProjects(this, 1, count);
+    for (const area of [home, garden]) {
+      const path = `Areas/${area}.md`;
+      this.installation.notes.set(path, `---\nid: area-${randomUUID()}\n---\n\n${todo([a, b])}`);
+      this.installation.folders.push(`Areas/${area}`);
+      this.paths.set(area, path);
+    }
+    await this.installation.imported();
+    await looks(this, 3);
+  });
+Given('GTD keeps {int} more Projects, each note listing {string} and {string}', async function (this: ArrivalWorld, count: number, a: string, b: string) {
+  for (let i = 0; i < count; i++) {
+    const name = `More ${i + 1}`;
+    const answer = await this.installation!.tool('gtd_create_project', { source: 'vault', name });
+    assert.equal(answer.state, 'created', JSON.stringify(answer));
+  }
+  await looks(this, 3);
+  for (let i = 0; i < count; i++) {
+    const name = `More ${i + 1}`;
+    this.paths.set(name, (db(this).prepare('SELECT path FROM gtd_projects WHERE title = ?').get(name) as { path: string }).path);
+  }
+  // GTD's own Projects start with no TODO section; the owner lists the two actions in each, and GTD takes them in.
+  for (let i = 0; i < count; i++) setNote(this, pathOf(this, `More ${i + 1}`), text => `${text.replace(/\n*$/, '\n\n')}${todo([a, b])}`);
+  for (let i = 0; i < 3 * rotation(this); i++) await look(this);
+});
+Given('the rotation has just read the note of {string}', async function (this: ArrivalWorld, name: string) {
+  const path = pathOf(this, name);
+  for (let i = 0; i < 2 * rotation(this); i++) {
+    await look(this);
+    if (lookedAt(this.calls, path)) { await remember(this, path); return; }
+  }
+  assert.fail(`The rotation did not read ${name}`);
+});
+Given('the rotation has just read the note GTD checks last', async function (this: ArrivalWorld) {
+  const path = lastChecked(this);
+  for (let i = 0; i < 2 * rotation(this); i++) {
+    await look(this);
+    if (lookedAt(this.calls, path)) { await remember(this, path); return; }
+  }
+  assert.fail('The rotation did not read the note GTD checks last');
+});
+Given('Obsidian cannot say whether its folders changed', function (this: ArrivalWorld) { this.installation!.folderCounter = 'unanswered'; });
+Given("Obsidian's folder counter does not move", async function (this: ArrivalWorld) {
+  this.installation!.folderCounter = 'frozen';
+  // The first look sees the counter it has not seen before, and checks every note once.
+  await looks(this, 2);
+});
+Given("Obsidian answers neither its folder counter nor a note's version", function (this: ArrivalWorld) {
+  this.installation!.folderCounter = 'refused';
+  this.installation!.versionsRefused = true;
+  this.loggedAt = messages(this).length;
+});
+
+When('the owner ticks {string} in the note of {string}', function (this: ArrivalWorld, title: string, name: string) {
+  setNote(this, pathOf(this, name), text => text.replace(`- [ ] ${title}\n`, `- [x] ${title}\n`));
+});
+When('the owner ticks {string} in the note GTD checks last', function (this: ArrivalWorld, title: string) {
+  setNote(this, lastChecked(this), text => text.replace(`- [ ] ${title}\n`, `- [x] ${title}\n`));
+});
+When('the owner ticks {string} in the notes of {string} to {string}', function (this: ArrivalWorld, title: string, from: string, to: string) {
+  for (const name of range(from, to)) setNote(this, pathOf(this, name), text => text.replace(`- [ ] ${title}\n`, `- [x] ${title}\n`));
+});
+When('the owner adds {string} under TODO in the note of {string}', function (this: ArrivalWorld, title: string, name: string) {
+  setNote(this, pathOf(this, name), text => text + `- [ ] ${title}\n`);
+});
+When('the owner adds a second {string} line under TODO in the note of {string}', function (this: ArrivalWorld, title: string, name: string) {
+  setNote(this, pathOf(this, name), text => text + `- [ ] ${title}\n`);
+});
+When('the owner deletes the second {string} line in the note of {string}', function (this: ArrivalWorld, title: string, name: string) {
+  setNote(this, pathOf(this, name), text => text.slice(0, text.lastIndexOf(`- [ ] ${title}\n`)));
+});
+When('the owner rewords {string} as {string} in the note of {string}', function (this: ArrivalWorld, from: string, to: string, name: string) {
+  setNote(this, pathOf(this, name), text => text.replace(`] ${from}\n`, `] ${to}\n`));
+});
+When('the owner types {string} under TODO in the note of {string}, a few letters before each of {int} looks',
+  async function (this: ArrivalWorld, words: string, name: string, count: number) {
+    const path = pathOf(this, name), base = this.installation!.notes.get(path)!;
+    const step = Math.ceil(words.length / count);
+    this.perLook = [];
+    for (let i = 1; i <= count; i++) {
+      this.installation!.notes.set(path, base + `- [ ] ${words.slice(0, Math.min(words.length, i * step))}\n`);
+      await look(this);
+    }
+  });
+When('GTD takes its next look', async function (this: ArrivalWorld) { await looks(this, 1); });
+When('GTD takes its next {int} looks', async function (this: ArrivalWorld, count: number) { await looks(this, count); });
+When('GTD has taken one rotation of looks', async function (this: ArrivalWorld) { await looks(this, rotation(this)); });
+When('the owner adds {string} to {string} in GTD, and GTD writes it to the note', async function (this: ArrivalWorld, title: string, name: string) {
+  const path = pathOf(this, name);
+  const added = await this.installation!.tool('gtd_add_action', { kind: 'project', source: 'vault', id: path, text: title });
+  assert.equal(added.outcome, 'saved_in_gtd', JSON.stringify(added));
+  // GTD writes its own Actions to the note when the rotation reaches it.
+  for (let i = 0; i < 2 * rotation(this) && !this.installation!.notes.get(path)!.includes(`] ${title}\n`); i++) await look(this);
+  assert.ok(this.installation!.notes.get(path)!.includes(`] ${title}\n`), 'GTD wrote the action to the note');
+});
+When('an agent adds a conversation to {string}, and GTD writes it to the note', async function (this: ArrivalWorld, name: string) {
+  const path = pathOf(this, name), url = 'https://app.fastmail.com/mail/Inbox/T-quote';
+  this.installation!.mailbox.set(url, { status: 'ok', unread: 0, sender: null, latestAt: null });
+  const before = this.installation!.notes.get(path)!;
+  const added = await this.installation!.tool('gtd_add_correspondence', { source: 'vault', id: path, url, title: 'Quote', operationId: randomUUID() });
+  assert.equal(added.state, 'added', JSON.stringify(added));
+  for (let i = 0; i < 3 && this.installation!.notes.get(path) === before; i++) await look(this);
+  assert.notEqual(this.installation!.notes.get(path), before, 'GTD wrote the conversation to the note');
+});
+
+Then('{string} is done in {string}', async function (this: ArrivalWorld, title: string, name: string) {
+  assert.equal((await read(this, pathOf(this, name))).actions.find(action => action.text === title)?.status, 'done');
+});
+Then('{string} is done in the note GTD checks last', async function (this: ArrivalWorld, title: string) {
+  assert.equal((await read(this, lastChecked(this))).actions.find(action => action.text === title)?.status, 'done');
+});
+Then('{string} is not yet done in {string}', async function (this: ArrivalWorld, title: string, name: string) {
+  assert.notEqual((await read(this, pathOf(this, name))).actions.find(action => action.text === title)?.status, 'done');
+});
+Then('{string} is not yet done in the note GTD checks last', async function (this: ArrivalWorld, title: string) {
+  assert.notEqual((await read(this, lastChecked(this))).actions.find(action => action.text === title)?.status, 'done');
+});
+Then('{string} is done in at least {int} of {string} to {string}', async function (this: ArrivalWorld, title: string, least: number, from: string, to: string) {
+  let done = 0;
+  for (const name of range(from, to)) if ((await read(this, pathOf(this, name))).actions.find(action => action.text === title)?.status === 'done') done++;
+  assert.ok(done >= least, `${done} done`);
+});
+Then('{string} is done in each of {string} to {string}', async function (this: ArrivalWorld, title: string, from: string, to: string) {
+  for (const name of range(from, to))
+    assert.equal((await read(this, pathOf(this, name))).actions.find(action => action.text === title)?.status, 'done', name);
+});
+Then(/^the actions of "([^"]+)" are (.+)$/, async function (this: ArrivalWorld, name: string, expected: string) {
+  const { actions, notUpdated } = await read(this, pathOf(this, name));
+  if (expected === 'held') return assert.ok(notUpdated);
+  assert.deepEqual(actions.map(action => action.text), titles(expected));
+  assert.equal(notUpdated, undefined);
+});
+Then('nothing is held for {string}', async function (this: ArrivalWorld, name: string) {
+  assert.equal((await read(this, pathOf(this, name))).notUpdated, undefined);
+});
+Then('{string} in {string} is the action that was {string}', async function (this: ArrivalWorld, now: string, name: string, before: string) {
+  const path = pathOf(this, name);
+  assert.equal((await read(this, path)).actions.find(action => action.text === now)?.id, this.ids.get(path)!.get(before));
+});
+Then('GTD asked Obsidian once whether its folders changed, and checked no note\'s version', function (this: ArrivalWorld) {
+  const [calls] = this.perLook;
+  assert.equal(calls!.filter(call => call.method === 'inventoryRevision').length, 1);
+  assert.equal(versionChecks(calls!), 0);
+  assert.equal(calls!.filter(call => call.method === 'readSectionTask').length, 0);
+});
+Then('GTD did not look at the TODO section of {string}', function (this: ArrivalWorld, name: string) {
+  const path = pathOf(this, name);
+  assert.ok(this.perLook.every(calls => !lookedAt(calls, path)), JSON.stringify(this.perLook.map(calls => calls.filter(call => call.path === path))));
+});
+Then('GTD did not read {string} again', function (this: ArrivalWorld, name: string) {
+  const path = pathOf(this, name);
+  assert.ok(this.perLook.every(calls => readsOf(calls, path) === 0));
+});
+Then('GTD read {string} once in each of those looks', function (this: ArrivalWorld, name: string) {
+  const path = pathOf(this, name);
+  assert.deepEqual(this.perLook.map(calls => readsOf(calls, path)), this.perLook.map(() => 1));
+});
+Then('GTD checked the version of every note in that look', function (this: ArrivalWorld) {
+  assert.equal(versionChecks(this.perLook[0]!), owners(this));
+});
+Then('GTD checked the version of {int} notes in that look', function (this: ArrivalWorld, count: number) {
+  assert.equal(versionChecks(this.perLook[0]!), count);
+});
+Then('GTD logged that it took in {int} note at once, with counts only', function (this: ArrivalWorld, count: number) {
+  const lines = messages(this).map(entry => entry.message).filter(message => message.startsWith('GTD todo_changes stage=look'));
+  assert.deepEqual(lines, [`GTD todo_changes stage=look outcome=taken_in notes=${count} held=0 swept=${owners(this)}`]);
+  for (const message of messages(this).map(entry => entry.message))
+    assert.ok(!/Errand|Garden|Home|Buy paint|Call Alex|Projects\/|Areas\//.test(message), message);
+});
+Then('GTD logged once that the folder counter is unavailable', function (this: ArrivalWorld) {
+  const lines = messages(this).slice(this.loggedAt).filter(entry => entry.message.startsWith('GTD todo_changes stage=counter'));
+  assert.deepEqual(lines.map(entry => [entry.level, entry.message]), [['warn', 'GTD todo_changes stage=counter outcome=unavailable']]);
+});
