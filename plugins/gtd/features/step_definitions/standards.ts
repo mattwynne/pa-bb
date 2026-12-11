@@ -10,6 +10,8 @@ type StandardWorld = GtdWorld & {
   installation?: Installation; before?: unknown; status?: any;
   toolOutcome?: { operationId: string; outcome: string; reason?: string }; lastSave?: Record<string, unknown>; standards0?: unknown;
   dropped?: { path: string; problem: string };
+  /** What the last check of the Area notes counted. */
+  checked?: { takenIn: number; unread: number; held: number; cleared: number };
 };
 /** Steps write a newline in a Standard as `\n`. */
 const text = (value: string) => value.replaceAll('\\n', '\n');
@@ -143,7 +145,13 @@ When('someone adds the Action {string} to the Area note {string} in Obsidian', f
   this.vault!.entries.set(areaId(title), { ...entry, body: entry.body.trimEnd() + `\n- [ ] ${action}\n` });
 });
 When('GTD checks the Area notes', async function (this: StandardWorld) {
-  await this.standards.refresh(areaNotes(this), this.standardSource, AbortSignal.timeout(5_000));
+  this.checked = await this.standards.refresh(areaNotes(this), this.standardSource, AbortSignal.timeout(5_000));
+});
+Then('GTD\'s check of the Area notes held {int} note(s) and found nothing unread', function (this: StandardWorld, held: number) {
+  assert.deepEqual([this.checked?.held, this.checked?.unread], [held, 0]);
+});
+When('the sync conflict on {string} is resolved in Obsidian', function (this: StandardWorld, path: string) {
+  this.vault!.conflicted.delete(path);
 });
 Then('the journal records that GTD took in the Standard of {string} once', function (this: StandardWorld, title: string) {
   const observed = standardJournal(this).filter(entry => entry.command === 'standard_observed');
@@ -268,6 +276,7 @@ Given('an installation whose Area notes have Standards and whose nested note a P
     const { problem } = dropped;
     this.dropped = undefined;
     if (problem === 'cannot be reached') { installation.offline = true; throw new Error('Obsidian is not connected'); }
+    if (problem === 'has an unresolved sync conflict') { installation.conflictedNotes.add(input.path); return undefined; }
     installation.notes.delete(input.path);
     if (problem.includes('cannot be listed completely')) installation.incomplete = true;
     return undefined;

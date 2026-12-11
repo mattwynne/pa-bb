@@ -225,8 +225,9 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
         let version: string | null = null;
         try {
           version = await source.noteVersion(path, signal);
-          // Only a note that changed is read. A section GTD could not read waits for the note to change too.
-          if (version === null || version === (row ? row.version : unreadable.get(id))) return;
+          // Only a note that changed is read. A section GTD could not read waits for the note to change too; a note held
+          // for a sync conflict is read once the conflict is resolved, whatever it then holds.
+          if (version === null || row?.failure !== 'conflict' && version === (row ? row.version : unreadable.get(id))) return;
           const read = await source.readStandard(path, signal);
           if (!read) return;
           unreadable.delete(id);
@@ -236,14 +237,16 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
           if (result === 'cleared') counts.cleared++;
         } catch (error) {
           signal.throwIfAborted();
-          if (!(error instanceof StandardUnreadable) || version === null) { counts.unread++; return; }
+          if (!(error instanceof StandardUnreadable) || version === null && error.reason !== 'conflict') { counts.unread++; return; }
+          // A sync conflict keeps the version GTD last read: the note is read again once it is resolved.
+          const { reason } = error;
           const held = row ? store.transaction(() => {
             const now = current(id);
             if (JSON.stringify(now) !== JSON.stringify(seen)) return false;
-            store.putStandard(id, { ...now, version, failure: 'section_unreadable' });
-            return now.failure !== 'section_unreadable';
+            store.putStandard(id, { ...now, version: reason === 'conflict' ? now.version : version, failure: reason });
+            return now.failure !== reason;
           }) : !unreadable.has(id);
-          unreadable.set(id, version);
+          unreadable.set(id, version ?? reason);
           if (held) counts.held++;
         }
       };
@@ -279,7 +282,8 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
             else problems.push({ title, reason: 'note_missing' });
           } catch (error) {
             signal.throwIfAborted();
-            problems.push({ title, reason: error instanceof StandardUnreadable ? 'standard_unreadable' : 'unavailable' });
+            problems.push({ title, reason: !(error instanceof StandardUnreadable) ? 'unavailable'
+              : error.reason === 'conflict' ? 'conflict' : 'standard_unreadable' });
           }
         }
       }));
@@ -299,8 +303,13 @@ export function areaStandards(store: AreaStore, rules: { standard(text: string):
     },
   };
 }
-/** The note's Standard section cannot be read exactly: two Standard headings, one not at level two, or unreadable frontmatter. */
-export class StandardUnreadable extends Error { constructor() { super('standard_unreadable'); } }
+/**
+ * The note's Standard section cannot be read exactly: two Standard headings, one not at level two, or unreadable
+ * frontmatter (`section_unreadable`), or the note has an unresolved sync conflict (`conflict`).
+ */
+export class StandardUnreadable extends Error {
+  constructor(readonly reason: 'section_unreadable' | 'conflict' = 'section_unreadable') { super('standard_unreadable'); }
+}
 export type AreaStandards = ReturnType<typeof areaStandards>;
 
 /** What reading and saving a Standard needs: whether the Standards are imported, why not, the Area a reference names. */

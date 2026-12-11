@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import { conversationSource, obsidianProjection, obsidianVault, projectionPass, ProjectionHold } from '../adapters/project-obsidian.ts';
+import { areaStandardSource, conversationSource, obsidianProjection, obsidianVault, projectionPass, ProjectionHold } from '../adapters/project-obsidian.ts';
 import type { sqliteProjectStore } from '../adapters/project-sqlite.ts';
 import type { sqliteAreaStore } from '../adapters/area-sqlite.ts';
 import type { sqlitePeopleStore } from '../adapters/people-sqlite.ts';
@@ -8,7 +8,7 @@ import type { sqliteConversationStore } from '../adapters/conversation-sqlite.ts
 import type { projectActionOwnership } from '../adapters/project-action-ownership.ts';
 import { ObsidianBackend } from '../adapters/obsidian.ts';
 import { scopeFor, type SourceSelection } from '../adapters/settings.ts';
-import { StandardUnreadable, type AreaStandards, type StandardSource } from '../application/areas.ts';
+import type { AreaStandards, StandardSource } from '../application/areas.ts';
 import type { Checks } from '../application/checks.ts';
 import type { ProjectConversations } from '../application/correspondence.ts';
 import type { inStep } from '../application/in-step.ts';
@@ -31,6 +31,8 @@ export type SyncSources = {
  */
 /** How often a held landing note, or a companion folder GTD could not make, is looked at again when the Areas listing has not changed. */
 const LANDING_CHECK_MS = 60 * 60_000;
+/** The most notes a listing lacks that one look asks Obsidian about. */
+const UNLISTED_LIMIT = 32;
 
 export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, catalog, areaCatalog, peopleCatalog, conversationCatalog,
   production, standards, conversations, profiles, listings, inStepView }: SyncSources) {
@@ -111,25 +113,12 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
   const standardNotes = () => areaCatalog.listed().filter(area => area.notePath?.endsWith('.md'))
     .map(area => ({ id: area.id, title: area.title, path: area.notePath! }));
   /** Each Area note's Standard section, read exactly through the Obsidian plugin. */
-  const standardSource = (scope: Scope): StandardSource => {
-    const vault = obsidianVault(projectionSdk, scope.source, scope.root);
-    return {
-      noteVersion: async (path, signal) => (await vault.note(path, signal))?.hash ?? null,
-      async readStandard(path, signal) {
-        try {
-          const section = await vault.checkedSection(path, 'Standard', signal);
-          return section && { text: section.text, version: section.hash };
-        } catch (error) {
-          throw error instanceof ProjectionHold && error.reason === 'section_unreadable' ? new StandardUnreadable() : error;
-        }
-      },
-      async listNotes(signal) {
-        const { config } = await sources.configured('areasFolder');
-        const { targets } = await new ObsidianBackend(projectionSdk, scopeFor(config)).readListings(signal);
-        return targets ? new Set(targets.items.flatMap(item => item.kind === 'note' ? [item.path] : [])) : null;
-      },
-    };
-  };
+  const standardSource = (scope: Scope): StandardSource =>
+    areaStandardSource(obsidianVault(projectionSdk, scope.source, scope.root), async signal => {
+      const { config } = await sources.configured('areasFolder');
+      const { targets } = await new ObsidianBackend(projectionSdk, scopeFor(config)).readListings(signal);
+      return targets ? new Set(targets.items.flatMap(item => item.kind === 'note' ? [item.path] : [])) : null;
+    });
   /** Every PROFILE_CHECK_MS, take in each Standard section whose note changed. */
   async function refreshStandards(scope: Scope, signal: AbortSignal) {
     // Every pass reads the notes of Areas GTD has not read yet; every note's version is checked every PROFILE_CHECK_MS.
@@ -192,6 +181,26 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
       }
     });
   }
+  // The notes a listing lacks are asked about when they change, and hourly, never every minute: Obsidian logs each
+  // conflicted read.
+  let unlistedLookedAt = '', unlistedCheckedAt = 0;
+  /** Whether an unresolved sync conflict holds each note a listing lacks, kept as GTD's copy for the in-step view. */
+  async function lookAtUnlisted(signal: AbortSignal) {
+    const scope = catalog.scope(), paths = inStepView.unlisted().slice(0, UNLISTED_LIMIT), key = JSON.stringify([scope?.source, paths]);
+    if (!scope || key === unlistedLookedAt && Date.now() - unlistedCheckedAt < LANDING_CHECK_MS) return;
+    const vault = obsidianVault(projectionSdk, scope.source, scope.root), conflicted: string[] = [];
+    for (const path of paths) {
+      try { await vault.note(path, signal); } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof ProjectionHold && error.reason === 'conflict') conflicted.push(path);
+        // Obsidian could not say: the copy stays as it was until the next look.
+        else { unlistedLookedAt = key; unlistedCheckedAt = Date.now(); return; }
+      }
+    }
+    unlistedLookedAt = key; unlistedCheckedAt = Date.now();
+    if (listings.copyNotes('conflicts', { source: scope.source, folder: '', items: conflicted }))
+      log.info(`GTD unlisted_notes looked_at=${paths.length} conflicted=${conflicted.length}`);
+  }
   /** One listing of the Contexts and Areas folders into GTD's copies. An incomplete listing changes nothing. */
   const refreshListings = (signal: AbortSignal) => run('listings', async () => {
     try {
@@ -202,6 +211,7 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
         listingChanges++;
         if (projecting) projectAgain = true;
       }
+      await lookAtUnlisted(signal);
       const { contexts, areaTargets } = listings.counts();
       return { covered: (contexts ?? 0) + (areaTargets ?? 0), result: 'complete' };
     } catch {

@@ -5,7 +5,11 @@ import type { GtdWorld } from '../support/world.ts';
 import type { Installation } from '../support/installation.ts';
 import { fixture, offlineInstallation, offlineNotes } from '../support/offline.ts';
 
-type InStepWorld = GtdWorld & { installation?: Installation; now: number; logged?: number; checkedAt?: number };
+type InStepWorld = GtdWorld & { installation?: Installation; now: number; logged?: number; checkedAt?: number;
+  /** Notes moved aside by a sync conflict, with their text. */
+  moved?: [string, string][];
+  /** How many checked reads Obsidian had refused for a sync conflict. */
+  asked?: number };
 const view = (world: InStepWorld) => world.installation!.rpcCall('readInStep', {}) as Promise<any>;
 const minute = 60_000;
 const minuteJobs = ['listings', 'projection', 'people_follow', 'todo_audit', 'conversations', 'thread_links', 'plugin_requests', 'reactivation'];
@@ -123,6 +127,27 @@ Given('someone adds the notes {string} and {string} in Obsidian', function (this
 Given('someone adds the People note {string} naming Alex\'s ID in Obsidian', async function (this: InStepWorld, path: string) {
   const fx = await fixture(this.installation!);
   this.installation!.notes.set(path, `---\nid: ${fx.person}\n---\n# Alex\n`);
+});
+Given('Obsidian holds the Project note and the People note in an unresolved sync conflict', function (this: InStepWorld) {
+  // iCloud moves a conflicted note aside into numbered copies: Obsidian lists no note at its path.
+  const installation = this.installation!;
+  this.moved = [project, 'People/Alex Example.md'].map(path => {
+    const text = installation.notes.get(path)!;
+    installation.notes.delete(path);
+    installation.conflictedNotes.add(path);
+    return [path, text] as [string, string];
+  });
+});
+When('the sync conflicts are resolved in Obsidian, leaving both notes as they were', function (this: InStepWorld) {
+  for (const [path, text] of this.moved!) { this.installation!.conflictedNotes.delete(path); this.installation!.notes.set(path, text); }
+});
+Then('the view lists nothing as gone', async function (this: InStepWorld) { assert.deepEqual((await view(this)).gone, []); });
+Then('Obsidian has been asked about both notes', function (this: InStepWorld) {
+  assert.deepEqual([...new Set(this.installation!.conflictReads)].sort(), this.moved!.map(([path]) => path).sort());
+  this.asked = this.installation!.conflictReads.length;
+});
+Then('Obsidian was not asked about either note again', function (this: InStepWorld) {
+  assert.equal(this.installation!.conflictReads.length, this.asked);
 });
 Then('the view lists the Project and the person as gone, each with plain words and a link to its page', async function (this: InStepWorld) {
   const read = await view(this);

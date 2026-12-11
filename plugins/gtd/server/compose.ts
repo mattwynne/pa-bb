@@ -108,7 +108,8 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   // Whether GTD and Obsidian agree, from GTD's own records and copies.
   const recordPanel = { project: 'projects', area: 'areas', person: 'people' } as const;
   const inStepView = inStep({ store: sqliteInStepStore(db), jobs, clock: reactivationClock, imported: () => ready.imports() === 7,
-    copies: () => ({ projects: listings.notes('projects'), people: listings.notes('people'), areas: listings.areas() }),
+    copies: () => ({ projects: listings.notes('projects'), people: listings.notes('people'), areas: listings.areas(),
+      conflicts: listings.notes('conflicts') }),
     undelivered: () => production.undelivered(),
     href: (owner, id) => panelHref(recordDestination(recordPanel[owner], catalog.scope()?.source ?? '', id)) });
   // Two views of the SDK: the projection writes owned notes under the owner's lock with the plugin's own SDK; everything

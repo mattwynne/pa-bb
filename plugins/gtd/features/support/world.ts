@@ -14,7 +14,7 @@ import { memoryAreaStore } from '../../adapters/area-memory.ts';
 import { sqliteAreaStore, type SqliteAreas } from '../../adapters/area-sqlite.ts';
 import { sqliteProductionActionStore } from '../../adapters/action-sqlite.ts';
 import { memoryProjectStore } from '../../adapters/project-memory.ts';
-import { conversationSource, obsidianProjection, projectionPass, ProjectionHold, type ProjectVault } from '../../adapters/project-obsidian.ts';
+import { areaStandardSource, conversationSource, obsidianProjection, projectionPass, ProjectionHold, type ProjectVault } from '../../adapters/project-obsidian.ts';
 import { sqliteProjectStore, type SqliteProjects } from '../../adapters/project-sqlite.ts';
 import { projectRules } from '../../core/project-rules.ts';
 import { peopleCommands, peopleProfiles, type PeopleCommands, type PeopleProfiles, type PeopleStore } from '../../application/people.ts';
@@ -148,6 +148,7 @@ export class FakeVault implements ProjectVault {
   }
   async checkedSection(path: string, heading: string) {
     this.reachable();
+    if (this.conflicted.has(path)) throw new ProjectionHold('conflict');
     const entry = this.entries.get(path);
     if (!entry || !('properties' in entry)) return null;
     // Obsidian refuses to read a section exactly when the note has two headings with its name.
@@ -322,15 +323,8 @@ export class GtdWorld extends World {
   /** The vault as the Standards' source: each Area note's Standard section and version. */
   get standardSource(): StandardSource {
     const vault = this.vault!;
-    return {
-      noteVersion: async path => (await vault.note(path))?.hash ?? null,
-      readStandard: async path => {
-        const found = await vault.checkedSection(path, 'Standard');
-        return found && { text: found.text, version: found.hash };
-      },
-      listNotes: async () => vault.listed === false ? null
-        : new Set((await vault.inventory(['Areas'])).notes.map(note => note.path)),
-    };
+    return areaStandardSource(vault, async () => vault.listed === false ? null
+      : new Set((await vault.inventory(['Areas'])).notes.map(note => note.path)));
   }
   /** Whether the first start has imported the Standards. */
   get standardsImported() { return this.areaCatalog ? this.areaCatalog.standardsImported() : this.memoryStandardsImported; }

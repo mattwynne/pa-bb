@@ -15,8 +15,12 @@ export interface InStepStore {
 }
 export type InStepSources = {
   store: InStepStore;
-  /** GTD's copies of the folder listings, absent before the first complete one. */
-  copies: () => { projects?: ListingCopy<string>; people?: ListingCopy<string>; areas?: ListingCopy<AreaTarget> };
+  /**
+   * GTD's copies of the folder listings, absent before the first complete one, and the notes a listing lacked that GTD
+   * last found held by an unresolved sync conflict.
+   */
+  copies: () => { projects?: ListingCopy<string>; people?: ListingCopy<string>; areas?: ListingCopy<AreaTarget>;
+    conflicts?: ListingCopy<string> };
   /** The owners whose actions the TODO audit has still to write, by generation. */
   undelivered: () => string[];
   jobs: Checks;
@@ -55,28 +59,46 @@ export function inStep(sources: InStepSources) {
     const listed = { projects: copies.projects?.items, people: copies.people?.items, areas: copies.areas?.items.map(item => item.path) };
     const notes = { ...listed, areas: copies.areas?.items.filter(item => item.kind === 'note' &&
       item.path.slice(0, item.path.lastIndexOf('/')) === copies.areas!.folder).map(item => item.path) };
-    // A note has gone when the projector found it missing, or when the latest complete listing of its folder lacks it.
+    // A note has gone when the projector found it missing, or when the latest complete listing of its folder lacks it,
+    // unless GTD found the note held by an unresolved sync conflict: that note is held, not gone.
     const missing = new Set(holds.filter(hold => hold.reason === 'note_missing' && (hold.part === 'note' || hold.part === 'person'))
       .map(hold => `${hold.owner}:${hold.id}`));
+    const unlisted = entities.filter(entity => missing.has(`${entity.owner}:${entity.id}`) ||
+      listed[folders[entity.owner]] && !listed[folders[entity.owner]]!.includes(entity.path.replace(/\/$/, '')));
+    const conflicted = new Set(copies.conflicts?.items);
     return {
-      copies, gone: entities.filter(entity => missing.has(`${entity.owner}:${entity.id}`) ||
-        listed[folders[entity.owner]] && !listed[folders[entity.owner]]!.includes(entity.path.replace(/\/$/, ''))),
+      copies, gone: unlisted.filter(entity => !conflicted.has(entity.path)),
+      conflicts: unlisted.filter(entity => conflicted.has(entity.path)),
       unfollowed: (['projects', 'areas', 'people'] as const).flatMap(folder => (notes[folder] ?? []).filter(path => !followed.has(`${folder}:${path}`))
         .map(path => ({ folder, path, name: path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/, '') }))),
     };
   }
   return {
     observe: () => void observe(),
+    /** The notes of entities a listing lacks, to ask Obsidian whether a sync conflict holds them. */
+    unlisted() {
+      return sources.store.transaction(() => {
+        const { gone, conflicts } = compare(sources.store.holds());
+        return [...gone, ...conflicts].map(entity => entity.path).filter(path => path.endsWith('.md')).sort();
+      });
+    },
     /** One entity's hold on one part of its page, in the shape the page's status line takes. */
     hold(id: string, part: HoldPart) {
       const found = sources.store.holds(id).find(hold => hold.part === part);
       return found && { id, reason: found.reason };
     },
     read() {
-      const { holds, waiting, compared: { copies, gone, unfollowed } } = sources.store.transaction(() => {
+      const { holds: recorded, waiting, compared: { copies, gone, conflicts, unfollowed } } = sources.store.transaction(() => {
         const holds = sources.store.holds();
         return { holds, waiting: pending(), compared: compare(holds) };
       });
+      // A note held by a sync conflict is held on its note, once, whatever else GTD recorded for it.
+      const part = (owner: HoldOwner): HoldPart => owner === 'person' ? 'person' : 'note';
+      const order = (hold: Hold) => [hold.owner, hold.name, hold.part].join('\0');
+      const holds = !conflicts.length ? recorded : [...recorded.filter(hold => !conflicts.some(entity => entity.owner === hold.owner &&
+        entity.id === hold.id && hold.part === part(hold.owner))),
+        ...conflicts.map(({ owner, id, name }) => ({ owner, id, name, part: part(owner), reason: 'conflict' }))]
+        .sort((a, b) => order(a) < order(b) ? -1 : order(a) > order(b) ? 1 : 0);
       const status = sources.jobs.status(sources.imported());
       // A gone note's sections, and whatever waits on them, are gone with it.
       const goneIds = new Set(gone.map(entity => `${entity.owner}:${entity.id}`));

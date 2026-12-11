@@ -456,6 +456,14 @@ test('while the import waits, the panel says which part waits and why instead of
   slot.lifecycle.unmount();
 });
 
+test('an import waiting on a note with an unresolved sync conflict says so in words', async () => {
+  const slot = catalogSetup(areasIndex, { stage: 'projects', reason: 'projects', categories: ['conflict'] });
+  const alert = await slot.findByRole('alert');
+  expect(alert.textContent).toBe('GTD is waiting to import your Projects from Obsidian. Some Projects need attention: a note with an '
+    + 'unresolved sync conflict. Nothing in the vault has changed. GTD tries again shortly; run bb gtd catalog check for the details.');
+  slot.lifecycle.unmount();
+});
+
 test('in the evening in Vancouver the return date field starts at tomorrow in Vancouver, not the day after', async () => {
   // 6:30 pm on 9 December in Vancouver is already 10 December in UTC.
   vi.useFakeTimers({ toFake: ['Date'] });

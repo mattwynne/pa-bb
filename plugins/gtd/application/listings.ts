@@ -15,8 +15,11 @@ export interface ListingStore {
   notes(kind: FolderKind): ListingCopy<string> | undefined;
   putNotes(kind: FolderKind, copy: ListingCopy<string>): void;
 }
-/** Folders whose note paths GTD copies from listings it already reads: the TODO audit's and the People follow's. */
-export type FolderKind = 'projects' | 'people';
+/**
+ * Folders whose note paths GTD copies from listings it already reads (the TODO audit's and the People follow's), and the
+ * notes a listing lacked that GTD found held by an unresolved sync conflict.
+ */
+export type FolderKind = 'projects' | 'people' | 'conflicts';
 /** One listing of the Contexts and Areas folders. A part the source could not list completely is absent. */
 export interface ListingSource {
   readListings(signal: AbortSignal): Promise<{ contexts?: ListingCopy<ContextDefinition>; targets?: ListingCopy<AreaTarget> }>;

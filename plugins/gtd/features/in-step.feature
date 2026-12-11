@@ -52,6 +52,24 @@ Feature: GTD shows whether it and Obsidian agree
       | areas    | Garden     |
     And the agent tool reads the same as the view
 
+  Scenario: A note an unresolved sync conflict holds is listed as held for it, not as gone, and Obsidian is not asked every minute
+    Given Obsidian holds the Project note and the People note in an unresolved sync conflict
+    When the GTD plugin restarts
+    And GTD's scheduled checks have run
+    Then the view lists these holds, each with plain words and a link to its page:
+      | owner   | part   | reason   |
+      | person  | person | conflict |
+      | project | note   | conflict |
+    And the view lists nothing as gone
+    And the agent tool reads the same as the view
+    And Obsidian has been asked about both notes
+    When 5 minutes pass with GTD's scheduled checks running
+    Then Obsidian was not asked about either note again
+    When the sync conflicts are resolved in Obsidian, leaving both notes as they were
+    And the GTD plugin restarts
+    And GTD's scheduled checks have run
+    Then the view says GTD and Obsidian agree, with the time of the last check
+
   Scenario: An Area kept as a folder and a child Area are not reported gone
     Given GTD is installed over a vault that also has the Area folder "Areas/Garden" and the note "Areas/Home/Kitchen.md" with a Project filed in it
     And GTD's scheduled checks have run

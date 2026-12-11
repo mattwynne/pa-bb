@@ -60,7 +60,7 @@ const categoryWords: Record<string, string> = {
   note_missing: 'a missing note', note_unreadable: 'a People note GTD cannot read',
   standard_unreadable: 'a Standard section GTD cannot read exactly',
   section_unreadable: 'a conversation section GTD cannot read exactly', conversations_invalid: 'a conversation section with other content',
-  legacy_section: 'an old Correspondence section',
+  legacy_section: 'an old Correspondence section', conflict: 'a note with an unresolved sync conflict',
 };
 /** Why the one-time import is waiting, in the owner's words. */
 export function importWaitingMessage({ stage, reason, categories }: z.infer<typeof importWaiting>) {

@@ -27,7 +27,7 @@ export interface ConversationSource {
   read(path: string, signal: AbortSignal, legacy?: boolean): Promise<{ conversations: Conversation[]; version: string } | null>;
   listNotes(signal: AbortSignal): Promise<ReadonlySet<string> | null>;
 }
-/** `section_unreadable`, `conversations_invalid` or, at the import, `legacy_section`. */
+/** `section_unreadable`, `conversations_invalid`, `conflict` (an unresolved sync conflict) or, at the import, `legacy_section`. */
 export class ConversationsUnreadable extends Error { constructor(readonly reason: string) { super(reason); } }
 
 export const LIMIT = 40;
@@ -179,7 +179,8 @@ export function projectConversations(store: ConversationStore, digest: (value: s
           const held = store.transaction(() => {
             const sync = current(id);
             if (JSON.stringify([sync, store.list(id)]) !== seen) return false;
-            store.save(id, store.list(id), { ...sync, version, failure: error.reason });
+            // A sync conflict keeps the version GTD last read: the note is read again once it is resolved.
+            store.save(id, store.list(id), { ...sync, version: error.reason === 'conflict' ? sync.version : version, failure: error.reason });
             return sync.failure !== error.reason;
           });
           if (held) counts.held++;

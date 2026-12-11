@@ -30,8 +30,10 @@ export type StandInVault = {
   refuseSections: boolean;
   /** Obsidian refuses to create any note. */
   refuseNotes?: boolean;
-  /** Paths with an unresolved sync conflict: Obsidian lists no note there and refuses to create one. */
+  /** Paths with an unresolved sync conflict: Obsidian lists no note there, refuses a checked read and refuses to create one. */
   conflictedNotes?: Set<string>;
+  /** Each checked read Obsidian refused for a sync conflict, by path. */
+  conflictReads?: string[];
   /** An Obsidian plugin from before folders could be made: it has no folder create. */
   lacksFolderCreate?: boolean;
   /** Each folder GTD asked Obsidian to make, in order. */
@@ -123,6 +125,11 @@ export async function answer(vault: StandInVault, method: string, input: any): P
     return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
   }
   if (method === 'noteEvidence') await vault.gate?.();
+  // Obsidian answers a checked read of a path with an unresolved sync conflict with a refusal, not as missing.
+  if (method === 'noteEvidence' && input.requireUnconflicted && vault.conflictedNotes?.has(input.path)) {
+    vault.conflictReads?.push(input.path);
+    throw new experimental_PluginRpcCallError({ code: 'conflict', message: 'Inspect and resolve the note conflict before retrying.' });
+  }
   const note = vault.notes.get(input.path);
   if (method === 'noteSaveReceipt') return vault.receipts.get(input.operationId) ?? null;
   if (note === undefined) {

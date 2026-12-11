@@ -200,6 +200,19 @@ Feature: A Project's saved conversations are GTD's
         | adds a second Active conversations section          | section_unreadable    |
         | fills Active with 40 conversations and snoozes one more | conversations_invalid |
 
+    Scenario: A note that comes to have an unresolved sync conflict holds the list, and an edit is taken in once it is resolved
+      The TODO audit does not read a note with a sync conflict, so only a conflict that starts after its read is met here.
+
+      When someone changes the conversations in the note for "Paint the fence" to "active: Quote; archived: Invoice" in Obsidian
+      And Obsidian has an unresolved sync conflict on the note for "Paint the fence" just after the TODO audit reads it
+      And GTD checks the Project notes the TODO audit read
+      Then GTD shows that the conversations of "Paint the fence" wait because conflict
+      And the conversations of "Paint the fence" are "active: Quote, Invoice"
+      When the sync conflict on the note for "Paint the fence" is resolved in Obsidian
+      And GTD checks the Project notes the TODO audit read
+      Then the conversations of "Paint the fence" are "active: Quote; archived: Invoice"
+      And GTD shows nothing waiting for conversations
+
     Scenario: A Project whose note has gone keeps its conversations and no note is created
       Given someone deletes the note for "Paint the fence" in Obsidian
       When I archive "Quote" in "Paint the fence"

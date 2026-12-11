@@ -123,6 +123,31 @@ Feature: An Area's Standard is GTD's
       Then the note for the Area "Home" has the Standard "Sweep daily."
       And GTD shows nothing waiting for Standards
 
+    Scenario: An Area note with an unresolved sync conflict holds its Standard once, and an edit is taken in once it is resolved
+      When someone changes the Standard of "Home" to "Sweep on Sundays." in Obsidian
+      And Obsidian has an unresolved sync conflict on "Areas/Home.md"
+      And GTD checks the Area notes
+      Then the Standard of "Home" is "Sweep weekly."
+      And GTD shows that the Standard of "Home" waits because conflict
+      And GTD's check of the Area notes held 1 note and found nothing unread
+      When GTD checks the Area notes
+      Then GTD's check of the Area notes held 0 notes and found nothing unread
+      When the sync conflict on "Areas/Home.md" is resolved in Obsidian
+      And GTD checks the Area notes
+      Then the Standard of "Home" is "Sweep on Sundays."
+      And GTD shows nothing waiting for Standards
+
+    Scenario: A note the resolved sync conflict leaves as GTD last read it stops holding the Standard
+      Given GTD checks the Area notes
+      And Obsidian has an unresolved sync conflict on "Areas/Home.md"
+      When GTD checks the Area notes
+      Then GTD shows that the Standard of "Home" waits because conflict
+      When the sync conflict on "Areas/Home.md" is resolved in Obsidian
+      And GTD checks the Area notes
+      Then GTD shows nothing waiting for Standards
+      And the Standard of "Home" is "Sweep weekly."
+      And nothing was written to the vault
+
   @installation
   Rule: In the installed plugin
 
@@ -188,6 +213,7 @@ Feature: An Area's Standard is GTD's
         | problem                                                    | category    |
         | is deleted and the vault cannot be listed completely       | note_missing |
         | cannot be reached                                          | unavailable |
+        | has an unresolved sync conflict                            | conflict    |
 
     Scenario: A Standard section GTD cannot read exactly makes the Standard import wait
       Given an installation whose Area notes have Standards and whose nested note a Project is filed in has none

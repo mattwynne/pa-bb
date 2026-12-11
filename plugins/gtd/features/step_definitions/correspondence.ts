@@ -13,6 +13,8 @@ type ConversationWorld = GtdWorld & {
   linked?: { url: string; operationId: string }; edited?: string; added?: { state: string; status?: string };
   /** Each Project's conversations and baseline after the last step, by URL. */
   seen?: Map<string, { list: Set<string>; baseline: Set<string> }>;
+  /** A note that comes to have an unresolved sync conflict just after the TODO audit reads it. */
+  conflictAfterAudit?: string;
 };
 type Note = { properties: Record<string, unknown>; body: string };
 const states = Object.keys(correspondenceSections) as ConversationState[];
@@ -223,12 +225,21 @@ When('GTD checks the Project notes the TODO audit read', async function (this: G
     const note = path && await this.vault!.note(path);
     return note ? [{ id: project.id, path: path!, version: note.hash }] : [];
   }));
+  const conflicted = (this as ConversationWorld).conflictAfterAudit;
+  if (conflicted) this.vault!.conflicted.add(conflicted);
+  (this as ConversationWorld).conflictAfterAudit = undefined;
   await this.conversations.refresh(notes.flat(), this.conversationSource, AbortSignal.timeout(5000));
 });
 Then('GTD shows that Obsidian is not yet updated for the conversations of {string} because {word}', function (this: GtdWorld, title: string, reason: string) {
   const projectId = id(this, title);
   assert.deepEqual([this.conversationCatalog!.failures(), this.conversationCatalog!.counts().awaitingObsidian], [[{ id: projectId, reason }], 1]);
   assert.deepEqual(this.conversations.view(projectId)!.notUpdated, { id: projectId, reason });
+});
+When('Obsidian has an unresolved sync conflict on the note for {string} just after the TODO audit reads it', function (this: ConversationWorld, title: string) {
+  this.conflictAfterAudit = this.pathOf(title)!;
+});
+When('the sync conflict on the note for {string} is resolved in Obsidian', function (this: ConversationWorld, title: string) {
+  this.vault!.conflicted.delete(this.pathOf(title)!);
 });
 Then('GTD shows that the conversations of {string} wait because {word}', function (this: GtdWorld, title: string, reason: string) {
   const projectId = id(this, title);

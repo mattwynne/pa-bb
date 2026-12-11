@@ -1,7 +1,7 @@
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import type { AreaState } from '../application/areas.ts';
+import { StandardUnreadable, type AreaState, type StandardSource } from '../application/areas.ts';
 import { ConversationsUnreadable, LIMIT, sections, type Conversation, type ConversationSource, type ConversationState } from '../application/correspondence.ts';
 import { correspondenceSections, renderSection, sectionEntries } from '../core/correspondence.ts';
 import { shownInNote } from '../domain/conversation-note.ts';
@@ -94,11 +94,32 @@ export const conversationSource = (vault: Pick<ProjectVault, 'checkedSection'>, 
       if (!read.conversations) throw new ConversationsUnreadable('conversations_invalid');
       return { conversations: read.conversations, version: read.hash };
     } catch (error) {
-      throw error instanceof ProjectionHold && error.reason === 'section_unreadable' ? new ConversationsUnreadable(error.reason) : error;
+      throw error instanceof ProjectionHold && (error.reason === 'section_unreadable' || error.reason === 'conflict')
+        ? new ConversationsUnreadable(error.reason) : error;
     }
   },
   listNotes,
 });
+/**
+ * The Area notes' Standard sections as the source GTD imports and takes in Standards from. A section GTD cannot read
+ * exactly, and a note with an unresolved sync conflict, are each held for that reason.
+ */
+export const areaStandardSource = (vault: Pick<ProjectVault, 'note' | 'checkedSection'>, listNotes: StandardSource['listNotes']): StandardSource => {
+  const unreadable = (error: unknown) => error instanceof ProjectionHold &&
+    (error.reason === 'section_unreadable' || error.reason === 'conflict') ? new StandardUnreadable(error.reason) : error;
+  return {
+    async noteVersion(path, signal) {
+      try { return (await vault.note(path, signal))?.hash ?? null; } catch (error) { throw unreadable(error); }
+    },
+    async readStandard(path, signal) {
+      try {
+        const section = await vault.checkedSection(path, 'Standard', signal);
+        return section && { text: section.text, version: section.hash };
+      } catch (error) { throw unreadable(error); }
+    },
+    listNotes,
+  };
+};
 export class ProjectionHold extends Error { constructor(readonly reason: string) { super(reason); } }
 const statusNames: Record<ProjectState['status'], string[]> = {
   active: ['active'], deferred: ['deferred'], someday: ['someday'], done: ['done', 'completed'],
