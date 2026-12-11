@@ -98,17 +98,62 @@ A read-only survey found where GTD still shows a sync conflict on a note as a no
 - **People** reads do not ask Obsidian to check for a conflict, so the note's own file is taken in; a People note left only as conflict copies shows as missing.
 - **The out-of-step view's "gone"** and everything driven by the folder listing: Obsidian's listing does not show a note left only as conflict copies, so it shows as missing, and its `conflict` hold is hidden behind "gone".
 
-These move to 18b, where the Obsidian plugin changes anyway: the two take-ins will hold with the `conflict` words, and Obsidian will report conflicted paths so the listing and the out-of-step view can tell a conflict from a missing note. People stays a known gap.
+18b changed the two take-ins and the out-of-step view ([18b decisions 7 and 8](#18b--folders)). People stays a known gap.
 
 ## 18b — folders
 
-Not yet built. Agreed:
+Built; not yet live. The Obsidian plugin is reloaded only on the owner's word.
 
-- A note-only Area, and a new Area, get their companion folder beside the note, once; a new column records that it was made. A folder the owner deletes is never made again, even on a rename, and is not held.
-- A child Area gets its folder beside the child's note.
-- The Obsidian plugin gains a folder create that only GTD may call, with no tool or panel control and no names or paths in its logs. Where Obsidian lacks it, GTD holds in words and never fails.
-- The Standards and conversations take-ins hold an unresolved sync conflict as `conflict`, and Obsidian's listing reports conflicted paths so the out-of-step view can tell a conflict from a missing note ([Sync conflicts elsewhere in GTD](#sync-conflicts-elsewhere-in-gtd)).
-- The Obsidian plugin is reloaded only on the owner's word.
+### Decisions
+
+1. **A companion folder is made once.** Every Area with a note and no folder gets its folder beside the note, at the note's path without `.md`. A new column on the Area records that the folder was made or found. A folder the owner deletes afterwards is never made again, even when the Area is renamed, and is not held. A folder already there under any letter case or Unicode form is the Area's own and is recorded without a write.
+2. **A child Area gets its folder beside the child's note,** inside the parent's folder, by the same rule.
+3. **Nothing is made over anything.** A file, or any entry, with the folder's name holds `folder_occupied`; so does a name another Area once held. A missing note holds `note_missing`. The folder's hold is apart from the Area's note hold, so a held folder never holds the note, its Actions or its Standard.
+4. **The Obsidian plugin's folder create** makes one empty folder in an existing folder of a connected vault, only for GTD, only through local note access, never over anything. It has no agent tool, panel control or receipt: the folder itself is the evidence, and GTD reads it in the next listing. Its logs name the outcome only. A vault whose local changes are paused, or the older iCloud file route, makes nothing.
+5. **Without that create, GTD holds in words and never fails.** An older Obsidian plugin answers that it has no such call; GTD holds `folder_unsupported`, keeps the Area, and makes the folder once Obsidian can. A refused or unconfirmed create holds `folder_refused` or `folder_uncertain`.
+6. **A held folder is looked at again as a held landing is:** when the Areas listing changes, or hourly, and a standing hold is logged once (18a decision 8).
+7. **A note with an unresolved sync conflict is held as a conflict.** The Standards and conversations take-ins hold such a note as `conflict` once, keeping the version they last read, so the note is read again once the conflict is resolved, whatever it holds. Their imports wait with "a note with an unresolved sync conflict".
+8. **The out-of-step view tells a conflict from a gone note.** The listings job asks Obsidian, through its existing checked read, whether a sync conflict holds each note a listing lacks, up to 32: when that set changes and hourly, never every minute, because Obsidian logs each conflicted read. The answer is kept as GTD's copy, and the view lists those notes as held for the conflict, not gone. No new Obsidian call was needed.
+
+### Scenarios
+
+- A note-only Area gets its folder once; another pass makes nothing.
+- A folder the owner deleted is not made again, even on a rename.
+- A folder under another letter case is the Area's own.
+- No folder is made over a file with its name, or over a name another Area once held.
+- Without Obsidian's folder create, the Area holds in words, its rename still goes ahead, and its folder is made once Obsidian can.
+- In the installed plugin: without the create, the words show and five checks are quiet; once Obsidian can, five more checks are quiet; within the hour, one log line and only the two empty folders are added.
+- Obsidian's folder create: GTD only; made, then found; a file or a letter-case variant is occupied; a missing parent, a link out of the vault and a `.md` name make nothing; a paused vault makes nothing; logs hold no names.
+- A Standard whose note has a sync conflict is held once, and an Obsidian edit is taken in once it is resolved; a note the conflict leaves as GTD last read it stops holding.
+- A conversation list whose note comes to have a sync conflict is held, and an edit is taken in once it is resolved.
+- The Standard import waits for a note with a sync conflict.
+- The out-of-step view lists a conflicted Project note and People note as held, not gone, and Obsidian is not asked again for five minutes.
+
+### Expectations changed, and why
+
+- **Test setups now follow the owner's rule** that every Area note has its folder, so GTD has none to make where a scenario is not about folders.
+- **The upgrade scenarios name the folders the first start makes** for the Areas that had only a note.
+- **The child-Area filing scenario** now expects the child's folder beside its note.
+- **The test stand-in for Obsidian** refuses a checked read of a path with a sync conflict, as the Obsidian plugin does, instead of answering it as missing.
+
+### Trial on copies
+
+The 18b build, before and after its review fixes, ran over a copy of the GTD database and copies of the vault's Areas, Projects, People and Contexts folders, with the real Obsidian plugin writing into the copy, for one full audit rotation and then a second:
+
+- **First rotation:** 9 empty folders were made, 7 beside top-level Area notes and 2 beside child Area notes, each beside a note GTD holds as an Area's. No file was added, removed or changed, and no folder removed. The other 7 Areas with notes already had their folders, and were recorded without a write. Obsidian logged 9 folder creates, with no names.
+- **Second rotation:** nothing written and nothing logged.
+- **Out-of-step view:** the same one `conflict` hold as live, on the Area that is only a folder; nothing gone, unfollowed, writing or overdue. Every job ran.
+
+The agent tools, RPC contract, CLI, schedules, services and classification of the built GTD are identical to the live build's. The Obsidian plugin gains only the GTD-only folder create in its RPC contract; its agent tools are unchanged.
+
+### Size
+
+Non-test GTD source is 15,753 lines, against 15,588 after 18a (+165); the Obsidian plugin's is 18,329 against 18,230 (+99). Counted as in [Size](#size).
+
+- **Folders, GTD: +86.** The column and its queries, the folder pass in the projection, the Obsidian call and its holds, the four hold words, the wiring.
+- **Folders, Obsidian: +99.** The contract, the port, the no-follow folder create and its checks before and after the make, the route, the GTD-only handler and its outcome log.
+- **Sync conflicts, GTD: +79.** The two take-ins' conflict holds and their release once resolved, the one shared Standard reader, the listings job's look at unlisted notes and its copy, the view's conflict holds, and one line of words.
+- **Everything else: 0.**
 
 ## Known gaps
 
@@ -119,7 +164,12 @@ Not yet built. Agreed:
 - **A child Area that is only a folder** (from the import, where a Project linked to a nested folder) and whose parent Area is then renamed is held each pass. None exists on the owner's installation.
 - **A restart between creating the note and recording it,** with the owner deleting the note in between, makes it once more.
 - **An Areas folder that is or contains the Projects folder** would land notes for its status folders. GTD does not refuse that setting.
-- **Sync conflicts elsewhere in GTD,** [as listed](#sync-conflicts-elsewhere-in-gtd).
+- **People** reads do not ask Obsidian to check for a conflict, so a People note's own file is taken in while it has a conflict.
+- **A conversation conflict is met only in a race.** The TODO audit does not read a note with a sync conflict, so the conversations take-in sees one only when it starts after the audit's read.
+- **The page of a Project, Area or person** does not say its note is held for a conflict the listings job found; the out-of-step view does.
+- **A folder the owner deletes is not made again,** by choice (18b decision 1).
+- **A note in a sync conflict is still asked about at each five-minute Standards check,** leaving a warning in Obsidian's log, as before 18b; a pending Standard on such a note is tried every minute, as before.
+- **The out-of-step view asks about at most 32 unlisted notes** in one look; any others show as gone until a later look.
 
 ## Review
 
@@ -142,11 +192,23 @@ A third, short review read the follow-up that looks at a held landing again only
 - **A listing change during a running pass** waited for the next minute. It now runs another pass straight after.
 - **A new hold on another Area with the same reason** would not have been logged. A standing hold is now the same Areas held for the same reasons.
 
+A fourth, short review read 18b. It found no way for GTD or Obsidian to write over, move, merge or delete anything, or to make a folder anywhere but beside an Area's note, and no name or path in a log. What it found, and what was done:
+
+- **A conversation list held for a sync conflict stayed held** when the conflict was resolved back to the note GTD last read. It is now read again once resolved.
+- **A Standard held for a sync conflict stayed held** when the conflict was resolved by removing the note. It now stops holding, and the note shows as missing.
+- **An Area note with no Standard yet, in a sync conflict, was asked about every minute,** leaving a warning in Obsidian's log each time. It now waits for the five-minute check.
+- **An Area's folder hold could show beside a hold on its note.** Only the note's hold shows.
+- **On a disk that tells letter cases apart, an entry with the name made between the check and the make** would have left two names iCloud treats as one. Obsidian now counts the folder as made only when it is the one entry with its name, and otherwise reports it as uncertain, removing nothing.
+- **One unanswered question about an unlisted note stopped the look for an hour.** It is now tried again the next minute.
+- **A pending Standard on a note in a sync conflict is tried every minute.** This was so before 18b and is left as it is; it is recorded in the [known gaps](#known-gaps).
+
 ## Rendered review
 
 No page changed in this slice: no panel source changed. The default rendered run was made in a disposable BB with synthetic data, at 1280 and 390 px, on the build before the slice and the build after, with the same review script, which now also captures the page of an Area that is only a folder. Both builds passed with the same check lines. The folder-only Area page reads the same on both builds at both widths; of 206 screenshots, 117 differ in pixels, as in earlier slices' paired runs, from toasts, fades and generated IDs.
 
 The out-of-step view's new words are pinned by the hold-words test and the installation scenarios, not by the rendered run, which answers the view from fixtures. `person-avatar` and `flow-history` show no screen this slice touches and were not run. `native-refresh` needs Obsidian Desktop and cannot run here.
+
+**18b** changes one line of panel words: the import's waiting message names a note with an unresolved sync conflict, pinned by a panel test. The default rendered run of 18b passed, with the same 54 check lines and the same 213 screenshots as 18a's run of the live panel. The review fixes changed no panel source. Two later runs, one of each build in a single disposable BB, stopped while BB was still starting, before any GTD page loaded, and are not counted. The run of the live build stopped the same way an hour earlier, on an Areas page that 18a's run had passed.
 
 ## Go-live
 
