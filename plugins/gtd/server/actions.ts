@@ -3,7 +3,7 @@ import { noteOperationId } from '../core/operation-id.ts';
 import { nameActionProject } from '../core/action-project-name.ts';
 import { registerActionTools } from '../core/action-tools.ts';
 import { listActions, prepareActionProject, type ActionChange, type ActionTarget } from '../core/actions.ts';
-import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { mutations } from '../core/mutations.ts';
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
@@ -44,11 +44,6 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
     withWrite: writes.withWrite, closing: writes.closing, digest: value => createHash('sha256').update(value).digest('hex') });
   const mutationQueue = mutations(schedule.recorded, requests.deliver);
   queue.bind(mutationQueue);
-  function mutationCaller(caller: { kind: string; pluginId?: string }) {
-    if (caller.kind !== 'plugin' || !caller.pluginId)
-      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only BB plugins can submit or read these GTD commands.' });
-    return caller.pluginId;
-  }
   /** The panel's and Inbox Zero's list reads, in words for the kind of note when GTD cannot read it. */
   async function noteRead<T>(kind: ActionTarget['kind'], read: () => Promise<T>) {
     try { return await read(); }
@@ -75,7 +70,6 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
     }
   }
   return { readActions: actions.read, ownershipEvidence: requests.ownershipEvidence, actionPorts, actions: { ...actions, threads }, mutationQueue, rpc: {
-      mutationCommitState: ({ requestId }, context) => requests.commitState(mutationCaller(context.experimental_caller), requestId),
       async listActions(input, context) {
         const result = await noteRead(input.kind, () => actions.readNote(input, context.experimental_signal));
         return result.actions.map(({ text, status }) => ({ text, status }));

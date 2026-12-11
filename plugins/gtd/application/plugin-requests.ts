@@ -112,11 +112,6 @@ export function pluginRequestOperations(ports: PluginRequestPorts) {
       }),
     /** Where a caller's request is: pending, applied, needing attention (its own or a request it waits on), or not found. */
     outcome: (caller: string, requestId: string) => queue().outcome(caller, requestId),
-    /** Whether GTD's Action store has committed a caller's request. */
-    commitState(caller: string, requestId: string) {
-      const request = queue().request(caller, requestId);
-      return request && lists.request('plugin:' + requestId) ? 'committed' as const : 'not_found' as const;
-    },
     /** Accepted plugin requests and undo windows that touch a note, which make the one-time import wait. */
     ownershipEvidence({ source, path }: { source: string; path: string }) {
       const key = (value: string) => value.normalize('NFC').toLocaleLowerCase('und');

@@ -44,7 +44,6 @@ test('a plugin request before the queue is bound fails loudly and accepts nothin
   const request = { requestId: 'r1', kind: 'add_action' as const, target, text: 'Paint the fence' };
   await assert.rejects(requests.submit('inbox-zero', request, signal), { message: 'GTD plugin request queue was used before it was bound.' });
   assert.throws(() => requests.outcome('inbox-zero', 'r1'), { message: 'GTD plugin request queue was used before it was bound.' });
-  assert.throws(() => requests.commitState('inbox-zero', 'r1'), { message: 'GTD plugin request queue was used before it was bound.' });
   assert.equal(created, 0);
 });
 

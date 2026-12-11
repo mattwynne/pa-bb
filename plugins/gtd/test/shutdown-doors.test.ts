@@ -45,8 +45,6 @@ async function shutdownAnswers() {
   const rpc = (method: string, input: unknown) => call(method, d.rpc(method, input));
   const plugin = (method: string, input: unknown) => call(method, d.plugin(method, input));
   const tool = (name: string, input: unknown) => call(name, d.tool(name, input));
-  // Plugin requests.
-  await plugin('mutationCommitState', { requestId: randomUUID() });
   await plugin('listActions', P);
   // Actions.
   await rpc('readNoteActions', P);
@@ -121,7 +119,6 @@ test('after shutdown begins, each door answers as it does today', async () => {
   assert.deepEqual([projects.coverage, projects.totalProjects, areas.coverage, areas.totalAreas], ['complete', 2, 'complete', 1]);
   assert.match(inventoryRevision, /^[0-9a-f-]{36}:\d+$/);
   assert.deepEqual(rest, {
-    mutationCommitState: 'not_found',
     listActions: { thrown: 'Could not load this Project’s actions. Open it from the GTD list.' },
     // Actions.
     readNoteActions: { thrown: 'Could not load this Project’s actions. Open it from the GTD list.' },

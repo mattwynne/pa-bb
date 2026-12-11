@@ -59,7 +59,6 @@ export const classification: Record<string, Entry> = {
   'rpc:changeCorrespondenceSnooze': needs('mail', 'a snooze needs the mail plugin to confirm no unread messages', fx => ({ ...project(fx), url: mail('receipt'),
     operationId: randomUUID(), change: { kind: 'snooze', returnDate: '2027-01-15' } })),
   'rpc:listContexts': shows(() => null),
-  'rpc:mutationCommitState': shows(fx => ({ requestId: fx.earlier.request })),
   'rpc:listActions': shows(fx => ({ kind: 'project', ...project(fx) })),
   'rpc:browseActions': shows(() => null),
   'rpc:readNoteActions': shows(fx => ({ kind: 'project', ...project(fx) })),

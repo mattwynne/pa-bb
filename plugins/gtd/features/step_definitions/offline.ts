@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import { After, Given, Then, When } from '@cucumber/cucumber';
 import { makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
 import type { GtdWorld } from '../support/world.ts';
-import { storedRequest } from '../support/stored-request.ts';
 import type { Installation } from '../support/installation.ts';
 import { actionCommits, classification, cliClassification, cliGroup, fixture, offlineInstallation, offlineNotes, projectionAfter, registered,
   registeredCli, run }
@@ -62,13 +60,6 @@ Then('the offline table check names that tool as unclassified', function (this: 
 
 When('each entry that shows is read with Obsidian connected and again with Obsidian refusing every call', async function (this: OfflineWorld) {
   const installation = this.installation!, fx = await fixture(installation);
-  // The retained commit read names a request delivered from the existing queue.
-  const target = { kind: 'project' as const, source: fx.source, id: fx.project };
-  const requestId = randomUUID();
-  installation.offline = true;
-  storedRequest(installation, { kind: 'add_action', requestId, target, text: 'Queued action' }, target);
-  await installation.host.harness.behavior.runSchedule('deliver-mutations');
-  fx.earlier.request = requestId;
   this.results = [];
   for (const key of keys('shows')) {
     const input = classification[key]!.input(fx);

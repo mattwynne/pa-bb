@@ -4,6 +4,11 @@ import test from 'node:test';
 import { storedRequest } from '../features/support/stored-request.ts';
 import { doors, source } from './doors.ts';
 
+type Doors = Awaited<ReturnType<typeof doors>>;
+/** Whether GTD's Action store has committed a delivered request. */
+const committed = (d: Doors, requestId: string) => !!d.installation.host.bb.storage.database()
+  .prepare('SELECT 1 FROM gtd_production_requests WHERE id = ?').get('plugin:' + requestId);
+
 test('stored Project and Action requests deliver in dependency order after restart', async t => {
   const d = await doors(i => i.notes.set('Areas/Home.md', '## TODO\n\n'));
   t.after(() => d.dispose());
@@ -20,11 +25,7 @@ test('stored Project and Action requests deliver in dependency order after resta
   await d.installation.host.harness.behavior.runSchedule('deliver-mutations');
   await d.installation.host.harness.behavior.runSchedule('deliver-mutations');
   assert.deepEqual(await d.plugin('listActions', project), [{ text: 'Book the room', status: 'done' }]);
-  assert.equal(await d.plugin('mutationCommitState', { requestId: addition }), 'committed');
-  assert.equal(await d.plugin('mutationCommitState', { requestId: change }), 'committed');
-  assert.equal(await d.plugin('mutationCommitState', { requestId: change }, { pluginId: 'other' }), 'not_found');
-  assert.deepEqual(await d.rpc('mutationCommitState', { requestId: change }),
-    { thrown: 'Only BB plugins can submit or read these GTD commands.' });
+  assert.deepEqual([committed(d, addition), committed(d, change)], [true, true]);
 });
 
 test('a stored action change cannot edit by text when its prerequisite lacks a commit in the list generation', async t => {
@@ -39,7 +40,7 @@ test('a stored action change cannot edit by text when its prerequisite lacks a c
   await d.installation.host.harness.behavior.runSchedule('deliver-mutations');
 
   assert.deepEqual(await d.plugin('listActions', project), [{ text: 'Paint the fence', status: 'todo' }]);
-  assert.equal(await d.plugin('mutationCommitState', { requestId: change }), 'not_found');
+  assert.equal(committed(d, change), false);
   assert.deepEqual(await d.installation.cli('mutations', 'needing-attention'), [{
     requestId: change, command: { requestId: change, kind: 'change_action', action: { addedBy: addition }, status: 'done' },
   }]);
@@ -67,14 +68,14 @@ test('a failed stored request delays the next request for that target and retrie
     `warn GTD mutation stage=delivery outcome=retry requestId=${id}`));
   t.mock.timers.tick(4_999);
   await drain();
-  assert.equal(await d.plugin('mutationCommitState', { requestId }), 'not_found');
-  assert.equal(await d.plugin('mutationCommitState', { requestId: change }), 'not_found');
-  assert.equal(await d.plugin('mutationCommitState', { requestId: otherRequest }), 'not_found');
+  assert.equal(committed(d, requestId), false);
+  assert.equal(committed(d, change), false);
+  assert.equal(committed(d, otherRequest), false);
   t.mock.timers.tick(1);
   await drain();
   await drain();
-  assert.equal(await d.plugin('mutationCommitState', { requestId }), 'committed');
-  assert.equal(await d.plugin('mutationCommitState', { requestId: change }), 'committed');
+  assert.equal(committed(d, requestId), true);
+  assert.equal(committed(d, change), true);
   assert.deepEqual(await d.plugin('listActions', project), [{ text: 'Buy paint', status: 'done' }]);
   assert.deepEqual(await d.plugin('listActions', other), [{ text: 'Oil the hinge', status: 'todo' }]);
 });

@@ -243,7 +243,6 @@ export const rpcContract = defineRpcContract({
   listContexts: { input: z.null(), output: z.object({
     source: reference.shape.source, names: z.array(contextName), colors: z.record(contextName, contextColor),
   }).strict() },
-  mutationCommitState: { input: mutationRequest, output: z.enum(['committed', 'not_found']) },
   listActions: { input: actionTarget, output: z.array(z.strictObject({ text: standardText, status: actionStatus })) },
   browseActions: { input: z.null(), output: z.object({
     source: reference.shape.source, complete: z.boolean(), nextComplete: z.boolean(), projectsOnly: z.literal(true).optional(),
