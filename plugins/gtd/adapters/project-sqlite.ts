@@ -51,6 +51,9 @@ export function sqliteProjectStore(db: Db) {
       project_id TEXT NOT NULL, field TEXT NOT NULL, note TEXT, value TEXT NOT NULL, seen INTEGER NOT NULL, hold TEXT, held TEXT, replaced TEXT,
       PRIMARY KEY (project_id, field)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS gtd_project_dropped (
+      project_id TEXT NOT NULL, field TEXT NOT NULL, typed TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (project_id, field)
+    ) STRICT;
   `);
   // Each Project's Area and defer date as its note had them when GTD last wrote or took them in (Plan 058). A Project
   // with none yet starts from what GTD holds, from the latest GTD change on: its first look adopts a note that means

@@ -239,3 +239,33 @@ Then('GTD logged rewriting one stale link, with no names', function (this: NoteW
   assert.equal(lines.length, 1, lines.join('\n'));
   assert.match(lines[0]!, /\bstale=1\b/);
 });
+
+type Replaced = { owner: string; id: string; name: string; field: string; typed: string; at: number; words: string; href: string };
+const inStepView = async (world: NoteWorld) => await world.installation!.rpcCall('readInStep', {}) as { agree: boolean; attention: number;
+  dropped: Replaced[] };
+const replaced = async (world: NoteWorld, id: string) => (await inStepView(world)).dropped.filter(entry => entry.id === id);
+const fields: Record<string, string> = { Areas: 'area', 'defer date': 'defer_date' };
+Then(/^the out-of-step view lists the (Areas|defer date) typed in "([^"]+)"'s note, "([^"]*)", as replaced today, saying:$/,
+  async function (this: NoteWorld, field: string, name: string, typed: string, words: string) {
+    const id = project(this, name);
+    assert.deepEqual((await replaced(this, id)).map(({ field, typed, at, words, href }) => ({ field, typed, at, words, href: !!href })),
+      [{ field: fields[field], typed, at: this.now, words, href: true }]);
+  });
+Then('GTD and Obsidian still agree', async function (this: NoteWorld) {
+  const view = await inStepView(this);
+  assert.equal(view.agree, true);
+  assert.equal(view.attention, view.dropped.length);
+});
+Given('GTD replaced the Area typed in {string}\'s note', async function (this: NoteWorld, name: string) {
+  edit(this, project(this, name), 'area', '"[[Budget]]"');
+  await change.call(this, 'files', name, 'Garden');
+  await looked(this);
+  assert.equal((await replaced(this, project(this, name))).length, 1);
+});
+When(/^(\d+) (?:more )?days pass$/, function (this: NoteWorld, days: string) { this.now += Number(days) * 86_400_000; });
+Then('the out-of-step view lists a replaced edit for {string}', async function (this: NoteWorld, name: string) {
+  assert.equal((await replaced(this, project(this, name))).length, 1);
+});
+Then('the out-of-step view lists no replaced edit for {string}', async function (this: NoteWorld, name: string) {
+  assert.deepEqual(await replaced(this, project(this, name)), []);
+});

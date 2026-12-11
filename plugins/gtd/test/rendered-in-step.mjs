@@ -1,7 +1,7 @@
 // Rendered review of the GTD Obsidian view and the page status lines, with synthetic readInStep results in the contract's shape.
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { holdWords, jobWords } from '../domain/hold-words.ts';
+import { droppedWords, holdWords, jobWords } from '../domain/hold-words.ts';
 
 const minute = 60_000;
 const page64 = (panel, id) => `/plugins/gtd/${panel}/${Buffer.from(JSON.stringify(['one', id])).toString('base64url')}`;
@@ -21,7 +21,7 @@ export function inStepView(state, now = Date.now()) {
   });
   const hold = (owner, id, name, part, reason) => ({ owner, id, name, part, reason, words: holdWords(owner, part, reason),
     href: page64(panels[owner], id) });
-  const empty = { holds: [], gone: [], unfollowed: [], writing: { count: 0, waiting: 0 }, notListed: [], overdue: [] };
+  const empty = { holds: [], gone: [], unfollowed: [], writing: { count: 0, waiting: 0 }, notListed: [], overdue: [], dropped: [] };
   const view = { checkedAt: now - 20_000, agree: true, attention: 0, ...empty, jobs, auditRotation: { owners: 12, perMinute: 16, minutes: 1 } };
   if (state === 'agree') return view;
   if (state === 'holds') {
@@ -57,6 +57,15 @@ export function inStepView(state, now = Date.now()) {
       hold('project', 'project-garage', 'Tidy the garage', 'note', 'save_refused,area_unmatched'),
     ];
     return { ...view, agree: false, attention: holds.length, holds };
+  }
+  // Edits GTD's own later change replaced (Plan 058): GTD and Obsidian agree, and each is listed for a week.
+  if (state === 'replaced') {
+    const entry = (id, name, field, typed, ago) => ({ owner: 'project', id, name, field, typed, at: now - ago, words: droppedWords(field, typed),
+      href: page64('projects', id) });
+    const dropped = [entry('project-dishwasher', 'Replace the dishwasher', 'area', 'Budget, Kitchen', 2 * 60 * minute),
+      entry('project-camp', 'Book summer camp', 'defer_date', '2027-05-01', 26 * 60 * minute),
+      entry('project-fence', 'Fix the fence', 'area', '', 3 * 24 * 60 * minute)];
+    return { ...view, attention: dropped.length, dropped };
   }
   // A long list: many holds with long names, as after a vault-wide edit.
   const holds = Array.from({ length: 60 }, (_, index) => hold('project', `project-${index}`,
@@ -140,6 +149,16 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
   assert.equal(await nav.locator('code').count(), 0, 'No category code is shown');
   await fits();
   await capture('note-edits');
+
+  state.value = 'replaced';
+  await refresh.click();
+  await nav.getByRole('heading', { name: 'Edits GTD replaced (3)' }).waitFor();
+  await nav.getByRole('status').filter({ hasText: /^GTD and Obsidian agree\. Checked / }).waitFor();
+  await named('3 to check');
+  for (const [field, typed] of [['area', 'Budget, Kitchen'], ['defer_date', '2027-05-01'], ['area', '']])
+    await nav.getByText(droppedWords(field, typed), { exact: true }).waitFor();
+  await fits();
+  await capture('replaced');
 
   state.value = 'error';
   await refresh.click();

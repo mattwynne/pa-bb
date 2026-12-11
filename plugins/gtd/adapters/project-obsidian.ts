@@ -505,15 +505,18 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     const change = differences(project, path, note.properties, resolve, areasRead);
     if (!change) return 0;
     // An Area or defer date the owner typed that GTD has not taken in is left as it is, unless GTD changed it since.
+    let dropped: NoteField[] = [];
     if (edits && areas) {
-      const allowed = await edits.allowed(project, path, note.properties, touched(change), scanNames(scan, areas));
+      const fields = await edits.allowed(project, path, note.properties, touched(change), scanNames(scan, areas));
+      const allowed = fields.allowed;
+      dropped = fields.dropped;
       if (!allowed.includes('area')) { delete change.set.area; change.remove = change.remove.filter(key => key !== 'area'); }
       if (!allowed.includes('defer')) { delete change.set['defer-until']; change.remove = change.remove.filter(key => key !== 'defer-until'); }
       if (!Object.keys(change.set).length && !change.remove.length) return 0;
     }
     await vault.setProperties(path, note.hash, change.set, change.remove, signal);
     if (edits && areas) edits.written(project, Object.fromEntries(touched(change).map(field =>
-      [field, change.set[noteKey[field]]])), mark!, note.properties);
+      [field, change.set[noteKey[field]]])), mark!, note.properties, dropped);
     return 1;
   }
   /** Why projecting each just-read Project would change its note. Import refuses rather than coercing a GTD-owned field. */

@@ -357,3 +357,58 @@ Feature: An Area or defer date typed into a Project note is taken in
       And GTD has looked at the note
       Then "Replace the dishwasher" is filed under "Kitchen"
       And the out-of-step view says of "Replace the dishwasher" that the note names an Area GTD does not have
+
+  Rule: An edit GTD's own later change replaced is listed for seven days
+
+    Scenario: A replaced Area is listed with what was typed and when, and GTD and Obsidian still agree
+      When the owner changes the Area in "Replace the dishwasher"'s note to "[[Budget]]"
+      And before GTD looks at the note, an agent files "Replace the dishwasher" under "Garden"
+      And GTD has looked at the note
+      Then the out-of-step view lists the Areas typed in "Replace the dishwasher"'s note, "Budget", as replaced today, saying:
+        """
+        GTD replaced the Areas typed in the project note, Budget, because its own change came later. To keep them, file the project under them in GTD.
+        """
+      And GTD and Obsidian still agree
+
+    Scenario: A replaced defer date is listed with what was typed and when
+      When the owner changes the defer date in "Book summer camp"'s note to 2027-05-01
+      And before GTD looks at the note, an agent defers "Book summer camp" until 2027-04-01
+      And GTD has looked at the note
+      Then the out-of-step view lists the defer date typed in "Book summer camp"'s note, "2027-05-01", as replaced today, saying:
+        """
+        GTD replaced the defer date typed in the project note, 2027-05-01, because its own change came later. To keep it, defer the project to that date in GTD.
+        """
+
+    Scenario: The entry clears itself after seven days
+      Given GTD replaced the Area typed in "Replace the dishwasher"'s note
+      When 6 days pass
+      Then the out-of-step view lists a replaced edit for "Replace the dishwasher"
+      When 2 more days pass
+      Then the out-of-step view lists no replaced edit for "Replace the dishwasher"
+
+    Scenario: The entry clears when the Area is changed again in the note
+      Given GTD replaced the Area typed in "Replace the dishwasher"'s note
+      When the owner changes the Area in "Replace the dishwasher"'s note to "[[Kitchen]]"
+      And GTD has looked at the note
+      Then "Replace the dishwasher" is filed under "Kitchen"
+      And the out-of-step view lists no replaced edit for "Replace the dishwasher"
+
+    Scenario: The entry clears when the Area is changed again in GTD
+      Given GTD replaced the Area typed in "Replace the dishwasher"'s note
+      When an agent files "Replace the dishwasher" under "Budget"
+      Then the out-of-step view lists no replaced edit for "Replace the dishwasher"
+
+    Scenario: A restart keeps the entry
+      Given GTD replaced the Area typed in "Replace the dishwasher"'s note
+      When the GTD plugin restarts
+      Then the out-of-step view lists a replaced edit for "Replace the dishwasher"
+
+    Scenario: Nothing is listed when the note's edit won
+      Given Obsidian refuses to save note properties
+      And an agent files "Replace the dishwasher" under "Garden"
+      And GTD has looked at the note
+      When the owner changes the Area in "Replace the dishwasher"'s note to "[[Budget]]"
+      And Obsidian saves note properties again
+      And GTD has looked at the note
+      Then "Replace the dishwasher" is filed under "Budget"
+      And the out-of-step view lists no replaced edit for "Replace the dishwasher"

@@ -127,7 +127,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     projectRules, () => 'area-' + randomUUID(), wakeProjection);
   edits = noteEdits({ fields: noteFieldStore, project: id => catalog.store.get(id), transaction: catalog.store.transaction,
     defer: projects.defer, wake: projects.setStatus, file: areaCmds.fileProject, reproject: generation => { catalog.reproject(generation); wakeProjection(); }, areaPath: areaCatalog.pathOf,
-    today: () => pacificCalendar.format(reactivationClock()), date: projectRules.date, newId: randomUUID, log: bb.log });
+    today: () => pacificCalendar.format(reactivationClock()), now: reactivationClock, date: projectRules.date, newId: randomUUID, log: bb.log });
   // Each Area's Standard and each Project's saved email conversations are GTD's. Obsidian's notes show them once the
   // projection has written them.
   const standards = areaStandards(areaCatalog.store, standardRules, wakeProjection);

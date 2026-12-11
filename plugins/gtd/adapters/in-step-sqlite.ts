@@ -46,8 +46,12 @@ export function sqliteInStepStore(db: Db): InStepStore {
   const entities = db.prepare<[], { owner: 'project' | 'area' | 'person'; id: string; name: string; path: string }>(`
     SELECT 'project' AS owner, id, title AS name, path FROM gtd_projects WHERE path IS NOT NULL
     UNION ALL SELECT 'area', id, title, path FROM gtd_areas UNION ALL SELECT 'person', id, name, path FROM gtd_people`);
+  const dropped = db.prepare<[number], { id: string; name: string; field: string; typed: string; at: number }>(`
+    SELECT d.project_id AS id, p.title AS name, d.field, d.typed, d.at FROM gtd_project_dropped d JOIN gtd_projects p ON p.id = d.project_id
+    WHERE d.at > ? ORDER BY p.title, d.field`);
   return {
     transaction: run => db.transaction(run).deferred(),
+    dropped: (since: number) => dropped.all(since),
     holds: (id?: string) => holds.all(id ?? null, id ?? null) as ReturnType<InStepStore['holds']>,
     pending: () => pending.all().map(row => row.key),
     entities: () => entities.all(),

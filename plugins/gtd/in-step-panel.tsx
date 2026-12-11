@@ -2,7 +2,7 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { inStepView } from './contract.ts';
 import { hrefDestination } from './app-routes.ts';
-import { jobWords, resultWords } from './domain/hold-words.ts';
+import { droppedLabel, jobWords, resultWords } from './domain/hold-words.ts';
 import { GtdTabs, useInStep } from './gtd-tabs.tsx';
 import { PanelLink } from './panel-link.tsx';
 
@@ -63,7 +63,12 @@ function InStep({ view }: { view: View }) {
     {view.jobs.map(job => <li key={job.job}>{upper(jobWords[job.job]!)}: {job.result === null ? 'has not run since GTD started'
       : `${resultWords[job.result] ?? job.result}, ${time.format(job.finishedAt ?? job.startedAt!)}`}</li>)}
   </ul></details>;
-  if (view.agree) return <><p role="status" className="gtd-in-step-state">GTD and Obsidian agree. {checked}</p>{jobs}</>;
+  // Information, not a difference: listed whether or not GTD and Obsidian agree.
+  const replaced = <Rows id="gtd-in-step-dropped" title="Edits GTD replaced"
+    note="GTD's own later change replaced what was typed in these notes. Each is listed for seven days."
+    rows={view.dropped.map(item => ({ key: `${item.id}:${item.field}`, name: item.name, href: item.href,
+      detail: `Project · ${droppedLabel(item.field)} · ${time.format(item.at)}`, words: item.words }))} />;
+  if (view.agree) return <><p role="status" className="gtd-in-step-state">GTD and Obsidian agree. {checked}</p>{replaced}{jobs}</>;
   return <>
     <div role="status" className="gtd-in-step-state">
       {view.overdue.map(({ job, okAt, words }) => <p key={job}>GTD has not finished {words} {since(okAt)}.</p>)}
@@ -78,6 +83,7 @@ function InStep({ view }: { view: View }) {
       href: item.href, detail: owners[item.owner], words: item.words }))} />
     <Rows id="gtd-in-step-unfollowed" title="Notes GTD does not follow" note="GTD has no project, Area or person for these notes and leaves them alone."
       rows={view.unfollowed.map(note => ({ key: `${note.folder}:${note.path}`, name: note.name, detail: `${folders[note.folder]} folder` }))} />
+    {replaced}
     {jobs}
   </>;
 }

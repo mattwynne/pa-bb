@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { areaMeaning, canonical, decide, deferMeaning, noteEdits, type AreaNames, type Baseline, type NoteField } from '../application/note-edits.ts';
 import type { ProjectState } from '../application/projects.ts';
-import { holdWords } from '../domain/hold-words.ts';
+import { droppedWords, holdWords } from '../domain/hold-words.ts';
 
 const baseline = (value: string, note: string | null, rest: Partial<Baseline> = {}): Baseline =>
   ({ note, value, seen: 5, hold: null, held: null, replaced: null, ...rest });
@@ -74,9 +74,9 @@ test('the minute\'s listing sends a note to be looked at once for each new value
   const rows = new Map<string, Baseline>([['p1:area', baseline('["k"]', '["Areas/Kitchen.md"]')], ['p1:defer', baseline('', 'null')],
     ['p2:area', baseline('[]', null)], ['p2:defer', baseline('', null)]]);
   const project: ProjectState = { id: 'p1', title: 't', status: 'active', areaIds: ['k'], deferUntil: null };
-  const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: () => {}, changed: () => 0, holds: () => [] },
+  const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: () => {}, changed: () => 0, holds: () => [], dropped: () => {}, undrop: () => {} },
     project: id => ({ ...project, id }), transaction: run => run(), defer: () => ({ state: 'invalid' }), wake: () => ({ state: 'invalid' }),
-    file: () => ({ state: 'invalid' }), reproject: () => {}, areaPath: () => undefined, today: () => '2026-12-11', date: () => true, newId: () => 'n',
+    file: () => ({ state: 'invalid' }), reproject: () => {}, areaPath: () => undefined, today: () => '2026-12-11', now: () => 0, date: () => true, newId: () => 'n',
     log: { info() {}, warn() {} } });
   const listed = (area: unknown, id = 'p1') => [{ properties: { id, area } }];
   assert.deepEqual(edits.urgent(listed('Areas/Kitchen.md'), 16), []);
@@ -101,9 +101,9 @@ test('a take-in GTD refuses is held with words, once, and the note is left as ty
   const warned: string[] = [];
   const project: ProjectState = { id: 'p1', title: 't', status: 'active', areaIds: ['k'], deferUntil: null };
   const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: (id, field, row) => { rows.set(`${id}:${field}`, row); },
-    changed: () => 0, holds: () => [] }, project: () => project, transaction: run => run(), defer: () => ({ state: 'invalid' }),
+    changed: () => 0, holds: () => [], dropped: () => {}, undrop: () => {} }, project: () => project, transaction: run => run(), defer: () => ({ state: 'invalid' }),
     wake: () => ({ state: 'invalid' }), file: () => ({ state: 'invalid' }), reproject: () => {}, areaPath: () => undefined, today: () => '2026-12-11',
-    date: () => true, newId: () => 'n', log: { info() {}, warn: line => { warned.push(line); } } });
+    now: () => 0, date: () => true, newId: () => 'n', log: { info() {}, warn: line => { warned.push(line); } } });
   const many = Array.from({ length: 9 }, (_, i) => `[[A${i}]]`);
   const names: AreaNames = { lookup: ref => String(ref), live: () => true, areaAt: path => path, declared: async () => undefined, former: () => [], isArea: () => true };
   const owner = { projectId: 'p1', generation: 'g', path: 'p.md' };
@@ -117,6 +117,9 @@ test('a take-in GTD refuses is held with words, once, and the note is left as ty
 test('each field hold says what clears it, and a note held for several reasons says each', () => {
   for (const reason of ['area_unmatched', 'area_refused', 'area_replaced', 'defer_replaced', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer'])
     assert.match(holdWords('project', 'note', reason), / until .+ (?:in Obsidian|in GTD)\.$/, reason);
+  // An edit GTD replaced says what was typed, or that it was removed, and what keeps it.
+  for (const field of ['area', 'defer_date']) for (const typed of ['Budget', ''])
+    assert.match(droppedWords(field, typed), typed ? /, Budget, .* in GTD\.$/ : /^GTD wrote its .* in GTD\.$/, `${field}:${typed}`);
   assert.equal(holdWords('project', 'note', 'save_refused,area_unmatched'),
     `${holdWords('project', 'note', 'save_refused')} ${holdWords('project', 'note', 'area_unmatched')}`);
 });

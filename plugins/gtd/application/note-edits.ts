@@ -19,6 +19,18 @@ export interface NoteFieldStore {
   /** The last GTD change to this field of the Project, other than a take-in. 0 for none. */
   changed(id: string, field: NoteField): number;
   holds(): { id: string; field: NoteField; hold: string }[];
+  /** Record what the note showed for a field when GTD's later change replaced it, forgetting entries from before `expired`. */
+  dropped(id: string, field: string, typed: string, at: number, expired: number): void;
+  undrop(id: string, field: string): void;
+}
+/** How long the out-of-step view lists an edit GTD's later change replaced. */
+export const droppedMs = 7 * 86_400_000;
+/** A field's name in the out-of-step view's list of replaced edits: an open list of words, for the fields to come too. */
+const droppedField: Record<NoteField, string> = { area: 'area', defer: 'defer_date' };
+/** What the note showed, as the owner reads it: each Area by its name, a date as written. */
+function shown(field: NoteField, raw: unknown) {
+  if (field === 'defer') return raw === undefined || raw === null ? '' : String(raw).trim();
+  return [raw ?? []].flat().map(ref => String(ref).replace(/^\[\[|\]\]$/g, '').split('|')[0]!.split('/').pop()!.replace(/\.md$/, '')).join(', ');
 }
 /** How a field's references name Areas: by the notes and folders Obsidian has now, and by paths Areas once had. */
 export type AreaNames = {
@@ -113,6 +125,7 @@ export type NoteEditPorts = {
   /** Where GTD writes links to an Area. */
   areaPath(id: string): string | undefined;
   today(): string;
+  now(): number;
   date(date: string): boolean;
   newId(): string;
   log: { info(message: string): void; warn(message: string): void };
@@ -151,6 +164,8 @@ export function noteEdits(ports: NoteEditPorts) {
         const baseline = fields.get(project.id, field), text = canonical(field, properties[noteKey[field]]);
         const decision = decide({ field, text, meaning: meaning[field].value, baseline, gtd: gtdMeaning(field, project),
           changed: fields.changed(project.id, field), status: project.status, today: ports.today() });
+        // The field changed again in the note: an edit GTD replaced is no longer listed.
+        if (baseline.note !== null && text !== baseline.note) fields.undrop(project.id, droppedField[field]);
         const settled = (replaced = baseline.replaced) =>
           fields.put(project.id, field, { note: text, value: meaning[field].value, seen: fields.sequence(), hold: null, held: null, replaced });
         const held = (reason: string) => {
@@ -239,22 +254,31 @@ export function noteEdits(ports: NoteEditPorts) {
       async allowed(project: ProjectState, path: string, properties: Record<string, unknown>, touched: NoteField[], names: AreaNames) {
         const area = fields.get(project.id, 'area');
         const meaning = await meanings(properties, path, names, area);
-        return touched.filter(field => {
+        const dropped: NoteField[] = [];
+        const allowed = touched.filter(field => {
           const baseline = fields.get(project.id, field), text = canonical(field, properties[noteKey[field]]);
           const value = meaning[field].value;
           const edited = (baseline.note === null || text !== baseline.note) && value !== baseline.value && value !== gtdMeaning(field, project);
           if (!edited) return true;
           if (fields.changed(project.id, field) <= baseline.seen) return false;
           ports.log.info(`GTD note_fields stage=projection outcome=dropped field=${field}`);
+          dropped.push(field);
           return true;
         });
+        return { allowed, dropped };
       },
       /**
        * Record what GTD wrote, and the note's text it replaced (`before`, for a note that was there). A date GTD added or
        * removed moved the note to another status folder, where an old copy cannot land, so only a date it changed counts.
        */
-      written(project: ProjectState, written: Partial<Record<NoteField, unknown>>, mark: number, before?: Record<string, unknown>) {
+      written(project: ProjectState, written: Partial<Record<NoteField, unknown>>, mark: number, before?: Record<string, unknown>,
+        dropped: NoteField[] = []) {
         for (const field of noteFields) if (field in written) {
+          // GTD changed the field: an edit it replaced now is listed, and one it replaced before is not.
+          if (before && dropped.includes(field)) {
+            const at = ports.now();
+            fields.dropped(project.id, droppedField[field], shown(field, before[noteKey[field]]), at, at - droppedMs);
+          } else fields.undrop(project.id, droppedField[field]);
           const old = before?.[noteKey[field]];
           const replaced = before && (field === 'area' || (old !== undefined && old !== null && old !== '' && written[field] !== undefined))
             ? canonical(field, old) : null;

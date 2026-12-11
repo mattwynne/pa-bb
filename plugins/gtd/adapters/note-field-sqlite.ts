@@ -41,5 +41,10 @@ export function sqliteNoteFields(db: Db): NoteFieldStore {
     changed: (id: string, field: NoteField) => changed[field].get(id)?.value ?? 0,
     holds: () => db.prepare<[], { id: string; field: NoteField; hold: string }>(
       'SELECT project_id AS id, field, hold FROM gtd_project_fields WHERE hold IS NOT NULL').all(),
+    dropped(id: string, field: string, typed: string, at: number, expired: number) {
+      db.prepare('DELETE FROM gtd_project_dropped WHERE at <= ?').run(expired);
+      db.prepare('INSERT OR REPLACE INTO gtd_project_dropped VALUES (?, ?, ?, ?)').run(id, field, typed, at);
+    },
+    undrop(id: string, field: string) { db.prepare('DELETE FROM gtd_project_dropped WHERE project_id = ? AND field = ?').run(id, field); },
   };
 }
