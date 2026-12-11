@@ -2,9 +2,9 @@
 Feature: An action ticked or typed in a note reaches GTD at the second minute's look
   Each minute GTD asks Obsidian whether anything in the Projects or Areas folders has changed. When something has, or
   when Obsidian cannot say, GTD compares each Project's and Area's note with the version it last read. A note whose
-  TODO section changed is read once it has stayed the same for a look, so an edit part-way through, such as a line cut
-  and not yet pasted, is not taken in. It is read ahead of the rotation that reads every note in turn. What GTD does
-  with the section it reads is unchanged. The rotation stays as the backstop.
+  TODO section changed is read once a later look, at least 45 seconds on, finds the section the same, so an edit
+  part-way through, such as a line cut and not yet pasted, is not taken in. It is read ahead of the rotation that reads
+  every note in turn. What GTD does with the section it reads is unchanged. The rotation stays as the backstop.
 
   Background:
     Given GTD keeps 60 Projects and the Areas "Home" and "Garden", each note listing "Buy paint" and "Call Alex"
@@ -19,6 +19,14 @@ Feature: An action ticked or typed in a note reaches GTD at the second minute's 
       When GTD takes its next look
       Then "Buy paint" is done in "Errand 7"
       And GTD logged that it took in 1 note at once, with counts only
+
+    Scenario: An action ticked while the owner keeps writing elsewhere in the note is Done in GTD at the second look after it
+      Given the rotation has just read the note of "Errand 7"
+      When the owner ticks "Buy paint" in the note of "Errand 7"
+      And GTD takes its next look
+      And the owner writes under another heading in the note of "Errand 7"
+      And GTD takes its next look
+      Then "Buy paint" is done in "Errand 7"
 
     Scenario: An action ticked in an Area's note is Done in GTD at the second look after it
       Given the rotation has just read the note of "Garden"
@@ -63,9 +71,17 @@ Feature: An action ticked or typed in a note reaches GTD at the second minute's 
       When the owner cuts the line "Buy paint" from the note of "Errand 7"
       And GTD takes its next look
       And the owner pastes the line "Buy paint" back where it was in the note of "Errand 7"
-      And GTD takes its next 2 looks
+      And GTD takes 2 more looks
       Then GTD did not read "Errand 7" again
       And "Buy paint" in "Errand 7" is the action that was "Buy paint"
+
+    Scenario: A cut line seen by two looks only seconds apart is not taken in
+      Given the rotation has just read the note of "Errand 7"
+      When the owner cuts the line "Buy paint" from the note of "Errand 7"
+      And GTD takes its next look
+      And GTD takes another look seconds later
+      Then GTD did not read "Errand 7" again
+      And the actions of "Errand 7" are "Buy paint" and "Call Alex"
 
   Rule: Nothing is read again for nothing
 
@@ -92,6 +108,7 @@ Feature: An action ticked or typed in a note reaches GTD at the second minute's 
       Then GTD did not read "Errand 7" again
       When GTD takes its next look
       Then GTD read "Errand 7" once in each of those looks
+      And GTD logged that it took in 1 note at once, with counts only
       And the actions of "Errand 7" are "Buy paint", "Call Alex" and "Sand the boards"
 
     Scenario: A held note is not read again while it stays the same, and is read once it changes

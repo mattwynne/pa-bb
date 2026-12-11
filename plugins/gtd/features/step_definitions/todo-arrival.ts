@@ -10,6 +10,8 @@ type Action = { text: string; status: string; id: string };
 type ArrivalWorld = GtdWorld & { installation?: Installation; calls: Call[]; paths: Map<string, string>;
   /** Each action's ID by owner and text, as the last edit found them. */
   actionIds: Map<string, Map<string, string>>; loggedAt: number; perLook: Call[][];
+  /** GTD's clock: each look is a minute after the one before, unless a step says otherwise. */
+  now: number;
   /** The line the owner cut, and the note as it was before. */
   cut?: { line: string; before: string } };
 
@@ -45,8 +47,9 @@ const held = async (world: ArrivalWorld, name: string) => ((await world.installa
   { holds: { name: string; part: string }[] }).holds.filter(hold => hold.name === name).map(hold => hold.part);
 const messages = (world: ArrivalWorld) => (world.installation!.host.harness.inspection.logEntries as { message: string; level?: string }[]);
 
-/** One pass of GTD's minute job, then the projection it wakes, recording the calls it made to Obsidian. */
-async function look(world: ArrivalWorld) {
+/** One pass of GTD's minute job, a minute after the last, then the projection it wakes, recording its calls to Obsidian. */
+async function look(world: ArrivalWorld, after = 60_000) {
+  world.now += after;
   world.calls = [];
   await world.installation!.host.harness.behavior.runSchedule('production-action-delivery');
   await world.installation!.projected();
@@ -72,8 +75,8 @@ async function addProjects(world: ArrivalWorld, from: number, count: number) {
 
 Given('GTD keeps {int} Projects and the Areas {string} and {string}, each note listing {string} and {string}',
   async function (this: ArrivalWorld, count: number, home: string, garden: string, a: string, b: string) {
-    this.calls = []; this.perLook = []; this.paths = new Map(); this.actionIds = new Map(); this.loggedAt = 0;
-    this.installation = new Installation({ sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } },
+    this.calls = []; this.perLook = []; this.paths = new Map(); this.actionIds = new Map(); this.loggedAt = 0; this.now = Date.now();
+    this.installation = new Installation({ clock: () => this.now, sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } },
       dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } },
       rpc: ({ pluginId, method, input }) => {
         if (pluginId === 'obsidian') this.calls.push({ method, path: input?.path, section: !!input?.requiredSection });
@@ -196,6 +199,8 @@ When('the owner types {string} under TODO in the note of {string}, a few letters
     }
   });
 When('GTD takes its next look', async function (this: ArrivalWorld) { await looks(this, 1); });
+When('GTD takes {int} more looks', async function (this: ArrivalWorld, count: number) { for (let i = 0; i < count; i++) await look(this); });
+When('GTD takes another look seconds later', async function (this: ArrivalWorld) { await look(this, 5_000); });
 When('GTD takes its next {int} looks', async function (this: ArrivalWorld, count: number) { await looks(this, count); });
 When('GTD has taken one rotation of looks', async function (this: ArrivalWorld) { await looks(this, rotation(this)); });
 When('the owner adds {string} to {string} in GTD, and GTD writes it to the note', async function (this: ArrivalWorld, title: string, name: string) {
