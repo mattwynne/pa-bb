@@ -250,16 +250,12 @@ export const rpcContract = defineRpcContract({
     input: versionedAction.extend({ name: projectName, operationId: z.uuid().optional() }),
     output: z.discriminatedUnion('state', [
       z.object({ state: z.literal('converted'), ...createdProject, undoToken: z.uuid() }).strict(),
-      z.object({ state: z.literal('uncertain'), operationId: z.uuid() }).strict(),
-      z.object({ state: z.enum(['changed', 'has_details', 'no_area', 'exists', 'blocked']) }).strict(),
+      z.object({ state: z.enum(['changed', 'has_details', 'exists', 'blocked']) }).strict(),
     ]),
   },
   undoActionProjectRemoval: {
     input: z.object({ undoToken: z.uuid(), operationId: z.uuid().optional() }).strict(),
-    output: z.discriminatedUnion('state', [
-      z.object({ state: z.literal('uncertain'), operationId: z.uuid() }).strict(),
-      z.object({ state: z.enum(['restored', 'changed', 'unavailable']) }).strict(),
-    ]),
+    output: z.object({ state: z.enum(['restored', 'unavailable']) }).strict(),
   },
   // Until GTD has imported the Standards, which part of the one-time import is waiting.
   readAreaStandard: { input: reference, output: z.union([areaStandard, z.object({ waiting: importWaiting }).strict()]) },

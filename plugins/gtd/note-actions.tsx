@@ -246,7 +246,6 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
     void client.current.call('undoActionProjectRemoval', { undoToken, operationId }).catch(() => ({ state: 'uncertain' } as const))
       .then(result => {
         if (result.state === 'restored') toast.success('Action restored');
-        else if (result.state === 'changed') toast.error('Could not restore the action because the TODO section changed.');
         else if (result.state === 'unavailable') toast.error('Undo is no longer available.');
         else {
           setUncertainId(operationId);
@@ -291,9 +290,6 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
       case 'has_details':
         closeProject(trigger);
         setError('This action has additional lines. Move those details out of the action before creating a project.');
-        break;
-      case 'no_area':
-        setProjectError('Assign the parent project to an Area before creating a project from this action.');
         break;
       case 'exists':
         setProjectError('A project with this name already exists. Choose a different name.');

@@ -382,6 +382,55 @@ test('actions render Markdown, person pills for known People links and coloured 
   expect(context.style.getPropertyValue('--gtd-context-color')).toBe('#336699');
 });
 
+test('a conversion or its undo whose reply is lost shows the save unconfirmed, with its operation ID', async () => {
+  const { NoteActions } = await import('../note-actions.tsx');
+  const { toast } = await import('sonner');
+  const calls: Record<string, { operationId?: string }[]> = {};
+  // A conversion whose reply arrives, then its undo whose reply is lost; or a conversion whose reply is lost.
+  async function convert(lose: 'conversion' | 'undo') {
+    const successes = vi.spyOn(toast, 'success'), errors = vi.spyOn(toast, 'error');
+    const record = (method: string, input: unknown) => { (calls[method] ??= []).push(input as { operationId?: string }); };
+    const slot = renderSlot({ component: NoteActions }, {
+      kind: 'project', source: 'one', id: ref.id, revision: 0, startingThread: false, startThread: () => {}, refreshProjects: () => {},
+    }, { rpc: {
+      readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [{ line: 1, text: 'Check the supplies', status: 'todo', complete: false }] }),
+      listContexts: async () => ({ source: 'one', names: [], colors: {} }),
+      resolvePeople: async () => ({ source: 'one', people: [] }),
+      suggestActionProjectName: async () => ({ state: 'suggested', name: 'Stock the workshop' }),
+      createProjectFromAction: async (input: unknown) => {
+        record('createProjectFromAction', input);
+        if (lose === 'conversion') throw new Error('Synthetic lost reply');
+        return { state: 'converted', id: 'Projects/Stock the workshop.md', undoToken: '00000000-0000-4000-8000-000000000009' };
+      },
+      undoActionProjectRemoval: async (input: unknown) => { record('undoActionProjectRemoval', input); throw new Error('Synthetic lost reply'); },
+    } });
+    fireEvent.click(await slot.findByLabelText('Options for action Check the supplies'));
+    fireEvent.click(slot.getByRole('button', { name: 'Create project' }));
+    const dialog = await slot.findByRole('dialog', { name: 'Create project from action' });
+    await vi.waitFor(() => expect((within(dialog).getByLabelText('Project name') as HTMLInputElement).value).toBe('Stock the workshop'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create project' }));
+    return { slot, successes, errors };
+  }
+  const operationId = async (slot: ReturnType<typeof renderSlot>) =>
+    ((await slot.findByLabelText('Operation ID')) as HTMLInputElement).value;
+
+  const lost = await convert('conversion');
+  await lost.slot.findByText('Could not confirm the conversion. Check the Projects and Actions lists before trying again.');
+  await lost.slot.findByText('Save unconfirmed. Share the operation ID with your BB agent to check what happened.');
+  expect(await operationId(lost.slot)).toBe(calls.createProjectFromAction![0]!.operationId);
+  expect(lost.slot.queryByRole('dialog')).toBeNull();
+  cleanup();
+  vi.restoreAllMocks();
+
+  const undone = await convert('undo');
+  await vi.waitFor(() => expect(undone.successes).toHaveBeenCalled());
+  const [, options] = undone.successes.mock.calls.at(-1)! as unknown as [string, { action: { onClick(event: unknown): void } }];
+  options.action.onClick({ preventDefault() {} });
+  await vi.waitFor(() => expect(undone.errors).toHaveBeenCalledWith('Could not confirm whether the action was restored.'));
+  await undone.slot.findByText('Save unconfirmed. Share the operation ID with your BB agent to check what happened.');
+  expect(await operationId(undone.slot)).toBe(calls.undoActionProjectRemoval![0]!.operationId);
+});
+
 /** The panel over GTD's catalog: Areas have IDs, a child Area names its parent, and Projects are filed by Area ID. */
 function catalogSetup(destination: Destination, waiting?: object) {
   const panel = app.navPanels.find(panel => panel.path === destination.panel)!;
