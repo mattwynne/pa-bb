@@ -849,3 +849,39 @@ test('a MsgVault search or check whose 20 seconds pass answers that the archive 
   assert.deepEqual(mail.made(), [['msgvault', 'searchArchivedMail', 'paint'], ['msgvault', 'resolveArchivedConversation', 7]]);
   assert.deepEqual(clock.set(), [20_000, 20_000]);
 });
+
+test('an unsnooze and an archive taken while GTD stops are in its database before they answer, and reach the note after the next start', async t => {
+  const { d, fence } = await mailDoors(t);
+  const P = { source, id: fence };
+  const db = d.installation.host.bb.storage.database();
+  const state = (url: string) => db.prepare('SELECT state FROM gtd_project_conversations WHERE project_id = ? AND url = ?').get(fence, url) as { state: string };
+  const section = (heading: string) => d.installation.notes.get('Projects/Fence.md')!.split(`## ${heading}\n\n`)[1]!.split('\n## ')[0]!;
+  // Hold one write open, as a thread start does, then begin to stop for a restart.
+  let release!: () => void, reached!: () => void;
+  const writing = new Promise<void>(resolve => { release = resolve; });
+  const arrived = new Promise<void>(resolve => { reached = resolve; });
+  d.threads.onSpawn = async () => { reached(); await writing; };
+  const holding = d.rpc('newThread', { source, id: fence, requestId: randomUUID() });
+  await arrived;
+  d.threads.onSpawn = undefined;
+  const restarting = d.installation.restart();
+  await setImmediate();
+  const before = d.installation.notes.get('Projects/Fence.md');
+  // GTD is stopping: a write that needs admission is refused.
+  assert.deepEqual(await d.tool('gtd_add_action', { kind: 'project', source, id: fence, text: 'Oil the hinge' }), { isError: true, answer: 'GTD is shutting down, so the action was not changed. Try again once GTD is running.' });
+  assert.deepEqual(await d.tool('gtd_unsnooze_correspondence', { ...P, conversationId: id(survey), operationId: randomUUID() }), { state: 'unsnoozed' });
+  assert.equal(state(survey).state, 'active');
+  assert.deepEqual(await d.tool('gtd_archive_correspondence', { ...P, conversationId: id(invoice), operationId: randomUUID() }), { state: 'archived' });
+  assert.equal(state(invoice).state, 'archived');
+  // Each is in GTD's database when it answers; the note has neither yet.
+  assert.equal(d.installation.notes.get('Projects/Fence.md'), before);
+  release();
+  await holding;
+  await restarting;
+  await d.installation.host.harness.behavior.runSchedule('production-action-delivery');
+  await d.installation.projected();
+  assert.ok(section('Active conversations').includes(`[Survey](<${survey}>)`));
+  assert.ok(!section('Snoozed conversations').includes(survey));
+  assert.ok(section('Archived conversations').includes(`[Invoice](<${invoice}>)`));
+  assert.ok(!section('Active conversations').includes(invoice));
+});

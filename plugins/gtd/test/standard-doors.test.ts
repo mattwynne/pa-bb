@@ -183,3 +183,35 @@ test('after shutdown begins, reads answer and saves are still taken: a save does
   await disposing;
   assert.deepEqual(saved, { rpc: { answer: { operationId: op, outcome: 'saved_in_gtd' }, logs: [] }, tool: { answer: { operationId: op, outcome: 'saved_in_gtd' }, logs: [] } });
 });
+
+test('a Standard saved while GTD stops is in its database before it answers, and reaches the note after the next start', async t => {
+  const d = await doors(vault);
+  t.after(() => d.dispose());
+  const { home } = await ids(d);
+  const gate = (await d.tool('gtd_list_projects', {})).projects[0].id;
+  const hash = (await d.rpc('readAreaStandard', { source, id: home })).hash;
+  const db = d.installation.host.bb.storage.database();
+  let release!: () => void, reached!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const arrived = new Promise<void>(resolve => { reached = resolve; });
+  d.threads.onSpawn = async () => { reached(); await held; };
+  const holding = d.rpc('newThread', { source, id: gate, requestId: randomUUID() });
+  await arrived;
+  d.threads.onSpawn = undefined;
+  const restarting = d.installation.restart();
+  await setImmediate();
+  // GTD is stopping: a write that needs admission is refused.
+  assert.deepEqual(await d.tool('gtd_add_action', { kind: 'project', source, id: gate, text: 'Oil the hinge' }), { isError: true, answer: 'GTD is shutting down, so the action was not changed. Try again once GTD is running.' });
+  const operationId = randomUUID();
+  assert.deepEqual(await d.tool('gtd_save_area_standard', { source, id: home, text: 'Tidy after a restart.', expectedHash: hash, operationId }),
+    { operationId, outcome: 'saved_in_gtd' });
+  // In GTD's database when it answers; the note does not have it yet.
+  assert.deepEqual(db.prepare('SELECT text FROM gtd_area_standards WHERE area_id = ?').get(home), { text: 'Tidy after a restart.' });
+  assert.ok(d.installation.notes.get('Areas/Home.md')!.includes('Keep it tidy.'));
+  release();
+  await holding;
+  await restarting;
+  await d.installation.host.harness.behavior.runSchedule('production-action-delivery');
+  await d.installation.projected();
+  assert.equal(d.installation.notes.get('Areas/Home.md'), '## Standard\n\nTidy after a restart.\n\n## TODO\n\n- [ ] Sweep\n');
+});
