@@ -153,7 +153,7 @@ One fault was closed without a change of behaviour. The rotation's page of 16 wa
 
 ## Size
 
-Non-test GTD source is 17,756 lines, against 17,133 at the slice's base (+623):
+Non-test GTD source is 18,336 lines, against 17,713 at the slice's base (+623), counted as in plan 058: `.ts`, `.tsx`, `.css`, `.mjs` and `.js` under `plugins/gtd` outside `test/`, `features/`, `docs/` and `skills/`. This is the method plans 058 to 062 used, and the base matches plan 062's 17,713. A first count for this slice took only `.ts`, `.tsx` and `.mts` files outside `test/` and `features/`, which gave 17,133 and 17,756. The difference is the pages' stylesheets and scripts, which this slice does not touch, so the change is the same. Plan 058's method is the one to use from here on.
 
 - **New behaviour: 0.**
 - **Imports: +115.** Each part imports what it uses.
