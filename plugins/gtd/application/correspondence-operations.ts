@@ -192,15 +192,6 @@ export function correspondenceOperations<P extends { id: string; status: string 
     if (!found?.row) return { state: found === null ? 'not_read' : 'not_listed' };
     return app.archive(request(input, found.row.url));
   }
-  /** What a review's request came to: the link saved, or GTD's record of the request, from GTD's conversations alone. */
-  function inspectReview({ url, operationId, ...input }: Reference & { url: string; operationId?: string }) {
-    const current = view(input);
-    if (!current) return 'unavailable' as const;
-    if (current.conversations.some(row => row.url === url)) return 'linked' as const;
-    const outcome = operationId && app.outcome('conversation:' + operationId);
-    return !outcome ? 'receipt_missing' as const
-      : outcome.state === 'applied' || outcome.state === 'unchanged' ? 'saved_link_missing' as const : 'not_saved' as const;
-  }
   /** Search the mail archive for conversations to add. A caller who cancelled is answered unavailable, with no line. */
   async function findArchived(query: string, signal: AbortSignal): Promise<ArchiveMatches> {
     try { return await ports.archive.search({ query, limit: 15 }, signal); }
@@ -286,6 +277,6 @@ export function correspondenceOperations<P extends { id: string; status: string 
       nextAction: 'Check the link and the connected mailbox before adding it.' };
     return result(app.add({ ...request(input, input.url), title: input.title, state: input.status ?? 'active' }));
   };
-  return { view, read, open, archive, change, refresh, add, inspectReview, findArchived, verifyArchived, areaMailStatus };
+  return { view, read, open, archive, change, refresh, add, findArchived, verifyArchived, areaMailStatus };
 }
 export type CorrespondenceOperations = ReturnType<typeof correspondenceOperations>;
