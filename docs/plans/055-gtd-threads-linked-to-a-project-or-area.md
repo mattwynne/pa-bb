@@ -1,6 +1,6 @@
 # 055 — GTD keeps its own record of which BB thread belongs to which Project or Area
 
-**Status** · 17a delivered and running on local-path BB. 17b (the pages) follows, after the Area slice. Follows [053](053-gtd-cli-and-last-handlers-one-operation.md). Decision: [ADR 0015](../adrs/0015-gtd-owns-its-conversation-links.md).
+**Status** · Delivered and running on local-path BB: 17a, then 17b (the pages). Follows [053](053-gtd-cli-and-last-handlers-one-operation.md). Decision: [ADR 0015](../adrs/0015-gtd-owns-its-conversation-links.md).
 
 A Project's or Area's conversations are of two kinds: email correspondence and BB threads. GTD already kept its own record of the email. It now keeps its own record of the threads too: which BB thread belongs to which Project or Area, with a display copy of each thread (title, archived, created, last refreshed). GTD follows BB by events, with a bounded scheduled refresh by ID as the backstop. Reads never ask BB.
 
@@ -157,6 +157,13 @@ Unit tests 308, specs 258 and 73 scenarios, UI tests 36, typecheck clean.
 - **Registrations.** Captured in a fake host against the build before, the only differences are the new tool `gtd_list_linked_threads`, the new RPC method `readLinkedThreads`, their offline classification, and `gtd_link_thread`'s description, which names Areas. Its schema adds the optional `area`.
 - **Parity.** Each part of the list on the page is available to an agent: the list itself through `gtd_list_linked_threads`, and linking through `gtd_link_thread`, which can now also link to an Area. Opening a thread is navigation. The filter is a view of the same list.
 - **Rendered review.** Run with no other browser run on the host and memory pressure low, the full review passed on the build before (213 evidence files) and on this build (217). The four new files are the waiting and failed states at both widths.
+- **Live.** 17b went live in one reload through BB's local-path build and reload, keeping GTD's ID, settings, enabled state and data, after a backup of GTD's database and checksums of the vault folders. On the owner's data every Project and Area list read without error, duplicate or misorder:
+  - Projects list 50 threads (18 open, 32 archived), every Project link in the record.
+  - Areas list 15 (2 open, 13 archived). The other 5 recorded threads are linked to Areas GTD does not have, the 5 unknown targets the import counted, so no page lists them.
+  - Every minute job ran after the reload, none overdue, and the thread pass refreshed all 70 threads by ID.
+  - The one Area held for a sync conflict before the reload is held the same way after it; its standing hold was logged once, at the start, and nothing else warned.
+  - No vault file changed.
+- **The owner's pages, before and after the reload.** All 323 pages were identical, and so was the in-step view.
 
 ### Review
 
