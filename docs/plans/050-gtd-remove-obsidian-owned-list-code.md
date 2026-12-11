@@ -41,6 +41,7 @@ What these records allow:
 ## What 048's inventory got wrong, kept
 
 - **The delivery's check that an adding request belongs to the list's generation** (`plugin-requests.ts`). A front door reaches it. The 2 add_action rows accepted under the old Obsidian scope are applied in the queue but have no record in GTD's store. Inbox Zero's `changeAction` with `addedBy` naming one is accepted, and delivery answers `needs_attention` through this check. Without it, delivery would fall through and edit an Action by its words.
+  - 2026-12-11. [Plan 057](057-gtd-retire-inbox-zero-rpcs.md) retires the request admission RPC. The generation check still applies when GTD delivers a stored request.
 - **The panel's unconfirmed state, its "Save unconfirmed" alert, the Operation ID field and "Reload actions".** 048 counted these with the `uncertain` branch. A lost reply sets them: the change call, the conversion's undo and the conversion itself each enter the state when their call fails, and so does a conversion that answers `uncertain`. The rendered review exercises it ("Synthetic lost reply").
 
 ## Tests

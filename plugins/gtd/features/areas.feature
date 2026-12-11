@@ -44,10 +44,8 @@ Feature: Areas are saved in GTD
   Scenario: An Action can be added to a Project GTD has just created, before Obsidian has its note
     Given an installation that has imported its Areas
     And Obsidian is not connected
-    When Inbox Zero asks GTD to create the Project "Open the reading club" in "Areas/School.md" with the Action "Book the room"
-    And an agent creates the Project "Plan the fair" in "Areas/School.md" and adds the Action "Call the hall" to it
-    Then "Book the room" is listed for "Open the reading club"
-    And "Call the hall" is listed for "Plan the fair"
+    When an agent creates the Project "Plan the fair" in "Areas/School.md" and adds the Action "Call the hall" to it
+    Then "Call the hall" is listed for "Plan the fair"
 
   @installation
   Scenario: An edit to an Area's TODO section in Obsidian is taken in, as for a Project

@@ -123,6 +123,7 @@ Mail is finished as a subject. Before this slice the row read 6 of 9 RPC methods
 ## Known gaps
 
 - **`receipt_uncertain` is in `inspectReviewCorrespondence`'s contract and never answered.** Inbox Zero reads that contract: it lists the value at `plugins/inbox-zero/review-items.ts` (the inspection enum) and words it at `plugins/inbox-zero/deck.ts`. It was left.
+  - 2026-12-11. [Plan 057](057-gtd-retire-inbox-zero-rpcs.md) retires the inspection RPC and its response values after Inbox Zero 006 removed its caller.
 - **A snooze refused as `full` cannot happen.** The import waits when a Project has more than 40 active and snoozed conversations together, and snoozing does not change that total. The branch is kept.
 - **An agent has no read-only mail status.** `gtd_refresh_correspondence` looks up mail and also returns due and unread snoozed conversations to Active.
 - **Two answers are not pinned through a door.** The Area read's empty answer when the inventory is incomplete is not reachable through the doors with the import done, and the Area binding's two shutdown signals are pinned together, not one at a time.
@@ -148,6 +149,7 @@ An independent read-only review compared each operation with the code before the
 - **Checked and kept:** the panel imports `core/correspondence.ts`, which now re-exports from `application/`. The bundle comparison above shows no operation code entered it, and `core/` may import `application/`.
 - **Recorded as a known fault:** MsgVault's lack of its own timeout and its calls during shutdown.
 - **Kept by decision:** the caller check at `inspectReviewCorrespondence`'s door, and the refusal words in the operations module, which every door answers.
+  - 2026-12-11. [Plan 057](057-gtd-retire-inbox-zero-rpcs.md) retires the caller check with the inspection RPC.
 
 ## Rendered review
 

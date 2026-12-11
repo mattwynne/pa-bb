@@ -18,12 +18,10 @@ async function shutdownAnswers() {
   const home = (await d.tool('gtd_list_areas', {})).areas[0].id as string;
   const P = { kind: 'project', source, id: fence };
   const { version } = await d.rpc('readNoteActions', P);
-  // An undo token and a plugin request taken before shutdown, to use after it.
+  // An undo token taken before shutdown, to use after it.
   const converted = await d.rpc('createProjectFromAction', { ...P, line: 2, version, name: 'Gate oiling' });
   assert.equal(converted.state, 'converted');
   const current = (await d.rpc('readNoteActions', P)).version;
-  const accepted = { requestId: randomUUID(), target: P, text: 'Buy paint' };
-  assert.equal(await d.plugin('addAction', accepted), 'accepted');
   d.threads.add({ id: 'thr_one', project: { source, id: fence } });
   await d.importLinks();
   d.suggest('thr_one', { kind: 'area', source, id: home });
@@ -48,11 +46,7 @@ async function shutdownAnswers() {
   const plugin = (method: string, input: unknown) => call(method, d.plugin(method, input));
   const tool = (name: string, input: unknown) => call(name, d.tool(name, input));
   // Plugin requests.
-  await plugin('requestProjectCreation', { requestId: randomUUID(), area: { source, id: home }, projectId: 'Projects/Club.md', name: 'Club' });
-  await plugin('addAction', { requestId: randomUUID(), target: P, text: 'Buy brushes' });
-  await plugin('changeAction', { requestId: randomUUID(), action: { target: P, text: 'Paint the fence' }, status: 'done' });
-  await plugin('mutationOutcome', { requestId: accepted.requestId });
-  await plugin('mutationCommitState', { requestId: accepted.requestId });
+  await plugin('mutationCommitState', { requestId: randomUUID() });
   await plugin('listActions', P);
   // Actions.
   await rpc('readNoteActions', P);
@@ -127,9 +121,7 @@ test('after shutdown begins, each door answers as it does today', async () => {
   assert.deepEqual([projects.coverage, projects.totalProjects, areas.coverage, areas.totalAreas], ['complete', 2, 'complete', 1]);
   assert.match(inventoryRevision, /^[0-9a-f-]{36}:\d+$/);
   assert.deepEqual(rest, {
-    // Plugin requests: the three requests are refused by write admission before they are considered; reads answer.
-    requestProjectCreation: cancelled, addAction: cancelled, changeAction: cancelled,
-    mutationOutcome: 'pending', mutationCommitState: 'not_found',
+    mutationCommitState: 'not_found',
     listActions: { thrown: 'Could not load this Project’s actions. Open it from the GTD list.' },
     // Actions.
     readNoteActions: { thrown: 'Could not load this Project’s actions. Open it from the GTD list.' },

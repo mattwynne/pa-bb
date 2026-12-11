@@ -98,8 +98,6 @@ export const mutationCommand = z.discriminatedUnion('kind', [
   addActionCommand.extend({ kind: z.literal('add_action') }),
   changeActionCommand.extend({ kind: z.literal('change_action') }),
 ]);
-const mutationAcceptance = z.enum(['accepted', 'rejected']);
-const mutationOutcome = z.enum(['pending', 'applied', 'needs_attention', 'not_found']);
 const actionEdit = z.strictObject({
   line: actionLine, version: noteHash, text: actionText.optional(), contexts: actionContexts.optional(),
   status: actionStatus.optional().describe('Set the action state. Supply status or complete.'),
@@ -232,10 +230,6 @@ export const rpcContract = defineRpcContract({
   findArchivedMail: { input: z.object({ query: archiveSearchQuery }).strict(), output: archiveMailMatches },
   verifyArchivedMail: { input: archiveMailSelection, output: archiveMailVerification },
   addCorrespondence: { input: correspondenceAdd, output: correspondenceAddResult },
-  inspectReviewCorrespondence: {
-    input: reference.extend({ url: correspondenceAdd.shape.url, operationId: z.uuid().optional() }),
-    output: z.enum(['linked', 'not_saved', 'receipt_missing', 'receipt_uncertain', 'saved_link_missing', 'unavailable']),
-  },
   // Until GTD has imported the conversations, which part of the one-time import is waiting.
   readCorrespondence: { input: reference, output: z.union([projectCorrespondence, z.object({ waiting: importWaiting }).strict()]) },
   refreshCorrespondence: { input: reference, output: correspondenceRefresh },
@@ -246,10 +240,6 @@ export const rpcContract = defineRpcContract({
   listContexts: { input: z.null(), output: z.object({
     source: reference.shape.source, names: z.array(contextName), colors: z.record(contextName, contextColor),
   }).strict() },
-  requestProjectCreation: { input: projectCommand, output: mutationAcceptance },
-  addAction: { input: addActionCommand, output: mutationAcceptance },
-  changeAction: { input: changeActionCommand, output: mutationAcceptance },
-  mutationOutcome: { input: mutationRequest, output: mutationOutcome },
   mutationCommitState: { input: mutationRequest, output: z.enum(['committed', 'not_found']) },
   listActions: { input: actionTarget, output: z.array(z.strictObject({ text: standardText, status: actionStatus })) },
   browseActions: { input: z.null(), output: z.object({

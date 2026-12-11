@@ -104,17 +104,6 @@ Given('an installation that has imported its Areas', async function (this: AreaW
 Given('an installation with a personal BB project that has imported its Areas', async function (this: AreaWorld) {
   await schoolInstallation(this, { sdk: { projects: { list: async () => [{ id: 'personal', kind: 'personal' }] } } });
 });
-When('Inbox Zero asks GTD to create the Project {string} in {string} with the Action {string}',
-  async function (this: AreaWorld, title: string, area: string, action: string) {
-    const installation = this.installation!;
-    const project = { area: { source: 'vault', id: area }, name: title, projectId: `Projects/${title}.md`, requestId: randomUUID() };
-    assert.equal(await installation.rpcCall('requestProjectCreation', project), 'accepted');
-    const add = { requestId: randomUUID(), target: { source: 'vault', id: project.projectId, kind: 'project' }, text: action, contexts: [],
-      afterProject: project.requestId };
-    assert.equal(await installation.rpcCall('addAction', add), 'accepted');
-    await installation.host.harness.behavior.runSchedule('deliver-mutations');
-    for (const { requestId } of [project, add]) assert.equal(await installation.rpcCall('mutationOutcome', { requestId }), 'applied');
-  });
 When('an agent creates the Project {string} in {string} and adds the Action {string} to it',
   async function (this: AreaWorld, title: string, area: string, action: string) {
     const installation = this.installation!;

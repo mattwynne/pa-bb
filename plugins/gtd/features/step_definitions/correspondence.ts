@@ -10,7 +10,7 @@ import { bodySection, type GtdWorld } from '../support/world.ts';
 
 type ConversationWorld = GtdWorld & {
   installation?: Installation; refused?: string; repeat?: () => unknown; returned?: string[];
-  linked?: { url: string; operationId: string }; edited?: string; added?: { state: string; status?: string };
+  edited?: string; added?: { state: string; status?: string };
   /** Each Project's conversations and baseline after the last step, by URL. */
   seen?: Map<string, { list: Set<string>; baseline: Set<string> }>;
   /** A note that comes to have an unresolved sync conflict just after the TODO audit reads it. */
@@ -307,9 +307,9 @@ When('an agent archives {string} in {string}', async function (this: Conversatio
   assert.deepEqual(outcome, { state: 'archived' });
 });
 When('Inbox Zero links {string} to {string}', async function (this: ConversationWorld, conversation: string, title: string) {
-  this.linked = { url: url(conversation), operationId: randomUUID() };
-  this.installation!.mailbox.set(this.linked.url, mail('no unread messages'));
-  const added = await this.installation!.rpcCall('addCorrespondence', { ...projectRef(title), ...this.linked, title: conversation }) as { state: string };
+  const linked = { url: url(conversation), operationId: randomUUID() };
+  this.installation!.mailbox.set(linked.url, mail('no unread messages'));
+  const added = await this.installation!.rpcCall('addCorrespondence', { ...projectRef(title), ...linked, title: conversation }) as { state: string };
   assert.equal(added.state, 'added', JSON.stringify(added));
 });
 Then('the panel, the agent and Inbox Zero show {string} for {string}', async function (this: ConversationWorld, spec: string, title: string) {
@@ -326,9 +326,6 @@ Then('the panel, the agent and Inbox Zero show {string} for {string}', async fun
     listed.push(...page!.conversations.map(row => ({ ...row, state: row.status })));
   }
   assert.equal(describe(inOrder(listed)), describe(parse(spec)));
-});
-Then('Inbox Zero\'s check of that link finds it linked', async function (this: ConversationWorld) {
-  assert.equal(await this.installation!.rpcCall('inspectReviewCorrespondence', { ...projectRef('Paint the fence'), ...this.linked }), 'linked');
 });
 When('someone archives {string} in the note for {string} in Obsidian', function (this: ConversationWorld, conversation: string, title: string) {
   const notes = this.installation!.notes, path = `Projects/${title}.md`;
@@ -495,9 +492,6 @@ Then('the panel, Inbox Zero and the agent list all {int} archived conversations 
     }
     assert.deepEqual(listed, newest);
   });
-Then('Inbox Zero\'s check of {string} in {string} finds it linked', async function (this: ConversationWorld, conversation: string, title: string) {
-  assert.equal(await this.installation!.rpcCall('inspectReviewCorrespondence', { ...projectRef(title), url: url(conversation) }), 'linked');
-});
 Then('the note for {string} shows the archived conversations {string}', function (this: ConversationWorld, title: string, spec: string) {
   const text = this.installation!.notes.get(`Projects/${title}.md`)!;
   const section = /## Archived conversations\n\n([\s\S]*?)(?:\n\n|\n?$)/.exec(text)?.[1] ?? '';

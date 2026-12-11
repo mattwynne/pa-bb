@@ -368,7 +368,6 @@ Feature: A Project's saved conversations are GTD's
       When an agent archives "Quote" in "Paint the fence"
       And Inbox Zero links "Receipt" to "Paint the fence"
       Then the panel, the agent and Inbox Zero show "active: Invoice, Receipt; archived: Quote" for "Paint the fence"
-      And Inbox Zero's check of that link finds it linked
 
     Scenario: In the evening in Vancouver the panel snoozes until tomorrow in Vancouver and changes the date
       Given an installation at 6:30 pm on 2026-12-09 in Vancouver whose Project "Paint the fence" has the conversations "active: Quote, Invoice"
@@ -424,7 +423,6 @@ Feature: A Project's saved conversations are GTD's
       When an agent adds 200 archived conversations to "Paint the fence"
       And Obsidian catches up
       Then the panel, Inbox Zero and the agent list all 200 archived conversations of "Paint the fence", newest first
-      And Inbox Zero's check of "Old 1" in "Paint the fence" finds it linked
       And the Area "Home" marks "Paint the fence" clear
       And the note for "Paint the fence" shows the archived conversations "Old 161..200"
 

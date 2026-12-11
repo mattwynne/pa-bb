@@ -1,6 +1,5 @@
 // Every answer the Mail front doors give, through the registered RPC method or tool, on synthetic data: success, each
-// refusal, the exact words, the shape and the log lines. readCorrespondence, addCorrespondence and
-// inspectReviewCorrespondence are also contracts: Inbox Zero calls them during a review.
+// refusal, the exact words, the shape and the log lines.
 //
 // The mail plugins (Fastmail, Google Workspace, MsgVault) are stand-ins that record each call GTD makes, with the output
 // schema and signal it hands over. Nothing is masked but generated IDs and versions.
@@ -148,7 +147,6 @@ test('before the import, each door answers that GTD waits', async t => {
     refreshCorrespondence: await answer(d, d.rpc('refreshCorrespondence', P)),
     changeCorrespondenceSnooze: await answer(d, d.rpc('changeCorrespondenceSnooze', { ...url, operationId: randomUUID(), change: { kind: 'unsnooze' } })),
     addCorrespondence: await answer(d, d.plugin('addCorrespondence', { ...url, title: 'Quote', operationId: '8b0c7a52-2f8f-4b8e-9d42-6f1e3a2b1c01' })),
-    inspectReviewCorrespondence: await answer(d, d.plugin('inspectReviewCorrespondence', url)),
     gtd_list_correspondence: await answer(d, d.tool('gtd_list_correspondence', P)),
     gtd_open_correspondence: await answer(d, d.tool('gtd_open_correspondence', { ...P, conversationId: id(quote) })),
     gtd_archive_correspondence: await answer(d, d.tool('gtd_archive_correspondence', { ...P, conversationId: id(quote), operationId: randomUUID() })),
@@ -166,7 +164,6 @@ test('before the import, each door answers that GTD waits', async t => {
     changeCorrespondenceSnooze: quiet({ state: 'blocked', reason: 'import_waiting' }),
     addCorrespondence: quiet({ state: 'not_saved', operationId: '8b0c7a52-2f8f-4b8e-9d42-6f1e3a2b1c01', nextAction: refusals.notRead,
       failure: { stage: 'project_read', code: 'source_unavailable' } }),
-    inspectReviewCorrespondence: quiet('unavailable'),
     gtd_list_correspondence: quiet(notRead), gtd_open_correspondence: quiet(notRead), gtd_archive_correspondence: quiet(notRead),
     gtd_add_correspondence: quiet({ isError: true, answer: { state: 'not_saved', operationId: '8b0c7a52-2f8f-4b8e-9d42-6f1e3a2b1c02',
       nextAction: refusals.notRead, failure: { stage: 'project_read', code: 'source_unavailable' } } }),
@@ -485,39 +482,6 @@ test('refreshCorrespondence and the refresh tool look up mail and return due and
     code: 'cancelled', nextAction: 'The listing was cancelled. Start a new listing when ready.' } }));
 });
 
-test('inspectReviewCorrespondence answers Inbox Zero only, with what GTD has and recorded for the request', async t => {
-  const { d, fence, gate, fullId, mail } = await mailDoors(t);
-  const P = { source, id: fence };
-  const inspect = (input: object) => answer(d, d.plugin('inspectReviewCorrespondence', { ...P, ...input }));
-  // Saved, in any list.
-  assert.deepEqual(await inspect({ url: quote }), quiet('linked'));
-  assert.deepEqual(await inspect({ url: older }), quiet('linked'));
-  assert.deepEqual(await inspect({ url: survey, operationId: randomUUID() }), quiet('linked'));
-  // Not saved here, and no request, or a request GTD has no record of.
-  assert.deepEqual(await inspect({ url: fm('nope') }), quiet('receipt_missing'));
-  assert.deepEqual(await inspect({ url: fm('nope'), operationId: randomUUID() }), quiet('receipt_missing'));
-  // A request GTD saved whose link the Project no longer has; here, asked of another Project.
-  const receipt = fm('receipt'), saved = randomUUID();
-  mail.status.set(receipt, ok());
-  assert.equal((await d.plugin('addCorrespondence', { ...P, url: receipt, title: 'Receipt', operationId: saved })).state, 'added');
-  assert.deepEqual(await inspect({ id: gate, url: receipt, operationId: saved }), quiet('saved_link_missing'));
-  // A request GTD refused for room.
-  const refused = randomUUID();
-  assert.equal((await d.plugin('addCorrespondence', { source, id: fullId, url: receipt, title: 'Receipt', operationId: refused })).code, 'invalid_section');
-  assert.deepEqual(await inspect({ id: fullId, url: receipt, operationId: refused }), quiet('not_saved'));
-  // A Project GTD does not have.
-  assert.deepEqual(await inspect({ id: 'project-nope', url: quote }), quiet('unavailable'));
-  // Any caller but Inbox Zero is refused, with its code.
-  const refusal = async (options: object) => {
-    try { await d.installation.host.harness.behavior.callRpc('inspectReviewCorrespondence', { ...P, url: quote }, options); return 'answered'; }
-    catch (error) { return { code: (error as { code?: string }).code, message: (error as Error).message }; }
-  };
-  const forbidden = { code: 'forbidden', message: 'Use Inbox Zero Review for this receipt check.' };
-  assert.deepEqual(await refusal({}), forbidden);
-  assert.deepEqual(await refusal({ experimental_caller: { kind: 'plugin', pluginId: 'fastmail' } }), forbidden);
-  assert.deepEqual(d.logs(), []);
-});
-
 test('findArchivedMail and verifyArchivedMail ask MsgVault and answer unavailable when it cannot', async t => {
   const { d, mail } = await mailDoors(t);
   const match = { account: 'a'.repeat(64), id: 7, email: 'person@example.com', subject: 'Paint', from: null, sentAt: null };
@@ -749,7 +713,6 @@ test('after shutdown begins, each Mail door answers as it does today, and no mai
   await call('changeCorrespondenceSnooze (unsnooze)', d.rpc('changeCorrespondenceSnooze', { ...P, url: survey, operationId: randomUUID(),
     change: { kind: 'unsnooze' } }));
   await call('addCorrespondence', d.plugin('addCorrespondence', { ...P, url: receipt, title: 'Receipt', operationId: '8b0c7a52-2f8f-4b8e-9d42-6f1e3a2b1c03' }));
-  await call('inspectReviewCorrespondence', d.plugin('inspectReviewCorrespondence', { ...P, url: quote }));
   await call('findArchivedMail', d.rpc('findArchivedMail', { query: 'paint' }));
   await call('verifyArchivedMail', d.rpc('verifyArchivedMail', { account: 'a'.repeat(64), id: 7 }));
   await call('readAreaMailStatus', d.rpc('readAreaMailStatus', { source, areaId: home, status: 'all' }));
@@ -778,7 +741,6 @@ test('after shutdown begins, each Mail door answers as it does today, and no mai
     // Changes that ask no provider are not refused: GTD saves them while it drains.
     'changeCorrespondenceSnooze (unsnooze)': { state: 'unsnoozed' },
     addCorrespondence: aborted,
-    inspectReviewCorrespondence: 'linked',
     // MsgVault is asked with the aborted signal, so no line is written.
     findArchivedMail: { status: 'unavailable' }, verifyArchivedMail: { status: 'unavailable' },
     readAreaMailStatus: aborted,

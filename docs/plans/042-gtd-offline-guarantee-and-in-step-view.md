@@ -19,7 +19,7 @@ The owner can see, from GTD alone, whether GTD and Obsidian agree and why not. T
 
 ## Design
 
-- **The offline table.** [`features/support/offline.ts`](../../plugins/gtd/features/support/offline.ts) classifies each entry and builds its input from a fixture read from GTD. [`features/offline.feature`](../../plugins/gtd/features/offline.feature) checks that the table and the registrations match, runs the three groups as above, delivers each queued request with Obsidian refusing and requires it applied, checks that every registered agent tool is offered to agents, and runs every CLI command that shows or changes GTD with Obsidian refusing. A command that reaches GTD through a classified method or tool inherits its row. The operator diagnostics `catalog check`, `ownership sync` and `sources` read the vault by design and are not run. The synthetic vault records every call to the Obsidian plugin, answered or refused.
+- **The offline table.** [`features/support/offline.ts`](../../plugins/gtd/features/support/offline.ts) classifies each entry and builds its input from a fixture read from GTD. [`features/offline.feature`](../../plugins/gtd/features/offline.feature) checks that the table and the registrations match, runs the three groups as above, delivers a synthetic stored request with Obsidian refusing and reads its commit status through the retained RPC, checks that every registered agent tool is offered to agents, and runs every CLI command that shows or changes GTD with Obsidian refusing. A command that reaches GTD through a classified method or tool inherits its row. The operator diagnostics `catalog check`, `ownership sync` and `sources` read the vault by design and are not run. The synthetic vault records every call to the Obsidian plugin, answered or refused.
 - **The job record.** [`application/checks.ts`](../../plugins/gtd/application/checks.ts) wraps each job's work and stores one row per job in `gtd_job_runs` ([`adapters/check-sqlite.ts`](../../plugins/gtd/adapters/check-sqlite.ts)). The 11 jobs:
 
   | Job | Interval | Covered |
@@ -74,16 +74,11 @@ Groups: *shows* reads GTD only; *changes GTD* commits in one GTD transaction wit
 | RPC | `findArchivedMail` | needs msgvault | searches the mail archive |
 | RPC | `verifyArchivedMail` | needs msgvault | resolves a conversation in the mail archive |
 | RPC | `addCorrespondence` | needs mail | checks the conversation with the mail plugin before saving it |
-| RPC | `inspectReviewCorrespondence` | shows |  |
 | RPC | `readCorrespondence` | shows |  |
 | RPC | `readCorrespondenceStatus` | needs mail | asks the mail plugins for unread counts |
 | RPC | `refreshCorrespondence` | needs mail | asks the mail plugins for unread counts, then returns due conversations in GTD |
 | RPC | `changeCorrespondenceSnooze` | needs mail | a snooze needs the mail plugin to confirm no unread messages |
 | RPC | `listContexts` | shows |  |
-| RPC | `requestProjectCreation` | changes GTD |  |
-| RPC | `addAction` | changes GTD |  |
-| RPC | `changeAction` | changes GTD |  |
-| RPC | `mutationOutcome` | shows |  |
 | RPC | `mutationCommitState` | shows |  |
 | RPC | `listActions` | shows |  |
 | RPC | `browseActions` | shows |  |

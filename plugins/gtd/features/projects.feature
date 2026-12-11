@@ -74,8 +74,3 @@ Feature: Projects are saved in GTD
     Given I renamed, deferred and added an Action to "Paint the fence"
     When GTD restarts
     Then the Project has the same ID, title, status, deferral date and Actions
-
-  Scenario: A change is applied as soon as GTD has saved it
-    Given Inbox Zero asks to add the Action "Reply to the plumber" to "Paint the fence"
-    When GTD saves the Action
-    Then the request is reported as applied

@@ -185,18 +185,3 @@ Then('the Project has the same ID, title, status, deferral date and Actions', fu
   assert.deepEqual(this.byTitle('Paint the back fence'), before.project);
   assert.deepEqual(this.actions.queries.list(this.owner('Paint the back fence')).map(action => action.title), ['Buy paint']);
 });
-
-Given('Inbox Zero asks to add the Action {string} to {string}', function (this: GtdWorld, action: string, project: string) {
-  this.create(project);
-  this.ids.set('request', action);
-});
-When('GTD saves the Action', function (this: GtdWorld) {
-  const project = only(this).title;
-  const outcome = this.addAction(project, this.ids.get('request')!);
-  this.ids.set('reported', outcome.status === 'committed' ? 'applied' : 'retry');
-});
-Then('the request is reported as applied', function (this: GtdWorld) {
-  // A committed Action needs nothing further from Obsidian before it is reported.
-  assert.equal(this.ids.get('reported'), 'applied');
-  assert.ok(this.action(only(this).title, this.ids.get('request')!));
-});

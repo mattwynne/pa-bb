@@ -1,3 +1,4 @@
+import { storedRequest } from '../features/support/stored-request.ts';
 // Every answer GTD's CLI commands give through the registered CLI, and every answer of `inventoryRevision`, on synthetic
 // data: stdout, stderr, the exit code and the log lines, for success in plain and --json form, each refusal, before the
 // import, during shutdown, an unknown source, a stale cursor and a page boundary. The answers are pinned in
@@ -182,8 +183,9 @@ test('the catalog, ownership and request reads after the import', async t => {
   // A request whose Action is not in the list needs attention once delivered.
   const projects = json(await d.installation.host.harness.behavior.runCli(['projects', '--json'])).projects as { id: string; title: string }[];
   const fence = projects.find(project => project.title === 'Paint the fence')!.id;
-  assert.equal(await d.plugin('changeAction', { requestId: randomUUID(), action: { target: { kind: 'project', source, id: fence }, text: 'Paint the shed' },
-    status: 'done' }), 'accepted');
+  const target = { kind: 'project' as const, source, id: fence };
+  storedRequest(d.installation, { kind: 'change_action', requestId: randomUUID(),
+    action: { target, text: 'Paint the shed' }, status: 'done' }, target);
   await d.installation.host.harness.behavior.runSchedule('deliver-mutations');
   d.logs();
   await a.cli('mutations needing-attention, one', ['mutations', 'needing-attention']);

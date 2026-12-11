@@ -26,7 +26,6 @@ Feature: GTD works with Obsidian offline
     When each change GTD owns runs in the same order on both installations
     Then the installation with Obsidian refusing made no call to Obsidian while each change ran
     And each change has the same outcome on both installations
-    And GTD applied each queued request with Obsidian refusing, without calling it
 
   Scenario: What needs another source never calls Obsidian unless that source is Obsidian
     Given Obsidian refuses every call

@@ -2,7 +2,7 @@ import { conversationId, registerCorrespondenceTools } from '../core/corresponde
 import { correspondenceOf, correspondenceOperations, type AreaMailPorts } from '../application/correspondence-operations.ts';
 import { late } from '../application/late.ts';
 import type { InventorySurface } from './inventory.ts';
-import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
+import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { msgvaultArchive } from '../adapters/mail-archive.ts';
 import { mailStatusLookup } from '../adapters/mail-status.ts';
 import { GtdError } from '../core/model.ts';
@@ -23,12 +23,6 @@ export function correspondenceSurface(guarded: BbPluginApi, gtd: Gtd) {
       findArchivedMail: ({ query }, context) => mailActions.findArchived(query, context.experimental_signal),
       verifyArchivedMail: (input, context) => mailActions.verifyArchived(input, context.experimental_signal),
       addCorrespondence: (input, context) => mailActions.add(input, context.experimental_signal),
-      inspectReviewCorrespondence(input, context) {
-        const caller = context.experimental_caller;
-        if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
-          throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Use Inbox Zero Review for this receipt check.' });
-        return mailActions.inspectReview(input);
-      },
       readCorrespondence(input) {
         const current = mailActions.read(input);
         if (current.state === 'waiting') return { waiting: current.waiting };

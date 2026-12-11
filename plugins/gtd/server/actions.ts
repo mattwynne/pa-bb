@@ -5,7 +5,7 @@ import { registerActionTools } from '../core/action-tools.ts';
 import { listActions, prepareActionProject, type ActionChange, type ActionTarget } from '../core/actions.ts';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { mutations, type Command } from '../core/mutations.ts';
+import { mutations } from '../core/mutations.ts';
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { rpcContract } from '../contract.ts';
 import { actionOperations, type ActionChangeInput, type ActionPorts } from '../application/action-operations.ts';
@@ -75,13 +75,6 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
     }
   }
   return { readActions: actions.read, ownershipEvidence: requests.ownershipEvidence, actionPorts, actions: { ...actions, threads }, mutationQueue, rpc: {
-      requestProjectCreation: (input, context) => requests.submit(mutationCaller(context.experimental_caller),
-        { ...input, kind: 'project' } satisfies Command, context.experimental_signal),
-      addAction: (input, context) => requests.submit(mutationCaller(context.experimental_caller),
-        { ...input, kind: 'add_action' } satisfies Command, context.experimental_signal),
-      changeAction: (input, context) => requests.submit(mutationCaller(context.experimental_caller),
-        { ...input, kind: 'change_action' } satisfies Command, context.experimental_signal),
-      mutationOutcome: ({ requestId }, context) => requests.outcome(mutationCaller(context.experimental_caller), requestId),
       mutationCommitState: ({ requestId }, context) => requests.commitState(mutationCaller(context.experimental_caller), requestId),
       async listActions(input, context) {
         const result = await noteRead(input.kind, () => actions.readNote(input, context.experimental_signal));
