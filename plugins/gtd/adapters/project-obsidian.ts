@@ -274,12 +274,14 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     // An Area whose folder has gone has nothing to land beside.
     if (posix.dirname(folder) !== areaRoot || !scan.folders.some(path => pathKey(path) === pathKey(folder)))
       throw new ProjectionHold('folder_missing');
+    // A name another Area has held stays that Area's, even for a note declaring this Area's id.
+    if ((areas?.aliasOwner(reserved) ?? area.id) !== area.id) throw new ProjectionHold('destination_occupied');
     const made = scan.notes.find(note => pathKey(note.path) === pathKey(reserved) && note.properties.id === area.id);
     const destination = made?.path ?? reserved;
     // Another note declaring this Area's id would make two.
     if (scan.notes.some(note => note.properties.id === area.id && note !== made)) throw new ProjectionHold('duplicate_id');
     const taken = [...scan.folders, ...scan.notes.map(note => note.path)].some(path => pathKey(path) === pathKey(reserved));
-    if (!made && (taken || (areas?.aliasOwner(reserved) ?? area.id) !== area.id || areas && !areas.claim(reserved, area.id)))
+    if (!made && (taken || areas && !areas.claim(reserved, area.id)))
       throw new ProjectionHold('destination_occupied');
     // Obsidian reports an unresolved sync conflict on the reserved path when it is read, before any create is tried.
     if (!made && await vault.note(reserved, signal)) throw new ProjectionHold('destination_occupied');
@@ -295,12 +297,14 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     const recorded = notes.get(lastPath);
     const moved = scan.notes.filter(note => note.properties.id === area.id && posix.dirname(note.path) === areaRoot);
     if (moved.length > 1) throw new ProjectionHold('duplicate_id');
-    const destination = `${areaRoot}/${area.title}.md`;
+    const named = `${areaRoot}/${area.title}.md`;
     // A rename interrupted after its note moved is found at the destination GTD claimed for it, with or without an id.
-    const resumed = notes.get(destination);
+    const resumed = notes.get(named);
     const current = recorded && (recorded.properties.id ?? area.id) === area.id ? lastPath : moved[0]?.path ??
-      (resumed && (resumed.properties.id ?? area.id) === area.id && areas?.aliasOwner(destination) === area.id ? destination : undefined);
+      (resumed && (resumed.properties.id ?? area.id) === area.id && areas?.aliasOwner(named) === area.id ? named : undefined);
     if (!current) throw new ProjectionHold('note_missing');
+    // As for a Project, a name that differs only in letter case is the note's own.
+    const destination = pathKey(current) === pathKey(named) ? current : named;
     const own = new Set([current, lastPath].flatMap(path => [pathKey(path), pathKey(stem(path))]));
     const occupied = (path: string) => keys.has(pathKey(path)) && !own.has(pathKey(path)) ||
       (areas?.aliasOwner(path) ?? area.id) !== area.id;
@@ -581,7 +585,10 @@ export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: str
     async create(path, text, signal) {
       const reply = moveReply.extend({ reason: z.string().optional() }).parse(
         await rpc('createNote', { vaultId: source, path, text, operationId: noteOperationId() }, signal));
-      // GTD creates only where its listing shows nothing, so Obsidian's conflict there is an unresolved sync conflict.
+      // Obsidian refuses a create both where a file is and where the name has an unresolved sync conflict; a read tells
+      // them apart, and itself holds a sync conflict as one.
+      if (reply.outcome === 'not_saved' && reply.reason === 'conflict' && await this.note(path, signal))
+        throw new ProjectionHold('destination_occupied');
       if (reply.outcome === 'not_saved') throw new ProjectionHold(reply.reason === 'conflict' ? 'conflict' : 'create_refused');
       if (reply.outcome !== 'saved_locally_pending_sync') throw new ProjectionHold('uncertain');
     },

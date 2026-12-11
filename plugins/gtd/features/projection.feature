@@ -345,6 +345,7 @@ Feature: Obsidian shows what GTD decided
       | someone adds a note "Areas/Garden.md" without an id          | destination_occupied |
       | someone adds a note "Areas/Garden.md" with another Area's id | destination_occupied |
       | the Area "Work" was once at "Areas/Garden.md"                | destination_occupied |
+      | the Area "Work" was once at "Areas/Garden.md", where someone adds a note with the Area's id | destination_occupied |
       | someone adds a note "Areas/Beds.md" with the Area's id       | duplicate_id         |
       | Obsidian has an unresolved sync conflict on "Areas/Garden.md" | conflict             |
 
@@ -352,6 +353,9 @@ Feature: Obsidian shows what GTD decided
     Given GTD has imported the Areas and the folder-only Area "Garden" with the nested note "Areas/Garden/Beds.md"
     And someone adds a note "Areas/garden.md" with the Area's id
     When the projection runs
+    Then the vault is as it was
+    And GTD has the Area "Garden" at "Areas/garden.md" and nothing waits
+    When GTD projects the Area "Garden" again
     Then the vault is as it was
     And GTD has the Area "Garden" at "Areas/garden.md" and nothing waits
 
