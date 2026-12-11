@@ -108,7 +108,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
       },
       urgent: (notes, limit, place) => edits && areaCatalog.imported() ? edits.urgent(notes, limit, place) : [],
       passed: () => edits?.passed(),
-    });
+    }, reactivationClock);
   const projectActions = {
     create(id: string) {
       const scope = catalog.scope()!;
