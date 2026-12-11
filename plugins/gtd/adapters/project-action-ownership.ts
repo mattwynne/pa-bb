@@ -9,7 +9,7 @@ import { actionItemSource, changeActions, listActions, openActions, type ActionC
 import { splitActionContexts, withActionContexts } from '../core/contexts.ts';
 import { deferDate, GtdError, projectAreaIds, type AreaSnapshot, type ProjectSnapshot } from '../core/model.ts';
 import { noteOperationId } from '../core/operation-id.ts';
-import type { ActionValues, BoundAction } from '../domain/action.ts';
+import { sameValues, type ActionValues, type BoundAction } from '../domain/action.ts';
 import type { ProjectState } from '../application/projects.ts';
 import { sqliteProductionActionStore } from './action-sqlite.ts';
 import { bindingId, productionActionRegistry, sameIdentity, projectIdKey, type Attempt, type Binding, type HoldReason, type Registry } from './project-action-registry.ts';
@@ -636,7 +636,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       // holds is that Action, which GTD then writes as it holds it; any other line becomes a new Action.
       const values = (() => { try { return observeTodo(note.section, note.sectionNewline).map(line => line.value); }
       catch (error) { throw new ProjectionHold(reason(error)); } })();
-      db.transaction(() => {
+      const held = new Map(current(row).map(action => [action.id, action]));
+      const lines = db.transaction(() => {
         const observation = row.observation + 1;
         const seeded = actions.commands.execute({ kind: 'reconcile', requestId: `production:${generation}:observe:${observation}`,
           owner: owner(row), baseline: [], actions: values });
@@ -644,7 +645,11 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
           seeded.status === 'rejected' && seeded.reason === 'duplicate_title' ? 'duplicate_action' : 'gtd_fault');
         put({ ...bound, observation, baseline: { hash: note.hash, actions: [...seeded.baseline], text: note.section,
           newline: note.sectionNewline, missing: note.sectionMissing } });
+        return seeded.baseline;
       }).immediate();
+      const matched = lines.filter(line => held.has(line.id));
+      if (lines.length) bb.log.info(`GTD ownership stage=bind outcome=taken_in matched=${matched.length} ` +
+        `rewritten=${matched.filter(line => !sameValues(line, held.get(line.id)!)).length} new=${lines.length - matched.length}`);
     } else if (digest(bindingOf(row)) !== digest(bindingOf(bound)) || row.hold || row.identityHeld) put(bound);
     else return;
     identityHeldAt.delete(generation);

@@ -164,3 +164,4 @@ Feature: Areas are saved in GTD
       - [ ] Prune the hedge
       """
     And the note "Areas/Garden.md" has the Standard "Beds weeded weekly."
+    And GTD logged that it took in the note's lines: "matched=2 rewritten=1 new=1"

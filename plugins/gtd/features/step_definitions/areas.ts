@@ -323,3 +323,8 @@ Then('the note {string} has the task lines:', function (this: AreaWorld, path: s
   const note = this.installation!.notes.get(path) ?? '';
   assert.deepEqual(note.split('\n').filter(line => line.startsWith('- [')), lines.split('\n'), note);
 });
+Then('GTD logged that it took in the note\'s lines: {string}', function (this: AreaWorld, counts: string) {
+  const lines = (this.installation!.host.harness.inspection.logEntries as { message: string }[]).map(entry => entry.message)
+    .filter(message => message.startsWith('GTD ownership stage=bind'));
+  assert.deepEqual(lines, [`GTD ownership stage=bind outcome=taken_in ${counts}`]);
+});
