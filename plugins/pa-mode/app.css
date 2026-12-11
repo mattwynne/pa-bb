@@ -11,6 +11,22 @@
   display: none !important;
 }
 
+/* A project group can contain Personal descendants in a cross-project tree.
+   BB encodes offscreen navigation entries as space-separated thread:project
+   pairs. Keep those items eligible to render even before their anchors mount. */
+[data-pa-mode-personal-sidebar] [data-sidebar="content"] > [data-bb-plugin="thread-list"]
+  [data-sidebar-visibility-group^="project:"]:not(:has(
+    a[data-sidebar-thread-id][href^="/threads/"],
+    [data-sidebar-windowed-nav*=":proj_personal "],
+    [data-sidebar-windowed-nav$=":proj_personal"]
+  )),
+[data-pa-mode-personal-sidebar] [data-sidebar="content"] > [data-bb-plugin="thread-list"]
+  [data-sidebar-project-id] > [data-sidebar-sticky-group] > [data-sidebar="group-label"],
+[data-pa-mode-personal-sidebar] [data-bb-plugin="thread-list"]
+  :is([data-sidebar-overflow-item^="project:"], [data-sidebar-customize-item^="project:"]) {
+  display: none !important;
+}
+
 .pa-mode-header {
   display: flex;
   align-items: center;

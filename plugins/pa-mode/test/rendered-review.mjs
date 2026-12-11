@@ -81,7 +81,7 @@ async function reviewRecents({ browser, base, cli }, { project, thread }) {
   }
 }
 
-async function reviewSidebar({ browser, base, cli }, { project, thread, child }) {
+async function reviewSidebar({ browser, base, cli, root }, { project, thread, child }) {
   const personal = JSON.parse(await cli('thread', 'spawn', '--project', 'proj_personal',
     '--provider', 'acp-pa-mode-review', '--title', 'Synthetic pinned Personal', '--pinned',
     '--prompt', 'Synthetic review', '--json'));
@@ -158,33 +158,126 @@ async function reviewSidebar({ browser, base, cli }, { project, thread, child })
     }
   }
   await preference('organizationMode', 'project');
-  await preference('hiddenGroups', JSON.stringify([`project:${project.id}`]));
   await cli('thread', 'unpin', thread.id);
-  await cli('pa-mode', 'set', 'builder');
-  const page = await browser.newPage({
-    viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce',
-  });
-  page.setDefaultTimeout(12000);
-  try {
-    await page.goto(base);
-    await page.locator('.pa-mode-header').getByRole('radio', { name: 'Builder', checked: true }).waitFor();
-    await page.locator('[data-sidebar="content"] a[data-sidebar-thread-id]').first().waitFor();
-    await page.getByTestId('sidebar-thread-list-more-trigger').press('Enter');
-    await page.locator(`[data-sidebar-overflow-item="project:${project.id}"]`).press('ArrowRight');
-    const row = page.locator(`[data-sidebar-overflow] a[data-sidebar-thread-id="${thread.id}"]`);
-    await row.waitFor();
-    await cli('pa-mode', 'set', 'simple');
-    await row.waitFor({ state: 'hidden' });
-    assert.ok(await row.count(), 'Coding row is still mounted in More');
-    await cli('pa-mode', 'set', 'builder');
-    await row.waitFor();
-    console.log('1280px: coding rows filtered in the portaled More group and restored in Builder');
-  } finally {
-    await page.goto('about:blank');
-    await page.close();
-    await preference('hiddenGroups', '[]');
-    await cli('pa-mode', 'set', 'simple');
+  await reviewProjectGroups({ browser, base, cli, root, preference, readPreferences }, { project, thread, personal });
+}
+
+async function reviewProjectGroups({ browser, base, cli, root, preference, readPreferences }, { project, thread, personal }) {
+  async function createProject(name) {
+    const folder = join(root, name.toLowerCase().replaceAll(' ', '-'));
+    await mkdir(folder);
+    return JSON.parse(await cli('project', 'create', '--name', name, '--root', folder, '--json'));
   }
+  const expandedEmpty = await createProject('Expanded empty project');
+  const collapsedEmpty = await createProject('Collapsed empty project');
+  const collapsedPopulated = await createProject('Collapsed populated project');
+  const mixed = await createProject('Mixed project');
+  async function spawn(projectId, title, ...options) {
+    const row = JSON.parse(await cli('thread', 'spawn', '--project', projectId, '--title', title,
+      '--provider', 'acp-pa-mode-review', '--prompt', 'Synthetic review', ...options, '--json'));
+    assert.equal(row.projectId, projectId);
+    return row;
+  }
+  await spawn(collapsedPopulated.id, 'Synthetic collapsed coding thread');
+  const mixedParent = await spawn(mixed.id, 'Synthetic mixed parent');
+  const mixedChild = await spawn('proj_personal', 'Synthetic Personal descendant',
+    '--parent-thread', mixedParent.id, '--parent-notifications', 'off');
+  const hidden = await createProject('Hidden coding project');
+  const hiddenThread = await spawn(hidden.id, 'Synthetic More coding thread');
+  await preference('collapsedProjects', JSON.stringify([collapsedEmpty.id, collapsedPopulated.id]));
+  await preference('hiddenGroups', JSON.stringify([`project:${hidden.id}`, 'threads']));
+  const preferences = await readPreferences();
+
+  for (const width of [1280, 390]) {
+    const compact = width < 500;
+    await cli('pa-mode', 'set', 'builder');
+    const page = await browser.newPage({
+      viewport: { width, height: 800 }, reducedMotion: 'reduce', isMobile: compact, hasTouch: compact,
+    });
+    page.setDefaultTimeout(12000);
+    try {
+      await page.goto(base);
+      if (compact) await page.locator('[data-sidebar="trigger"]:visible').first().tap();
+      const list = page.locator('[data-sidebar="content"] > [data-bb-plugin="thread-list"]');
+      const mode = name => page.locator('.pa-mode-header:visible').getByRole('radio', { name });
+      const group = ({ id }) => list.locator(`[data-sidebar-visibility-group="project:${id}"]`);
+      const heading = project => group(project).locator('[data-sidebar="group-label"]').first();
+      const row = id => list.locator(`a[data-sidebar-thread-id="${id}"]`);
+      const more = list.getByTestId('sidebar-thread-list-more-trigger');
+      const moreProject = page.locator(`[data-sidebar-overflow-item="project:${hidden.id}"]`);
+      const morePersonal = page.locator('[data-sidebar-overflow-item="threads"]');
+      const moreCodingRow = page.locator(`[data-sidebar-overflow] a[data-sidebar-thread-id="${hiddenThread.id}"]`);
+      async function openMore() {
+        if (compact) await more.tap();
+        else await more.click();
+        await more.and(page.locator('[aria-expanded="true"]')).waitFor();
+      }
+      const projects = [project, expandedEmpty, collapsedEmpty, collapsedPopulated];
+      async function assertBuilder() {
+        for (const item of [...projects, mixed]) await heading(item).waitFor();
+        await group(expandedEmpty).getByText('No threads', { exact: true }).waitFor();
+        assert.equal(await group(collapsedEmpty).getByText('No threads', { exact: true }).count(), 0);
+        for (const item of [collapsedEmpty, collapsedPopulated]) {
+          await heading(item).getByRole('button', { name: `Expand ${item.name} section` }).waitFor();
+        }
+        await row(thread.id).waitFor();
+        await row(mixedParent.id).waitFor();
+        await row(mixedChild.id).waitFor();
+      }
+
+      await assertBuilder();
+      await page.screenshot({ path: join(artifacts, `sidebar-project-groups-builder-${width}.png`) });
+      await openMore();
+      if (compact) await moreProject.tap();
+      else await moreProject.press('ArrowRight');
+      await moreCodingRow.waitFor();
+      await cli('pa-mode', 'set', 'simple');
+      await moreCodingRow.waitFor({ state: 'hidden' });
+      for (const item of projects) {
+        await group(item).waitFor({ state: 'hidden' });
+        assert.equal(await group(item).count(), 1, 'Native group is still mounted');
+      }
+      await heading(mixed).waitFor({ state: 'hidden' });
+      await row(mixedParent.id).waitFor({ state: 'hidden' });
+      await row(mixedChild.id).waitFor();
+      await row(personal.id).waitFor();
+      assert.equal(await list.getByText('No threads', { exact: true }).filter({ visible: true }).count(), 0);
+      await page.screenshot({
+        path: join(artifacts, `sidebar-project-groups-simple-${width}.png`), animations: 'disabled',
+      });
+      assert.equal(await more.getAttribute('aria-expanded'), 'false');
+      await openMore();
+      await morePersonal.waitFor();
+      await moreProject.waitFor({ state: 'hidden' });
+      assert.equal(await moreProject.count(), 1, 'Native project entry is filtered in More');
+      await cli('pa-mode', 'set', 'builder');
+      await more.and(page.locator('[aria-expanded="false"]')).waitFor();
+      // Compact BB keeps its drawer mounted offscreen after closing.
+      if (!compact) await morePersonal.waitFor({ state: 'detached' });
+      await assertBuilder();
+      await openMore();
+      await moreProject.waitFor();
+      await page.keyboard.press('Escape');
+      await more.and(page.locator('[aria-expanded="false"]')).waitFor();
+      await assertBuilder();
+      assert.deepEqual(await readPreferences(), preferences);
+      await mode('Simple').click();
+      await row(mixedChild.id).waitFor();
+      if (compact) await row(mixedChild.id).tap();
+      else await row(mixedChild.id).press('Enter');
+      await page.waitForURL(`**/threads/${mixedChild.id}`);
+      console.log(`${width}px: project headings, empty states, More, mixed descendants and Builder restoration verified`);
+    } catch (error) {
+      await page.screenshot({ path: join(artifacts, `sidebar-project-groups-failure-${width}.png`) });
+      throw error;
+    } finally {
+      await page.goto('about:blank');
+      await page.close();
+    }
+  }
+  await preference('hiddenGroups', '[]');
+  await preference('collapsedProjects', '[]');
+  await cli('pa-mode', 'set', 'simple');
 }
 
 await withPreview(async setup => {

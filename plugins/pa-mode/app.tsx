@@ -95,7 +95,23 @@ export default definePluginApp(app => {
     mount({ pluginId, signal }) {
       const sidebarMode = 'data-pa-mode-personal-sidebar';
       const applySidebarMode = () => {
-        document.documentElement.toggleAttribute(sidebarMode, state.get() !== 'builder');
+        const mode = state.get();
+        const personalOnly = mode !== 'builder';
+        if (mode !== null && personalOnly !== document.documentElement.hasAttribute(sidebarMode)) {
+          const more = document.querySelector<HTMLButtonElement>(
+            '[data-sidebar="content"] > [data-bb-plugin="thread-list"] [data-testid="sidebar-thread-list-more-trigger"][aria-expanded="true"]',
+          );
+          // Close the existing native menu before changing which entries it can show.
+          // Desktop uses a Radix pointer trigger and compact BB uses a click trigger.
+          if (more?.hasAttribute('aria-controls')) {
+            more.dispatchEvent(new PointerEvent('pointerdown', {
+              bubbles: true, button: 0, pointerType: 'mouse', isPrimary: true,
+            }));
+          } else {
+            more?.click();
+          }
+        }
+        document.documentElement.toggleAttribute(sidebarMode, personalOnly);
       };
       const unsubscribeSidebar = state.subscribe(applySidebarMode);
       applySidebarMode();
