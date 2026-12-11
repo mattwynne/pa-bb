@@ -119,3 +119,64 @@ An independent read-only review checked the code against the requirements and ra
 ## Size
 
 Non-test GTD source is 15,482 lines, against 14,957 at the slice's base (+525), counted as `.ts` and `.tsx` under `plugins/gtd` outside `test/` and `features/`. Most of it is the record's operations and the BB port (`application/thread-links.ts`, `core/thread-references.ts`) and the store (`adapters/thread-link-sqlite.ts`, 88 lines).
+
+## 17b — the pages
+
+### What changed
+
+- **One list per Project or Area.** The Threads section lists every thread GTD's record links to the Project or Area: open ones first, then archived, each newest first by creation. There is no "Show more archived threads": the list does not depend on which pages of BB's archive the sidebar has loaded. A thread found by the Project's ID or by an earlier path GTD holds for it is listed once.
+- **The row.** A thread BB's sidebar view has in the same archived state is shown as BB shows it, with its status and thread menu. Any other is shown from GTD's copy: BB's archive glyph, the title, "Archived" when both filters are on, and the day it was created (with the year when it is not this year). It opens the thread in BB. Its accessible name is BB's, "Archived thread" and the title.
+- **The filter** starts with both Active and Archived on, rather than Active only. Either can be turned off, never both.
+- **States.** While GTD has not yet recorded its thread links, the section says "GTD is still recording which threads belong here." and refreshes itself when the import finishes. A failed read says "Linked threads could not load." with Retry. No threads says "No threads".
+- **An Area's list** leaves out a thread also linked to a Project GTD has, which that Project's page lists, as the page did before. A thread whose Project link names a Project GTD does not have stays on the Area's page, so some page lists it.
+- **`readLinkedThreads({kind, source, id})`**, a new RPC method, answers the list or `{waiting: 'thread_links'}` before the import. A link change, the import and GTD's refresh of a thread's copy mark it stale, so an open page follows them.
+- **`gtd_list_linked_threads`**, a new read tool, answers the same list as `[{threadId, title, archived, createdAt}]`. Before the import it refuses with "GTD has not recorded its thread links yet."; any other failure refuses with "Linked threads could not be read." and logs `GTD linked_threads outcome=failed kind=<kind>`. It asks BB nothing.
+- **`gtd_link_thread`** takes exactly one of `project` or `area`, through the same link operation. `project: null` still removes the link, Project or Area. Both or neither is refused with "Give exactly one of project or area." A caller that passes only `project` gets the same bytes back as before, pinned by a test that passed on the build before. Its description names Areas; its schema adds the optional `area`.
+
+The page reads GTD's record and uses BB's sidebar only to choose how to draw a row; nothing about a thread is written to a note.
+
+Hidden threads are listed like any other: the page, the read tool and the record agree. None of the owner's 70 linked threads is hidden.
+
+### Intended changes to pinned answers
+
+1. A Project's or Area's page shows its archived threads without asking for them, and the filter starts with both statuses on.
+2. "Show more archived threads" is gone.
+3. A thread BB's sidebar has not loaded is shown from GTD's copy, with its creation day, and has no thread menu.
+4. An Area's page keeps a thread whose Project link names a Project GTD does not have.
+
+### The tests
+
+- [`test/linked-thread-list.test.ts`](../../plugins/gtd/test/linked-thread-list.test.ts): a Project's list through both doors, by its ID and an earlier path, asking BB nothing; an Area's list without threads linked to a known Project and with one linked to an unknown Project; waiting before the import and following BB's events after it; the lists marked stale by the import and by a link change; a failed read refused and logged without titles or names; linking to an Area, and the both-or-neither refusal; the byte-identical answers to a caller passing only `project`.
+- [`test/app.test.tsx`](../../plugins/gtd/test/app.test.tsx): the live and copy rows, the order, the creation day, the default filter, and the waiting and failed states.
+- The rendered review checks the list at desktop and phone widths and by keyboard: the order, a copy row's text and date, both filters on and each turned off, no "Show more", the waiting and failed states with Retry, and opening a copy row in BB from the keyboard.
+
+Unit tests 308, specs 258 and 73 scenarios, UI tests 36, typecheck clean.
+
+### Verification
+
+- **Registrations.** Captured in a fake host against the build before, the only differences are the new tool `gtd_list_linked_threads`, the new RPC method `readLinkedThreads`, their offline classification, and `gtd_link_thread`'s description, which names Areas. Its schema adds the optional `area`.
+- **Parity.** Each part of the list on the page is available to an agent: the list itself through `gtd_list_linked_threads`, and linking through `gtd_link_thread`, which can now also link to an Area. Opening a thread is navigation. The filter is a view of the same list.
+- **Rendered review.** Run with no other browser run on the host and memory pressure low, the full review passed on the build before (213 evidence files) and on this build (217). The four new files are the waiting and failed states at both widths.
+
+### Review
+
+An independent read-only review checked the change against the design and ran the tests. It confirmed:
+
+- a caller passing only `project` gets the same answers;
+- the order and the single listing of a thread found by its ID and an earlier path;
+- the registration and offline classification of both new names;
+- that the refusals reveal nothing and nothing logs titles or names;
+- that the choice between BB's row and GTD's copy follows the rule.
+
+It found:
+
+- **The waiting state never cleared by itself, fixed.** The import did not mark the lists stale, so a page opened before it finished kept saying GTD was still recording until something else changed. The import now marks every list and each imported thread's link stale.
+- **An Area could hide a thread no page lists, fixed.** The Area's list left out any thread with a Project link, even to a Project GTD does not have. Now only a Project GTD has takes the thread.
+- **A failed read left no log line, fixed:** `GTD linked_threads outcome=failed kind=<kind>`.
+- **Hidden threads are now listed.** Kept, so the page, the read tool and the record agree; see above.
+- **The UI test's date depended on the time zone, fixed**, and tests added for the lists being marked stale.
+- **Left as is:** `gtd_link_thread`'s progress words still say "GTD project" when linking to an Area. The words are fixed per tool, and changing them would change what a caller passing only `project` sees.
+
+### Size
+
+Non-test GTD source is 15,667 lines, against 15,588 at 17b's base (+79), counted as before. Most of it is the list on the page (`app.tsx`) and the new read in `application/thread-links.ts` and `server/threads.ts`.
