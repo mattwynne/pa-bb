@@ -1,3 +1,5 @@
+import { rotationPage } from './minute-batch.ts';
+
 const minute = 60_000;
 /**
  * The scheduled work GTD does: how often each job is due, and what starts it, a BB schedule or the job it runs inside.
@@ -31,8 +33,8 @@ const ok = new Set(['complete', 'held', 'unread', 'not_recorded']);
 /** The jobs that run once GTD's first imports have finished. */
 const afterImports: Job[] = ['projection', 'people_follow', 'people_versions', 'standards', 'todo_audit', 'conversations', 'thread_links'];
 
-/** How many owner notes the TODO audit reads each minute. */
-export const auditPage = 16;
+/** How many owner notes the TODO audit's rotation reads each minute. */
+export const auditPage = rotationPage;
 
 /**
  * When each scheduled job last started and finished, kept where a restart does not lose it. A job is overdue when it

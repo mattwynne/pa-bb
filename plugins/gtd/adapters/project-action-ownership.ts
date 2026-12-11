@@ -19,6 +19,7 @@ import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from 
 import type { ImportedArea, SqliteAreas } from './area-sqlite.ts';
 import type { AreaState } from '../application/areas.ts';
 import { ProjectionHold } from './project-obsidian.ts';
+import { frontLimit, minuteBatch, rotationPage, rotationResumes } from '../application/minute-batch.ts';
 import { ownWrites } from '../application/own-writes.ts';
 import { todoLook, type LookOwner } from '../application/todo-look.ts';
 import { changeCheck, counterTime, sweepLimit, sweepTime } from '../application/change-check.ts';
@@ -54,6 +55,7 @@ type OwnerKind = ActionTarget['kind'];
 const ownerKind = (binding: Binding): OwnerKind => binding.kind ?? 'project';
 type Review = { binding: Binding; note: z.infer<typeof noteSnapshot>; values: ActionValues[];
   legacyRevision: string; identityRevision: string };
+/** How many owners a page of `status` and of `sync` on request shows. */
 export const ownershipBatchLimit = 16;
 /** Obsidian's count of changes under the Projects and Areas folders, kept by its desktop watch; null when it cannot say. */
 const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
@@ -935,7 +937,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     const access = selected && await refreshAccess(selected, true);
     const audited = selected && access ? await audit(selected, access, signal, false, 'project', 0) : undefined;
     if (!audited) return [];
-    return noteEdits.urgent(audited.evidence.notes, ownershipBatchLimit, audited.evidence.place).flatMap(id => {
+    return noteEdits.urgent(audited.evidence.notes, frontLimit, audited.evidence.place).flatMap(id => {
       const generation = catalog.generation(id);
       const row = generation ? registry.generation(generation) : undefined;
       return row && row.active && !row.localOnly && ownerKind(row) === 'project' ? [row] : [];
@@ -1132,25 +1134,20 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     importCatalog, importAreas, holdOwner, rebind, follow, attach, takeAction, localRow, localActions, changeLocal, initializeLocalActions,
     sync,
     syncScheduledPage: (signal: AbortSignal) => serial('audit', async () => {
-      const page = registry.page(ownershipBatchLimit + 1, observationOffset, true);
+      const page = registry.page(rotationPage + 1, observationOffset, true);
       seen = [];
       try {
         // Notes whose listed Area or defer date changed go first, then notes whose TODO section changed, then notes GTD
         // has its own Action changes to write to; the rotation's page follows.
         const edited = await editedNotes(signal);
         const changed = await changedNotes(signal);
-        const first = [...edited, ...changed.rows.filter(row => !edited.some(other => other.generation === row.generation))];
-        const own = [...changed.own.keys()].filter(generation => !first.some(row => row.generation === generation))
-          .map(generation => registry.generation(generation)!);
-        const urgent = [...first, ...own].slice(0, ownershipBatchLimit);
+        const batch = minuteBatch(edited, changed.rows, [...changed.own.keys()], generation => registry.generation(generation)!, page);
+        const { front: urgent, rows } = batch;
         // GTD's own change is written only to the note version the look found, so an edit begun since waits to settle.
-        const writing = new Map(own.filter(row => urgent.includes(row)).map(({ generation }) => [generation, changed.own.get(generation)!]));
+        const writing = new Map(batch.writing.map(({ generation }) => [generation, changed.own.get(generation)!]));
         // Once picked, a version is not picked again, whether the read takes it in or holds it. A note this minute
         // never reached waits for the next.
         const fast = look.take(urgent.map(({ generation }) => generation));
-        const pageRows = page.slice(0, ownershipBatchLimit);
-        const rest = pageRows.filter(row => !urgent.some(other => other.generation === row.generation));
-        const rows = [...urgent, ...rest];
         let inspected: Awaited<ReturnType<typeof syncRows>> = [];
         try {
           later.clear();
@@ -1175,12 +1172,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
         const read = inspected.filter(row => fast.has(row.generation));
         if (read.length) bb.log.info(`GTD todo_changes stage=look outcome=taken_in notes=${read.filter(row => row.state === 'owned').length} ` +
           `held=${read.filter(row => row.state !== 'owned').length} swept=${changed.swept} settling=${look.settlingCount()}`);
-        const done = Math.max(0, inspected.length - urgent.length);
-        const advanced = done === rest.length ? pageRows.length : pageRows.indexOf(rest[done]!);
-        // A minute the edited notes used up resumes where it stopped; the rotation starts again only after its last page.
-        // A minute cut short before anything was read resumes too.
-        const more = page.length > advanced && (advanced > 0 || urgent.length > 0);
-        observationOffset = more ? observationOffset + advanced : signal.aborted ? observationOffset : 0;
+        observationOffset = rotationResumes(batch, { offset: observationOffset, pageLength: page.length, inspected: inspected.length,
+          aborted: signal.aborted });
         return seen;
       } finally {
         seen = undefined;
