@@ -59,25 +59,25 @@ test('the rotation resumes where it stopped, restarts after its last page, and k
 
 // The minute's own record of what it read (Plan 063, fault 2).
 
-test('the minute\'s record holds only the reads handed it, remembers the last version of each owner, and a fresh one knows nothing', () => {
+test('the minute\'s record holds only the reads handed it, remembers the last version and TODO section of each owner, and a fresh one knows nothing', () => {
   const minute = minuteReads(() => true);
   assert.deepEqual(minute.reads(), []);
-  assert.equal(minute.versionRead('a'), undefined);
-  minute.read({ generation: 'a', kind: 'project' }, 'v1');
-  minute.read({ generation: 'b', kind: 'area' }, 'v2');
-  minute.read({ generation: 'a', kind: 'project' }, 'v3');
+  assert.equal(minute.lastRead('a'), undefined);
+  minute.read({ generation: 'a', kind: 'project' }, 'v1', 's1');
+  minute.read({ generation: 'b', kind: 'area' }, 'v2', 's2');
+  minute.read({ generation: 'a', kind: 'project' }, 'v3', 's3');
   assert.deepEqual(minute.reads(), [{ generation: 'a', version: 'v1' }, { generation: 'b', version: 'v2' }, { generation: 'a', version: 'v3' }]);
-  assert.equal(minute.versionRead('a'), 'v3');
-  assert.equal(minute.versionRead('c'), undefined);
+  assert.deepEqual(minute.lastRead('a'), { generation: 'a', version: 'v3', section: 's3' });
+  assert.equal(minute.lastRead('c'), undefined);
   // The next minute's record starts empty.
   assert.deepEqual(minuteReads(() => true).reads(), []);
 });
 
 test('a read by the minute takes in the Area and defer date only for a Project GTD keeps', () => {
   const minute = minuteReads(generation => generation === 'kept');
-  assert.equal(minute.read({ generation: 'kept', kind: 'project' }, 'v1'), true);
-  assert.equal(minute.read({ generation: 'other', kind: 'project' }, 'v1'), false);
-  assert.equal(minute.read({ generation: 'kept', kind: 'area' }, 'v1'), false);
+  assert.equal(minute.read({ generation: 'kept', kind: 'project' }, 'v1', 's1'), true);
+  assert.equal(minute.read({ generation: 'other', kind: 'project' }, 'v1', 's1'), false);
+  assert.equal(minute.read({ generation: 'kept', kind: 'area' }, 'v1', 's1'), false);
 });
 
 // The look: settle, read again, remember (Plans 061, 062).
@@ -253,6 +253,25 @@ test('the one retry is given back by a read that does not hold, or by a new sect
   const fresh = picked();
   fresh.look.afterRead('a', fresh.found, { version: 'v2', reached: true, hold: 'receipt' });
   assert.deepEqual(fresh.look.queuedOwners(), ['a']);
+});
+
+test('a held note remembers the TODO section the delivery read, so typing elsewhere afterwards is read once and nothing settles', () => {
+  const { look, found } = picked();
+  const held = owner('a', 'v0', true);
+  // He added a line between the look that queued s1 and the delivery, which read s2 and held on it.
+  look.afterRead('a', found, { version: 'v2', section: 's2', reached: true, hold: 'duplicate_action' });
+  look.nextLook();
+  look.sectionFound(held, look.versionFound(held, 'v3', t0 + 120_000)!, 'v3', 's2', false, t0 + 120_000);
+  assert.equal(look.waiting('a'), false);
+  assert.equal(look.settlingCount(), 0);
+  // The next version is looked at, not read.
+  assert.equal(look.versionFound(held, 'v3', t0 + 180_000), undefined);
+  // A delivery that held before it read the note keeps the section it queued.
+  const before = picked();
+  before.look.afterRead('a', before.found, { reached: true, hold: 'binding' });
+  before.look.nextLook();
+  before.look.sectionFound(held, before.look.versionFound(held, 'v3', t0 + 120_000)!, 'v3', 's1', false, t0 + 120_000);
+  assert.equal(before.look.waiting('a'), false);
 });
 
 test('a hold that reading will not clear is remembered and left to the rotation, as is an incomplete listing', () => {

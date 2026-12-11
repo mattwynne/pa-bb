@@ -152,6 +152,17 @@ Feature: An action ticked or typed in a note reaches GTD at the second minute's 
       And GTD takes its next 2 looks
       Then nothing is held for "Errand 7"
 
+    Scenario: A note held on a line he added just before GTD read it is not read again while he writes elsewhere
+      Given the rotation has just read the note of "Errand 7"
+      When the owner ticks "Buy paint" in the note of "Errand 7"
+      And he will add a second "Call Alex" line under TODO in the note of "Errand 7" just before GTD reads it to take the tick in
+      And GTD takes its next 2 looks
+      Then the actions of "Errand 7" are held
+      Given the rotation has just read the note of "Errand 7"
+      When the owner writes under another heading in the note of "Errand 7"
+      And GTD takes its next 2 looks
+      Then GTD looked at the TODO section of "Errand 7" in 1 of those looks
+
     Scenario: A note Obsidian declines to show does not keep GTD checking every note each minute
       Given Obsidian declines to show the version of the note of "Errand 3"
       When the owner ticks "Buy paint" in the note of "Errand 7"

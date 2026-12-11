@@ -8,7 +8,7 @@ import { noteOperationId } from '../core/operation-id.ts';
 import type { OwnerActions, Request } from './owner-actions.ts';
 import { Hold, Later, reason } from './owner-holds.ts';
 import type { Inventory } from './owner-inventory.ts';
-import type { NoteSnapshot, OwnerNotes } from './owner-notes.ts';
+import { sectionDigest, type NoteSnapshot, type OwnerNotes } from './owner-notes.ts';
 import { ownerKind, sameIdentity, type Attempt, type HoldReason, type productionActionRegistry, type Registry } from './project-action-registry.ts';
 import { normalizedTodo, observeTodo, renderTodo, todoNewline } from './todo-section.ts';
 import type { ObsidianCall, VaultAccess } from './vault-access.ts';
@@ -167,7 +167,7 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
     row = registry.generation(row.generation)!;
     const observed = await checkedSnapshot(row, signal);
     if (expected !== undefined && observed.hash !== expected) throw new Later(row.generation);
-    const takeIn = minute?.read({ generation: row.generation, kind: ownerKind(row) }, observed.hash);
+    const takeIn = minute?.read({ generation: row.generation, kind: ownerKind(row) }, observed.hash, sectionDigest(observed));
     // The scheduled look takes in the note's Area and defer date under this owner's lock. It never holds up the actions.
     // The record takes in only a Project's; the kind is checked again here for the Project's ID.
     const fields = takeIn && row.kind !== 'area' ? noteFields?.(row, observed.properties, signal) : undefined;

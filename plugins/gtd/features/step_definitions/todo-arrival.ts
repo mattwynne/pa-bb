@@ -223,6 +223,16 @@ When('his note of {string} will save more of what he writes under another headin
 When('his note of {string} will save more of what he writes under another heading each time GTD reads it', function (this: ArrivalWorld, name: string) {
   savesWhileRead(this, name, Infinity);
 });
+When('he will add a second {string} line under TODO in the note of {string} just before GTD reads it to take the tick in',
+  function (this: ArrivalWorld, title: string, name: string) {
+    const path = pathOf(this, name);
+    let sectionReads = 0;
+    // The look reads the changed TODO section once to see it settle; the second read is the one that takes it in.
+    this.onCall = call => {
+      if (call.method !== 'noteEvidence' || !call.section || call.path !== path || ++sectionReads !== 2) return;
+      setNote(this, path, text => text + `- [ ] ${title}\n`);
+    };
+  });
 When('GTD takes its next look', async function (this: ArrivalWorld) { await looks(this, 1); });
 When('GTD takes {int} more looks', async function (this: ArrivalWorld, count: number) { for (let i = 0; i < count; i++) await look(this); });
 When('GTD takes another look seconds later', async function (this: ArrivalWorld) { await look(this, 5_000); });
@@ -301,6 +311,10 @@ Then('GTD did not look at the TODO section of {string}', function (this: Arrival
 Then('GTD read {string} in {int} of those looks', function (this: ArrivalWorld, name: string, count: number) {
   const path = pathOf(this, name);
   assert.equal(this.perLook.filter(calls => readsOf(calls, path) > 0).length, count);
+});
+Then('GTD looked at the TODO section of {string} in {int} of those looks', function (this: ArrivalWorld, name: string, count: number) {
+  const path = pathOf(this, name);
+  assert.equal(this.perLook.filter(calls => lookedAt(calls, path)).length, count);
 });
 Then('GTD did not read {string} again', function (this: ArrivalWorld, name: string) {
   const path = pathOf(this, name);

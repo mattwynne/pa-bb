@@ -8,7 +8,7 @@ import { digest } from '../core/digest.ts';
 import { noteEvidence, rpcDeclined, type projectPlace } from './obsidian.ts';
 import type { OwnerActions } from './owner-actions.ts';
 import type { OwnerInventory } from './owner-inventory.ts';
-import type { NoteSnapshot, OwnerNotes } from './owner-notes.ts';
+import { sectionDigest, type NoteSnapshot, type OwnerNotes } from './owner-notes.ts';
 import { ownerKind, type productionActionRegistry, type Registry } from './project-action-registry.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import type { TodoAudit } from './todo-audit.ts';
@@ -104,7 +104,6 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
   }
   /** An owner as the look needs it: whether it is held, and the version of its note GTD last read or wrote. */
   const lookOwner = (row: Registry): LookOwner => ({ generation: row.generation, held: !!row.hold, record: row.baseline.hash });
-  const sectionDigest = (note: NoteSnapshot) => digest([note.section, note.sectionNewline, note.sectionMissing]);
   /** Whether a note's TODO section is the one GTD last read or wrote. */
   const asRead = (row: Registry, note: NoteSnapshot) => note.section === row.baseline.text &&
     note.sectionNewline === row.baseline.newline && note.sectionMissing === row.baseline.missing;
@@ -215,9 +214,10 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
         inspected = rows.length ? await syncRows(rows, signal, false, writing, seen) : [];
       } finally {
         for (const [generation, found] of fast) {
-          const version = seen.versionRead(generation);
+          const read = seen.lastRead(generation);
           const hold = registry.generation(generation)?.hold;
-          look.afterRead(generation, found, { version, hold, reached: inspected.some(row => row.generation === generation) });
+          look.afterRead(generation, found, { version: read?.version, section: read?.section, hold,
+            reached: inspected.some(row => row.generation === generation) });
         }
       }
       if (writing.size) {

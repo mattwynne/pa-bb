@@ -1,6 +1,7 @@
 import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { openActions } from '../core/actions.ts';
+import { digest } from '../core/digest.ts';
 import { noteEvidence } from './obsidian.ts';
 import { Hold } from './owner-holds.ts';
 import { sameIdentity, type Binding, type Registry } from './project-action-registry.ts';
@@ -17,6 +18,8 @@ export const noteSnapshot = noteEvidence.extend({ section: z.string().max(16000)
   sectionNewline: z.enum(['\n', '\r\n']).optional(),
 }).refine(note => !note.sectionMissing || note.section === '' && note.sectionNewline !== undefined);
 export type NoteSnapshot = z.infer<typeof noteSnapshot>;
+/** A note's TODO section as the minute's look and its deliveries compare it: one digest of its text, newline and absence. */
+export const sectionDigest = (note: NoteSnapshot) => digest([note.section, note.sectionNewline, note.sectionMissing]);
 const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unwrap(), hash, previousHash: hash.nullable() });
 
 export function ownerNotes({ rpc, access }: { rpc: ObsidianCall; access: Pick<VaultAccess, 'scope' | 'directory'> }) {
