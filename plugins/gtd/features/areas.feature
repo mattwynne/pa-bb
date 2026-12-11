@@ -109,3 +109,58 @@ Feature: Areas are saved in GTD
     When an agent saves the Standard "Beds weeded weekly." for the Area "Garden"
     And Obsidian catches up
     Then the note "Areas/Garden.md" has the Standard "Beds weeded weekly."
+
+  @installation
+  Scenario: An Area that is only a folder takes the note left after a sync conflict as its note, with its Actions and Standard
+    Given an installation whose Area "Garden" is only a folder holding the note "Areas/Garden/Beds.md", and Obsidian has an unresolved sync conflict on "Areas/Garden.md"
+    And an agent adds the Actions "Dig the beds", "Sow the seeds" and "Water the rows" to the Area "Garden"
+    And Obsidian catches up
+    Then GTD's out-of-step view says of the Area "Garden": "Obsidian has an unresolved sync conflict on the Area note. GTD keeps its own copy and leaves the note alone until the conflict is resolved in Obsidian."
+    When the conflict is resolved in Obsidian, leaving "Areas/Garden.md" with the Area "Garden"'s id and:
+      """
+      ## Standard
+
+      Beds weeded weekly.
+
+      ## TODO
+
+      - [ ] Water the rows
+      - [ ] Sow the seeds
+      - [ ] Dig the beds
+
+      ## Notes
+
+      Compost first.
+      """
+    And Obsidian catches up
+    Then GTD lists the Area "Garden" at "Areas/Garden.md", and its out-of-step view shows nothing held or waiting
+    And the note "Areas/Garden.md" is as the conflict left it, and no note was created
+    And GTD reads the Standard of the Area "Garden" as "Beds weeded weekly."
+
+  @installation
+  Scenario: A task line in an Area's existing note that GTD does not hold is taken in, and GTD writes its own Actions as it holds them
+    Given an installation whose Area "Garden" is only a folder holding the note "Areas/Garden/Beds.md", and Obsidian has an unresolved sync conflict on "Areas/Garden.md"
+    And an agent adds the Actions "Dig the beds", "Sow the seeds" and "Water the rows" to the Area "Garden"
+    And Obsidian catches up
+    When the conflict is resolved in Obsidian, leaving "Areas/Garden.md" with the Area "Garden"'s id and:
+      """
+      ## Standard
+
+      Beds weeded weekly.
+
+      ## TODO
+
+      - [x] Water the rows
+      - [ ] Sow the seeds
+      - [ ] Prune the hedge
+      """
+    And Obsidian catches up
+    Then the Area "Areas/Garden.md" lists "Dig the beds", "Water the rows", "Sow the seeds" and "Prune the hedge"
+    And the note "Areas/Garden.md" has the task lines:
+      """
+      - [ ] Dig the beds
+      - [ ] Water the rows
+      - [ ] Sow the seeds
+      - [ ] Prune the hedge
+      """
+    And the note "Areas/Garden.md" has the Standard "Beds weeded weekly."

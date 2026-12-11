@@ -55,7 +55,7 @@ export class FakeVault implements ProjectVault {
   folders = new Set(['Projects', 'Projects/Active', 'Projects/Deferred', 'Projects/Someday', 'Projects/Done', 'Areas']);
   connected = true;
   refuseMoves = false;
-  /** Notes Obsidian refuses to read because they have an unresolved sync conflict. */
+  /** Notes Obsidian refuses to read, or to create, because they have an unresolved sync conflict. */
   conflicted = new Set<string>();
   /** The section writer refuses every section save, as Obsidian does a section it cannot store exactly. */
   refuseSections = false;
@@ -99,6 +99,7 @@ export class FakeVault implements ProjectVault {
   }
   async create(path: string, text: string) {
     this.reachable();
+    if (this.conflicted.has(path)) throw new ProjectionHold('conflict');
     if (this.entries.has(path) || !this.folders.has(posix.dirname(path))) throw new ProjectionHold('create_refused');
     this.writes++;
     const [, front = '', body = ''] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text) ?? [];

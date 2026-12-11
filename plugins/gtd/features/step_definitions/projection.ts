@@ -280,6 +280,10 @@ Given('someone adds a note {string} with another Area\'s id', function (this: Gt
   this.vault!.entries.set(path, { properties: { id: this.area('Work').id }, body: '' });
   this.vaultBefore = this.vault!.snapshot();
 });
+Given('Obsidian has an unresolved sync conflict on {string}', function (this: GtdWorld, path: string) {
+  this.vault!.conflicted.add(path);
+  this.vaultBefore = this.vault!.snapshot();
+});
 Given('the Area {string} was once at {string}', function (this: GtdWorld, title: string, path: string) {
   assert.equal(this.areaCatalog!.claim(path, this.area(title).id), true);
 });

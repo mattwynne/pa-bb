@@ -22,6 +22,7 @@ const words: Record<string, string> = {
   different_id: '{Note} in Obsidian names another person\'s ID. GTD leaves it alone until that ID is removed from the note.',
   duplicate_note: 'Two People notes in Obsidian name this person. GTD follows neither until one of them is changed.',
   duplicate_id: 'Two notes in Obsidian have this ID. GTD leaves both alone until one of them is removed or its ID changed.',
+  folder_missing: `The Area's folder is missing in Obsidian. GTD keeps the Area and makes its note beside the folder if the folder returns.`,
   destination_occupied: `Another note or folder in Obsidian already has the name GTD would give {note}. ${stays} that name is free.`,
   status_folder_missing: `The Projects folder in Obsidian has no folder for this status. ${stays} the folder is added.`,
   status_folder_ambiguous: `The Projects folder in Obsidian has more than one folder for this status. ${stays} only one remains.`,

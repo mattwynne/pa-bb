@@ -29,6 +29,8 @@ export type StandInVault = {
   refuseSections: boolean;
   /** Obsidian refuses to create any note. */
   refuseNotes?: boolean;
+  /** Paths with an unresolved sync conflict: Obsidian lists no note there and refuses to create one. */
+  conflictedNotes?: Set<string>;
   /** Runs before each note evidence read, to stop GTD part-way through an import. */
   gate?: () => Promise<void> | void;
 };
@@ -92,7 +94,9 @@ export async function answer(vault: StandInVault, method: string, input: any): P
     return { operationId: input.operationId, outcome: 'moved_locally_pending_sync' };
   }
   if (method === 'createNote') {
-    if (vault.notes.has(input.path) || vault.refuseNotes) return { operationId: input.operationId, outcome: 'not_saved', reason: 'conflict' };
+    if (vault.notes.has(input.path) || vault.conflictedNotes?.has(input.path))
+      return { operationId: input.operationId, outcome: 'not_saved', reason: 'conflict' };
+    if (vault.refuseNotes) return { operationId: input.operationId, outcome: 'not_saved' };
     vault.writes.push(method);
     vault.notes.set(input.path, input.text);
     return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };

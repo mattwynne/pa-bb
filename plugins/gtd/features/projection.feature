@@ -338,14 +338,22 @@ Feature: Obsidian shows what GTD decided
     And <taken>
     When the projection runs
     Then the vault is as it was
-    And GTD shows that Obsidian is not yet updated for the Area "Garden" because destination_occupied
+    And GTD shows that Obsidian is not yet updated for the Area "Garden" because <reason>
 
     Examples:
-      | taken                                                       |
-      | someone adds a note "Areas/Garden.md" without an id         |
-      | someone adds a note "Areas/garden.md" with the Area's id    |
-      | someone adds a note "Areas/Garden.md" with another Area's id |
-      | the Area "Work" was once at "Areas/Garden.md"               |
+      | taken                                                        | reason               |
+      | someone adds a note "Areas/Garden.md" without an id          | destination_occupied |
+      | someone adds a note "Areas/Garden.md" with another Area's id | destination_occupied |
+      | the Area "Work" was once at "Areas/Garden.md"                | destination_occupied |
+      | someone adds a note "Areas/Beds.md" with the Area's id       | duplicate_id         |
+      | Obsidian has an unresolved sync conflict on "Areas/Garden.md" | conflict             |
+
+  Scenario: A note with the Area's id at the name GTD would give it, in any letter case, becomes its note
+    Given GTD has imported the Areas and the folder-only Area "Garden" with the nested note "Areas/Garden/Beds.md"
+    And someone adds a note "Areas/garden.md" with the Area's id
+    When the projection runs
+    Then the vault is as it was
+    And GTD has the Area "Garden" at "Areas/garden.md" and nothing waits
 
   Scenario: An Area that is only a folder gets its note once Obsidian is back
     Given GTD has imported the Areas and the folder-only Area "Garden" with the nested note "Areas/Garden/Beds.md"
@@ -378,7 +386,7 @@ Feature: Obsidian shows what GTD decided
     And someone deletes the folder "Areas/Garden" in Obsidian
     When the projection runs
     Then no note is created for it
-    And GTD shows that Obsidian is not yet updated for the Area "Garden" because note_missing
+    And GTD shows that Obsidian is not yet updated for the Area "Garden" because folder_missing
 
   Scenario: A child Area recorded by filing is projected once and changes nothing
     Given GTD has imported the Areas and "Home" has a companion folder

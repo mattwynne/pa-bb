@@ -288,3 +288,38 @@ Then('the note {string} has the Standard {string}', function (this: AreaWorld, p
   const note = this.installation!.notes.get(path) ?? '';
   assert.match(note, new RegExp(`## Standard\\n\\n${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`), note);
 });
+
+// An Area that is only a folder whose note Obsidian holds in an unresolved sync conflict.
+Given('an installation whose Area {string} is only a folder holding the note {string}, and Obsidian has an unresolved sync conflict on {string}',
+  async function (this: AreaWorld, title: string, nested: string, path: string) {
+    const installation = this.installation = new Installation();
+    installation.folders.push(`Areas/${title}`);
+    installation.notes.set(nested, '## Notes\n\nCompost first.\n');
+    installation.conflictedNotes.add(path);
+    await installation.imported();
+  });
+When('the conflict is resolved in Obsidian, leaving {string} with the Area {string}\'s id and:',
+  async function (this: AreaWorld, path: string, title: string, body: string) {
+    const installation = this.installation!;
+    installation.conflictedNotes.delete(path);
+    installation.notes.set(path, `---\nid: ${(await areaId(this, title)).id}\n---\n\n${body}\n`);
+    this.before = JSON.stringify([[...installation.notes].sort(), [...installation.folders].sort()]);
+  });
+Then('the note {string} is as the conflict left it, and no note was created', function (this: AreaWorld, path: string) {
+  const installation = this.installation!;
+  const [notes, folders] = JSON.parse(this.before!) as [[string, string][], string[]];
+  assert.equal(installation.notes.get(path), new Map(notes).get(path));
+  assert.deepEqual([[...installation.notes].sort(), [...installation.folders].sort()], [notes, folders]);
+});
+Then('GTD reads the Standard of the Area {string} as {string}', async function (this: AreaWorld, title: string, text: string) {
+  const read = await this.installation!.tool('gtd_read_area_standard', { source: 'vault', id: (await areaId(this, title)).id });
+  assert.equal(read.text, text, JSON.stringify(read));
+});
+Then('the Area {string} lists {string}, {string}, {string} and {string}',
+  async function (this: AreaWorld, path: string, first: string, second: string, third: string, fourth: string) {
+    assert.deepEqual(await listed(this, path), [first, second, third, fourth]);
+  });
+Then('the note {string} has the task lines:', function (this: AreaWorld, path: string, lines: string) {
+  const note = this.installation!.notes.get(path) ?? '';
+  assert.deepEqual(note.split('\n').filter(line => line.startsWith('- [')), lines.split('\n'), note);
+});

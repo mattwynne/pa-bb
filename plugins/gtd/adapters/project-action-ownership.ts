@@ -630,9 +630,21 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     if (!fingerprint) throw new ProjectionHold('scope');
     const bound = { ...row, ...scopeOf(selected), path, fingerprint, localOnly: undefined, hold: undefined, identityHeld: undefined };
     if (row.localOnly) {
-      const note = await snapshot(bound, signal);
+      const note = await snapshot(bound, signal).catch(error => { throw new ProjectionHold(reason(error)); });
       if (!sameIdentity(bound, note.properties)) throw new ProjectionHold('changed');
-      put({ ...bound, baseline: { hash: note.hash, actions: [], text: note.section, newline: note.sectionNewline, missing: note.sectionMissing } });
+      // Task lines already in the note are taken in as an owner's edits are: a line with the words of an Action GTD
+      // holds is that Action, which GTD then writes as it holds it; any other line becomes a new Action.
+      const values = (() => { try { return observeTodo(note.section, note.sectionNewline).map(line => line.value); }
+      catch (error) { throw new ProjectionHold(reason(error)); } })();
+      db.transaction(() => {
+        const observation = row.observation + 1;
+        const seeded = actions.commands.execute({ kind: 'reconcile', requestId: `production:${generation}:observe:${observation}`,
+          owner: owner(row), baseline: [], actions: values });
+        if (!('baseline' in seeded) || !seeded.baseline) throw new ProjectionHold(
+          seeded.status === 'rejected' && seeded.reason === 'duplicate_title' ? 'duplicate_action' : 'gtd_fault');
+        put({ ...bound, observation, baseline: { hash: note.hash, actions: [...seeded.baseline], text: note.section,
+          newline: note.sectionNewline, missing: note.sectionMissing } });
+      }).immediate();
     } else if (digest(bindingOf(row)) !== digest(bindingOf(bound)) || row.hold || row.identityHeld) put(bound);
     else return;
     identityHeldAt.delete(generation);

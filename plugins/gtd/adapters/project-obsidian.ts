@@ -269,17 +269,19 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
    * not confirm, is taken as made.
    */
   async function land({ area, generation, path: lastPath }: AreaProjectionItem, signal: AbortSignal) {
-    const folder = lastPath.replace(/\/$/, ''), destination = folder + '.md';
+    const folder = lastPath.replace(/\/$/, ''), reserved = folder + '.md';
     const scan = await vault.inventory([areaRoot], signal);
     // An Area whose folder has gone has nothing to land beside.
-    if (posix.dirname(folder) !== areaRoot || !scan.folders.includes(folder)) throw new ProjectionHold('note_missing');
-    const made = scan.notes.find(note => note.path === destination && note.properties.id === area.id);
-    const taken = [...scan.folders, ...scan.notes.map(note => note.path)].some(path => pathKey(path) === pathKey(destination));
+    if (posix.dirname(folder) !== areaRoot || !scan.folders.some(path => pathKey(path) === pathKey(folder)))
+      throw new ProjectionHold('folder_missing');
+    const made = scan.notes.find(note => pathKey(note.path) === pathKey(reserved) && note.properties.id === area.id);
+    const destination = made?.path ?? reserved;
     // Another note declaring this Area's id would make two.
-    const declared = scan.notes.some(note => note.properties.id === area.id && note.path !== destination);
-    if (!made && (taken || declared || (areas?.aliasOwner(destination) ?? area.id) !== area.id || areas && !areas.claim(destination, area.id)))
+    if (scan.notes.some(note => note.properties.id === area.id && note !== made)) throw new ProjectionHold('duplicate_id');
+    const taken = [...scan.folders, ...scan.notes.map(note => note.path)].some(path => pathKey(path) === pathKey(reserved));
+    if (!made && (taken || (areas?.aliasOwner(reserved) ?? area.id) !== area.id || areas && !areas.claim(reserved, area.id)))
       throw new ProjectionHold('destination_occupied');
-    if (!made) await vault.create(destination, `---\nid: ${area.id}\n---\n`, signal);
+    if (!made) await vault.create(reserved, `---\nid: ${area.id}\n---\n`, signal);
     areas?.landed(area.id, destination);
     await owners.attach(generation, destination, signal);
     return { path: destination, changed: made ? 0 : 1 };
@@ -575,8 +577,11 @@ export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: str
       if (reply.outcome !== 'moved_locally_pending_sync') throw new ProjectionHold(reply.outcome === 'not_moved' ? 'move_refused' : 'uncertain');
     },
     async create(path, text, signal) {
-      const reply = moveReply.parse(await rpc('createNote', { vaultId: source, path, text, operationId: noteOperationId() }, signal));
-      if (reply.outcome !== 'saved_locally_pending_sync') throw new ProjectionHold(reply.outcome === 'not_saved' ? 'create_refused' : 'uncertain');
+      const reply = moveReply.extend({ reason: z.string().optional() }).parse(
+        await rpc('createNote', { vaultId: source, path, text, operationId: noteOperationId() }, signal));
+      // GTD creates only where its listing shows nothing, so Obsidian's conflict there is an unresolved sync conflict.
+      if (reply.outcome === 'not_saved') throw new ProjectionHold(reply.reason === 'conflict' ? 'conflict' : 'create_refused');
+      if (reply.outcome !== 'saved_locally_pending_sync') throw new ProjectionHold('uncertain');
     },
     async setProperties(path, expectedHash, set, remove, signal) {
       const reply = moveReply.parse(await rpc('writeProperties', { vaultId: source, path, expectedHash, operationId: noteOperationId(),

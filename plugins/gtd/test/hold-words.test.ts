@@ -52,4 +52,6 @@ test('a Project filed in an Area that Obsidian has neither as a note nor as a fo
   assert.equal(holdWords('project', 'note', 'area_unresolved'), 'An Area this project is filed in has no note or folder in Obsidian. ' +
     'GTD leaves the note\'s Areas as they are until that Area has a note or the project is filed elsewhere.');
   assert.equal(holdWords('area', 'note', 'create_refused'), 'Obsidian did not create the Area note. GTD tries again shortly.');
+  assert.equal(holdWords('area', 'note', 'folder_missing'),
+    'The Area\'s folder is missing in Obsidian. GTD keeps the Area and makes its note beside the folder if the folder returns.');
 });
