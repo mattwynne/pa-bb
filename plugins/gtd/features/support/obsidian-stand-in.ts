@@ -32,6 +32,8 @@ export type StandInVault = {
   refuseNotes?: boolean;
   /** Obsidian refuses every property write, as it does one whose note changed. */
   refuseProperties?: boolean;
+  /** Obsidian refuses to move or rename any note. */
+  refuseMoves?: boolean;
   /** Paths with an unresolved sync conflict: Obsidian lists no note there, refuses a checked read and refuses to create one. */
   conflictedNotes?: Set<string>;
   /** Each checked read Obsidian refused for a sync conflict, by path. */
@@ -199,7 +201,7 @@ export async function answer(vault: StandInVault, method: string, input: any): P
       return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
     }
     case 'movePath': {
-      if (sha(note) !== input.expectedHash || vault.notes.has(input.destination))
+      if (sha(note) !== input.expectedHash || vault.notes.has(input.destination) || vault.refuseMoves)
         return { operationId: input.operationId, outcome: 'not_moved' };
       vault.writes.push(method);
       vault.notes.delete(input.path);

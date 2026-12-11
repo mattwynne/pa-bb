@@ -40,16 +40,18 @@ const typed = (value: string) => {
   const quoted = [...value.matchAll(/"([^"]+)"/g)].map(([, text]) => text!);
   return value.startsWith('the list of') || quoted.length > 1 ? JSON.stringify(quoted) : quoted[0]!;
 };
+/** Whether Obsidian refuses GTD's writes, so a change stays marked. */
+const refusing = (world: NoteWorld) => world.installation!.refuseProperties || world.installation!.refuseMoves;
 /** One pass of GTD's minute job, then the projection it wakes. While Obsidian refuses to save, the change stays marked. */
 async function pass(world: NoteWorld) {
   await world.installation!.host.harness.behavior.runSchedule('production-action-delivery');
-  if (!world.installation!.refuseProperties) await world.installation!.projected();
+  if (!refusing(world)) await world.installation!.projected();
 }
-async function looked(world: NoteWorld) { for (let i = 0; i < 3; i++) await pass(world); }
+export async function looked(world: NoteWorld) { for (let i = 0; i < 3; i++) await pass(world); }
 const tool = async (world: NoteWorld, name: string, input: Record<string, unknown>) => {
   const answer = await world.installation!.tool(name, { source: 'vault', requestId: randomUUID(), ...input });
   assert.ok(['applied', 'unchanged', 'renamed', 'deferred'].includes(answer.state ?? answer.outcome), JSON.stringify(answer));
-  if (world.installation!.refuseProperties) await pass(world);
+  if (refusing(world)) await pass(world);
   else await world.installation!.projected();
 };
 const holds = async (world: NoteWorld, id: string) =>
