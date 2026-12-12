@@ -1,6 +1,6 @@
 # 076 — GTD: a Project note moved into Done runs the Done button's Done
 
-**Status** · Built and reviewed; going live.
+**Status** · Delivered and running on local-path BB since 2026-12-12.
 
 [Plan 060](060-gtd-project-note-moved-to-another-status-folder.md) made a Project note dragged into the Done folder mark the Project Done and archive its linked BB threads, with two cautions the button does not have: a thread in the middle of a turn was left open, and a note found in Done again after the Project was reopened was held (`status_replaced`), in case it was an old copy. The owner decided both, in an example-mapping session: "The movement in Obsidian should be a signal to run the same done command through the application", and for the note back in Done, "Keep it simple, run the same done command".
 
@@ -111,6 +111,28 @@ From BB 0.50.1's server: the SDK's archive archives the thread and everything un
 
 Non-test GTD source is 18,618 lines, against 18,633 at base (−15), counted as in [plan 058](058-gtd-note-area-and-defer-date-taken-in.md#size): the hold, its words, count and reopen memory removed (−12); the `leaveRunning` option removed (−4); the start-up clearing's comment (+1). The drag's call changed in place.
 
+## Live
+
+One reload of GTD on 2026-12-12 at 19:25:30 UTC, from `origin/main` `ca91cdfc` (GTD source identical to `fdef21cf`, the commit the proof ran on).
+
+**Before.**
+- A recount on fresh copies, just before the reload, was all zero: no stored `status_replaced` hold or reopen memory, no other hold, no note in Done whose Project is not Done, no Done Project with an open linked thread.
+- A consistent backup of GTD's database was taken (integrity ok), with checksums of the Areas, Projects, People and Contexts folders (548 files).
+- The catalog check found 156 Projects and no problems; GTD and Obsidian agreed, and no owner had unwritten Action changes.
+- GTD was quiet for 15 minutes: its journal and request counters were unchanged from 19:10.
+- An Inbox Zero review session was open but idle: five conversations waiting for the owner's decision, nothing applying, and its six threads last active about 18 hours earlier. Read again just before the reload, it was unchanged.
+
+**After, over the next 20 minutes (one full rotation).**
+- **Running code:** the running bundle holds the new seven-day sentence and the start-up clearing of `status_replaced`, and no longer holds the old hold words or `left_running=` in the drag's line.
+- **No changes:** no vault file and no GTD table changed. GTD and Obsidian still agreed, with no holds, nothing waiting to be written, nothing overdue and no replaced edits listed.
+- **Start-up logs:** the same three lines as the previous reload, with no warnings.
+- **Agent tools:** a fresh agent session saw the same 48 GTD tools as before. Its `gtd_read_in_step` description was byte-identical to the final build's.
+- **Minutes:** every job ran.
+  - Each every-minute job ran once in each of the 20 minutes after the reload. None was skipped, and none started more than 1.5 s later in its minute than before the reload. The latest were the conversation checks at 19:26, which ran while GTD's start-up TODO audit was running.
+  - The six-minute jobs kept their slots.
+  - The extra runs at 19:25:31 are GTD's start-up runs.
+- **Later changes, from the owner's own work:** a new Project at 21:52 and a change to a Project at 22:21. Neither changed a status, and nothing has been archived since the reload. Their two warnings, the emoji model being unavailable and a thread suggestion's classification, were already appearing before the reload.
+
 ## Review
 
 One independent read-only review (Claude Code, Opus) of the diff, the code it touches and BB 0.50.1's server. Nothing to fix in the code; the drag and the button make the same call, recognition is unchanged apart from the removed hold, and the surfaces and logs change only as declared.
@@ -123,6 +145,6 @@ One independent read-only review (Claude Code, Opus) of the diff, the code it to
 
 ## Found and left
 
-- **The agent's tool still leaves other threads' running turns open,** not only its own thread and what its archive would reach. That is more than protecting the calling agent, and the owner has not been asked about it.
+- **The agent's tool still leaves other threads' running turns open,** not only its own thread and what its archive would reach. That is more than protecting the calling agent. Asked on 2026-12-12, the owner answered "I think all of the threads for the projects should get archived", and asked that GTD record why a Project was marked Done and tell him; both are the next slice's work.
 - **A look that finds two notes with the Project's ID does not forget the first look.** Done alone at one look, a duplicate at the next, the newer copy deleted: the look after that marks Done without a fresh minute alone in Done. This predates the plan; before, only a deliberate drag could reach it, and now a reopened Project can too. Changing it would change when a move into Done counts, which this plan does not.
 - Plan 075's list of what protects him from an old copy still says a note back in Done after a reopen is held; this plan replaces that line.
