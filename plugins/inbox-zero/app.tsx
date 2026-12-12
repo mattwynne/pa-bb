@@ -135,6 +135,7 @@ function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveR
       return <li key={row.conversationId}>
         <div className="deck-row-title"><strong><bdi>{subjectOf(row)}</bdi></strong>{row.attention && <AttentionBadge />}</div>
         {tab === 'preparing' && !rechecking && preparationLabels[row.status] && <p className="deck-muted">{preparationLabels[row.status]}</p>}
+        {tab === 'preparing' && row.notice && <p className="deck-notice" role="status">{row.notice}</p>}
         {row.attention && <AttentionDetails attention={row.attention} />}
         <AttentionThread row={row} busy={busy} open={openThread} />
         {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}

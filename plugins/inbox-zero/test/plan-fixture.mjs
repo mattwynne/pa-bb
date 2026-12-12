@@ -29,11 +29,13 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
   const host = { busy: true, pending: [], interaction: false };
   const control = {
     todos: [], checklistIssue: null, summaryIssue: null, member: true, identity: 'original',
-    related: [], archive: 'confirmed', spawn: true, binding: true,
+    archive: 'confirmed', spawn: true, binding: true, spawns: 0,
+    // Someone else wrote in the conversation: { sender } or null.
+    newMail: null,
     // Reviewed emails no longer in the folder, and other conversation mail now in it.
     gone: new Set(), stray: [],
   };
-  const inFolder = emailId => control.member && !control.gone.has(emailId);
+  const inFolder = emailId => control.stray.some(item => item.emailId === emailId) || control.member && !control.gone.has(emailId);
   const store = { read: () => structuredClone(state), save(next) {
     history?.record(state.session, next.session);
     state = JSON.parse(JSON.stringify(next));
@@ -43,10 +45,11 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
     page: async () => ({ status: 'page', state: 'fixed', total: rows.length, rows }),
     conversation: async () => ({ rows: [...rows.filter(item => inFolder(item.emailId)), ...control.stray] }),
     skim: async () => ({ rows: [] }),
-    membership: async (_mailbox, emailIds) => emailIds.map(id => ({ ...rows.find(item => item.emailId === id), inFolder: inFolder(id) })),
+    membership: async (_mailbox, emailIds) => emailIds.map(id =>
+      ({ ...[...rows, ...control.stray].find(item => item.emailId === id), inFolder: inFolder(id) })),
     find: async () => control.spawn ? threadId : undefined,
     parent: async () => 'review-parent',
-    spawn: async () => { control.spawn = true; return threadId; },
+    spawn: async () => { control.spawn = true; control.spawns++; return threadId; },
     reopen: async () => true,
     archive: async () => 'archived',
     matches: async id => control.spawn && control.binding && id === threadId,
@@ -64,8 +67,8 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
     diagnose: reviewDiagnostics(value => logs.push(value)),
     review: {
       readMail: async () => ({ sources: [{ emailId, identity: control.identity }], mail }),
-      readRelatedSnapshot: async () => ({ matches: control.related, incomplete: false }),
-      archiveSource: async (_target, before, after) => before.sources[0].identity === after.sources[0].identity,
+      archiveSource: async (_target, before, after) => before.sources[0].identity !== after.sources[0].identity ? { status: 'changed' } :
+        control.newMail ? { status: 'new_mail', ...control.newMail } : { status: 'unchanged' },
       archive: async () => {
         writes.push(emailId);
         return typeof control.archive === 'function' ? control.archive() : control.archive;

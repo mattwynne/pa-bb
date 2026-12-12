@@ -97,14 +97,17 @@ Then('the plan becomes unavailable and approval is refused', async function () {
   await assert.rejects(f.deck.approve(this.initialApproval), /plan is unavailable/);
   assert.equal(f.email().card.plan.state, 'unavailable');
 });
-When('a related message arrives before the plan has finished', function () {
-  this.review.control.related.push({ original: { id: 'Mrelated' } });
+When('Dana replies in the conversation before the plan has finished', function () {
+  this.review.control.newMail = { sender: 'Dana Example' };
 });
-Then('Review leaves the email for the owner to check', async function () {
+Then('Review prepares the conversation again in the same thread without archiving', async function () {
   const f = this.review;
-  await f.until(() => f.email().status === 'needs_you');
-  assert.equal(f.email().result.archiveState, 'not_run');
+  await f.until(() => f.email().status === 'preparing');
+  assert.match(f.email().notice, /^New email (from Dana Example|in this conversation), preparing again\.$/);
+  assert.equal(f.email().attention, undefined);
+  assert.equal(f.email().threadId, f.threadId);
   assert.deepEqual(f.writes, []);
+  await f.until(() => f.sends.some(text => text.includes('New mail arrived in this conversation')));
 });
 When('the venue email leaves the folder before the plan has finished', function () { this.review.control.member = false; });
 When('a new message in the same conversation arrives in the folder', function () {

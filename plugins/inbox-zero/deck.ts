@@ -5,7 +5,7 @@ import type { approval, automaticArchive, deckRpc, mailbox, OwnerAction, PlanRea
 import { approvedPrompt, preparePrompt } from './deck-prompts.ts';
 import { pageSize, relatedCandidates, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import type { CleanupTarget, startupCleanup } from './startup-cleanup.ts';
-import type { MailSnapshot, MailTarget, RelatedSnapshot, reviewMail } from './review-mail.ts';
+import type { MailSnapshot, MailTarget, reviewMail } from './review-mail.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
 type Mailbox = z.infer<typeof mailbox>;
@@ -15,7 +15,7 @@ type Result = NonNullable<NonNullable<View['session']>['conversations'][number][
 type ArchiveOutcome = z.output<typeof deckRpc.deckArchiveResult.output>['outcome'];
 type AttentionThread = NonNullable<Row['attention']>['thread'];
 type Opened = Omit<z.output<typeof deckRpc.deckOpenThread.output>, 'view'>;
-type Preparation = { source: MailSnapshot; related?: RelatedSnapshot };
+type Preparation = { source: MailSnapshot };
 type RefreshRequest = { id: string; requestedAt: number };
 type ContextRefresh = (RefreshRequest & ({ status: 'queued' } |
   { status: 'sent'; preparation: Preparation; emailIds: string[] })) | { status: 'failed'; message: string };
@@ -32,7 +32,9 @@ type Conversation = {
   threadId?: string; prep?: 'pending' | 'sent'; prompts?: number; spawnUnconfirmed?: true;
   recheck?: PreparationRecheck; preparationNextStep?: string;
   originalLink?: { emailId: string; url: string };
-  source?: MailSnapshot; related?: RelatedSnapshot; candidateIds?: string[];
+  source?: MailSnapshot; candidateIds?: string[];
+  /** Prepared again because someone else wrote in the conversation after approval. */
+  newMail?: { sender?: string }; requeues?: number;
   refresh?: ContextRefresh;
   brief?: Pick<PlanReady, 'brief' | 'excerpt' | 'archive'>; revision?: string;
   todos?: Todo[]; checklistIssue?: 'unavailable' | 'invalid_response'; progress?: Progress;
@@ -122,6 +124,11 @@ function resultControls(item: Conversation) {
   const archive = item.status === 'done' ? archiveResultKey(item) : undefined;
   const markDone = item.status !== 'done' ? markDoneKey(item) : undefined;
   return { ...(archive ? { archiveResultKey: archive } : {}), ...(markDone ? { markDoneKey: markDone } : {}) };
+}
+
+function newMailNotice(sender: string | undefined, preparing: boolean) {
+  const who = sender ? `New email from ${sender}` : 'New email in this conversation';
+  return preparing ? `${who}, preparing again.` : `${who}. Review the updated plan.`;
 }
 
 function attentionFor(item: Conversation, recheckKey: string | undefined): OwnerAction | undefined {
@@ -310,7 +317,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     item.status = 'preparing';
     item.prep = 'pending';
     item.notice = notice;
-    for (const key of ['source', 'related', 'candidateIds', 'brief', 'revision', 'todos', 'progress', 'checklistIssue', 'refresh'] as const) delete item[key];
+    for (const key of ['source', 'candidateIds', 'brief', 'revision', 'todos', 'progress', 'checklistIssue', 'refresh'] as const) delete item[key];
   }
   function applyMembership(item: Conversation, emailIds: string[], countMoved = true) {
     item.startingIds ??= item.emailIds;
@@ -429,6 +436,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       live.approved = approved;
       live.status = 'applying';
       delete live.refresh;
+      delete live.notice;
     });
     wake();
     return { view: view(), approved, inThread };
@@ -506,6 +514,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       item.brief = brief;
       item.threadId = threadId;
       item.status = 'ready';
+      if (item.newMail) item.notice = newMailNotice(item.newMail.sender, false);
+      delete item.newMail;
       delete item.detail;
       delete item.spawnUnconfirmed;
       if (observed.issue && item.checklistIssue !== observed.issue) ports.diagnose('plan_read', observed.issue);
@@ -908,14 +918,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return parenting.done;
   }
 
-  async function preparation(mail: MailTarget, source: MailSnapshot): Promise<Preparation> {
-    const related = await ports.review.readRelatedSnapshot(mail, source).catch(() => {
-      ports.diagnose('prepare_related_mail', 'unavailable');
-      return undefined;
-    });
-    return { source, related };
-  }
-
   function failPreparation(session: Session, item: Conversation, stage: string, reason: string,
     detail: string, nextStep?: string, emailId?: string) {
     const updated = edit(session.id, item.conversationId, (live, current) => {
@@ -979,7 +981,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         return;
       }
       stage = 'card_context';
-      const context = await preparation(target(session, item), source);
+      const context: Preparation = { source };
       stage = 'thread_lookup';
       const existing = item.threadId ?? await ports.find(session.projectId, session.id, item.conversationId);
       let parent: string | undefined;
@@ -1018,7 +1020,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         return live.candidateIds;
       });
       const prompt = preparePrompt(session.mailbox.accountId, session.folder, item.conversationId,
-        item.emailIds, related, request ? { recheckKey: request.key } : undefined);
+        item.emailIds, related, { ...(request ? { recheckKey: request.key } : {}), ...(item.newMail ? { newMail: true } : {}) });
       if (existing) {
         stage = 'thread_send';
         await ports.send(existing, prompt);
@@ -1131,7 +1133,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (!host.archived && (host.busy || host.pending.length)) return;
       const emailIds = await members(session, item);
       const mail = target(session, item, emailIds);
-      const context = emailIds.length ? await preparation(mail, await ports.review.readMail(mail)) : undefined;
+      const context: Preparation | undefined = emailIds.length ? { source: await ports.review.readMail(mail) } : undefined;
       if (!await ports.matches(threadId, session.id, item.conversationId) || !await ports.reopen(threadId))
         throw new ReviewCheckError('context_refresh', 'thread_unverified');
       const prompt = edit(session.id, item.conversationId, (live, current) => {
@@ -1214,7 +1216,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const dispatched = item.archiveStarted && !['changed', 'skipped', 'permanent', 'retryable'].includes(reason);
     const state = count ? 'partial' : dispatched ? 'unconfirmed' : 'not_run';
     const detail = count ? `Archived ${count} of ${item.emailIds.length} emails.` :
-      dispatched ? 'The archive could not be confirmed.' : 'The reviewed email or related mail could not be verified for archive.';
+      dispatched ? 'The archive could not be confirmed.' : 'The reviewed email could not be verified for archive.';
     edit(session.id, item.conversationId, row => {
       row.status = 'needs_you';
       row.result = { status: 'needs_you', archiveState: state, sentence: detail };
@@ -1222,29 +1224,44 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     });
   }
 
+  /** Someone else wrote in the conversation after approval. Prepare it again in the same thread; nothing is archived. */
+  function requeue(session: Session, item: Conversation, folderIds: string[], sender?: string) {
+    ports.diagnose('plan_requeue', 'new_mail');
+    edit(session.id, item.conversationId, row => {
+      reprepare(row, newMailNotice(sender, true));
+      for (const key of ['approved', 'ownerAction', 'attention', 'awaitingInteraction', 'originalLink'] as const) delete row[key];
+      // New mail in the folder joins the review, so the next plan's archive covers it.
+      row.emailIds = [...new Set([...row.emailIds, ...folderIds])];
+      if (row.startingIds) row.startingIds = [...new Set([...row.startingIds, ...folderIds])];
+      row.newMail = sender ? { sender } : {};
+      row.requeues = (row.requeues ?? 0) + 1;
+      row.prompts = 0;
+    });
+  }
+
   async function archivePlan(session: Session, item: Conversation, signal: AbortSignal) {
     if (item.archiveStarted) return archiveStopped(session, item, 'dispatch_unconfirmed', item.archivedCount ?? 0);
     const mail = target(session, item);
     let snapshot: MailSnapshot | undefined;
+    let newMail: { folderIds: string[]; sender?: string } | undefined;
     try {
       const before = item.source!;
       const present = await members(session, item);
+      // Mail of this conversation now in the folder, including anything new.
+      const inFolder = async () => (await reviewCheck('conversation_membership', () =>
+        ports.conversation(session.mailbox, new Date().toISOString(), item.conversationId, signal), item.emailIds[0])).rows;
       if (!present.length) {
-        // Every reviewed email left the folder another way. Done only if nothing in this conversation remains there.
-        const { rows } = await reviewCheck('conversation_membership', () =>
-          ports.conversation(session.mailbox, new Date().toISOString(), item.conversationId, signal), item.emailIds[0]);
-        if (rows.length) throw new ReviewCheckError('archive', 'membership_changed');
+        // Every reviewed email left the folder another way: Done, unless newer mail in this conversation is there now.
+        const rows = await inFolder();
+        if (rows.length) newMail = { folderIds: rows.map(row => row.emailId) };
       } else if (present.length !== item.emailIds.length) throw new ReviewCheckError('archive', 'membership_changed');
       else {
         snapshot = await ports.review.readMail(mail);
-        if (!await ports.review.archiveSource(mail, before, snapshot)) throw new ReviewCheckError('archive', 'source_changed');
-        const related = await ports.review.readRelatedSnapshot(mail, snapshot);
-        if (!item.related || item.related.incomplete || related.incomplete)
-          throw new ReviewCheckError('archive', 'related_unverified');
-        const review = live(session.id);
-        if (related.matches.some(match => !item.related!.matches.some(old => old.original.id === match.original.id)) ||
-            candidates(review, item).some(match => !item.candidateIds?.includes(match.emailId)))
-          throw new ReviewCheckError('archive', 'related_changed');
+        // The only archive rule: nothing new from anyone else in this conversation since review.
+        const check = await ports.review.archiveSource(mail, before, snapshot);
+        if (check.status === 'changed') throw new ReviewCheckError('archive', 'source_changed');
+        if (check.status === 'new_mail')
+          newMail = { folderIds: (await inFolder()).map(row => row.emailId), sender: check.sender };
       }
       // Recheck Checklist and the host after the provider reads. New work or a newly opened interaction must settle.
       const latest = await readPlan(item.threadId!);
@@ -1257,6 +1274,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       return;
     }
     signal.throwIfAborted();
+    if (newMail) return requeue(session, item, newMail.folderIds, newMail.sender);
     if (!snapshot) {
       const folder = session.folder.split('/').at(-1) || session.folder;
       return edit(session.id, item.conversationId, row => finished(row, 'already_moved',

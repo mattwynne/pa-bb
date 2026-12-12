@@ -35,12 +35,12 @@ Feature: Approve the email thread's Inbox Zero plan
     When Checklist returns invalid data
     Then the plan becomes unavailable and approval is refused
 
-  Scenario: New related mail holds the approved archive
+  Scenario: A reply from someone else sends the conversation back to be prepared again
     Given a ready plan for the venue email
     When I approve on the board with archive enabled
-    And a related message arrives before the plan has finished
+    And Dana replies in the conversation before the plan has finished
     When the plan has finished
-    Then Review leaves the email for the owner to check
+    Then Review prepares the conversation again in the same thread without archiving
 
   Scenario: An email already moved out of the folder finishes as Done
     Given a ready plan for the venue email
@@ -49,10 +49,10 @@ Feature: Approve the email thread's Inbox Zero plan
     When the plan has finished
     Then the board records that the email had already moved
 
-  Scenario: New mail in the folder holds the approved archive after the reviewed email moved
+  Scenario: New mail in the folder after the reviewed email moved is prepared again
     Given a ready plan for the venue email
     When I approve on the board with archive enabled
     And the venue email leaves the folder before the plan has finished
     And a new message in the same conversation arrives in the folder
     When the plan has finished
-    Then Review leaves the email for the owner to check
+    Then Review prepares the conversation again in the same thread without archiving

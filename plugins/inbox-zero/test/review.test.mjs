@@ -157,9 +157,7 @@ test('Checklist validation bounds the full list and safely handles active-form t
 });
 
 for (const [name, change, reason] of [
-  ['mailbox membership', f => { f.control.member = false; f.control.stray.push({ ...venueRow, emailId: 'Mnew' }); }, 'membership_changed'],
   ['source', f => { f.control.identity = 'changed'; }, 'source_changed'],
-  ['related mail', f => { f.control.related.push({ original: { id: 'Mrelated' } }); }, 'related_changed'],
 ]) test('archive holds when ' + name + ' changes', async t => {
   const f = fixture(t);
   await f.prepare();
@@ -198,6 +196,103 @@ test('a conversation that already left the folder finishes as Done without an ar
   assert.equal(events.find(event => event.event === 'archive_outcome').archiveState, 'already_moved');
 });
 
+test('a reply from someone else prepares the conversation again in the same thread, without Needs you', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(historyMigration);
+  const history = reviewHistory(db);
+  const f = fixture(t, { history });
+  await f.prepare();
+  await f.ready([]);
+  f.host.busy = true;
+  const input = f.decision();
+  await f.deck.approve(input, f.threadId);
+  f.control.newMail = { sender: 'Dana Example' };
+  f.control.stray.push({ ...venueRow, emailId: 'Mreply' });
+  f.host.busy = false;
+  await f.until(() => f.email().status === 'preparing');
+  assert.equal(f.email().notice, 'New email from Dana Example, preparing again.');
+  assert.equal(f.email().attention, undefined);
+  assert.equal(f.email().result, undefined);
+  assert.equal(f.email().threadId, f.threadId);
+  assert.deepEqual(f.writes, []);
+  await f.until(() => f.sends.some(text => text.includes('New mail arrived in this conversation')));
+  const prompt = f.sends.findLast(text => text.includes('Review assignment (data)'));
+  assert.match(prompt, /"emailIds":\["Mvenue","Mreply"\]/);
+  assert.match(prompt, /"newMail":true/);
+  assert.equal(f.control.spawns, 0, 'the same BB thread is reused');
+  assert.match(f.logs.join('\n'), /stage=plan_requeue reason=new_mail/);
+  assert.doesNotMatch(f.logs.join('\n'), /Dana|stage=plan_archive/);
+  const events = history.read({ sessionId: input.sessionId, limit: 100 }).events;
+  assert.equal(events.find(event => event.event === 'plan_requeued').reason, 'new_mail');
+  assert.equal(events.some(event => event.event === 'plan_needs_you'), false);
+  // The owner approves the new plan as usual. The reply has been reviewed, so it no longer holds the archive.
+  f.control.newMail = null;
+  await f.ready([]);
+  assert.equal(f.email().status, 'ready');
+  assert.equal(f.email().notice, 'New email from Dana Example. Review the updated plan.');
+  await f.deck.approve(f.decision());
+  assert.equal(f.email().notice, undefined);
+  await f.until(() => f.sends.some(text => text.includes('Approved plan (data)')));
+  f.host.busy = false;
+  await f.until(() => f.email().status === 'done');
+  assert.equal(f.email().result.archiveState, 'confirmed');
+  assert.deepEqual(f.writes, ['Mvenue']);
+});
+
+test('a reply that arrives during the steps waits for them to finish before preparing again', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready();
+  f.host.busy = true;
+  await f.deck.approve(f.decision(), f.threadId);
+  f.control.todos[0].status = 'completed';
+  f.control.newMail = { sender: 'dana@example.com' };
+  for (let i = 0; i < 5; i++) await f.tick();
+  assert.equal(f.email().status, 'applying');
+  f.host.busy = false;
+  for (let i = 0; i < 5; i++) await f.tick();
+  assert.equal(f.email().status, 'applying', 'unfinished steps are never interrupted');
+  f.steps(venue, 'completed');
+  await f.until(() => f.email().status === 'preparing');
+  assert.equal(f.email().notice, 'New email from dana@example.com, preparing again.');
+  assert.equal(f.email().attention, undefined);
+  assert.deepEqual(f.writes, []);
+});
+
+test('new mail in the folder after the reviewed email left prepares the conversation again', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready([]);
+  f.host.busy = true;
+  await f.deck.approve(f.decision(), f.threadId);
+  f.control.member = false;
+  f.control.stray.push({ ...venueRow, emailId: 'Mreply' });
+  f.host.busy = false;
+  await f.until(() => f.email().status === 'preparing');
+  assert.equal(f.email().notice, 'New email in this conversation, preparing again.');
+  assert.equal(f.email().attention, undefined);
+  assert.deepEqual(f.writes, []);
+});
+
+test('similar mail in other conversations never holds the archive', async t => {
+  const similar = Array.from({ length: 12 }, (_, index) => ({ emailId: 'Msimilar' + index, conversationId: 'Tsimilar' + index,
+    subject: 'Spring workshop venue', sender: 'dana@example.com', receivedAt: '2026-03-01T16:00:00Z', preview: 'Spring workshop venue' }));
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready([]);
+  f.host.busy = true;
+  await f.deck.approve(f.decision(), f.threadId);
+  // A busy subject: more than ten similar emails in other conversations appear after approval.
+  const state = f.store.read();
+  state.session.discovery.skim.push(...similar);
+  f.store.save(state);
+  f.host.busy = false;
+  await f.until(() => f.email().status === 'done');
+  assert.equal(f.email().result.archiveState, 'confirmed');
+  assert.deepEqual(f.writes, ['Mvenue']);
+});
+
 test('a partial move out of the folder still needs the owner', async t => {
   const f = fixture(t, { rows: [venueRow, { ...venueRow, emailId: 'Mvenue2' }] });
   await f.prepare();
@@ -230,7 +325,7 @@ test('uncertain archive is kept for manual verification and never replayed', asy
   assert.doesNotMatch(f.logs.join('\n'), /PRIVATE_BODY|SYNTHETIC_SECRET/);
 });
 
-test('the owner’s own drafts and sent copies admit the changed thread version, but received mail does not', async () => {
+test('the owner’s own drafts and sent copies admit the changed thread version; anyone else’s mail is new mail', async () => {
   const box = { emailId: 'Mvenue', accountId: 'synthetic', mailboxIds: ['screener'], identity: 'a'.repeat(64) };
   const before = { sources: [{ ...box, version: 'b'.repeat(64) }], memberIds: ['Mvenue'] };
   const target = { accountId: 'synthetic', anchorId: 'Mvenue' };
@@ -240,18 +335,25 @@ test('the owner’s own drafts and sent copies admit the changed thread version,
     assert.equal(input.emailId, 'Mvenue');
     calls.push(input.emailIds);
     // Fastmail verifies these as the owner's drafts or sent copies. Mreceived is inbound mail from someone else.
-    return schema.parse({ own: input.emailIds.filter(id => ['Mdraft', 'Mforward', 'Msent'].includes(id)) });
+    const own = input.emailIds.filter(id => ['Mdraft', 'Mforward', 'Msent'].includes(id) || id.startsWith('Mdraft'));
+    return schema.parse({ own, others: input.emailIds.filter(id => !own.includes(id))
+      .map(id => ({ id, sender: { email: 'dana@example.com', name: 'Dana Example' } })) });
   });
   const after = memberIds => ({ sources: [{ ...box, version: 'c'.repeat(64) }], memberIds });
-  assert.equal(await mail.archiveSource(target, before, after(['Mdraft', 'Mforward', 'Mvenue'])), true);
+  assert.deepEqual(await mail.archiveSource(target, before, before), { status: 'unchanged' });
+  assert.deepEqual(await mail.archiveSource(target, before, after(['Mdraft', 'Mforward', 'Mvenue'])), { status: 'unchanged' });
   // The owner sent the reply before the archive: the draft is gone and a sent copy joined.
-  assert.equal(await mail.archiveSource(target, before, after(['Msent', 'Mvenue'])), true);
-  assert.equal(await mail.archiveSource(target, before, after(['Mdraft', 'Mreceived', 'Mvenue'])), false);
-  assert.equal(await mail.archiveSource(target, before, { ...after(['Mdraft', 'Mvenue']), sources: [{ ...box, identity: 'd'.repeat(64) }] }), false);
-  assert.equal(await mail.archiveSource(target, { ...before, memberIds: ['Mold', 'Mvenue'] }, after(['Mdraft', 'Mvenue'])), false);
+  assert.deepEqual(await mail.archiveSource(target, before, after(['Msent', 'Mvenue'])), { status: 'unchanged' });
+  assert.deepEqual(await mail.archiveSource(target, before, after(['Mdraft', 'Mreceived', 'Mvenue'])),
+    { status: 'new_mail', sender: 'Dana Example' });
+  assert.deepEqual(await mail.archiveSource(target, before, { ...after(['Mdraft', 'Mvenue']), sources: [{ ...box, identity: 'd'.repeat(64) }] }),
+    { status: 'changed' });
+  assert.deepEqual(await mail.archiveSource(target, { ...before, memberIds: ['Mold', 'Mvenue'] }, after(['Mdraft', 'Mvenue'])),
+    { status: 'changed' });
   const many = Array.from({ length: 21 }, (_, index) => 'Mdraft' + index);
-  assert.equal(await mail.archiveSource(target, before, after([...many, 'Mvenue'])), false);
-  assert.deepEqual(calls, [['Mdraft', 'Mforward'], ['Msent'], ['Mdraft', 'Mreceived']]);
+  assert.deepEqual(await mail.archiveSource(target, before, after([...many, 'Mvenue'])), { status: 'new_mail' });
+  assert.deepEqual(calls.slice(0, 3), [['Mdraft', 'Mforward'], ['Msent'], ['Mdraft', 'Mreceived']]);
+  assert.equal(calls.at(-1).length, 20);
 });
 
 test('registration retires 005 without replay and preserves legacy paged history', async () => {

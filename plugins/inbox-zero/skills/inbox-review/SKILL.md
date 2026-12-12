@@ -10,6 +10,7 @@ Read the existing Obsidian Email Triage policy and decision notes as described i
 | Section | Guidance |
 | --- | --- |
 | Planning — Gather evidence | Check Sent versus Drafts, People records, open GTD actions and earlier projects. Avoid duplicate replies and actions. |
+| Planning — New mail | When the assignment says new mail arrived, read the whole conversation again. The earlier plan's steps in this thread are already done: don't repeat them. Plan only what the conversation needs now. If the new message changes nothing, recommend an empty plan with archive on. Only recommend; wait for approval. |
 | Planning — Replies | Pair a reply draft with a GTD action to finish and send it. Save the draft for the owner to send. |
 | Planning — GTD steps | Link People notes in action titles. Use verified Areas or projects, exact existing contexts and evidenced due dates. |
 | Planning — Screener and lists | Follow the Screener policy note. Route recurring newsletters to Feed and recurring admin to Paperwork. Leave one-offs unrouted. Offer unsubscribe only for a legitimate unwanted list. Preserve exclusions for wanted, ambiguous, suspicious, mixed-use, transactional, billing, account, legal and security mail. |

@@ -22,6 +22,7 @@ const accountId = 'u12345678';
 const subject = 'Spring workshop venue';
 const otherSubject = 'March venue newsletter';
 const movedSubject = 'Venue deposit receipt';
+const repliedSubject = 'Workshop catering update';
 const revised = [venue[0], 'Add the deposit call and reply reminder to Spring workshop venue.', venue[2]];
 const argument = name => process.argv[process.argv.indexOf(name) + 1];
 
@@ -94,6 +95,7 @@ async function agent() {
           const { emailIds, refreshId, recheckKey } = JSON.parse(assignment[1]);
           const venueMail = emailIds.includes('Mvenue');
           await waitForFile(argument('--prepare'));
+          if (prompt.includes('New mail arrived in this conversation')) await waitForFile(argument('--requeued'));
           if (!venueMail) await waitFor(async () =>
             (await json(bridge, 'inbox_review_read', {})).session.conversations.some(row =>
               row.conversationId === 'Tvenue' && ['ready', 'applying', 'done'].includes(row.status)), 'The earlier fixture should be ready first');
@@ -151,6 +153,8 @@ async function renderedReview() {
   const drift = join(root, 'drift');
   const needsOwner = join(root, 'needs-owner');
   const moved = join(root, 'moved');
+  const replied = join(root, 'replied');
+  const requeued = join(root, 'requeued');
   await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
   const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
     ...(process.env.npm_config_cache ? { npm_config_cache: process.env.npm_config_cache } : {}), BB_SERVER_PORT: String(port),
@@ -183,14 +187,17 @@ const effect = operation => appendFile(${JSON.stringify(effects)}, JSON.stringif
 const accountId = ${JSON.stringify(accountId)};
 const rows = [{ emailId: 'Mvenue', conversationId: 'Tvenue', subject: ${JSON.stringify(subject)} },
   { emailId: 'Mnews', conversationId: 'Tnews', subject: ${JSON.stringify(otherSubject)} },
-  { emailId: 'Mmoved', conversationId: 'Tmoved', subject: ${JSON.stringify(movedSubject)} }];
+  { emailId: 'Mmoved', conversationId: 'Tmoved', subject: ${JSON.stringify(movedSubject)} },
+  { emailId: 'Mupdate', conversationId: 'Tupdate', subject: ${JSON.stringify(repliedSubject)} }];
 const sourceRow = id => rows.find(row => row.emailId === id);
 const archived = new Set();
 // The owner moves the receipt out of the folder in Fastmail before Review archives it.
 const gone = id => archived.has(id) || id === 'Mmoved' && existsSync(${JSON.stringify(moved)});
 const applied = [];
 let drafted = false;
-const members = id => drafted && id === 'Mvenue' ? [id, 'Mdraft'] : [id];
+// Someone else replies in the catering conversation after its plan is approved.
+const members = id => drafted && id === 'Mvenue' ? [id, 'Mdraft'] :
+  id === 'Mupdate' && existsSync(${JSON.stringify(replied)}) ? [id, 'Mupdate-reply'] : [id];
 const time = '2026-03-01T17:00:00Z';
 const original = emailId => ({ id: emailId, subject: sourceRow(emailId)?.subject ?? 'Re: Venue', receivedAt: time,
   url: 'https://app.fastmail.com/mail/Archive/' + (sourceRow(emailId)?.conversationId ?? 'Tvenue') + '.' + emailId + '?u=12345678' });
@@ -210,8 +217,8 @@ const handlers = {
   readMailConversation: input => ({ ...source(input), conversationId: sourceRow(input.emailId).conversationId, memberIds: members(input.emailId) }),
   readMailEvidence: input => ({ ...source(input), messages: [{ ...original(input.emailId), text: 'Can you confirm 14 March?' }],
     coverage: { total: 1, incomplete: false }, sender: 'dana@example.com' }),
-  inboxZeroRelated: () => ({ matches: [], incomplete: false }),
-  inboxZeroOwnMessages: input => ({ own: drafted ? input.emailIds.filter(id => id === 'Mdraft') : [] }),
+  inboxZeroOwnMessages: input => ({ own: drafted ? input.emailIds.filter(id => id === 'Mdraft') : [],
+    others: input.emailIds.filter(id => id === 'Mupdate-reply').map(id => ({ id, sender: { email: 'sam@example.com', name: 'Sam Example' } })) }),
   syntheticVenueEffect: async ({ stage }) => {
     if (stage !== ['project', 'action', 'draft'][applied.length]) throw new Error('Wrong plan order');
     await effect(stage);
@@ -258,7 +265,7 @@ export default bb => {
     await cli('plugin', 'install', inboxZero, '--yes', '--json');
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
-      args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner],
+      args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner, '--requeued', requeued],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
     await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
@@ -387,9 +394,34 @@ export default bb => {
     await panel.getByText('Already moved out of Screener before Inbox Zero archived it.').waitFor();
     assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
     await screenshot('done');
+
+    // A reply from someone else after approval: nothing is archived, and the conversation is prepared again.
+    await tab('Now').click();
+    await panel.getByRole('heading', { name: repliedSubject }).waitFor();
+    await writeFile(replied, '');
+    await approve.click();
+    const notice = 'New email from Sam Example, preparing again.';
+    await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tupdate').notice === notice,
+      'The replied conversation was not sent back to preparation');
+    await tab('Preparing').click();
+    await panel.getByRole('status').filter({ hasText: notice }).waitFor();
+    await screenshot('requeued');
+    await writeFile(requeued, '');
+    await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tupdate').status === 'ready',
+      'The replied conversation was not prepared again');
+    await tab('Now').click();
+    await panel.getByRole('heading', { name: repliedSubject }).waitFor();
+    await panel.getByRole('status').filter({ hasText: 'New email from Sam Example. Review the updated plan.' }).waitFor();
+    assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
+    const updated = (await board()).conversations.find(row => row.conversationId === 'Tupdate');
+    assert.equal(updated.attention, undefined);
+    assert.ok(!(await readFile(effects, 'utf8')).includes('Mupdate'));
+    await screenshot('requeued-now');
     assert.deepEqual(errors, []);
     const logs = await cli('plugin', 'logs', 'inbox-zero', '-n', '40');
     assert.match(logs, /stage=plan_drift reason=changed/);
+    assert.match(logs, /stage=plan_requeue reason=new_mail/);
+    assert.doesNotMatch(logs, /Sam Example|sam@example.com/);
     assert.match(logs, /stage=plan_read reason=unavailable/);
     assert.doesNotMatch(logs, /dana@example.com|Spring workshop venue|Can you confirm/);
     console.log('Rendered desktop and narrow Inbox Zero review passed. Screenshots: ' + artifacts);

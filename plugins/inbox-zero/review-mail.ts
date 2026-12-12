@@ -16,14 +16,15 @@ export const evidence = source.extend({
   sender: z.email().optional(),
   bodyUnavailable: bodyUnavailable.optional(),
 });
-const ownMessages = z.object({ own: z.array(mailId).max(20) });
+const ownMessages = z.object({ own: z.array(mailId).max(20), others: z.array(z.object({ id: mailId,
+  sender: z.object({ email: z.email(), name: z.string().max(120).optional() }).nullable() })).max(20) });
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
 type RpcInput = Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>;
 type Call = <T extends z.ZodType>(method: string, input: RpcInput, schema: T, signal?: AbortSignal) => Promise<z.output<T>>;
 export type MailTarget = { accountId: string; mailboxId: string; conversationId: string; emailIds: string[]; anchorId: string };
 export type MailSnapshot = { mail: z.infer<typeof mailCard>; sources: z.infer<typeof source>[]; memberIds?: string[] };
-const related = z.object({ matches: z.array(z.object({ original })).max(10), incomplete: z.boolean() });
-export type RelatedSnapshot = z.output<typeof related>;
+/** unchanged: archive as reviewed. new_mail: someone else wrote in the conversation. changed: anything else. */
+export type SourceCheck = { status: 'unchanged' | 'changed' } | { status: 'new_mail'; sender?: string };
 
 export function reviewMail(mail: Call) {
   async function readRelated(accountId: string, candidate: { emailId: string; conversationId: string }, expected?: z.infer<typeof source>) {
@@ -90,26 +91,24 @@ export function reviewMail(mail: Call) {
     return { sources, mail: metadata.mail, memberIds: [...members].sort() };
   }
 
-
-  async function readRelatedSnapshot(target: MailTarget, snapshot: MailSnapshot) {
-    const query = snapshot.mail.message.subject.replace(/^(?:(?:re|fwd?):\s*)+/i, '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 160);
-    return mail('inboxZeroRelated', { accountId: target.accountId, emailId: target.anchorId, query: query || '(no subject)' }, related);
-  }
-
   /**
    * The plan's drafts, and replies or forwards the owner sends, can add conversation members.
-   * Admit only additions Fastmail verifies as the owner's own drafts or sent copies; received mail still blocks.
+   * Fastmail verifies which additions are the owner's own drafts or sent copies. Any other addition is new mail.
    */
-  async function archiveSource(target: MailTarget, before: MailSnapshot, after: MailSnapshot) {
-    if (!isDeepStrictEqual(before.sources.map(({ version, ...row }) => row), after.sources.map(({ version, ...row }) => row))) return false;
-    if (isDeepStrictEqual(before.sources, after.sources) && isDeepStrictEqual(before.memberIds, after.memberIds)) return true;
+  async function archiveSource(target: MailTarget, before: MailSnapshot, after: MailSnapshot): Promise<SourceCheck> {
+    const unchanged = { status: 'unchanged' } as const, changed = { status: 'changed' } as const;
+    if (!isDeepStrictEqual(before.sources.map(({ version, ...row }) => row), after.sources.map(({ version, ...row }) => row))) return changed;
+    if (isDeepStrictEqual(before.sources, after.sources) && isDeepStrictEqual(before.memberIds, after.memberIds)) return unchanged;
     const old = before.memberIds ?? [];
     const latest = after.memberIds ?? [];
     const added = latest.filter(id => !old.includes(id));
-    if (!old.length || !added.length || added.length > 20 || old.some(id => !latest.includes(id))) return false;
-    const { own } = await reviewCheck('archive_own_messages', () => mail('inboxZeroOwnMessages',
-      { accountId: target.accountId, emailId: target.anchorId, emailIds: added }, ownMessages), target.anchorId);
-    return added.every(id => own.includes(id));
+    if (!old.length || !added.length || old.some(id => !latest.includes(id))) return changed;
+    // Check the newest additions. More than 20 new messages is new mail whatever they are.
+    const { own, others } = await reviewCheck('archive_own_messages', () => mail('inboxZeroOwnMessages',
+      { accountId: target.accountId, emailId: target.anchorId, emailIds: added.slice(-20) }, ownMessages), target.anchorId);
+    if (added.length <= 20 && added.every(id => own.includes(id))) return unchanged;
+    const sender = [...others].reverse().find(row => row.sender)?.sender;
+    return { status: 'new_mail', ...(sender ? { sender: sender.name || sender.email } : {}) };
   }
 
   function archive(row: MailSnapshot['sources'][number], mailboxId: string, signal: AbortSignal) {
@@ -117,5 +116,5 @@ export function reviewMail(mail: Call) {
     return mail('archive', { ...source, removeMailboxIds: [mailboxId], threadVersion: version }, archiveResult, signal);
   }
 
-  return { readMail, readRelated, readRelatedSnapshot, archiveSource, archive };
+  return { readMail, readRelated, archiveSource, archive };
 }

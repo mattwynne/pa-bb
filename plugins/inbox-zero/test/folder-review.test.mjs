@@ -72,7 +72,6 @@ function harness(cleanup, { plain = false } = {}) {
         evidence.push(candidate.emailId);
         return { text: 'The supplier confirmed AC-724 shipped.' };
       },
-      readRelatedSnapshot: async () => ({ matches: [], incomplete: false }),
       archiveSource: async (_target, before, after) => JSON.stringify(before) === JSON.stringify(after),
       archive: async ({ emailId }, _mailbox, signal) => {
         controls.executing?.resolve();
