@@ -185,7 +185,8 @@ test('association changes preserve project records and unrelated thread metadata
   try {
     await f.harness.behavior.callRpc('associate', { threadId: 't1', project: ref });
     assert.deepEqual(f.metadata.t1, { unrelated: 'keep', project: ref }); assert.deepEqual(f.metadata.t2.project, ref);
-    const projects = await f.harness.behavior.callRpc('listProjects', {}) as any;
+    const listed = await f.harness.behavior.callAgentTool('gtd_list_projects', {}) as any;
+    const projects = JSON.parse(listed.content[0].text);
     assert.deepEqual(projects.projects.find((project: { id: string }) => project.id === ref.id).areaIds, [f.area.id]);
     await assert.rejects(f.harness.behavior.callRpc('associate', { threadId: 't1', project: { ...ref, source: 'other' } }));
     await f.harness.behavior.callRpc('associate', { threadId: 't1', project: workbench });

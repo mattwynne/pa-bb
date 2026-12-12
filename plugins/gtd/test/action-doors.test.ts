@@ -1,5 +1,5 @@
 // Every answer the Actions front doors give, through the registered RPC method or tool, on synthetic data: success,
-// each refusal, the exact words, the shape and the log lines. listActions is also a contract: Inbox Zero reads it.
+// each refusal, the exact words, the shape and the log lines.
 //
 // GTD's timers and clock are stopped once the catalog is imported, so the projection's log lines do not interleave
 // with the doors' and the conversion's undo window can be measured exactly.
@@ -73,16 +73,11 @@ test('the Action reads answer the list, its version and the words each door uses
   const listed = await answer(d, d.tool('gtd_list_actions', P));
   assert.deepEqual(plain(listed), read(fenceRows.map(({ id, ...rest }) => ({ ...rest, id }))));
   assert.deepEqual(Object.keys(listed.answer.actions[0]), ['line', 'text', 'status', 'complete', 'id']);
-  // Inbox Zero's read: words and states only.
-  assert.deepEqual(await answer(d, d.plugin('listActions', P)), { answer: [{ text: 'Paint the fence', status: 'todo' }, { text: 'Buy paint', status: 'in_progress' },
-    { text: 'Choose a colour', status: 'todo' }, { text: 'Measure the fence', status: 'done' }], logs: [] });
   // What GTD does not have: each door's words and one log line.
   const missing = ['warn GTD actions_read invalid_source'];
   assert.deepEqual(await rpc('readNoteActions', { ...P, id: 'project-nope' }), { answer: { thrown: projectRead }, logs: missing });
   assert.deepEqual(await rpc('readNoteActions', { ...A, id: 'area-nope' }), { answer: { thrown: areaRead }, logs: missing });
   assert.deepEqual(await rpc('readNoteActions', { ...P, source: 'other' }), { answer: { thrown: projectRead }, logs: missing });
-  assert.deepEqual(await answer(d, d.plugin('listActions', { ...P, id: 'project-nope' })), { answer: { thrown: projectRead }, logs: missing });
-  assert.deepEqual(await answer(d, d.plugin('listActions', { ...A, id: 'area-nope' })), { answer: { thrown: areaRead }, logs: missing });
   assert.deepEqual(await answer(d, d.tool('gtd_list_actions', { ...P, id: 'project-nope' })), { answer: { isError: true, answer: toolRead }, logs: missing });
   // A cancelled read logs nothing.
   assert.deepEqual(await rpc('readNoteActions', P, aborted()), { answer: { thrown: projectRead }, logs: [] });
@@ -101,7 +96,6 @@ test('the panel read says when Obsidian does not show the list; the tool does no
   assert.deepEqual(plain(read), { answer: { version: 'version', actions: fenceRows, notUpdated: { id: fence, reason: 'heading_missing' } }, logs: [] });
   const listed = await answer(d, d.tool('gtd_list_actions', P));
   assert.deepEqual(Object.keys(listed.answer), ['version', 'actions']);
-  assert.deepEqual(await answer(d, d.plugin('listActions', P)), { answer: fenceRows.map(({ text, status }) => ({ text, status })), logs: [] });
 });
 
 test('changeNoteAction answers what the panel shows for each change', async t => {
@@ -370,7 +364,6 @@ test('before the import every Action door says it cannot yet', async t => {
   const waiting = ['warn GTD actions_read unknown'];
   assert.deepEqual(await rpc('readNoteActions', P), { answer: { thrown: projectRead }, logs: waiting });
   assert.deepEqual(await rpc('readNoteActions', A), { answer: { thrown: areaRead }, logs: waiting });
-  assert.deepEqual(await answer(d, d.plugin('listActions', P)), { answer: { thrown: projectRead }, logs: waiting });
   assert.deepEqual(await tool('gtd_list_actions', P), { answer: { isError: true, answer: toolRead }, logs: waiting });
   const unavailable = { answer: { outcome: 'not_saved', reason: 'unavailable' }, logs: [] };
   assert.deepEqual(await rpc('changeNoteAction', { ...P, operationId: randomUUID(), change: { operation: 'add', text: 'X' } }), unavailable);

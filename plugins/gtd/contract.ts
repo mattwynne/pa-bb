@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { relationshipChanges } from './core/relationships.ts';
 import { avatarLookup, avatarResults, avatarSave, avatarSaved, bioDraftResult, bioSave, bioSaved, peopleList, peopleListInput, peopleResolved, peopleResolveInput, personPage, personPortrait, personReference, personRelationships } from './person-contract.ts';
 import { actionContexts, contextColor, contextName } from './core/contexts.ts';
-import { listInput, pageSchema, areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema, areaIdsSchema } from './core/model.ts';
+import { areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema, areaIdsSchema } from './core/model.ts';
 export const reference = z.object({
   source: z.string().min(1).max(1100),
   id: z.string().min(1).max(1024).describe('Exact ID returned by the GTD inventory.'),
@@ -227,7 +227,6 @@ export const rpcContract = defineRpcContract({
   listContexts: { input: z.null(), output: z.object({
     source: reference.shape.source, names: z.array(contextName), colors: z.record(contextName, contextColor),
   }).strict() },
-  listActions: { input: actionTarget, output: z.array(z.strictObject({ text: standardText, status: actionStatus })) },
   browseActions: { input: z.null(), output: z.object({
     source: reference.shape.source, complete: z.boolean(), nextComplete: z.boolean(), projectsOnly: z.literal(true).optional(),
     actions: z.array(z.object({
@@ -261,7 +260,6 @@ export const rpcContract = defineRpcContract({
   readAreaStandard: { input: reference, output: z.union([areaStandard, z.object({ waiting: importWaiting }).strict()]) },
   saveAreaStandard: { input: areaStandardInput, output: standardSaveResult },
   readInStep: { input: z.object({}).strict(), output: inStepView },
-  listProjects: { input: listInput, output: pageSchema },
   listAreas: { input: areaListInput, output: areaPageSchema },
   createProject: { input: createProjectInput.or(createLocalProjectInput), output: createProjectResult },
   associate: { input: z.object({ threadId: z.string().min(1).max(128), project: reference.nullable() }).strict(), output: z.null() },

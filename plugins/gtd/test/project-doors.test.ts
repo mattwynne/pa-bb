@@ -185,7 +185,7 @@ test('the inventory reads answer from the catalog', async t => {
   const { d, fence, home } = await catalog();
   t.after(() => d.dispose());
   const rpc = (method: string, input: unknown, signal?: AbortSignal) => answer(d, d.rpc(method, input, signal));
-  const page = await rpc('listProjects', { status: 'done' });
+  const page = await answer(d, d.tool('gtd_list_projects', { status: 'done' }, 'thr_caller'));
   assert.deepEqual([page.answer.projects, page.answer.coverage, page.answer.matchedProjects, page.logs], [[], 'complete', 0, []]);
   const areas = await rpc('listAreas', { limit: 1 });
   assert.deepEqual([areas.answer.areas.length, typeof areas.answer.nextCursor, areas.logs], [1, 'string', []]);
@@ -250,7 +250,6 @@ test('before the import every door says what it waits for', async t => {
   assert.deepEqual(await tool('gtd_create_project_note', { source, id: 'Projects/Q.md', text: '', operationId: operation() }), { answer: { state: 'blocked' }, logs: [] });
   assert.deepEqual(await tool('gtd_prefix_project_emoji', { source, id: 'x' }),
     { answer: { state: 'blocked', id: 'x', message: 'GTD import waiting (not started).' }, logs: [] });
-  assert.deepEqual(await rpc('listProjects', {}), { answer: { thrown: 'GTD import waiting (not started).' }, logs: ['warn GTD list unknown'] });
   assert.deepEqual(await tool('gtd_list_projects', {}), { answer: { isError: true, answer: importWaiting }, logs: ['warn GTD list unknown'] });
   assert.deepEqual(await rpc('listAreas', {}), { answer: { thrown: 'GTD import waiting (not started).' }, logs: ['warn GTD areas unknown'] });
   assert.deepEqual(await tool('gtd_list_areas', {}), { answer: { isError: true, answer: importWaiting }, logs: ['warn GTD areas unknown'] });

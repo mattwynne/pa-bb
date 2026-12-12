@@ -32,7 +32,6 @@ test('host registers the GTD tools and CLI help, validation, listing and RPC sha
     const cli = await harness.behavior.runCli(['projects', '--json']); assert.equal(cli.exitCode, 0); assert.equal(JSON.parse(cli.stdout!).totalProjects, 1);
     const text = await harness.behavior.runCli(['projects']); assert.match(text.stdout!, /Active \(1\)/); assert.match(text.stdout!, /Test project/);
     const tool = await harness.behavior.callAgentTool('gtd_list_projects', {}); assert.ok(typeof tool !== 'string'); assert.equal(tool.isError, undefined); assert.equal(JSON.parse((tool.content[0] as any).text).totalProjects, 1);
-    const rpc = await harness.behavior.callRpc('listProjects', {}) as any; assert.equal(rpc.totalProjects, 1);
   }
 });
 test('Area mentions and detail links preserve exact hard-to-guess IDs and recheck availability', async t => {

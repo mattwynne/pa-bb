@@ -59,10 +59,6 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
     }
   }
   return { readActions: actions.read, actionPorts, actions: { ...actions, threads }, rpc: {
-      async listActions(input, context) {
-        const result = await noteRead(input.kind, () => actions.readNote(input, context.experimental_signal));
-        return result.actions.map(({ text, status }) => ({ text, status }));
-      },
       readNoteActions: (input, context) => noteRead(input.kind, () => actions.readNote(input, context.experimental_signal)),
       changeNoteAction: ({ operationId, change, ...input }, context) =>
         noteChange(() => actions.change({ ...input, ...change }, context.experimental_signal, operationId, true)),

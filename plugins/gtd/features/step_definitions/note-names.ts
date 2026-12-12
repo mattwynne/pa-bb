@@ -159,7 +159,7 @@ Given('the note {string} was already called {string} when GTD started taking in 
 
 Then('GTD calls the Project {string} in every list', async function (this: NameWorld, title: string) {
   assert.equal(row(this, this.current).title, title);
-  const { projects } = await this.installation!.rpcCall('listProjects', { status: 'all' }) as { projects: { id: string; title: string }[] };
+  const { projects } = await this.installation!.tool('gtd_list_projects', { status: 'all' }) as { projects: { id: string; title: string }[] };
   assert.deepEqual(projects.filter(project => project.id === this.current).map(project => project.title), [title]);
   const listed = await this.installation!.tool('gtd_list_projects', { status: 'all' }) as { projects: { id: string; title: string }[] };
   assert.deepEqual(listed.projects.filter(project => project.id === this.current).map(project => project.title), [title]);

@@ -94,7 +94,7 @@ Then('{string} is a child Area of {string} with {string} filed in it', async fun
   const found = areas.find(area => area.title === child), home = areas.find(area => area.title === parent);
   assert.ok(found && home);
   assert.equal(found.parentId, home.id);
-  const { projects } = await this.installation!.rpcCall('listProjects', { status: 'all' }) as { projects: { title: string; areaIds: string[] }[] };
+  const { projects } = await this.installation!.tool('gtd_list_projects', { status: 'all' }) as { projects: { title: string; areaIds: string[] }[] };
   assert.deepEqual(projects.find(project => project.title === title)?.areaIds, [found.id]);
 });
 const area = async (world: ContextsWorld, title: string) => {

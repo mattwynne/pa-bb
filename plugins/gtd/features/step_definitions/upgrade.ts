@@ -36,7 +36,7 @@ function installation(world: UpgradeWorld, options?: InstallationOptions) {
   vault.links.set('thread-1', 'Projects/Active/Paint the fence.md');
 }
 async function listed(world: UpgradeWorld): Promise<Listed[]> {
-  const result = await world.installation.rpcCall('listProjects', { status: 'all' }) as { projects: Listed[] };
+  const result = await world.installation.tool('gtd_list_projects', { status: 'all' }) as { projects: Listed[] };
   // GTD files Projects by Area ID; these scenarios name each Area by its note.
   const { areas } = await world.installation.rpcCall('listAreas', {}) as { areas: { id: string; notePath: string }[] };
   const path = new Map(areas.map(area => [area.id, area.notePath]));
@@ -190,7 +190,7 @@ Then('it shows its relationships and correspondence', async function (this: Upgr
   assert.equal(JSON.stringify(listed).includes('Paint quote'), true, JSON.stringify(listed));
 });
 Then('it can be opened in Obsidian', async function (this: UpgradeWorld) {
-  const result = await this.installation.rpcCall('listProjects', { status: 'all' }) as { source: any; projects: Listed[] };
+  const result = await this.installation.tool('gtd_list_projects', { status: 'all' }) as { source: any; projects: Listed[] };
   const project = result.projects.find(item => item.id === this.opened.id) as Listed & { notePath?: string };
   const current = [...this.installation.notes.keys()].find(path => this.installation.notes.get(path)!.includes(this.opened.id));
   assert.ok(current && project.notePath === current, `${project.notePath} ${current}`);
@@ -431,7 +431,7 @@ Then('every Area is served from GTD with an Area ID, the nested note as a child 
   });
 Then('Projects are filed by Area ID', async function (this: UpgradeWorld) {
   const ids = new Set((await areasOf(this)).map(area => area.id));
-  const { projects } = await this.installation.rpcCall('listProjects', { status: 'all' }) as { projects: Listed[] };
+  const { projects } = await this.installation.tool('gtd_list_projects', { status: 'all' }) as { projects: Listed[] };
   for (const project of projects) for (const id of project.areaIds ?? []) assert.ok(ids.has(id), id);
   assert.deepEqual((await listed(this)).find(project => project.title === 'Paint the fence')?.areaIds, ['Areas/Home/Garden.md']);
 });

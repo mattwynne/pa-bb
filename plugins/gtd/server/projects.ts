@@ -171,7 +171,6 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
       },
       createProject: (input, context) => operations.create('id' in input ? { ...input, areaId: input.id } : input, context.experimental_signal),
       listAreas: (input, context) => listAreas(input, context.experimental_signal, 'rpc'),
-      listProjects: (input, context) => list(input, context.experimental_signal, 'rpc'),
   } satisfies Partial<Handlers> };
 }
 export type ProjectSurface = ReturnType<typeof projectSurface>;

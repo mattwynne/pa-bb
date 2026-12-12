@@ -47,9 +47,7 @@ async function shutdownAnswers() {
     answers[name] = logs.length ? { answer: value, logs } : value;
   };
   const rpc = (method: string, input: unknown) => call(method, d.rpc(method, input));
-  const plugin = (method: string, input: unknown) => call(method, d.plugin(method, input));
   const tool = (name: string, input: unknown) => call(name, d.tool(name, input));
-  await plugin('listActions', P);
   // Actions.
   await rpc('readNoteActions', P);
   await rpc('changeNoteAction', { ...P, operationId: randomUUID(), change: { operation: 'add', text: 'Buy brushes' } });
@@ -69,7 +67,6 @@ async function shutdownAnswers() {
   await rpc('changeProject', { source, id: fence, change: { kind: 'rename', name: 'Paint it' } });
   await rpc('createProject', { source, name: 'Wash the car', operationId: randomUUID() });
   await rpc('createProject', { source, areaId: home, name: 'Wash the dog', operationId: randomUUID() });
-  await rpc('listProjects', {});
   await rpc('listAreas', {});
   await rpc('inventoryRevision', null);
   await rpc('resolveProjectReference', { source, id: fence });
@@ -128,7 +125,6 @@ test('after shutdown begins, each door answers as it does today', async () => {
   assert.deepEqual([projects.coverage, projects.totalProjects, areas.coverage, areas.totalAreas], ['complete', 2, 'complete', 1]);
   assert.match(inventoryRevision, /^[0-9a-f-]{36}:\d+$/);
   assert.deepEqual(rest, {
-    listActions: { thrown: 'Could not load this Project’s actions. Open it from the GTD list.' },
     // Actions.
     readNoteActions: { thrown: 'Could not load this Project’s actions. Open it from the GTD list.' },
     changeNoteAction: { outcome: 'not_saved', reason: 'unavailable' },
@@ -145,7 +141,6 @@ test('after shutdown begins, each door answers as it does today', async () => {
     gtd_start_action_thread: { isError: true, answer: workflow },
     // Projects and Areas.
     changeProject: cancelled, createProject: cancelled,
-    listProjects: { answer: cancelled, logs: ['warn GTD list cancelled'] },
     listAreas: { answer: cancelled, logs: ['warn GTD areas cancelled'] },
     resolveProjectReference: fence, resolveAreaReference: home, browseInventory: cancelled,
     // Refused before anything was done: the words say so, with no line.

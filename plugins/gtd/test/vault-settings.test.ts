@@ -190,10 +190,11 @@ test('action conversion creates in the owning Area before removing the versioned
       assert.equal(result.state, expected, scenario);
       // The conversion is saved in GTD; the vault is not written.
       assert.equal(installation.writes.length, writes);
-      const open = async () => (await rpc('listActions', { kind: 'area', source: 'vault', id: areaId }) as { text: string; status: string }[])
+      const open = async () => (await rpc('readNoteActions', { kind: 'area', source: 'vault', id: areaId }) as { actions: { text: string; status: string }[] }).actions
         .filter(row => row.status !== 'done').map(row => row.text);
       if (expected === 'converted') {
-        const created = (await rpc('listProjects', { status: 'all' }) as { projects: { id: string; title: string; areaIds?: string[] }[] })
+        const listing = await host.harness.behavior.callAgentTool('gtd_list_projects', { status: 'all' }) as { content: { text: string }[] };
+        const created = (JSON.parse(listing.content[0].text) as { projects: { id: string; title: string; areaIds?: string[] }[] })
           .projects.find(project => project.id === result.id);
         assert.equal(created?.title, 'Pack workshop tools');
         assert.deepEqual(created?.areaIds, [areaId]);

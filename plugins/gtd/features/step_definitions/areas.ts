@@ -115,7 +115,7 @@ When('an agent creates the Project {string} in {string} and adds the Action {str
     assert.equal(added.outcome, 'saved_in_gtd', JSON.stringify(added));
   });
 Then('{string} is listed for {string}', async function (this: AreaWorld, action: string, title: string) {
-  const { projects } = await this.installation!.rpcCall('listProjects', { status: 'all' }) as { projects: { id: string; title: string }[] };
+  const { projects } = await this.installation!.tool('gtd_list_projects', { status: 'all' }) as { projects: { id: string; title: string }[] };
   const { id } = projects.find(project => project.title === title)!;
   const { actions } = await this.installation!.tool('gtd_list_actions', { source: 'vault', id, kind: 'project' });
   assert.deepEqual(actions.map((row: { text: string }) => row.text), [action]);
