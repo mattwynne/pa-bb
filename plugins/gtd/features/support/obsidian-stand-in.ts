@@ -92,7 +92,6 @@ export async function answer(vault: StandInVault, method: string, input: any): P
   const fingerprint = sha('synthetic vault');
   switch (method) {
     case 'vaultLocations': return { vaults: [{ id: vault.vaultId, root: '', name: vault.name }], incomplete: false };
-    case 'vaultDirectoryEvidence': return { fingerprint, legacyPending: false };
     case 'gtdOwnershipScope': return { state: 'granted', fingerprint };
     case 'gtdOwnershipEvidence': return { fingerprint, pending: false, ...(input.requireAreaIdentityExclusions && { areaIdentityExclusions: true }) };
     case 'inventoryRevision': {

@@ -6,7 +6,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { answer, type StandInVault } from '../features/support/obsidian-stand-in.ts';
 
-const methods = ['vaultLocations', 'vaultDirectoryEvidence', 'gtdOwnershipScope', 'gtdOwnershipEvidence', 'inventoryRevision', 'createFolder',
+const methods = ['vaultLocations', 'gtdOwnershipScope', 'gtdOwnershipEvidence', 'inventoryRevision', 'createFolder',
   'vaultInventory', 'movePath', 'createNote', 'noteEvidence', 'noteSaveReceipt', 'readNoteSection', 'readPerson', 'readSectionTask',
   'savePersonAvatar', 'savePersonBio', 'writeNoteSection', 'writeProperties'];
 type Options = { vault: string; state: string; vaultId: string; name: string };
