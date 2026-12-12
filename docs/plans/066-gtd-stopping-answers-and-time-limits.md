@@ -71,6 +71,7 @@ An unsnooze, an archive and an Area Standard save made while GTD stops do not ne
   - No signal: `threads.spawn` (thread starts, bio research, Action naming), `projects.list` for thread starts, `threads.updatePluginMetadata` for links.
   - Caller only: the Done archive's `threads.list`, `threads.archive` and `threads.get`; link and start lookups' `threads.list` and `listPluginMetadata`; the suggestion read's `threads.get`; and `ui.requestInput` for the bio review, which must never be timed out.
   - Their own 5 seconds, not ended by stopping: the hidden research thread's stop and archive, and `gtdOwnershipScope`.
+  - **2026-12-12:** every one of these calls to BB, apart from `ui.requestInput` and the helpers' waits, now has a limit of its own in [074](074-gtd-time-limits-on-calls-to-bb.md).
 
 ## Calls without a limit
 
