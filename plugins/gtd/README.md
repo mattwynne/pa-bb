@@ -3,6 +3,7 @@
 Browse personal Areas, projects and linked BB conversations, independently of BB coding projects. The first backend uses a connected Obsidian vault. Inventories are read-only.
 
 See the [GTD vision](docs/vision.md) for the interface direction and research behind it.
+See the [GTD design heuristics](docs/design-heuristics.md) for how GTD treats Obsidian as a view of its model.
 
 ## Setup
 

@@ -134,7 +134,7 @@ These screenshots show the installed plugins in BB with **example accounts and v
 
 - [Contributing](CONTRIBUTING.md) — local-path development with stock BB: edit → reload → try → commit/push, tests and shared UI workflow.
 - [Vision](docs/vision.md) and [roadmap](docs/roadmap.md) — where the project is heading.
-- [Product design heuristics](docs/design-heuristics.md) — one model, everything else a view of it.
+- [Product design heuristics](docs/design-heuristics.md) — rules of thumb for product decisions across plugins.
 - [Plans and findings](docs/plans/README.md) — implementation history and verification evidence.
 - [Docker deployment](docker/README.md) — build, run, persistent storage and updates.
 - [Host provisioning](provisioning/README.md) — Linux dependency requirements and Ansible application setup.
