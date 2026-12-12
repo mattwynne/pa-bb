@@ -4,7 +4,7 @@
 
 The owner's direction: "When I move a Project's note into another status folder in Obsidian, the Project's status changes in GTD, so I can do a review by dragging notes around."
 
-Before this slice, GTD found a moved Project note by its ID and moved it back to the folder its status said, with no notice: the owner's move was silently undone. Now the folder is the status. GTD takes a move in through the same commands and operation its pages use. A move into Done is the Done button, linked BB threads included, but only after two looks a minute apart. Where GTD cannot take a move in, it says so.
+Before this slice, GTD found a moved Project note by its ID and moved it back to the folder its status said, with no notice: the owner's move was silently undone. Now the folder is the status. GTD takes a move in through the same commands and operation its pages use. A move into Done is the Done button, linked BB threads included, but only after two looks a minute apart. Where GTD cannot take a move in, it says so. Since [plan 076](076-gtd-a-note-moved-into-done-runs-the-done-button.md), a move into Done runs the page's Done exactly, running threads included, and a note back in Done after a reopen is taken in like any other.
 
 Not in this slice: new Project notes, the Relationships table, new or renamed Area notes and notes moved out of the Projects folder are still not taken in. Tools, RPC, CLI and pages are unchanged. The out-of-step view has new words. `gtd_read_in_step`'s description names moves of the note into a status folder among the replaced edits it lists.
 
@@ -16,7 +16,7 @@ The rules from the owner's example map of 11 December, with his answers.
 2. **Out of Deferred means Active now** ("Make it Active now"), and the defer date comes off the note. Dragged from Deferred to Someday or Done, it gets that status and the date comes off.
 3. **Out of Done means reopened,** the same as the page's Reopen.
 4. **Into Done is the Done button** ("Yes, same as the Done button"). The Project is marked Done by the operation the page's Done uses, which archives its linked BB threads. A thread no longer linked is left open.
-   - **One difference from the button:** a thread with a running turn is left open. The page's Done archives it; a move into Done does not, because nobody is at the keyboard when a file move triggers it.
+   - ~~**One difference from the button:** a thread with a running turn is left open.~~ **Replaced on 12 December 2026 by [plan 076](076-gtd-a-note-moved-into-done-runs-the-done-button.md):** a move into Done runs the page's Done through the same call, so a thread with a running turn is archived too, as the button does.
    - Before anything is archived, the note must be seen in the Done folder on two looks at least a minute apart, and the Project must not already be Done. The first look is kept in memory only, so the first pass after any reload archives nothing.
 5. **Into Deferred with no date defers until tomorrow** ("Default to tomorrow"). GTD writes the date into the note, and the Project wakes on that day. A future date in the note is kept. A date GTD cannot read, today's date or a date that has passed gives tomorrow. "Tomorrow" is by the clock and timezone GTD uses to wake deferred Projects.
 6. **The folder of supplementary notes follows the note.** It is never merged into a folder already at the new place: that holds the Project with the existing `destination_occupied` words.
@@ -31,7 +31,9 @@ The rules from the owner's example map of 11 December, with his answers.
 9. **A copy is not a move.** Two notes declaring one Project ID change no status, and the existing `duplicate_id` hold stands.
 10. **A folder renamed around the note is not a move.** GTD takes a move in only if the folder it last knew the note in still exists: where a held pass last found the note, or else where GTD last put it. Otherwise it holds the note with `status_folder_renamed`. The hold is logged once per pass, as a count.
 11. **A difference from before waits.** A note that was already in another folder than its status when GTD started taking in moves is held with `note_differs_status`, and both sides are left alone. The hold ends when the note is moved again or the status is changed in GTD. The owner's data had no such note.
-12. **A note found in Done again after the Project was reopened is held** with `status_replaced`, because it may be an old copy come back, and a wrong Done archives threads. Nothing is marked Done and nothing is archived. This was added after the review (finding 1) and narrowed at checkpoint 2; see [Review](#review).
+12. **Replaced on 12 December 2026 by [plan 076](076-gtd-a-note-moved-into-done-runs-the-done-button.md):** a note found in Done again after the Project was reopened is a move into Done like any other, marked Done after two looks a minute apart. The rule below, kept as the record, no longer holds; a `status_replaced` hold an earlier build stored is cleared when GTD starts.
+
+    Before plan 076: **a note found in Done again after the Project was reopened is held** with `status_replaced`, because it may be an old copy come back, and a wrong Done archives threads. Nothing is marked Done and nothing is archived. This was added after the review (finding 1) and narrowed at checkpoint 2; see [Review](#review).
     - "Reopened" means the note left Done while GTD last had it there, by any route: GTD moved it out after a reopen in GTD, GTD took in a move out of Done, or he moved it out after a reopen in GTD before GTD did.
     - It applies to Done only. In every other folder, a note found again in the folder GTD moved it out of is a move and is taken in. Dragging a note back to where it was is the most ordinary move there is, and a wrong take-in there is a status change he can see and undo.
     - The memory ends at the Project's next status change, made on either side. A Project reopened in GTD, dragged to Someday, then dragged to Done is marked Done and its threads archived.
@@ -41,8 +43,8 @@ The rules from the owner's example map of 11 December, with his answers.
 
 - `note_differs_status`: "The project note was in a different folder from the project's status before GTD took in notes moved in Obsidian. GTD keeps the project's status and leaves the note where it is until the note is moved again in Obsidian or the project's status is changed in GTD."
 - `status_folder_renamed`: "The folder the project note is in was renamed in Obsidian, so GTD did not take it as a move and changed no status. GTD leaves the note where it is until the folder is renamed back, the note is moved to a status folder, or the project's status is changed in GTD."
-- `status_replaced`: "The project note is back in the Done folder after the project was reopened, which may be an old copy of the note. GTD keeps the project open and leaves the note where it is until the project is marked Done in GTD, if that is what is meant, or the note is moved out of the Done folder."
-- The `status` field of a replaced edit: "GTD moved the project note out of the *Someday* folder, because its own change to the project's status came later. To make the project *Someday*, change its status in GTD."
+- `status_replaced` (removed by plan 076): "The project note is back in the Done folder after the project was reopened, which may be an old copy of the note. GTD keeps the project open and leaves the note where it is until the project is marked Done in GTD, if that is what is meant, or the note is moved out of the Done folder."
+- The `status` field of a replaced edit: "GTD moved the project note out of the *Someday* folder, because its own change to the project's status came later. To make the project *Someday*, change its status in GTD or move the note to the *Someday* folder again." (The last clause was added by plan 076.)
 
 ## How it works
 
@@ -63,7 +65,7 @@ The rules from the owner's example map of 11 December, with his answers.
   - Linked threads are archived after two looks a minute apart.
   - The first look changes nothing and shows nothing.
   - Nothing is archived on the first look after GTD is reloaded.
-  - A thread with a running turn stays open, and so does a thread no longer linked.
+  - A thread with a running turn stays open, and so does a thread no longer linked. (Since plan 076, a thread with a running turn is archived, as the button does.)
   - A Project already Done archives nothing more.
 - **Into Deferred:** with no date, until tomorrow, written to the note and woken then. A future date is kept. Words GTD cannot read as a date ("next spring"), today's date or a passed date give tomorrow, with nothing shown.
 - **The folder follows:** it moves beside the note. A folder of the owner's already there is never merged into, and the hold says why.
@@ -78,7 +80,7 @@ The rules from the owner's example map of 11 December, with his answers.
   - A note dragged into another Project's folder of supplementary notes is shown as missing, as before.
 - **Later wins:** GTD's Done after the owner's drag stands and the move is listed; the owner's drag after GTD's Done stands.
 - **A copy is not a move:** a copy in Done changes nothing and archives nothing.
-- **Back in Done after a reopen:**
+- **Back in Done after a reopen** (since plan 076 these end Done with the thread archived, and the scenario that marked a held Project Done in GTD is gone):
   - Reopened in GTD, then found in Done again: held, nothing archived.
   - Dragged out of Done and back again: held, nothing archived.
   - Reopened in GTD, dragged to Someday, then dragged to Done: Done, with its thread archived.
@@ -139,11 +141,11 @@ Non-test GTD source is 17,440 lines, against 17,161 at the slice's base (+279), 
 ## Known gaps
 
 - **"Later" is the order in which changes reached GTD,** as in plan 058. A move from a device that syncs late wins over a GTD change made after it.
-- **A note dragged back into Done after the Project was reopened is held, not taken in** (`status_replaced`), even when he means it. That covers both a reopen in GTD and a drag out of Done. Marking it Done in GTD, or moving it out of Done, clears the hold. This is the price of the old-copy guard. Old copies landing in any other folder are taken in as moves.
+- ~~A note dragged back into Done after the Project was reopened is held, not taken in.~~ Since plan 076 it is taken in, and an old copy landing alone in Done after a reopen is too; see [plan 076](076-gtd-a-note-moved-into-done-runs-the-done-button.md#what-still-protects-him-from-an-old-copy).
 - **The folder-rename guard reads only whether the old folder is still listed:**
   - A rename that syncs in pieces, with the old folder removed last, can be taken as a move. For Done, the second look a minute later decides again and holds it. For another status, it needs a folder renamed to a status name that has no folder yet.
   - A note dragged out of a folder that he then deletes before GTD looks is held with the "folder renamed" words, although it was a move.
-- **An old copy restored into Done after the Project's status changed again is taken in as a move.** For example, the Project is reopened, then made Someday, then an offline device's copy comes back in Done and he deletes the newer copy. The same goes for a restore from Obsidian's trash, iCloud's Recently Deleted or a backup. The reopen memory has ended, so the Project is marked Done and its threads archived. Projects reopened before this slice start with no memory, which is the same case.
+- **An old copy restored into Done is taken in as a move.** For example, an offline device's copy comes back in Done and he deletes the newer copy, or he restores one from Obsidian's trash, iCloud's Recently Deleted or a backup. The Project is marked Done and its threads archived. Before plan 076 this was so only once the Project's status had changed again after a reopen.
 - **His own folder renamed to a Done name before GTD looks.** If he drags a note into a new folder of his own and names it "Completed" before GTD's next look, about once a minute, GTD never saw the note there. It takes the rename as a move into Done.
 - **A sync that stops part-way can leave the old folder listed** past both looks. The folder-rename guard then sees no rename. If the old folder goes before the second look, that look holds instead.
 - **A note moved into Done by anything other than the owner** is taken in the same way, for example an agent using the Obsidian plugin's note move. GTD cannot tell who moved a note. A folder of his own named "Completed" or "done" is a Done folder.
