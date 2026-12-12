@@ -192,9 +192,10 @@ export function todoLook() {
     /**
      * After the minute's batch, for one picked note: the version the delivery read, if any, whether the batch reached it,
      * and the hold it has now. Not reached, or Obsidian did not answer before GTD read it: queued again for the next
-     * minute, unless it was queued without a comparison, which is left to the rotation. Read and held for a reason another read can clear: queued again for the next look, where it is read
-     * without settling again, once; held so a second time in a row, it is left. Otherwise its version is looked at, and a
-     * held note remembers the TODO section the delivery read, or the one queued when it held before reading.
+     * minute; read and not answered, a note queued without a comparison is left to the rotation. Read and held for a
+     * reason another read can clear: queued again for the next look, where it is read without settling again, once; held
+     * so a second time in a row, it is left. Otherwise its version is looked at, and a held note remembers the TODO
+     * section the delivery read, or the one queued when it held before reading.
      */
     afterRead(generation: string, found: Queued, read: { version?: string; section?: string; reached: boolean; hold?: string }) {
       if (!read.version && (read.hold === 'unavailable' || !read.reached)) {
