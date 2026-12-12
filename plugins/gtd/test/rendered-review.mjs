@@ -1128,7 +1128,8 @@ try {
         assert.equal(await editor.evaluate(el => el === document.activeElement), true);
         await profile.getByRole('button', { name: 'Close' }).press('Enter');
         await profile.getByRole('button', { name: 'Draft bio' }).waitFor();
-        assert.equal(await draftBio.evaluate(el => el === document.activeElement), true);
+        // Close moves focus on the next frame.
+        await page.waitForFunction(() => document.activeElement?.textContent === 'Draft bio', null, { timeout: 5000 });
       }
       // Obsidian busy: nothing is saved, his text stays, and saving again saves exactly that text (Plan 071, 072). The busy
       // answer comes from the page's route, not from GTD; that GTD keeps the draft is proven by the node tests and scenarios.
