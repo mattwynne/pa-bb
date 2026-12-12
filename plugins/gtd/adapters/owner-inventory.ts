@@ -21,8 +21,8 @@ export const isDeclaredAreaId = (value: unknown): value is string => typeof valu
 export const stableProjectId = z.string().refine(id => id.startsWith('project-') && z.uuid().safeParse(id.slice(8)).success);
 const inventoryLimit = 2000;
 const inventoryMaxAge = 5 * 60_000;
-const guardEvidence = z.object({ fingerprint: noteEvidence.shape.hash, pending: z.boolean() });
-const areaGuardEvidence = guardEvidence.extend({ areaIdentityExclusions: z.literal(true) });
+export const guardEvidence = z.object({ fingerprint: noteEvidence.shape.hash, pending: z.boolean() });
+export const areaGuardEvidence = guardEvidence.extend({ areaIdentityExclusions: z.literal(true) });
 /** A note found fit to become an owner's: its binding, its TODO section and the Actions in it. */
 export type Review = { binding: Binding; note: NoteSnapshot; values: ActionValues[];
   identityRevision: string };

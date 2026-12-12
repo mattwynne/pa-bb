@@ -20,7 +20,7 @@ export type Selected = Pick<Binding, 'source' | 'root' | 'projectsFolder' | 'are
 export type ScopeAccess = string | null | undefined;
 export const scopeOf = ({ source, root, projectsFolder, areasFolder }: Selected) => ({ source, root, projectsFolder, areasFolder });
 
-const scopeEvidence = z.discriminatedUnion('state', [
+export const scopeEvidence = z.discriminatedUnion('state', [
   z.strictObject({ state: z.literal('granted'), fingerprint: noteEvidence.shape.hash }), z.strictObject({ state: z.literal('denied') }),
 ]);
 

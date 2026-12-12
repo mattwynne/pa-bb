@@ -32,7 +32,7 @@ export type NoteEditLook = {
   passed(): void;
 };
 /** Obsidian's count of changes under the Projects and Areas folders, kept by its desktop watch; null when it cannot say. */
-const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
+export const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
 type Registered = ReturnType<typeof productionActionRegistry>;
 type Log = { info(message: string): void; warn(message: string): void };
 

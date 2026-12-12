@@ -26,7 +26,7 @@ const vaultStatus = z.object({
     vaultId: vaultIdSchema, name: z.string().nullable(), cloudConnected: z.boolean(), enabled: z.boolean(),
     phase: z.string().max(64), lastSuccess: z.string().nullable(), failure: z.string().max(128).nullable(),
 });
-const inventorySchema = z.object({
+export const inventorySchema = z.object({
   source: vaultStatus,
   notes: z.array(z.object({
     path: relativeFolder, properties: z.record(z.string(), z.unknown()), malformed: z.boolean(),
@@ -80,10 +80,11 @@ export function vaultRpc(sdk: BbPluginApi['sdk'], method: string, input: RpcInpu
 }
 const vaultSelection = (id: string, root: string) => root ? `${id}/${root}` : id;
 
-export async function vaultOptions(sdk: BbPluginApi['sdk'], signal: AbortSignal = AbortSignal.timeout(10000)) {
-  const schema = z.object({ vaults: z.array(z.object({ id: vaultIdSchema, root: z.string().max(1024), name: z.string().max(240) })),
+/** GTD's check of Obsidian's answer to `vaultLocations`. */
+export const vaultLocationsReply = z.object({ vaults: z.array(z.object({ id: vaultIdSchema, root: z.string().max(1024), name: z.string().max(240) })),
     incomplete: z.boolean(), inventoryCorrelation: z.literal(true).optional() });
-  const value = schema.parse(await vaultRpc(sdk, 'vaultLocations', null, signal));
+export async function vaultOptions(sdk: BbPluginApi['sdk'], signal: AbortSignal = AbortSignal.timeout(10000)) {
+  const value = vaultLocationsReply.parse(await vaultRpc(sdk, 'vaultLocations', null, signal));
   return { ...value, vaults: value.vaults.map(v => ({ ...v, selection: vaultSelection(v.id, v.root) })) };
 }
 type VaultChoices = Awaited<ReturnType<typeof vaultOptions>>;
@@ -234,7 +235,9 @@ export function personEntry(note: { properties: Record<string, unknown>; malform
   return { id: note.properties.id === undefined ? null : value(note.properties.id) ?? 'unreadable',
     contact: contact && contact.length <= 256 ? contact : null };
 }
-const personEvidence = z.object({
+/** GTD's check of Obsidian's answer to a People note's version read. */
+export const noteVersionReply = z.object({ hash: z.string() }).loose().nullable();
+export const personEvidence = z.object({
   hash: z.string().regex(/^[a-f0-9]{64}$/), properties: z.record(z.string(), z.unknown()),
   references: z.array(pageUrl).max(16).optional(),
   avatar: personAvatar.nullable(), avatarUnavailable: z.literal(true).optional(),
@@ -294,7 +297,7 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSourc
   }
 
   async noteVersion(path: string, signal: AbortSignal) {
-    const note = z.object({ hash: z.string() }).loose().nullable()
+    const note = noteVersionReply
       .parse(await vaultRpc(this.sdk, 'noteEvidence', { vaultId: this.config.vaultId, path, reportMissing: true }, signal));
     return note?.hash ?? null;
   }

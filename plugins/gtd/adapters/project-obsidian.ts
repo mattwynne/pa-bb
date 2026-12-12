@@ -766,7 +766,11 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
       failed + areasFailed === 0 };
 }
 
-const moveReply = z.object({ outcome: z.string() });
+export const moveReply = z.object({ outcome: z.string() });
+/** GTD's checks of Obsidian's answers to `createNote` and a projected section's `writeNoteSection`, `createFolder`, and a checked section read. */
+export const replyWithReason = moveReply.extend({ reason: z.string().optional() });
+export const folderReply = z.object({ outcome: z.enum(['created', 'exists', 'occupied', 'not_created', 'uncertain']) });
+export const checkedSectionEvidence = noteEvidence.extend({ section: z.string().max(16000) });
 /** The projection's vault boundary over the Obsidian plugin. */
 export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: string): ProjectVault {
   // A note with an unresolved sync conflict is held for that reason, not as unavailable.
@@ -789,7 +793,7 @@ export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: str
       if (reply.outcome !== 'moved_locally_pending_sync') throw new ProjectionHold(reply.outcome === 'not_moved' ? 'move_refused' : 'uncertain');
     },
     async create(path, text, signal) {
-      const reply = moveReply.extend({ reason: z.string().optional() }).parse(
+      const reply = replyWithReason.parse(
         await rpc('createNote', { vaultId: source, path, text, operationId: noteOperationId() }, signal));
       // Obsidian refuses a create both where a file is and where the name has an unresolved sync conflict; a read tells
       // them apart, and itself holds a sync conflict as one.
@@ -801,7 +805,7 @@ export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: str
     async createFolder(path, signal) {
       let reply;
       try {
-        reply = z.object({ outcome: z.enum(['created', 'exists', 'occupied', 'not_created', 'uncertain']) })
+        reply = folderReply
           .parse(await vaultRpc(sdk, 'createFolder', { vaultId: source, path, operationId: noteOperationId() }, signal));
       } catch (error) {
         signal.throwIfAborted();
@@ -825,7 +829,7 @@ export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: str
         const evidence = await rpc('noteEvidence', { vaultId: source, path, requireUnconflicted: true, reportMissing: true,
           requiredSection: heading, allowMissingSection: true }, signal);
         if (evidence === null) return null;
-        const note = noteEvidence.extend({ section: z.string().max(16000) }).parse(evidence);
+        const note = checkedSectionEvidence.parse(evidence);
         return { hash: note.hash, text: note.section };
       } catch (error) {
         // Obsidian names no category for a refused read. A note it still reads whole has sections it cannot read exactly.
@@ -836,7 +840,7 @@ export function obsidianVault(sdk: BbPluginApi['sdk'], source: string, root: str
     },
     async writeSection(path, heading, text, expectedHash, signal) {
       // The TODO section must come through any other section's write unchanged.
-      const reply = moveReply.extend({ reason: z.string().optional() }).parse(await rpc('writeNoteSection', { vaultId: source, path,
+      const reply = replyWithReason.parse(await rpc('writeNoteSection', { vaultId: source, path,
         heading, text, expectedHash, operationId: noteOperationId(), preserveTodo: true }, signal));
       if (reply.outcome !== 'saved_locally_pending_sync') throw new ProjectionHold(reply.outcome !== 'not_saved' ? 'uncertain'
         : reply.reason === 'invalid_section' ? 'section_refused' : 'save_refused');

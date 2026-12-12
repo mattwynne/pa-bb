@@ -124,8 +124,9 @@ test('settings validation rejects traversal and survives reload; plugin imports 
   } finally { await host.harness.lifecycle.dispose(); }
   const scan = await experimental_scanPublicSdkOnly(new URL('../', import.meta.url).pathname, {
     // One exception: the agreement check (test/obsidian-agreement/real-plugin.mjs, Plan 070) runs the real Obsidian plugin to
-    // check GTD's stand-in against it, so it imports that plugin's server. Nothing else may reach outside the package.
-    allow: [/^\.\.\/\.\.\/\.\.\/obsidian\/server\.ts$/, /^react$/, /^sonner$/, /^canvas-confetti$/, /^@testing-library\/react$/, /^playwright$/, /^@get-bb\/plugin-sdk\/testing$/, /^mdast-util-from-markdown$/, /^ipaddr\.js$/, /^parse5$/, /^better-sqlite3$/, /^typescript$/, /^@cucumber\/cucumber$/],
+    // check GTD's stand-in against it, so it imports that plugin's server, and its contract to try each answer the contract
+    // allows against GTD's own checks (Plan 071). Nothing else may reach outside the package.
+    allow: [/^\.\.\/\.\.\/\.\.\/obsidian\/server\.ts$/, /^\.\.\/\.\.\/\.\.\/obsidian\/contract\.ts$/, /^react$/, /^sonner$/, /^canvas-confetti$/, /^@testing-library\/react$/, /^playwright$/, /^@get-bb\/plugin-sdk\/testing$/, /^mdast-util-from-markdown$/, /^ipaddr\.js$/, /^parse5$/, /^better-sqlite3$/, /^typescript$/, /^@cucumber\/cucumber$/],
   });
   assert.deepEqual(scan.violations, []);
   assert.deepEqual(scan.privateDependencies, []);

@@ -361,7 +361,9 @@ function counterView(value: string | null, last: { counter?: string | null }) {
 }
 
 export type Result = { steps: unknown[]; disk: Awaited<ReturnType<typeof snapshot>> };
-export async function runCase(side: Side, c: Case, ops: Map<string, string>, settle = 0): Promise<Result> {
+/** `answered` is told each answer as the plugin gave it, for GTD's own checks (Plan 071). */
+export async function runCase(side: Side, c: Case, ops: Map<string, string>, settle = 0,
+  answered: (call: string, input: Input, value: unknown) => void = () => {}): Promise<Result> {
   await side.reset(c.files ?? {}, c.folders ?? []);
   const context: Context = {
     // A note that is not there has no version: GTD would send the one it last read, here a stand-in for it.
@@ -388,7 +390,9 @@ export async function runCase(side: Side, c: Case, ops: Map<string, string>, set
       continue;
     }
     const input = typeof step.input === 'function' ? await step.input(context) : step.input;
-    steps.push({ [step.call]: view(step.call, input, await side.call(step.call, input), last) });
+    const outcome = await side.call(step.call, input);
+    if (!('error' in outcome)) answered(step.call, input, outcome.value);
+    steps.push({ [step.call]: view(step.call, input, outcome, last) });
   }
   return { steps, disk: await snapshot(side.directory) };
 }

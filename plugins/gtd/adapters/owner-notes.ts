@@ -23,7 +23,9 @@ export const sectionDigest = (note: NoteSnapshot) => digest([note.section, note.
 /** Whether a note's TODO section is the one GTD last read or wrote. */
 export const sectionAsRead = (row: Pick<Registry, 'baseline'>, note: NoteSnapshot) => note.section === row.baseline.text &&
   note.sectionNewline === row.baseline.newline && note.sectionMissing === row.baseline.missing;
-const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unwrap(), hash, previousHash: hash.nullable() });
+/** GTD's check of Obsidian's answer to `readSectionTask`. */
+export const sectionTask = z.object({ text: z.string().max(16000).nullable() });
+export const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unwrap(), hash, previousHash: hash.nullable() });
 
 export function ownerNotes({ rpc, access }: { rpc: ObsidianCall; access: Pick<VaultAccess, 'scope' | 'directory'> }) {
   const noteInput = ({ source, path }: Pick<Binding, 'source' | 'path'>) =>
@@ -60,7 +62,7 @@ export function ownerNotes({ rpc, access }: { rpc: ObsidianCall; access: Pick<Va
   const checkedIdentity = (binding: Registry, signal: AbortSignal) =>
     checkedNote(binding, signal, () => readIdentity(binding, signal));
   async function verifyNext(binding: Binding, note: NoteSnapshot, signal: AbortSignal) {
-    const { text } = z.object({ text: z.string().max(16000).nullable() }).parse(await rpc('readSectionTask',
+    const { text } = sectionTask.parse(await rpc('readSectionTask',
       { vaultId: binding.source, path: binding.path, heading: 'TODO' }, signal));
     // The provider reads the first open item for a section. Area browsing
     // applies its existing rule for which items count as Next Actions.
