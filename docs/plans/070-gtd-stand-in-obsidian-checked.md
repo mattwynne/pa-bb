@@ -78,6 +78,8 @@ Correcting 4 made 26 scenarios fail. Their steps typed an Area into the note unq
 
 Plan [058](058-gtd-note-area-and-defer-date-taken-in.md)'s Area-typed-into-a-note behaviour holds for the form the Properties panel writes. A bare unquoted link typed into the note's source makes the whole note unreadable to Obsidian's plugin, and GTD holds it. While held, GTD's out-of-step view gives the words for a note whose ID or place does not match. It does not name the Area. Whether to support the bare form is the owner's decision; nothing was built for it.
 
+**2026-12-12:** since [071](071-gtd-true-words-when-obsidian-cannot-read-a-note.md), the out-of-step view and every other place that gives a reason for such a note say that Obsidian cannot read the properties at the top of the note, and that he should correct them in Obsidian.
+
 With a conflict copy beside a note, GTD asks Obsidian about the note each minute while its change waits: about ten reads in five minutes in the scenario. That is reads only, and it ends when the copy is gone.
 
 **Candidate:** for a note moved aside by a conflict, GTD's checked reads get the code `conflict` and are held as a conflict. Its unchecked reads do not: the minute's version read, the note read in `adapters/obsidian.ts`, `readNoteSection`, `readSectionTask` and a property write get the plugin's sync-conflict message, which GTD's conflict test does not recognise, so GTD reads them as declined. The note is held, not lost, by a different route. The clean fix is for the Obsidian plugin to answer with a conflict code, which is outside this slice.
@@ -103,6 +105,7 @@ With a conflict copy beside a note, GTD asks Obsidian about the note each minute
 - **Obsidian's guarded and read-only modes.** Only the direct-access mode runs.
 - **BB's real RPC bridge.** Both sides run in the SDK's fake host; how BB itself carries a refusal is not checked.
 - **GTD's own reply checks.** The comparison keeps the fields GTD reads. It does not run GTD's strict reply schemas, which live in GTD source this slice does not change, so an extra field or an out-of-range value on both sides would pass. One such mismatch exists today, by reading: Obsidian's `savePersonBio` contract allows the reason `busy`, which GTD's bio-save reply check does not. No case produces it.
+  **2026-12-12:** checked since [071](071-gtd-true-words-when-obsidian-cannot-read-a-note.md). Every answer on both sides goes through GTD's own checks, and a contract-driven test tries each other answer the contract allows. GTD now accepts `busy`.
 - **The rendered reviews' stand-in plugin**, which only adds a folder load and save around the same answers; the agreement check calls that same code.
 
 ### Unconfirmed differences in the four Desktop calls, by reading
@@ -143,9 +146,9 @@ One difference this read found was this slice's own: the corrected stand-in refu
 ## Found and left
 
 - `adapters/guarded-writes.ts` still names `vaultDirectoryEvidence` in its list of read methods. GTD no longer calls it, and the stand-in no longer answers it. Left: it is GTD source outside this slice.
-- The out-of-step words for a note held for a bare-link Area (above).
-- Obsidian's `savePersonBio` may answer the reason `busy`, which GTD's bio-save reply check rejects (above). It predates this slice.
-- In GTD's node tests, a form the stand-in does not model fails the run, not the test: the run's exit code is set and the form is logged, while that test can show as passed. Scenarios fail on it directly.
+- The out-of-step words for a note held for a bare-link Area (above). **2026-12-12:** corrected in [071](071-gtd-true-words-when-obsidian-cannot-read-a-note.md).
+- Obsidian's `savePersonBio` may answer the reason `busy`, which GTD's bio-save reply check rejects (above). It predates this slice. **2026-12-12:** accepted in [071](071-gtd-true-words-when-obsidian-cannot-read-a-note.md).
+- In GTD's node tests, a form the stand-in does not model fails the run, not the test: the run's exit code is set and the form is logged, while that test can show as passed. Scenarios fail on it directly. **2026-12-12:** since [071](071-gtd-true-words-when-obsidian-cannot-read-a-note.md), it fails the node test that met it.
 
 ## Also fixed
 
