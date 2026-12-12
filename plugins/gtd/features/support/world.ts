@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import Database from 'better-sqlite3';
 import { After, setWorldConstructor, World, type IWorldOptions } from '@cucumber/cucumber';
+import { standInLimitsMet } from './installation.ts';
 import { actionApplication } from '../../application/actions.ts';
 import { projectCommands, type ProjectActions, type ProjectCommands, type ProjectOutcome, type ProjectState,
   type ProjectStore } from '../../application/projects.ts';
@@ -417,7 +418,7 @@ setWorldConstructor(GtdWorld);
 After(function (this: GtdWorld) {
   this.db?.close();
   rmSync(this.directory, { recursive: true, force: true });
-  // A form of note the stand-in does not model fails the scenario, whatever GTD made of it (Plan 070).
-  const limits = (this as { installation?: { standInLimits: string[] } }).installation?.standInLimits ?? [];
+  // A form of note the stand-in does not model fails the scenario, whatever GTD made of it, in any installation (Plan 070).
+  const limits = standInLimitsMet.splice(0);
   if (limits.length) throw new Error(limits.join('\n'));
 });

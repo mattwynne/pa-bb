@@ -6,9 +6,9 @@ Every proof of how the owner's edits reach GTD, and how GTD's changes reach his 
 
 ## What is checked
 
-`test/obsidian-agreement.test.ts`, part of `npm test`, runs 144 cases against both sides and compares them. Each case writes synthetic notes into a temporary folder, makes GTD's calls in order, and compares two things: each answer as GTD reads it, and the folder afterwards. An answer is compared only in the fields GTD reads. A refusal is compared by its code and by how GTD's own classifiers in `adapters/obsidian.ts` sort it: declined, conflict, or unknown method. A difference fails the test, unless `test/obsidian-agreement/pins.json` pins it with both answers and its reason. A pinned difference that changes also fails.
+`test/obsidian-agreement.test.ts`, part of `npm test`, runs 149 cases against both sides and compares them. Each case writes synthetic notes into a temporary folder, makes GTD's calls in order, and compares two things: each answer as GTD reads it, and the folder afterwards. An answer is compared only in the fields GTD reads. A refusal is compared by its code and by how GTD's own classifiers in `adapters/obsidian.ts` sort it: declined, conflict, or unknown method. A difference fails the test, unless `test/obsidian-agreement/pins.json` pins it with both answers and its reason. A pinned difference that changes also fails.
 
-It covers all 18 calls GTD makes to Obsidian: `noteEvidence` (84 cases), `writeNoteSection` (24), `readNoteSection` (16), `writeProperties` (16), `readPerson` (11), `readSectionTask` (11), `noteSaveReceipt` (7), `savePersonAvatar` (7), `createFolder` (5), `movePath` (5), `createNote` (4), `savePersonBio` (4), `gtdOwnershipScope` (3), `replayLocalMutation` (3), `vaultInventory` (2), `gtdOwnershipEvidence`, `inventoryRevision` and `vaultLocations` (1 each). Of the 144 cases, 129 agree, 6 are pinned differences, and 9 are not compared (see [What remains unchecked](#what-remains-unchecked)). The file runs in about 5 s.
+It covers all 18 calls GTD makes to Obsidian: `noteEvidence` (89 cases), `writeNoteSection` (24), `writeProperties` (19), `readNoteSection` (16), `readPerson` (11), `readSectionTask` (11), `noteSaveReceipt` (7), `savePersonAvatar` (7), `createFolder` (5), `movePath` (5), `createNote` (4), `savePersonBio` (4), `gtdOwnershipScope` (3), `replayLocalMutation` (3), `vaultInventory` (2), `gtdOwnershipEvidence`, `inventoryRevision` and `vaultLocations` (1 each). Of the 149 cases, 134 agree, 6 are pinned differences, and 9 are not compared (see [What remains unchecked](#what-remains-unchecked)). The file runs in about 5 s.
 
 ### Each rule the stand-in reimplements, and the cases that fail if it drifts
 
@@ -21,8 +21,8 @@ It covers all 18 calls GTD makes to Obsidian: `noteEvidence` (84 cases), `writeN
 | Layout of a new section (before TODO, or after it with no blank line; no final newline) | `write-section-before-todo`, `write-section-append-after-todo-at-end`, `write-section-after-todo-mid-note`, `write-section-no-final-newline`, `write-todo-no-heading`, `write-todo-no-heading-no-final-newline` |
 | Drafts containing headings or fences (refused as `invalid_section`) | `write-todo-draft-with-heading`, `write-todo-draft-lower-heading`, `write-section-draft-with-todo`, `write-section-draft-with-fence` |
 | Malformed properties (the note is refused, not guessed at) | `evidence-malformed-properties`, `properties-malformed`, `properties-form-malformed-flow`, `properties-form-malformed-quote`, `properties-form-duplicate-key`, `properties-form-bare-link`, `properties-form-bare-links-list`, `properties-form-flow-map`, `properties-form-nested-map`, `properties-form-bad-date`, `properties-form-tags-not-list`, `properties-form-unclosed-frontmatter` |
-| Property forms the owner's notes hold | `properties-form-quoted`, `-plain`, `-block-list`, `-inline-list`, `-empty`, `-empty-list-item`, `-numbers-booleans`, `-dates`, `-bad-defer-date`, `-comments`, `-nested-colon` |
-| Property writes (value replaced in place; lists; comments; a value below its key) | `properties-two`, `properties-none-before`, `properties-set-and-remove`, `properties-over-block-list`, `properties-remove-block-list`, `properties-set-list`, `properties-with-comment`, `properties-value-below-key`, `properties-bare-link`, `properties-stale`, `properties-missing-note` |
+| Property forms the owner's notes hold | `properties-form-quoted`, `-plain`, `-block-list`, `-inline-list`, `-empty`, `-empty-list-item`, `-numbers-booleans`, `-dates`, `-bad-defer-date`, `-comments`, `-hash-in-quotes`, `-comment-between-items`, `-nested-colon` |
+| Property writes (value replaced in place; lists; comments; a value below its key) | `properties-two`, `properties-none-before`, `properties-set-and-remove`, `properties-over-block-list`, `properties-remove-block-list`, `properties-set-list`, `properties-with-comment`, `properties-over-list-with-comments`, `properties-over-indented-list-with-comments`, `properties-over-hash-in-quotes`, `properties-value-below-key`, `properties-bare-link`, `properties-stale`, `properties-missing-note` |
 | Tasks (first open task, markers, numbered and nested lists) | `task-first-open`, `task-markers`, `task-numbered`, `task-nested`, `task-empty-text`, `task-no-section` |
 | Sync conflicts, in both shapes | `conflict-copy-beside-note`, `conflict-note-moved-aside`, `conflict-create-at-moved-aside-name`, `conflict-write-beside-copy`, `conflict-properties-beside-copy`, `conflict-section-beside-copy`, `conflict-moved-aside-writes` |
 | Names (decomposed Unicode, a colon in a folder) | `evidence-decomposed-name`, `evidence-colon-area-folder` |
@@ -80,7 +80,7 @@ Plan [058](058-gtd-note-area-and-defer-date-taken-in.md)'s Area-typed-into-a-not
 
 With a conflict copy beside a note, GTD asks Obsidian about the note each minute while its change waits: about ten reads in five minutes in the scenario. That is reads only, and it ends when the copy is gone.
 
-**Candidate:** for a note moved aside by a conflict, GTD reads the real plugin's answer as declined, not as a conflict. GTD's conflict test recognises the code `conflict` or one fixed message, and the plugin sends a different message. The note is held, not lost, by a different route. The clean fix is for the Obsidian plugin to answer with a conflict code, which is outside this slice.
+**Candidate:** for a note moved aside by a conflict, GTD's checked reads get the code `conflict` and are held as a conflict. Its unchecked reads do not: the minute's version read, the note read in `adapters/obsidian.ts`, `readNoteSection`, `readSectionTask` and a property write get the plugin's sync-conflict message, which GTD's conflict test does not recognise, so GTD reads them as declined. The note is held, not lost, by a different route. The clean fix is for the Obsidian plugin to answer with a conflict code, which is outside this slice.
 
 ## What remains unchecked
 
@@ -102,6 +102,7 @@ With a conflict copy beside a note, GTD asks Obsidian about the note each minute
   A paused mirror, a refused write check, a cloud conflict found later, or a receipt from before a restart are not compared. GTD's handling of those rests on the stand-in alone.
 - **Obsidian's guarded and read-only modes.** Only the direct-access mode runs.
 - **BB's real RPC bridge.** Both sides run in the SDK's fake host; how BB itself carries a refusal is not checked.
+- **GTD's own reply checks.** The comparison keeps the fields GTD reads. It does not run GTD's strict reply schemas, which live in GTD source this slice does not change, so an extra field or an out-of-range value on both sides would pass. One such mismatch exists today, by reading: Obsidian's `savePersonBio` contract allows the reason `busy`, which GTD's bio-save reply check does not. No case produces it.
 - **The rendered reviews' stand-in plugin**, which only adds a folder load and save around the same answers; the agreement check calls that same code.
 
 ### Unconfirmed differences in the four Desktop calls, by reading
@@ -143,6 +144,8 @@ One difference this read found was this slice's own: the corrected stand-in refu
 
 - `adapters/guarded-writes.ts` still names `vaultDirectoryEvidence` in its list of read methods. GTD no longer calls it, and the stand-in no longer answers it. Left: it is GTD source outside this slice.
 - The out-of-step words for a note held for a bare-link Area (above).
+- Obsidian's `savePersonBio` may answer the reason `busy`, which GTD's bio-save reply check rejects (above). It predates this slice.
+- In GTD's node tests, a form the stand-in does not model fails the run, not the test: the run's exit code is set and the form is logged, while that test can show as passed. Scenarios fail on it directly.
 
 ## Also fixed
 

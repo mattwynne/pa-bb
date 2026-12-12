@@ -50,6 +50,8 @@ export function header(text: string): Header {
       if (/^\s/.test(line.text)) throw new Fault('unmodelled', 'an indented frontmatter line that is not a list item');
       const pair = /^([A-Za-z0-9_][A-Za-z0-9_\- .]*?|"[^"\\]*")[ \t]*:(?:[ \t]+(.*?))?[ \t]*$/.exec(line.text);
       if (!pair) {
+        // A quoted line with no key after it is not YAML; a quoted key in another form is not modelled.
+        if (/^['"]/.test(line.text) && !/^[ \t]*:/.test(line.text.slice(Math.max(0, closingEnd(line.text))))) throw new Fault('invalid', '');
         if (/^['"]|^\?\s|^[{[]/.test(line.text)) throw new Fault('unmodelled', 'a frontmatter key in this form');
         throw new Fault('invalid', '');
       }
@@ -58,7 +60,13 @@ export function header(text: string): Header {
       const raw = pair[2] ?? '';
       const valueAt = line.at + (raw ? line.text.lastIndexOf(raw, line.text.length) : line.text.length);
       const items: Array<{ at: number; next: number; text: string }> = [];
-      while (lines[i + 1] && /^\s*-(?:\s|$)/.test(lines[i + 1]!.text)) items.push(lines[++i]!);
+      // List items, with blank and comment lines between them as YAML allows.
+      for (let j = i + 1; lines[j]; j++) {
+        if (!lines[j]!.text.trim() || /^\s*#/.test(lines[j]!.text)) continue;
+        if (!/^\s*-(?:\s|$)/.test(lines[j]!.text)) break;
+        items.push(lines[j]!);
+        i = j;
+      }
       // A value on the line after its key, indented, as the plugin writes one over a list: one line only.
       let below: { at: number; next: number; text: string } | undefined;
       if (!raw && !items.length && lines[i + 1] && /^\s+\S/.test(lines[i + 1]!.text) && !/^\s*#/.test(lines[i + 1]!.text)) below = lines[++i];
@@ -82,6 +90,7 @@ export function header(text: string): Header {
           return parsed;
         });
         const first = items[0]!, last = items.at(-1)!;
+        // The list's value runs to the end of its last item's line, a comment there included, as the plugin replaces it.
         entries.push({ key, start: line.at, valueStart: first.at + first.text.indexOf('-'), valueEnd: last.at + last.text.trimEnd().length, end: last.next });
       } else {
         properties[key] = value;
@@ -98,10 +107,33 @@ export function header(text: string): Header {
   return { start, end, closeEnd, present: true, valid: true, properties, entries };
 }
 class Fault extends Error { constructor(readonly kind: 'invalid' | 'unmodelled', readonly form: string) { super(form); } }
-/** The value's own text, without a trailing comment. */
+/** The value's own text, without a trailing comment. A `#` inside quotes or a flow list is part of the value. */
 function valueText(raw: string) {
-  if (raw.startsWith('"') || raw.startsWith("'") || raw.startsWith('[')) return raw.replace(/[ \t]+#.*$/, '').trimEnd();
+  if (raw.startsWith('"') || raw.startsWith("'") || raw.startsWith('[')) {
+    const end = closingEnd(raw);
+    if (end < 0) return raw.trimEnd();
+    const rest = raw.slice(end);
+    if (rest.trim() && !/^[ \t]+#/.test(rest)) throw new Fault('invalid', '');
+    return raw.slice(0, end);
+  }
   return raw.replace(/(^|[ \t]+)#.*$/, '').trimEnd();
+}
+/** Where a quoted value or flow list that opens `raw` closes, quotes respected; -1 when it does not close. */
+function closingEnd(raw: string) {
+  let depth = 0, quote = '';
+  for (let at = 0; at < raw.length; at++) {
+    const c = raw[at]!;
+    if (quote === '"') { if (c === '\\') at++; else if (c === '"') { quote = ''; if (!depth) return at + 1; } continue; }
+    if (quote === "'") {
+      if (c === "'" && raw[at + 1] === "'") at++;
+      else if (c === "'") { quote = ''; if (!depth) return at + 1; }
+      continue;
+    }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '[') depth++;
+    else if (c === ']' && --depth === 0) return at + 1;
+  }
+  return -1;
 }
 function scalarOrComment(raw: string): Value {
   const text = valueText(raw);

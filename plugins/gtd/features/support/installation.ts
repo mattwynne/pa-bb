@@ -5,6 +5,8 @@ import { answer, type PersonWrite, type StandInVault } from './obsidian-stand-in
 import { StandInLimit } from './obsidian-stand-in-notes.ts';
 
 type Call = { pluginId: string; method: string; input: any };
+/** Every form of note any installation's stand-in was asked about and does not model, until a scenario's end takes them. */
+export const standInLimitsMet: string[] = [];
 export type InstallationOptions = {
   /** Answers a plugin RPC before the synthetic vault does. Return `undefined` to let the vault answer. */
   rpc?: (call: Call) => unknown;
@@ -131,7 +133,7 @@ export class Installation implements StandInVault {
     try { return await answer(this, method, input); }
     catch (error) {
       // A form the stand-in does not model fails the scenario or test, whatever GTD makes of the refusal (Plan 070).
-      if (error instanceof StandInLimit) { this.standInLimits.push(error.message); console.error(error.message); process.exitCode = 1; }
+      if (error instanceof StandInLimit) { this.standInLimits.push(error.message); standInLimitsMet.push(error.message); console.error(error.message); process.exitCode = 1; }
       throw error;
     }
   }
