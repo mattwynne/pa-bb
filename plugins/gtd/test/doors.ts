@@ -49,6 +49,38 @@ export class ThreadHost {
   onList?: (page: Thread[], args: { archived: boolean; offset: number }) => Thread[];
   /** Every thread call GTD made, in order, as `method` and its arguments (thread IDs, flags, offsets). */
   calls: string[] = [];
+  /** Every call GTD made to BB, in order, as its method and its arguments without the signal, for comparing builds. */
+  every: string[] = [];
+  /** The methods BB does not answer until they are released, and the calls waiting on them. */
+  private stalled?: { methods: Set<string>; released: Promise<void> };
+  waiting: string[] = [];
+  /**
+   * BB answers none of these methods until the returned release is called; then each waiting call goes on as if just made.
+   * A call BB passes its signal to rejects when that signal aborts, as BB 0.50.1 does for every thread call GTD makes
+   * except `archive`, `spawn` and `stop`, which it sends without one.
+   */
+  stall(...methods: string[]) {
+    let release!: () => void;
+    this.stalled = { methods: new Set(methods), released: new Promise<void>(resolve => { release = resolve; }) };
+    return () => { this.stalled = undefined; release(); };
+  }
+  /** Records a call and, when its method is stalled, waits for its release or, for a call BB passes its signal to, its abort. */
+  async reached(method: string, args: Record<string, unknown> = {}) {
+    const { signal, ...rest } = args as { signal?: AbortSignal };
+    this.every.push(`${method} ${JSON.stringify(rest)}`);
+    const stalled = this.stalled;
+    if (!stalled?.methods.has(method)) return;
+    this.waiting.push(method);
+    const honoured = !['threads.archive', 'threads.spawn', 'threads.stop'].includes(method) ? signal : undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => reject(new DOMException('The operation was aborted', 'AbortError'));
+        if (honoured?.aborted) return abort();
+        honoured?.addEventListener('abort', abort, { once: true });
+        void stalled.released.then(() => { honoured?.removeEventListener('abort', abort); resolve(); });
+      });
+    } finally { this.waiting.splice(this.waiting.indexOf(method), 1); }
+  }
   add(...threads: Thread[]) { for (const thread of threads) this.threads.set(thread.id, thread); }
   /** The thread and every thread under it that BB archives with it: children, lifecycle dependents and hidden forks. */
   tree(id: string): string[] {
@@ -70,10 +102,11 @@ export class ThreadHost {
     const host = this;
     const metadata = (t: Thread) => ({ ...(t.project && { project: t.project }), ...(t.area && { area: t.area }) });
     return {
-      projects: { list: async () => [{ id: 'personal', kind: 'personal' }] },
+      projects: { async list(args: Record<string, unknown> = {}) { await host.reached('projects.list', args); return [{ id: 'personal', kind: 'personal' }]; } },
       threads: {
         async list({ archived, offset = 0, threadIds, originPluginId, ...rest }: { archived?: boolean; offset?: number; includeHidden?: boolean;
           limit?: number; threadIds?: readonly string[]; originPluginId?: string; signal?: AbortSignal } = {}) {
+          await host.reached('threads.list', { archived, offset, threadIds, originPluginId, ...rest });
           host.calls.push(`list ${threadIds ? `threadIds=${threadIds.join(',')} ` : ''}${originPluginId ? `originPluginId=${originPluginId} ` : ''}` +
             `archived=${archived} offset=${offset} includeHidden=${rest.includeHidden} limit=${rest.limit}`);
           const page = [...host.threads.values()].filter(t => !t.deleted && (archived === undefined || !!t.archived === archived)
@@ -81,7 +114,9 @@ export class ThreadHost {
             .sort((a, b) => archived ? (b.archivedAt ?? 0) - (a.archivedAt ?? 0) : 0).slice(offset, offset + (rest.limit ?? 100));
           return (host.onList ? host.onList(page, { archived: !!archived, offset }) : page).map(t => host.dto(t));
         },
-        async experimental_listPluginMetadata({ threadIds }: { threadIds: string[] }) {
+        async experimental_listPluginMetadata(args: { threadIds: string[]; signal?: AbortSignal }) {
+          await host.reached('threads.experimental_listPluginMetadata', args);
+          const { threadIds } = args;
           host.calls.push(`listPluginMetadata ${threadIds.join(',')}`);
           return { threads: threadIds.flatMap(id => {
             const t = host.threads.get(id);
@@ -89,13 +124,17 @@ export class ThreadHost {
             return all && Object.keys(all).length ? [{ threadId: id, metadata: all }] : [];
           }) };
         },
-        async getPluginMetadata({ threadId }: { threadId: string }) {
+        async getPluginMetadata(args: { threadId: string; signal?: AbortSignal }) {
+          await host.reached('threads.getPluginMetadata', args);
+          const { threadId } = args;
           host.calls.push(`getPluginMetadata ${threadId}`);
           host.onMetadataRead?.(threadId);
           const t = host.threads.get(threadId);
           return t ? { ...metadata(t), ...(t.creationRequest && { creationRequest: t.creationRequest }) } : {};
         },
-        async updatePluginMetadata({ threadId, set = {}, remove = [] }: { threadId: string; set?: Record<string, Ref>; remove?: string[] }) {
+        async updatePluginMetadata(args: { threadId: string; set?: Record<string, Ref>; remove?: string[]; signal?: AbortSignal }) {
+          await host.reached('threads.updatePluginMetadata', args);
+          const { threadId, set = {}, remove = [] } = args;
           await host.onLink?.(threadId, { set, remove });
           if (host.failLink) throw new Error('PRIVATE_LINK_SENTINEL');
           const t = host.threads.get(threadId) ?? { id: threadId };
@@ -104,7 +143,9 @@ export class ThreadHost {
           host.threads.set(threadId, t);
           return metadata(t);
         },
-        async archive({ threadId }: { threadId: string }) {
+        async archive(args: { threadId: string; signal?: AbortSignal }) {
+          await host.reached('threads.archive', args);
+          const { threadId } = args;
           host.archiveCalls.push(threadId);
           host.calls.push(`archive ${threadId}`);
           await host.beforeArchive?.();
@@ -114,12 +155,15 @@ export class ThreadHost {
           for (const id of archivedThreadIds) Object.assign(host.threads.get(id)!, { archived: true, archivedAt: ++host.clock });
           return { ok: true, archivedThreadIds };
         },
-        async get({ threadId }: { threadId: string }) {
+        async get(args: { threadId: string; signal?: AbortSignal }) {
+          await host.reached('threads.get', args);
+          const { threadId } = args;
           host.calls.push(`get ${threadId}`);
           const t = host.threads.get(threadId);
           return { ...host.dto(t ?? { id: threadId }), deletedAt: t?.deleted ? 1 : null, originKind: null };
         },
         async spawn(input: { title: string; pluginMetadata: Record<string, unknown>; prompt: string }) {
+          await host.reached('threads.spawn', input);
           if (host.failSpawn) throw new Error('PRIVATE_SPAWN_SENTINEL');
           await host.onSpawn?.();
           host.spawned.push({ title: input.title, pluginMetadata: input.pluginMetadata, prompt: input.prompt });
@@ -128,10 +172,10 @@ export class ThreadHost {
           if (host.loseReply) throw new Error('PRIVATE_REPLY_SENTINEL');
           return host.dto(host.threads.get(id)!);
         },
-        events: { list: async () => [] },
-        async wait() { return { matched: host.helperOutput !== undefined }; },
-        async output() { return { output: host.helperOutput ?? null }; },
-        async stop() { return { ok: true }; },
+        events: { async list(args: Record<string, unknown>) { await host.reached('threads.events.list', args); return []; } },
+        async wait(args: Record<string, unknown>) { await host.reached('threads.wait', args); return { matched: host.helperOutput !== undefined }; },
+        async output(args: Record<string, unknown>) { await host.reached('threads.output', args); return { output: host.helperOutput ?? null }; },
+        async stop(args: Record<string, unknown>) { await host.reached('threads.stop', args); return { ok: true }; },
       },
     };
   }
