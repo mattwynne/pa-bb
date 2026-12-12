@@ -9,7 +9,9 @@ type NoteWorld = GtdWorld & { installation?: Installation; now: number; table: R
   /** The Project the last step named, by ID; and every Project's ID by the name it was given. */
   current: string; projectIds: Map<string, string>;
   /** How many property writes Obsidian had taken, and how many log lines GTD had written, at the owner's last edit. */
-  writesAt: number; loggedAt: number };
+  writesAt: number; loggedAt: number;
+  /** A Project note as it was before GTD moved or renamed it, to come back later as an old copy: its path and text. */
+  oldCopy?: [string, string] };
 const day = (date: string) => Date.parse(`${date}T20:00:00Z`);
 const folderOf = { Active: 'Projects/Active', Deferred: 'Projects/Deferred', Someday: 'Projects/Someday', Done: 'Projects/Done' } as const;
 const db = (world: NoteWorld) => world.installation!.host.bb.storage.database();
@@ -57,7 +59,7 @@ const tool = async (world: NoteWorld, name: string, input: Record<string, unknow
   else await world.installation!.projected();
 };
 const holds = async (world: NoteWorld, id: string) =>
-  ((await world.installation!.rpcCall('readInStep', {})) as { holds: { id: string; reason: string; words: string }[] }).holds.filter(hold => hold.id === id);
+  ((await world.installation!.rpcCall('readInStep', {})) as { holds: { id: string; part: string; reason: string; words: string }[] }).holds.filter(hold => hold.id === id);
 const messages = (world: NoteWorld) => (world.installation!.host.harness.inspection.logEntries as { message: string }[]).map(entry => entry.message);
 
 Given('today is 11 December 2026', function (this: NoteWorld) { this.now = day('2026-12-11'); });
@@ -261,7 +263,8 @@ Then('the out-of-step view shows nothing for {string}', async function (this: No
 /** GTD's log lines since the step that started this, which never name a Project, an Area or a path. */
 function logged(world: NoteWorld) {
   const lines = messages(world).slice(world.loggedAt ?? 0);
-  for (const line of messages(world)) for (const name of [...world.projectIds.keys(), 'Kitchen', 'Budget', 'Garden', 'Cooking', 'Areas/'])
+  for (const line of messages(world)) for (const name of [...world.projectIds.keys(), 'Kitchen', 'Budget', 'Garden', 'Cooking', 'Workshop',
+    'Family', 'Areas/', 'Projects/', '2027-'])
     assert.ok(!line.includes(name), line);
   return lines;
 }
@@ -302,4 +305,79 @@ Then('the out-of-step view lists a replaced edit for {string}', async function (
 });
 Then('the out-of-step view lists no replaced edit for {string}', async function (this: NoteWorld, name: string) {
   assert.deepEqual(await replaced(this, project(this, name)), []);
+});
+
+// An Area or defer date GTD replaced, back in the note (Plan 075).
+When('the Area {string} reappears in {string}\'s note', function (this: NoteWorld, area: string, name: string) {
+  edit(this, project(this, name), 'area', JSON.stringify(`Areas/${area}.md`));
+});
+When(/^the defer date (\d{4}-\d{2}-\d{2}) reappears in "([^"]+)"'s note$/, function (this: NoteWorld, date: string, name: string) {
+  edit(this, project(this, name), 'defer-until', date);
+});
+When(/^it is (\d+) January 2027$/, async function (this: NoteWorld, date: string) {
+  this.now = day(`2027-01-${String(date).padStart(2, '0')}`);
+  await this.installation!.host.harness.behavior.runSchedule('project-reactivation');
+  await this.installation!.projected();
+});
+// Counted over the whole scenario: an agent's change marks where `logged` starts.
+const replacedLines = (world: NoteWorld, field: string) => (logged(world), messages(world)).filter(line => line.includes('outcome=taken_in_replaced'))
+  .map(line => { assert.match(line, /^GTD note_fields stage=take_in outcome=taken_in_replaced field=(area|defer) count=\d+$/); return line; })
+  .filter(line => line.includes(`field=${field} `));
+Then(/^GTD logged taking in (one|two) (Areas?|defer dates?) it had replaced, with no names or values$/,
+  function (this: NoteWorld, count: string, field: string) {
+    const lines = replacedLines(this, field.startsWith('Area') ? 'area' : 'defer');
+    assert.equal(lines.reduce((sum, line) => sum + Number(/count=(\d+)/.exec(line)![1]), 0), count === 'one' ? 1 : 2, lines.join('\n'));
+  });
+Then('GTD logged taking in nothing it had replaced', function (this: NoteWorld) {
+  logged(this);
+  assert.deepEqual(messages(this).filter(line => line.includes('outcome=taken_in_replaced')), []);
+});
+Then(/^GTD took in (\d+) changes? from the note$/, function (this: NoteWorld, count: string) { assert.equal(takenIn(this), Number(count)); });
+When('GTD has looked at the note every minute for five more minutes, changing and writing nothing', async function (this: NoteWorld) {
+  const before = { taken: takenIn(this), writes: this.installation!.propertyWrites.length, note: noteProps(this) };
+  for (let minute = 0; minute < 5; minute++) { this.now += 60_000; await looked(this); }
+  assert.deepEqual({ taken: takenIn(this), writes: this.installation!.propertyWrites.length, note: noteProps(this) }, before);
+});
+const notice: Record<string, string> = { Area: 'area_replaced', 'defer date': 'defer_replaced' };
+/** A hold an earlier build recorded for a value GTD replaced, back in the note, and the note showing that value. */
+Given(/^an earlier build held the (Area|defer date) in "([^"]+)"'s note as one GTD had replaced$/, function (this: NoteWorld, field: string, name: string) {
+  const id = project(this, name), key = field === 'Area' ? 'area' : 'defer';
+  const { replaced } = db(this).prepare('SELECT replaced FROM gtd_project_fields WHERE project_id = ? AND field = ?').get(id, key) as { replaced: string };
+  const value = JSON.parse(replaced) as string | string[];
+  edit(this, id, key === 'area' ? 'area' : 'defer-until', key === 'area' ? JSON.stringify([value].flat()[0]) : String(value));
+  db(this).prepare('UPDATE gtd_project_fields SET hold = ?, held = ? WHERE project_id = ? AND field = ?').run(notice[field], replaced, id, key);
+});
+Then(/^the out-of-step view says of "([^"]+)" that its (Area|defer date) is held as one GTD replaced$/,
+  async function (this: NoteWorld, name: string, field: string) {
+    assert.deepEqual((await holds(this, project(this, name))).map(hold => hold.reason), [notice[field]]);
+  });
+Given('Obsidian has an unresolved sync conflict on {string}\'s note, with the conflict copy beside it', function (this: NoteWorld, name: string) {
+  this.installation!.conflictedNotes.add(notePath(this, project(this, name)));
+});
+When('the sync conflict on {string}\'s note is resolved, leaving the note as it is', function (this: NoteWorld, name: string) {
+  this.installation!.conflictedNotes.delete(notePath(this, project(this, name)));
+});
+Then('the out-of-step view says of {string} that it has an unresolved sync conflict', async function (this: NoteWorld, name: string) {
+  assert.deepEqual((await holds(this, project(this, name))).map(hold => [hold.part, hold.reason]), [['todo', 'conflict']]);
+});
+// An old copy of a note landing where the note was before GTD moved or renamed it.
+Given('GTD keeps a copy of {string}\'s note as it is now', function (this: NoteWorld, name: string) {
+  const path = notePath(this, project(this, name));
+  this.oldCopy = [path, this.installation!.notes.get(path)!];
+});
+When('that old copy of the note comes back where it was', function (this: NoteWorld) {
+  const [path, text] = this.oldCopy!, current = notePath(this);
+  assert.ok(!this.installation!.notes.has(path), path);
+  this.installation!.notes.set(path, text);
+  this.writesAt = this.installation!.propertyWrites.length;
+  this.oldCopy = [path, current];
+});
+Then('GTD took nothing in from either note and changed neither', function (this: NoteWorld) {
+  const [old, current] = this.oldCopy!;
+  assert.equal(takenIn(this), 0);
+  assert.equal(this.installation!.propertyWrites.length, this.writesAt);
+  assert.ok(this.installation!.notes.has(old) && this.installation!.notes.has(current), `${old} ${current}`);
+});
+Then('the out-of-step view holds {string} because two notes have its ID', async function (this: NoteWorld, name: string) {
+  assert.deepEqual((await holds(this, project(this, name))).map(hold => [hold.part, hold.reason]), [['todo', 'binding']]);
 });
