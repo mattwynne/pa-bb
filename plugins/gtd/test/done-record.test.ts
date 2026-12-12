@@ -7,8 +7,7 @@ import { doneFromNoteWords, doneWords, type DoneRecord, type DoneThreads } from 
 import { sqliteProjectStore } from '../adapters/project-sqlite.ts';
 
 const at = Date.UTC(2026, 11, 12, 21, 2);
-const ids = { archivedIds: [] };
-const threads = (linked: number, archived: number, already = 0, leftOpen = 0): DoneThreads => ({ linked, archived, already, leftOpen, ...ids });
+const threads = (linked: number, archived: number, already = 0, leftOpen = 0): DoneThreads => ({ linked, archived, already, leftOpen });
 const words = (record: Partial<DoneRecord>) => doneWords({ at, route: 'gtd', threads: null, ...record });
 
 test('the first sentence says when, in the owner\'s time, and which way', () => {
@@ -34,7 +33,7 @@ test('the thread sentence for every outcome, and none when GTD does not know or 
     [threads(4, 1, 1, 2), ' 1 linked thread was archived; 2 were left open so the agent could finish its turn; 1 was already archived.' + reopen],
     // Linked in GTD's record, but BB no longer had it: nothing is said of it.
     [threads(1, 0), ''],
-    [{ unconfirmed: true, ...ids }, ' GTD could not confirm that its linked threads were archived.' + reopen],
+    [{ unconfirmed: true }, ' GTD could not confirm that its linked threads were archived.' + reopen],
   ];
   for (const [outcome, expected] of cases) assert.equal(words({ threads: outcome }), 'Marked Done in GTD on 12 December 2026 at 2:02 pm.' + expected, JSON.stringify(outcome));
 });
@@ -42,7 +41,7 @@ test('the thread sentence for every outcome, and none when GTD does not know or 
 test('the Obsidian tab\'s words for a Done from a note say how to undo it', () => {
   assert.equal(doneFromNoteWords(threads(2, 2)), '2 linked threads were archived. To undo, reopen the project in GTD, then unarchive its threads in BB; reopening leaves them archived.');
   assert.equal(doneFromNoteWords(threads(0, 0)), 'It had no linked threads. To undo, reopen the project in GTD.');
-  assert.equal(doneFromNoteWords({ unconfirmed: true, ...ids }),
+  assert.equal(doneFromNoteWords({ unconfirmed: true }),
     'GTD could not confirm that its linked threads were archived. To undo, reopen the project in GTD, then unarchive its threads in BB; reopening leaves them archived.');
   assert.equal(doneFromNoteWords(null), 'To undo, reopen the project in GTD; if any of its threads were archived, unarchive them in BB.');
 });

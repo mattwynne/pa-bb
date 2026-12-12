@@ -75,8 +75,8 @@ const doneReasons = [
   { title: 'Tidy the garage', route: 'agent', threadId: 'fixture2' },
 ].map(({ title, route, threadId, threads }) => ({ id: `Projects/Done/${title}.md`, title, status: 'done', done: { at: new Date(doneAt).toISOString(), route,
   ...(threadId && { threadId }), ...(threads && { threads }),
-  words: doneWords({ at: doneAt, route, threadId, threads: threads === 'unconfirmed' ? { unconfirmed: true, archivedIds: [] }
-    : threads ? { ...threads, archivedIds: [] } : null }) } }));
+  words: doneWords({ at: doneAt, route, threadId, threads: threads === 'unconfirmed' ? { unconfirmed: true }
+    : threads ?? null }) } }));
 const projectNote = legacyTitle => `---\ntitle: ${legacyTitle}\narea: Areas/Learning.md\n---\n`;
 const sha = value => createHash('sha256').update(value).digest('hex');
 let standIn, averyNote;

@@ -9,7 +9,7 @@ import { threadsById } from './thread-references.ts';
 import { bbLimits, withinBb } from '../adapters/time-limit.ts';
 import { areaIdsSchema, deferDate, statuses } from './model.ts';
 import { projectName, projectTitle, reference } from '../contract.ts';
-import type { ArchiveProgress, ThreadsArchived } from '../application/project-operations.ts';
+import type { ThreadsArchived } from '../application/project-operations.ts';
 
 export const changeNames = ['gtd_browse_area_targets', 'gtd_defer_project', 'gtd_change_project'] as const;
 export const deferToolInput = z.object({
@@ -113,10 +113,8 @@ async function openThreads(bb: BbPluginApi, signal: AbortSignal) {
  * thread, leave open each linked thread whose archive would reach it; a thread with a turn pending, starting, running or
  * stopping is archived like any other (Plan 077). Each call to BB has its own limit; the first that runs out, or the
  * caller giving up, ends the whole archive: no further call is made, and the caller answers it unconfirmed (Plan 074).
- * `progress` receives each linked thread archived as it goes, so an archive that ends unconfirmed still says which.
  */
-export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts, signal: AbortSignal, keep?: string,
-  progress: ArchiveProgress = { archivedIds: [] }): Promise<ThreadsArchived> {
+export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts, signal: AbortSignal, keep?: string): Promise<ThreadsArchived> {
   const ids = [...new Set(ports.linked().threads.map(ref => ref.threadId))];
   const current = await threadsById(bb.sdk, bb.log, ids, signal);
   const left = new Map<string, 'caller' | 'unlisted'>();
@@ -137,7 +135,6 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
     }
   }
   const archived = new Set<string>();
-  const counted = () => { progress.archivedIds = ids.filter(id => archived.has(id)); };
   for (const threadId of ids) {
     if (!current.get(threadId) || current.get(threadId)!.archivedAt != null || left.has(threadId)) continue;
     signal.throwIfAborted();
@@ -149,7 +146,6 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
       const result = await withinBb(bb.log, 'threads.archive', bbLimits.archive, signal, () => bb.sdk.threads.archive({ threadId, signal }),
         { cancels: false, leaves: true });
       for (const id of result.archivedThreadIds) archived.add(id);
-      counted();
       if (!result.archivedThreadIds.includes(threadId) &&
           !(await withinBb(bb.log, 'threads.get', bbLimits.read, signal, limited => bb.sdk.threads.get({ threadId, signal: limited }))).archivedAt)
         throw new Error('Thread archive unconfirmed.');
@@ -162,7 +158,7 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
   const leftOpen = [...left.values()].filter(reason => reason === 'caller').length;
   return { archived: archived.size, callerLeftOpen: leftOpen > 0,
     // `linked` is GTD's record; a thread BB no longer had is in none of the other counts.
-    record: { linked: ids.length, archived: progress.archivedIds.length, leftOpen,
+    record: { linked: ids.length, archived: ids.filter(id => archived.has(id)).length, leftOpen,
       already: ids.filter(id => current.get(id) && current.get(id)!.archivedAt != null).length } };
 }
 

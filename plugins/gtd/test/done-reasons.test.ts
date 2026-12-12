@@ -66,7 +66,8 @@ test('he marks a Project Done with Mark as done: the page and gtd_list_projects 
     threads: { linked: 2, archived: 2, already: 0, leftOpen: 0 }, words });
   // Not a Done from Obsidian: not listed in the Obsidian tab.
   assert.deepEqual((await w.inStep()).doneFromNotes, []);
-  assert.deepEqual(JSON.parse(w.recorded().threads!).archivedIds, ['thr_one', 'thr_two']);
+  // The record keeps the counts only.
+  assert.deepEqual(JSON.parse(w.recorded().threads!), { linked: 2, archived: 2, already: 0, leftOpen: 0 });
 });
 
 test('an agent marks it Done from a linked thread: the words say an agent in a thread, the thread is given, and the thread it worked in was left open', async t => {
@@ -132,14 +133,14 @@ test('every linked thread already archived, or gone from BB: no thread is counte
   assert.equal(done.words, `Marked Done in GTD on ${at}. 1 linked thread was already archived.`);
 });
 
-test('the archive is unconfirmed: the words say GTD could not confirm, and the linked threads it did archive are recorded', async t => {
+test('the archive is unconfirmed: the words say GTD could not confirm', async t => {
   const w = await setup(t, [{ id: 'thr_one', linked: true }]);
   w.host.failArchive = true;
   await w.page();
   const { done } = await w.listed();
   assert.equal(done.threads, 'unconfirmed');
   assert.equal(done.words, `Marked Done in GTD on ${at}. GTD could not confirm that its linked threads were archived. ${reopenWords}`);
-  assert.deepEqual(JSON.parse(w.recorded().threads!), { unconfirmed: true, archivedIds: [] });
+  assert.deepEqual(JSON.parse(w.recorded().threads!), { unconfirmed: true });
 });
 
 test('read while the archive is still running: the route alone, no thread sentence; then the outcome once it ends', async t => {
@@ -222,13 +223,4 @@ test('made Someday by an agent: the route is recorded, and nothing is shown', as
   const row = w.db().prepare(`SELECT route, thread_id FROM gtd_project_journal WHERE project_id = ? AND command = 'someday'`).get(w.id);
   assert.deepEqual({ ...row as object }, { route: 'agent', thread_id: 'operator' });
   assert.equal((await w.listed()).done, undefined);
-});
-
-test('the linked threads a Done archived are recorded by ID, the linked ones only, at most 50, saying how many more', async t => {
-  const threads: Given[] = Array.from({ length: 52 }, (_, i) => ({ id: `thr_${String(i).padStart(2, '0')}`, linked: true }));
-  const w = await setup(t, [...threads, { id: 'thr_child', parentThreadId: 'thr_00' }]);
-  await w.page();
-  const recorded = JSON.parse(w.recorded().threads!);
-  assert.deepEqual([recorded.linked, recorded.archived, recorded.archivedIds.length, recorded.idsOmitted, recorded.archivedIds.includes('thr_child')],
-    [52, 52, 50, 2, false]);
 });

@@ -118,11 +118,9 @@ export const droppedLabel = (field: string) => dropped[field]?.label ?? field;
  * What one Done did to the Project's linked threads (Plan 077): `linked` threads GTD's record linked; of them, those it
  * `archived`, those BB showed `already` archived when Done read them, and those `leftOpen` for the agent that asked. A
  * linked thread BB no longer had, or that left BB's open threads while Done listed them, is in none of the counts.
- * `unconfirmed` when the archive ended without confirming. `archivedIds` are the linked threads it archived, at most 50,
- * with `idsOmitted` counting any more.
+ * `unconfirmed` when the archive ended without confirming.
  */
-export type DoneThreads = ({ linked: number; archived: number; already: number; leftOpen: number } | { unconfirmed: true })
-  & { archivedIds: string[]; idsOmitted?: number };
+export type DoneThreads = { linked: number; archived: number; already: number; leftOpen: number } | { unconfirmed: true };
 /** How a Project became Done, as GTD recorded it. `threads` is null while GTD does not know what its archive did. */
 export type DoneRecord = { at: number; route: 'gtd' | 'agent' | 'note'; threadId?: string; threads: DoneThreads | null };
 /** The owner's time, as GTD's Obsidian tab shows it: UTC−7. */

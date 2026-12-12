@@ -11,12 +11,6 @@ type Blocked = { state: 'blocked'; message: string };
  */
 export type ThreadsArchived = { archived: number; callerLeftOpen: boolean;
   record: { linked: number; archived: number; already: number; leftOpen: number } };
-/** The linked threads a Done archived, as far as its archive got. */
-export type ArchiveProgress = { archivedIds: string[] };
-/** The most linked-thread IDs one Done's record keeps. */
-const keptIds = 50;
-const withIds = <T extends object>(threads: T, { archivedIds }: ArchiveProgress) =>
-  ({ ...threads, archivedIds: archivedIds.slice(0, keptIds), ...(archivedIds.length > keptIds && { idsOmitted: archivedIds.length - keptIds }) });
 export type ProjectChange = { name: string } | { status: 'active' | 'deferred' | 'someday' | 'done' } | { areaPaths: string[] };
 
 /** What the Project operations need from GTD: its catalog and commands, write admission, the import, and BB's threads. */
@@ -36,7 +30,7 @@ export type ProjectPorts = {
   blocked(): Blocked; waiting(): string; invalidate(): void; newId(): string;
   emoji: { leading(title: string): unknown; choose(title: string, signal: AbortSignal): Promise<string | undefined> };
   /** Archive the unarchived threads linked to this Project, leaving open what would reach the `keep` thread. */
-  archiveThreads(project: Ref, signal: AbortSignal, keep: string | undefined, progress: ArchiveProgress): Promise<ThreadsArchived>;
+  archiveThreads(project: Ref, signal: AbortSignal, keep: string | undefined): Promise<ThreadsArchived>;
   warn(line: string): void; diagnose(stage: 'project_create', error: unknown, signal: AbortSignal): void;
   /** One page of the Project listing, as every listing door reads it. */
   list(input: { status: 'active'; cursor?: string }, signal: AbortSignal, owner: string):
@@ -180,14 +174,13 @@ export function projectOperations(ports: ProjectPorts) {
         const { id } = outcome.project;
         // A replayed request answers what it did then: archive only a Project that is Done now.
         if (catalog.store.get(id)?.status !== 'done') return outcome;
-        const progress: ArchiveProgress = { archivedIds: [] };
         try {
-          const threads = await ports.archiveThreads({ source: ref.source, id }, signal, keep, progress);
-          catalog.doneThreads(requestId, withIds(threads.record, progress));
+          const threads = await ports.archiveThreads({ source: ref.source, id }, signal, keep);
+          catalog.doneThreads(requestId, threads.record);
           return { ...outcome, threads };
         } catch {
           ports.warn('GTD project_done thread_archive_unconfirmed');
-          if (!writes.lifetime.aborted) catalog.doneThreads(requestId, withIds({ unconfirmed: true as const }, progress));
+          if (!writes.lifetime.aborted) catalog.doneThreads(requestId, { unconfirmed: true });
           return { ...outcome, threads: 'unconfirmed' };
         }
       });

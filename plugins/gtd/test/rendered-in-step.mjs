@@ -87,10 +87,10 @@ export function inStepView(state, now = Date.now()) {
   // counted in the tab as replaced edits are, and GTD and Obsidian still agree.
   if (state === 'done-from-notes') {
     const done = (id, name, threads, ago) => ({ id, name, at: now - ago, words: doneFromNoteWords(threads), href: page64('projects', id) });
-    const counts = (linked, archived) => ({ linked, archived, already: 0, leftOpen: 0, archivedIds: [] });
+    const counts = (linked, archived) => ({ linked, archived, already: 0, leftOpen: 0 });
     const doneFromNotes = [done('project-fence', 'Fix the fence', counts(3, 3), 5 * minute),
       done('project-camp', 'Book summer camp', counts(0, 0), 26 * 60 * minute),
-      done('project-passport', 'Renew passport', { unconfirmed: true, archivedIds: [] }, 3 * 24 * 60 * minute),
+      done('project-passport', 'Renew passport', { unconfirmed: true }, 3 * 24 * 60 * minute),
       done('project-trim', 'Compare custom window treatments for the living room and both upstairs bedrooms', null, 6 * 24 * 60 * minute)];
     const dropped = [{ owner: 'project', id: 'project-shed', name: 'Build the shed', field: 'status', typed: 'Someday', at: now - 60 * minute,
       words: droppedWords('status', 'Someday'), href: page64('projects', 'project-shed') }];
@@ -195,8 +195,8 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
   await nav.getByRole('status').filter({ hasText: /^GTD and Obsidian agree\. Checked / }).waitFor();
   await named('5 to check');
   await nav.getByText('GTD marked these projects Done because their notes were moved into the Done folder in Obsidian. Each is listed for seven days.', { exact: true }).waitFor();
-  for (const threads of [{ linked: 3, archived: 3, already: 0, leftOpen: 0, archivedIds: [] }, { linked: 0, archived: 0, already: 0, leftOpen: 0, archivedIds: [] },
-    { unconfirmed: true, archivedIds: [] }, null]) await nav.getByText(doneFromNoteWords(threads), { exact: true }).waitFor();
+  for (const threads of [{ linked: 3, archived: 3, already: 0, leftOpen: 0 }, { linked: 0, archived: 0, already: 0, leftOpen: 0 },
+    { unconfirmed: true }, null]) await nav.getByText(doneFromNoteWords(threads), { exact: true }).waitFor();
   const fence = nav.getByRole('link', { name: 'Fix the fence', exact: true });
   assert.equal(await fence.getAttribute('href'), page64('projects', 'project-fence'));
   // After the edits GTD replaced.
