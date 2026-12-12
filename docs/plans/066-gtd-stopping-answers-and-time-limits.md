@@ -59,7 +59,9 @@ An unsnooze, an archive and an Area Standard save made while GTD stops do not ne
 - **Cautious answers that are not untrue.** `gtd_rename_area` (with its `area_rename write_boundary refused` line), `gtd_link_thread`, `gtd_decide_thread_suggestion`, the thread-start tools and the Action workflow tools say a change was not confirmed while stopping, when nothing was done.
 - **`gtd_suggest_action_project_name`** answers `blocked` while stopping.
 - **The `listProjects` and `listAreas` RPCs and CLI `prefix-active-projects`** write a `GTD list cancelled` or `GTD areas cancelled` line while stopping.
+  - **2026-12-12:** the `listProjects` RPC is removed in [067](067-gtd-wrong-answers-and-dead-branches.md#dead-branches-removed).
 - **`gtd_save_person_avatar` gives its stopping words for any throw.** That is true while stopping. Today only a stopping refusal escapes the save, but the words are not tied to it. For the next slice.
+  - **2026-12-12:** closed in [067](067-gtd-wrong-answers-and-dead-branches.md#wrong-answers-corrected).
 - **CLI `sources` asks Obsidian for its vault list while stopping.** It is a harmless read.
 - **The copy GTD takes after a save admitted before stopping** still runs during the drain, within its 15 seconds.
 - **The page's unconfirmed bio or photo state** stays until the page is reloaded.

@@ -11,6 +11,7 @@ Obsidian exposes a generic, cancellable `listProperties` projection over its exi
 ## Delivered surfaces
 
 - `gtd_list_projects`, `bb gtd projects`, and `listProjects` RPC share core logic.
+  - **2026-12-12:** the `listProjects` RPC, which nothing called, is removed in [067](067-gtd-wrong-answers-and-dead-branches.md#dead-branches-removed).
 - `bb gtd sources` lists connected Obsidian source IDs for setup.
 - Native BB settings choose backend, vault ID and relative Projects folder.
 - All statuses by default; filters for active, deferred, someday and done. `completed` normalizes to done.

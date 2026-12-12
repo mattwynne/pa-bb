@@ -125,6 +125,7 @@ Mail is finished as a subject. Before this slice the row read 6 of 9 RPC methods
 - **`receipt_uncertain` is in `inspectReviewCorrespondence`'s contract and never answered.** Inbox Zero reads that contract: it lists the value at `plugins/inbox-zero/review-items.ts` (the inspection enum) and words it at `plugins/inbox-zero/deck.ts`. It was left.
   - 2026-12-11. [Plan 057](057-gtd-retire-inbox-zero-rpcs.md) retires the inspection RPC and its response values after Inbox Zero 006 removed its caller.
 - **A snooze refused as `full` cannot happen.** The import waits when a Project has more than 40 active and snoozed conversations together, and snoozing does not change that total. The branch is kept.
+  - **2026-12-12:** it can: [067](067-gtd-wrong-answers-and-dead-branches.md#found-reachable-and-kept) shows how and keeps the branch.
 - **An agent has no read-only mail status.** `gtd_refresh_correspondence` looks up mail and also returns due and unread snoozed conversations to Active.
 - **Two answers are not pinned through a door.** The Area read's empty answer when the inventory is incomplete is not reachable through the doors with the import done, and the Area binding's two shutdown signals are pinned together, not one at a time.
 
@@ -133,6 +134,7 @@ Mail is finished as a subject. Before this slice the row read 6 of 9 RPC methods
 Each is today's behaviour, pinned by a test, and moved unchanged:
 
 - **`add` answers a repeated operation ID with its first outcome, even for a different link.** It says the new link was added, under the new link's conversation ID, though nothing was saved. Archive and snooze answer `conflict` for the same mistake.
+  - **2026-12-12:** closed in [067](067-gtd-wrong-answers-and-dead-branches.md#wrong-answers-corrected): anything but the same request is a conflict.
 - **An unsnooze or archive is saved during shutdown.** Changes that ask no provider do not pass write admission, so GTD saves them while it drains. For the owner, this means that an unsnooze or archive made in the seconds while GTD is reloading or BB is stopping is still saved, where a snooze, add or refresh made then is refused and has to be repeated.
   - **2026-12-11:** kept as it is, and proven in [066](066-gtd-stopping-answers-and-time-limits.md#changes-taken-while-stopping-proven): the change is in GTD's database when it answers and reaches the note after the next start.
 - **MsgVault is asked during shutdown, and has no timeout of its own.** Its calls carry the caller's signal only; during shutdown that signal is already aborted, so the call is refused at once and no line is written. For the owner, this means that if MsgVault stops answering, Find and attach on a Project's conversations keeps searching until MsgVault answers or the owner leaves the page, at any time, rather than saying after 20 seconds that the archive is unavailable. Fastmail and Google Workspace lookups have their 20-second limit and are not made during shutdown.

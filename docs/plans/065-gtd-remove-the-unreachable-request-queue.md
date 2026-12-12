@@ -91,7 +91,9 @@ GTD was reloaded on 2026-12-11 at 21:25 UTC from the shared checkout, through BB
 ## Found and left
 
 - **The import's undo-window hold can no longer hold anything.** A conversion needs the import it would hold to have finished, and the undo window is keyed by the Project's or Area's ID, not a note path, so it never matches the note the import asks about. This was already so before the slice. The check (`adapters/owner-imports.ts` and `adapters/owner-inventory.ts`) is left for a later slice; it reads no stored data.
+  - **2026-12-12:** removed in [067](067-gtd-wrong-answers-and-dead-branches.md#dead-branches-removed).
 - **The `legacy_pending` hold words** still say a change from before GTD kept its own projects is being saved. Obsidian's own pending save is now the only source. Changing them would change what the in-step view says, which this slice does not do.
+  - **2026-12-12:** changed in [067](067-gtd-wrong-answers-and-dead-branches.md#wrong-answers-corrected).
 - **Another database with a pending request** in `gtd_mutations` would keep it, and nothing reports it any more. The owner's database has none, and none could be added since plan 057.
 - `plugins/icloud/test/review-sync-fixture.mjs` names the `deliver-mutations` schedule and the `gtd_mutations` table, which GTD no longer has. No file in the repository uses this fixture. It belongs to another plugin and is left as it is.
 
