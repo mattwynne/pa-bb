@@ -344,9 +344,9 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
     } catch (error) {
       if (!(error instanceof TimeLimitReached)) ports.warn(`GTD person_bio_save ${dispatched ? 'uncertain' : 'unavailable'}`);
       if (dispatched) return { operationId, outcome: 'uncertain' as const };
-      // Not sent: a draft still valid may be saved again.
+      // Not sent: a draft still valid may be saved again; one that is not can never be.
       taken ??= valid();
-      return answer(notSaved('unavailable'));
+      return taken ? answer(notSaved('unavailable')) : notSaved('expired');
     }
   });
   /**

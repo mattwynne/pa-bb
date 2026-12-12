@@ -394,9 +394,10 @@ test('a person whose note has gone: shown from the copy, kept roles, and no comm
   assert.deepEqual(await answer(d, d.rpc('draftPersonBio', A)), logged({ outcome: 'unavailable' }, 'warn GTD person_bio_draft unavailable'));
   assert.deepEqual(await answer(d, d.rpc('lookupPersonAvatar', A)),
     logged({ thrown: 'Could not start a photo search for this People note.' }, 'warn GTD avatar_lookup unavailable'));
+  // No draft could be made, so a save cannot name one that saving again would use: expired (Plan 072).
   const save = { ...A, draftId: randomUUID(), text: 'A synthetic bio.', operationId: '00000000-0000-4000-8000-000000000005' };
   assert.deepEqual(await answer(d, d.rpc('savePersonBio', save)),
-    logged({ operationId: save.operationId, outcome: 'not_saved', reason: 'unavailable' }, 'warn GTD person_bio_save unavailable'));
+    logged({ operationId: save.operationId, outcome: 'not_saved', reason: 'expired' }, 'warn GTD person_bio_save unavailable'));
   const photo = { ...A, expectedHash: 'a'.repeat(64), operationId: '00000000-0000-4000-8000-000000000006',
     attachmentOperationId: '00000000-0000-4000-8000-000000000007', selection: { kind: 'image', base64: png } };
   assert.deepEqual(await answer(d, d.rpc('savePersonAvatar', photo)), logged({ operationId: photo.operationId,
@@ -585,11 +586,11 @@ test('a bio save not saved where saving again may work keeps its draft for 15 mi
   out.clear();
   assert.equal((await save(draftId)).reason, 'expired');
   assert.equal(sent(), 0);
-  // An expired draft is not brought back by a save that could not be sent.
+  // An expired draft is not brought back by a save that could not be sent, and that save does not say to save again.
   draftId = await draft();
   later(15);
   await d.installation.host.harness.behavior.setSettings({ vaultId: '__none__' });
-  assert.equal((await save(draftId)).reason, 'unavailable');
+  assert.equal((await save(draftId)).reason, 'expired');
   await d.installation.host.harness.behavior.setSettings({ vaultId: 'vault' });
   assert.equal((await save(draftId)).reason, 'expired');
   // Changed, uncertain, a throw after sending: forgotten, and the next save is not sent.
