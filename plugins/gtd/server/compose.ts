@@ -156,7 +156,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   // BB owns the threads: GTD asks it to act, and follows it by events and a scheduled refresh; reads answer from the record.
   const threadStarts = sqliteThreadStarts(db);
   const threadLock = perThread();
-  const threadBb = bbThreads(guarded.sdk, bb.pluginId);
+  const threadBb = bbThreads(guarded.sdk, bb.pluginId, bb.log);
   // A change to a thread's link or copy changes that thread's link and the lists of threads on the pages.
   const changedLinks = (threadIds: string[]) => bb.rpc.experimental_invalidate([...threadIds.map(id => `thread-link:${id}`), 'thread-links']);
   const linkPorts = { record: threadLinks, references: (target: ThreadLinkTarget) => {

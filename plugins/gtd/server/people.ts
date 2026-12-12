@@ -24,7 +24,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     areaOwners: areaRoleOwners({ areasReady: ready.areas, area: localArea, areas: () => areaCatalog.listed(), projects: () => catalog.store.list() }),
     involvedIn: owners => peopleCatalog.involvedIn(owners),
     settings: () => settings.get(), photoSettings: photoSettingsKey, notes, photos: lookup,
-    research: bioResearcher(dependencies?.researchBio ?? researchPersonBio(guarded, dependencies?.publicRead)), publicLinks, citable,
+    research: bioResearcher(dependencies?.researchBio ?? researchPersonBio(guarded, dependencies?.publicRead, writes.lifetime)), publicLinks, citable,
     newId: () => randomUUID(), now: () => Date.now(), writes, noteOwner: path => peopleCatalog.store.byPath(path)?.id, noteTarget: personNoteTarget,
     roleTarget: roleTarget({ project: localProject, area: localArea }), hold: id => inStepView.hold(id, 'relationships'),
     peopleNotes: peopleFolderNotes({ configured, backendFor, log: guarded.log }), diagnose,

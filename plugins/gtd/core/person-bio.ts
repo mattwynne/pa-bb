@@ -2,16 +2,21 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { z } from 'zod';
 import { bioResearch } from '../person-contract.ts';
 import { profileEvidence, readPublic, safeCitation, type PublicRead } from './person-profile.ts';
+import { bbLimits, withinBb } from '../adapters/time-limit.ts';
+import { TimeLimitReached } from '../domain/errors.ts';
+import { endHelper, startHelper } from './helper-threads.ts';
 
 export type BioSeed = { name: string; affiliation?: string; references: string[] };
 export type ResearchBio = (input: BioSeed, signal: AbortSignal) => Promise<z.infer<typeof bioResearch>>;
 
-export function researchPersonBio(bb: BbPluginApi, publicRead: PublicRead = readPublic): ResearchBio {
+/** Each call to BB has its own limit (Plan 074); `lifetime` ends with GTD, after which a late helper start is left alone. */
+export function researchPersonBio(bb: BbPluginApi, publicRead: PublicRead = readPublic, lifetime?: AbortSignal): ResearchBio {
   return async (seed, signal) => {
     const request = AbortSignal.any([signal, AbortSignal.timeout(75_000)]);
     let threadId: string | undefined;
     try {
-      const personal = (await bb.sdk.projects.list({ includePersonal: true, signal: request })).find(project => project.kind === 'personal');
+      const personal = (await withinBb(bb.log, 'projects.list', bbLimits.read, request, limited =>
+        bb.sdk.projects.list({ includePersonal: true, signal: limited }))).find(project => project.kind === 'personal');
       if (!personal) throw new Error('project unavailable');
       const references = (await Promise.all(seed.references.map(async reference => {
         try {
@@ -25,7 +30,7 @@ export function researchPersonBio(bb: BbPluginApi, publicRead: PublicRead = read
         }
       }))).filter(Boolean);
       request.throwIfAborted();
-      const worker = await bb.sdk.threads.spawn({
+      const worker = await startHelper(bb, 'person_bio_research', lifetime, request, () => bb.sdk.threads.spawn({
         projectId: personal.id,
         environment: { type: 'project-default' },
         visibility: 'hidden',
@@ -38,21 +43,22 @@ export function researchPersonBio(bb: BbPluginApi, publicRead: PublicRead = read
           'Return JSON only. For a draft use {"outcome":"draft","text":"...","sources":[{"title":"...","url":"https://..."}]}. Include at most six directly supporting HTTPS source links with page titles and no tracking or access tokens.',
           JSON.stringify({ ...seed, references }),
         ].join('\n\n'),
-      });
+      }));
       threadId = worker.id;
       const settled = await bb.sdk.threads.wait({ threadId, status: 'idle', timeoutMs: 75_000, signal: request });
       if (!settled.matched) throw new Error('research incomplete');
-      const { output } = await bb.sdk.threads.output({ threadId, signal: request });
+      const { output } = await withinBb(bb.log, 'threads.output', bbLimits.read, request, limited => bb.sdk.threads.output({ threadId: threadId!, signal: limited }));
       if (!output || output.length > 16_000) throw new Error('research response');
       const value = bioResearch.parse(JSON.parse(output.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, '$1')));
       if (value.outcome === 'draft' && !value.sources.every(source => safeCitation(source.url))) throw new Error('invalid source');
       return value;
     } finally {
       if (threadId) {
-        try { await bb.sdk.threads.stop({ threadId, signal: AbortSignal.timeout(5000) }); }
-        catch { bb.log.warn('GTD person_bio_research_stop unavailable'); }
-        try { await bb.sdk.threads.archive({ threadId, signal: AbortSignal.timeout(5000) }); }
-        catch { bb.log.warn('GTD person_bio_research_archive unavailable'); }
+        // Each within 5 seconds; one at its limit has written its own line.
+        try { await endHelper(bb, 'threads.stop', threadId); }
+        catch (error) { if (!(error instanceof TimeLimitReached)) bb.log.warn('GTD person_bio_research_stop unavailable'); }
+        try { await endHelper(bb, 'threads.archive', threadId); }
+        catch (error) { if (!(error instanceof TimeLimitReached)) bb.log.warn('GTD person_bio_research_archive unavailable'); }
       }
     }
   };

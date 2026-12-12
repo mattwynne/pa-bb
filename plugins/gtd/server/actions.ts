@@ -26,7 +26,7 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
     imported: kind => kind === 'area' ? ready.areas() : !!catalog.scope(), waiting: imports.importWaiting,
     owner: target => target.kind === 'project' ? localProject(target)?.project.id : localArea(target)?.area.id,
     hold: id => inStepView.hold(id, 'todo'), convert: projects.convertAction, prefixEmoji: prefixCatalogEmoji,
-    nameProject: (action, signal) => nameActionProject(guarded, action, signal),
+    nameProject: (action, signal) => nameActionProject(guarded, action, signal, writes.lifetime),
     text: { list: listActions, prepare: prepareActionProject, split: splitActionContexts }, threads: threads.get,
     withWrite: writes.withWrite, lifetime: writes.lifetime, diagnose,
     newOperationId: () => noteOperationId(), newToken: () => randomUUID(), now: () => Date.now(),

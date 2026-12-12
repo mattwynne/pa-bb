@@ -52,24 +52,27 @@ export class ThreadHost {
   /** Every call GTD made to BB, in order, as its method and its arguments without the signal, for comparing builds. */
   every: string[] = [];
   /** The methods BB does not answer until they are released, and the calls waiting on them. */
-  private stalled?: { methods: Set<string>; released: Promise<void> };
+  private stalled?: { methods: Set<string>; when?: (method: string, args: Record<string, unknown>) => boolean; released: Promise<void> };
   waiting: string[] = [];
   /**
    * BB answers none of these methods until the returned release is called; then each waiting call goes on as if just made.
    * A call BB passes its signal to rejects when that signal aborts, as BB 0.50.1 does for every thread call GTD makes
-   * except `archive`, `spawn` and `stop`, which it sends without one.
+   * except `archive`, `spawn` and `stop`, which it sends without one. A function chooses the calls by method and arguments.
    */
-  stall(...methods: string[]) {
+  stall(...methods: (string | ((method: string, args: Record<string, unknown>) => boolean))[]) {
     let release!: () => void;
-    this.stalled = { methods: new Set(methods), released: new Promise<void>(resolve => { release = resolve; }) };
-    return () => { this.stalled = undefined; release(); };
+    const when = methods.find(method => typeof method === 'function');
+    this.stalled = { methods: new Set(methods.filter(method => typeof method === 'string')), ...(when && { when }),
+      released: new Promise<void>(resolve => { release = resolve; }) };
+    // Released calls are no longer waiting, at once.
+    return () => { this.stalled = undefined; this.waiting = []; release(); };
   }
   /** Records a call and, when its method is stalled, waits for its release or, for a call BB passes its signal to, its abort. */
   async reached(method: string, args: Record<string, unknown> = {}) {
     const { signal, ...rest } = args as { signal?: AbortSignal };
     this.every.push(`${method} ${JSON.stringify(rest)}`);
     const stalled = this.stalled;
-    if (!stalled?.methods.has(method)) return;
+    if (!stalled || !stalled.methods.has(method) && !stalled.when?.(method, rest)) return;
     this.waiting.push(method);
     const honoured = !['threads.archive', 'threads.spawn', 'threads.stop'].includes(method) ? signal : undefined;
     try {
@@ -79,7 +82,7 @@ export class ThreadHost {
         honoured?.addEventListener('abort', abort, { once: true });
         void stalled.released.then(() => { honoured?.removeEventListener('abort', abort); resolve(); });
       });
-    } finally { this.waiting.splice(this.waiting.indexOf(method), 1); }
+    } finally { if (this.waiting.includes(method)) this.waiting.splice(this.waiting.indexOf(method), 1); }
   }
   add(...threads: Thread[]) { for (const thread of threads) this.threads.set(thread.id, thread); }
   /** The thread and every thread under it that BB archives with it: children, lifecycle dependents and hidden forks. */

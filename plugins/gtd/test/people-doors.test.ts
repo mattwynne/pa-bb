@@ -1158,7 +1158,9 @@ test('the bio research GTD runs: what its hidden thread is given, and each call\
   const drafted = await timeouts(t, () => answer(d, d.rpc('draftPersonBio', { source, id: personId })));
   assert.deepEqual({ ...drafted.value, answer: { ...drafted.value.answer, draftId: 'ID' } },
     quiet({ outcome: 'draft', text: 'A synthetic draft.', sources: [{ title: 'Board', url: 'https://example.org/profile/avery' }], draftId: 'ID' }));
-  assert.deepEqual(drafted.timeouts, [15_000, 75_000, 5000, 5000]);
+  // The note read, the research's 75 seconds, then each call to BB's own limit (Plan 074): the personal project, the start
+  // and the output, and the stop and the archive, each 5 seconds as before, within a limit of the same.
+  assert.deepEqual(drafted.timeouts, [15_000, 75_000, 15_000, 30_000, 15_000, 5000, 5000, 5000, 5000]);
   // The hidden thread is given the name, the public affiliation, and each public link with what its page says of the person.
   assert.equal(d.threads.spawned.length, 1);
   const { title, pluginMetadata, prompt } = d.threads.spawned[0]!;

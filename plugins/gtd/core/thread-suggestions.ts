@@ -5,6 +5,8 @@ import { normalizeAreaSnapshot } from './areas.ts';
 import { normalizeProjectSnapshot } from './projects.ts';
 import { errorCodes, GtdError, type AreaBackendSelection, type BackendSelection, type ErrorCode } from './model.ts';
 import type { ThreadTarget } from './threads.ts';
+import { bbLimits, withinBb } from '../adapters/time-limit.ts';
+import { TimeLimitReached } from '../domain/errors.ts';
 
 type Thread = PluginThreadEventPayloads['thread.created']['thread'];
 type Event = Awaited<ReturnType<BbPluginApi['sdk']['threads']['events']['list']>>[number];
@@ -213,7 +215,7 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
   }
 
   const observed = async (threadId: string, signal: AbortSignal) => {
-    const thread = await bb.sdk.threads.get({ threadId, signal });
+    const thread = await withinBb(bb.log, 'threads.get', bbLimits.read, signal, limited => bb.sdk.threads.get({ threadId, signal: limited }));
     // Until GTD has its record of links, it cannot tell, so it neither shows the suggestion nor drops it.
     const link = linked(threadId);
     if (link === undefined) return false;
@@ -224,11 +226,11 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
     return true;
   };
 
-  const readRequests = (threadId: string, signal: AbortSignal) => bb.sdk.threads.events.list({ threadId,
-    types: ['client/turn/requested'], order: 'asc', limit: String(eventLimit), signal });
-  const readTurns = (threadId: string, firstSeq: number, signal: AbortSignal) => bb.sdk.threads.events.list({ threadId,
-    afterSeq: String(firstSeq), types: ['turn/started', 'turn/input/accepted', 'item/completed', 'turn/completed'],
-    order: 'asc', limit: String(replyEventLimit), signal });
+  const readRequests = (threadId: string, signal: AbortSignal) => withinBb(bb.log, 'threads.events.list', bbLimits.read, signal,
+    limited => bb.sdk.threads.events.list({ threadId, types: ['client/turn/requested'], order: 'asc', limit: String(eventLimit), signal: limited }));
+  const readTurns = (threadId: string, firstSeq: number, signal: AbortSignal) => withinBb(bb.log, 'threads.events.list', bbLimits.read, signal,
+    limited => bb.sdk.threads.events.list({ threadId, afterSeq: String(firstSeq),
+      types: ['turn/started', 'turn/input/accepted', 'item/completed', 'turn/completed'], order: 'asc', limit: String(replyEventLimit), signal: limited }));
 
   async function autoLink(thread: Thread, evidence: ActionEvidence) {
     const { id: threadId } = thread;
@@ -249,16 +251,18 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
           latest.matched.size !== receipts.size || requests.at(-1)!.seq > latest.completedSeq) return false;
       await associate(threadId, target, signal, async () => {
         if (!eligible()) return false;
-        const personal = (await bb.sdk.projects.list({ includePersonal: true, signal })).some(project =>
+        const personal = (await withinBb(bb.log, 'projects.list', bbLimits.read, signal, limited =>
+          bb.sdk.projects.list({ includePersonal: true, signal: limited }))).some(project =>
           project.kind === 'personal' && project.id === evidence.projectId);
         if (!personal) return false;
-        const current = await bb.sdk.threads.get({ threadId, signal });
+        const current = await withinBb(bb.log, 'threads.get', bbLimits.read, signal, limited => bb.sdk.threads.get({ threadId, signal: limited }));
         if (!isEligible(current) || current.status !== 'idle' || current.projectId !== evidence.projectId ||
             linked(threadId) !== false) return false;
         return eligible();
       });
     } catch (error) {
-      if (!lifetime.signal.aborted) diagnose('auto_link', failureCategory('auto_link', error, signal, deadline), threadId);
+      // A call at its limit has written its own line.
+      if (!lifetime.signal.aborted && !(error instanceof TimeLimitReached)) diagnose('auto_link', failureCategory('auto_link', error, signal, deadline), threadId);
     }
     // Once a metadata write is attempted, suppression survives an uncertain reply.
     return (row(threadId)?.attempted ?? 4) >= 4;
@@ -285,7 +289,8 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
         const replyEvents = await readTurns(threadId, firstSeq, signal);
         replies = turnHistory(replyEvents, promptCounts).replies;
       } catch (error) {
-        if (signal.aborted) throw error;
+        // A call at its limit ends the check: no further call to BB is made for it (Plan 074).
+        if (signal.aborted || error instanceof TimeLimitReached) throw error;
         diagnose(stage, failureCategory(stage, error, signal, deadline), threadId);
       }
       for (let count = firstAttempt; count <= prompts.length; count++) {
@@ -315,12 +320,12 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
           if (db.prepare('UPDATE thread_suggestions SET target = ? WHERE thread_id = ? AND attempted = ? AND target IS NULL').run(JSON.stringify(target), threadId, count).changes) publish(threadId);
           return;
         } catch (error) {
-          if (signal.aborted) throw error;
+          if (signal.aborted || error instanceof TimeLimitReached) throw error;
           if (!(error instanceof GtdError && error.code === 'unconfigured')) diagnose(stage, failureCategory(stage, error, signal, deadline), threadId, count);
         }
       }
     } catch (error) {
-      if (!lifetime.signal.aborted) diagnose(stage, failureCategory(stage, error, signal, deadline), threadId, promptCount);
+      if (!lifetime.signal.aborted && !(error instanceof TimeLimitReached)) diagnose(stage, failureCategory(stage, error, signal, deadline), threadId, promptCount);
     }
   }
 
