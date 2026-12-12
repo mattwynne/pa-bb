@@ -13,17 +13,17 @@ A value GTD replaced, back in the note, is an edit like any other. It is taken i
 - The words for an edit GTD replaced, listed for seven days, now say the value can be put back in the note:
   - Areas: "… To keep them, put them back in the note or file the project under them in GTD."
   - Areas removed: "… To keep the project with no Area, remove its Areas again in the note or in GTD."
-  - A date: "… To keep it, put that date back in the note or defer the project to it in GTD."
+  - A date: "… To keep it, defer the project to it in GTD, or put it back in the note while the project is Active or Deferred and the date is still ahead." (Putting it back in a Someday or Done note, or after the date has passed, is held or wakes the Project, so the note is offered only when it works.)
   - A date removed: "… To keep the project with no date, remove the date again in the note or change its status in GTD."
 
   The page and `gtd_read_in_step` get these from the same function.
-- One log line counts what used to be held, once per pass and field, when a take-in ran on the text GTD's last write replaced: `GTD note_fields stage=take_in outcome=taken_in_replaced field=area count=1` (or `field=defer`). It holds no name, value or path. GTD still records the replaced text when it writes an Area, or changes a date to another date, so that it can count it. A take-in forgets it.
+- One log line counts what used to be held, once per pass and field, when a take-in ran on the text GTD's last write replaced, whether an old copy come back or a deliberate put-back: `GTD note_fields stage=take_in outcome=taken_in_replaced field=area count=1` (or `field=defer`). It holds no name, value or path. GTD still records the replaced text when it writes an Area, or changes a date to another date, so that it can count it. A take-in forgets it.
 
 Unchanged: `status_replaced` (a note back in Done after a reopen is held), the name, the status folder, actions, what happens to a value GTD cannot use, a confirmed sync conflict, and simultaneous edits.
 
 | The note shows | Before | Now |
 |---|---|---|
-| The Area GTD replaced, after GTD's write reached the note and a look found it in step | Held, `area_replaced`; GTD's Area kept | Filed there; one log line |
+| The Area GTD replaced, after GTD's write reached the note (the write confirmed; no look is needed) | Held, `area_replaced`; GTD's Area kept | Filed there; one log line |
 | A date GTD changed to another date, the old one back, still future | Held, `defer_replaced` | Deferred to it; one log line |
 | The same, the old date now passed, Deferred Project | Held, `defer_replaced` | Active now, the note moved to Active with no date (decision 3) |
 | GTD's last confirmed write, while GTD's newer change is not yet written | GTD's change written | The same |
@@ -46,7 +46,7 @@ An old copy of a note, arriving late from a device that was offline, can undo a 
 
 What does not catch it:
 
-- An old copy that lands on the note itself, after GTD's Area change, or date-to-date change, reached the note and a look found it in step. It is taken in with no notice; only the log line counts it. On a Deferred Project, an old date that has since passed wakes the Project now.
+- An old copy that lands on the note itself, after GTD's Area change, or date-to-date change, reached the note (its write confirmed), or after a look found the note unedited. No look is needed after a confirmed write: a copy synced seconds after GTD wrote is taken in at the next look. It is taken in with no notice; only the log line counts it. On a Deferred Project, an old date that has since passed wakes the Project now.
 - Copies older than GTD's last write of the field, as before ([058, known gaps](058-gtd-note-area-and-defer-date-taken-in.md#known-gaps)).
 - A note he is editing is no protection. Only a TODO section waits to settle ([068](068-gtd-every-read-waits-for-a-note-to-settle.md)). Properties are read as they are, and a half-typed value can be taken in.
 - Old copies of the note's name, of a folder other than Done, and of actions follow their own rules, unchanged.
@@ -66,22 +66,22 @@ Nothing at once. On his data, the change has no effect until GTD next changes a 
 - GTD's change not yet written;
 - the three old copies landing beside a note.
 
-| | Base `50acd0cf` | Final |
+| | Base `50acd0cf` (GTD code as at `42c64f8c`) | Final `713196c9` |
 |---|---|---|
 | `npm test` | 432 + 154 (agreement) pass | 589 pass |
-| `npm run spec` | 514 + 72 scenarios | 510 + 72 scenarios |
+| `npm run spec` | 514 + 72 scenarios | 511 + 72 scenarios |
 | `npm run test:ui` | 51 pass | 51 pass |
 | tsc | clean | clean |
 
 **Changed expectations.**
 
-- `note-edits.feature`: the rule "A value GTD replaced, back in the note, is held…" is removed. Its two held scenarios, and the two that cleared a hold, have no hold left to test. "Deleting a date GTD added … wakes the Project" moves, unchanged, under the defer-date rule. The two seven-day scenarios' words change.
+- `note-edits.feature`: the rule "A value GTD replaced, back in the note, is held…" is removed. Its two held scenarios, and the two that cleared a hold, have no hold left to test. "Deleting a date GTD added … wakes the Project" moves, unchanged, under the defer-date rule. The two seven-day scenarios' words change. A new scenario, "Filing the Project in GTD under the note's Area clears the notice at once, with no look", keeps the path the removed "Filing the Project the same way in GTD clears the notice" was the only test of: with that path made to do nothing, it fails.
 - `test/note-edits.test.ts`: the decision table's replaced rows now file, defer and wake. The words test drops the two reasons and checks the four new sentences.
 - `test/rendered-in-step.mjs`: the note-edits state loses its two notices (15 to 13).
 
 **Surfaces.** The agent tools, RPC methods and contracts, the CLI and its help, schedules, services, events, settings, mentions and the offline classification table are byte-identical, base and final.
 
-**On copies of the owner's data.** Fresh copies of GTD's database (SQLite backup API; integrity ok) and the vault's Areas, Projects, People and Contexts folders (548 files) were settled once on base. Each build then ran start-up and 22 minutes: one full rotation and 9 quiet minutes. No Project was held with either notice, so the trials are identical:
+**On copies of the owner's data.** Fresh copies of GTD's database (SQLite backup API; integrity ok) and the vault's Areas, Projects, People and Contexts folders were settled once on base. Each build then ran start-up and 22 minutes: one full rotation and 9 quiet minutes. No Project was held with either notice, so the trials are identical:
 
 - no writes, and the vault is unchanged;
 - tables (times masked), lists, actions, holds and the out-of-step answer are identical, apart from each job's measured duration;
@@ -90,15 +90,15 @@ Nothing at once. On his data, the change has no effect until GTD next changes a 
 
 Every-minute run times (ms), all 22:
 
-- base: 325 258 234 244 266 236 189 263 334 330 254 237 219 236 216 254 221 186 245 322 360 253;
-- final: 328 229 246 243 261 232 184 270 350 373 269 373 250 236 222 235 216 181 240 318 330 246.
+- base `42c64f8c`: 370 236 272 248 260 234 182 269 338 339 250 250 211 233 236 226 217 181 244 321 336 243;
+- final `713196c9`: 304 225 253 245 251 252 188 284 354 353 257 247 212 234 216 224 217 181 243 333 337 242.
 
 **Inbox Zero's tests**, the same on both: 8 scenarios, 50 steps and 74 tests, all passing.
 
 **Rendered review** of the out-of-step view, one run of each build, both widths, in BB's own app with synthetic data:
 
 - **Base:** the note-edits state shows 15 notices, the two removed ones among them. The replaced-edits state shows the old words.
-- **Final:** the note-edits state shows the other 13 notices, each once. The replaced-edits state shows the four corrected sentences.
+- **Final** (`dcc8efd1`, before the review changed the date sentence): the note-edits state shows the other 13 notices, each once. The replaced-edits state shows the four corrected sentences.
 
 The view's checks, the Obsidian tab's accessible name ("13 to check") and the result all passed. The Project page shows neither the notices nor the words, so it was not reviewed.
 
@@ -113,7 +113,15 @@ Non-test GTD source is 18,633 lines, against 18,625 at base (+8), counted as in 
 
 ## Review
 
-To come.
+One independent review (Claude Code, Opus), read-only, of the rule and its proofs. No must-fix finding. What it raised and what was done:
+
+- **The date's seven-day words offered putting it back in the note where that is held** (Someday, Done, or a date since passed). The sentence now offers GTD first, and the note only while the Project is Active or Deferred and the date is still ahead.
+- **This plan said a look was needed after GTD's write for an old copy to be taken in.** It is not: a confirmed write is enough. The table and "What does not catch it" now say so.
+- **A path lost its only scenario** (a held field clears, with no look, once GTD's change matches the note). A scenario now keeps it, shown to fail with the path disabled.
+- **The log count also counts a deliberate put-back,** and **it was counted before the take-in's write.** The comment and this plan say what it counts; it is counted after the write.
+- **A file count from the owner's data** was dropped from this plan.
+
+The same reviewer re-read the fix and found it right and complete.
 
 ## Found and left
 
