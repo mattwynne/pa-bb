@@ -12,7 +12,14 @@ const names = ['obsidian_recover_receipts', 'obsidian_list_vaults', 'obsidian_st
 async function setup() { const host = createFakePluginHost({ pluginId: 'obsidian', agentSkillIds: ['obsidian-links'] }); const catalog = new CatalogFake(); const files = new FilesFake(); const repository = new MemoryState(); await plugin(host.bb, { catalog, files, repository }); return { ...host, catalog, files, repository }; }
 test('registers the ordinary tools and starts with no connected vault', async () => {
   const { harness } = await setup();
-  try { const config = await harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext()); assert.deepEqual(config.tools.map(t => t.name), names); assert.deepEqual(config.skills, ['obsidian-links']); assert.equal(settingsSchema.parse(await harness.behavior.callRpc('status', null)).vaults.length, 0); assert.match(config.instructions ?? '', /untrusted evidence/); }
+  try {
+    const config = await harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext());
+    assert.deepEqual(config.tools.map(t => t.name), names);
+    assert.deepEqual(config.skills, ['obsidian-links']);
+    assert.equal(settingsSchema.parse(await harness.behavior.callRpc('status', null)).vaults.length, 0);
+    assert.match(config.instructions ?? '', /untrusted evidence/);
+    assert.match(config.instructions ?? '', /Before creating or editing a note, use the obsidian-links skill for new or revised prose, including appends and inserts/);
+  }
   finally { await harness.lifecycle.dispose(); }
 });
 test('Connect and Remove are client-only; schemas reject forged input identities and host paths', async () => {
@@ -26,10 +33,20 @@ test('tools create, read, edit and update properties without a confirmation', as
   try {
     await harness.behavior.callRpc('connect', { vaultId: 'one' });
     const run = async (name: string, input: unknown) => { const result = await harness.behavior.callAgentTool(name, input); assert.ok(typeof result !== 'string'); assert.equal(result.isError, undefined); return JSON.parse((result.content[0] as any).text); };
-    const created = await run('obsidian_create_note', { vaultId: 'one', path: 'Meeting.md', text: '# Meeting\r\n' }); assert.equal(created.receipt.outcome, 'saved_locally_pending_sync');
-    const note = await run('obsidian_read_note', { vaultId: 'one', path: 'Meeting.md' }); await run('obsidian_edit_note', { vaultId: 'one', path: 'Meeting.md', expectedHash: note.hash, append: 'Decision\r\n' });
+    const target = { vaultId: 'one', path: 'Meeting.md' };
+    const link = '[[People/Casey Example|Casey]]';
+    files.notes.set('one/People/Casey Example.md', '# Casey Example\n');
+    const resolved = await run('obsidian_resolve_link', { ...target, link });
+    assert.equal(resolved.target, 'People/Casey Example.md');
+    const original = `# Meeting\r\n\r\nInvited ${link}.\r\n`;
+    const created = await run('obsidian_create_note', { ...target, text: original });
+    assert.equal(created.receipt.outcome, 'saved_locally_pending_sync');
+    const note = await run('obsidian_read_note', target);
+    await run('obsidian_edit_note', { ...target, expectedHash: note.hash, append: `Decision with ${link} and Rowan Example.\r\n` });
+    assert.ok(files.notes.get('one/Meeting.md')!.startsWith(original));
     const updated = await run('obsidian_read_note', { vaultId: 'one', path: 'Meeting.md' }); await run('obsidian_update_properties', { vaultId: 'one', path: 'Meeting.md', expectedHash: updated.hash, set: { status: 'done' } });
-    assert.match(files.notes.get('one/Meeting.md')!, /status: "done"\r\n/); assert.match(files.notes.get('one/Meeting.md')!, /Decision\r\n/);
+    assert.match(files.notes.get('one/Meeting.md')!, /status: "done"\r\n/);
+    assert.ok(files.notes.get('one/Meeting.md')!.includes(`Decision with ${link} and Rowan Example.\r\n`));
   } finally { await harness.lifecycle.dispose(); }
 });
 test('plugin note creation preserves existing notes and attributes the local receipt', async () => {

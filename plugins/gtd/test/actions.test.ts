@@ -6,6 +6,33 @@ import { plugin } from '../server.ts';
 import { registerActionTools } from '../core/action-tools.ts';
 import { Installation } from '../features/support/installation.ts';
 import { splitActionContexts } from '../core/contexts.ts';
+import { personLinks } from '../core/action-text.ts';
+
+test('an action can link a verified People record and keep an unresolved name as text', async t => {
+  const installation = new Installation();
+  t.after(() => installation.host.harness.lifecycle.dispose());
+  const notePath = 'People/Casey Example.md';
+  installation.notes.set(notePath, '# Casey Example\n');
+  const project = { kind: 'project', source: 'vault', id: installation.project('Projects/Bench.md') };
+  await installation.imported();
+
+  const { source, people, nextOffset } = await installation.tool('gtd_list_people', {});
+  assert.equal(nextOffset, null);
+  assert.deepEqual(people.map((person: { notePath: string }) => person.notePath), [notePath]);
+  const { id } = people[0];
+  const casey = await installation.tool('gtd_read_person', { source, id });
+  assert.equal(casey.name, 'Casey Example');
+  assert.equal(casey.noteMissing, undefined);
+
+  const linked = 'Check availability with [[People/Casey Example]]';
+  const unlinked = 'Check availability with Rowan Example';
+  for (const text of [linked, unlinked])
+    assert.equal((await installation.tool('gtd_add_action', { ...project, text })).outcome, 'saved_in_gtd');
+  const { actions } = await installation.tool('gtd_list_actions', project);
+  assert.deepEqual(actions.map((action: { text: string }) => action.text).sort(), [unlinked, linked]);
+  const found = await installation.host.harness.behavior.callRpc('resolvePeople', { links: actions.flatMap((action: { text: string }) => personLinks(action.text)) });
+  assert.deepEqual(found, { source, people: [{ link: 'People/Casey Example', id, name: casey.name, href: casey.href }] });
+});
 
 test('the Actions view reads active projects and Areas and preserves context suffixes across edits', async t => {
   const area = 'Areas/Home.md';
