@@ -10,8 +10,9 @@ type Row = { note: string | null; value: string; seen: number; hold: string | nu
  */
 export function sqliteNoteFields(db: Db): NoteFieldStore {
   db.exec('CREATE INDEX IF NOT EXISTS gtd_project_journal_project ON gtd_project_journal(project_id, sequence)');
-  // A value GTD replaced, back in the note, is no longer held (Plan 075): an earlier build's hold clears, so the next look decides.
-  db.exec("UPDATE gtd_project_fields SET hold = NULL, held = NULL WHERE hold IN ('area_replaced', 'defer_replaced')");
+  // A value GTD replaced, back in the note, is no longer held (Plan 075), nor a note back in Done after a reopen (Plan 076): an
+  // earlier build's hold clears, so the next look decides.
+  db.exec("UPDATE gtd_project_fields SET hold = NULL, held = NULL WHERE hold IN ('area_replaced', 'defer_replaced', 'status_replaced')");
   const sequence = () => db.prepare<[], { value: number }>('SELECT coalesce(max(sequence), 0) AS value FROM gtd_project_journal').get()!.value;
   const read = db.prepare<[string, string], Row>('SELECT note, value, seen, hold, held, replaced FROM gtd_project_fields WHERE project_id = ? AND field = ?');
   const project = db.prepare<[string], { area_ids: string; defer_until: string | null; title: string; status: string }>(

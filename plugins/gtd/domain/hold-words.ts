@@ -53,7 +53,6 @@ const words: Record<string, string> = {
   note_differs_name: 'The project note\'s name differed from the project\'s name in GTD before GTD took in renamed notes. GTD keeps its own name and leaves the note\'s name as it is until the note is renamed in Obsidian or the project is renamed in GTD.',
   // A project note moved in Obsidian whose folder GTD did not take in as its status (Plan 060).
   note_differs_status: 'The project note was in a different folder from the project\'s status before GTD took in notes moved in Obsidian. GTD keeps the project\'s status and leaves the note where it is until the note is moved again in Obsidian or the project\'s status is changed in GTD.',
-  status_replaced: 'The project note is back in the Done folder after the project was reopened, which may be an old copy of the note. GTD keeps the project open and leaves the note where it is until the project is marked Done in GTD, if that is what is meant, or the note is moved out of the Done folder.',
   status_folder_renamed: 'The folder the project note is in was renamed in Obsidian, so GTD did not take it as a move and changed no status. GTD leaves the note where it is until the folder is renamed back, the note is moved to a status folder, or the project\'s status is changed in GTD.',
   name_unusable: 'The project note\'s name has a character GTD does not allow in a project name, such as # or [ ], or is too long once GTD adds a number. GTD keeps the project\'s name and leaves the note\'s name as it is until the note is renamed in Obsidian or the project is renamed in GTD.',
 };
@@ -106,7 +105,7 @@ const dropped: Record<string, { label: string; words: (typed: string) => string 
   name: { label: 'Name', words: typed =>
     `GTD renamed the project note from ${typed} back to the project's name, because its own rename came later. To keep that name, rename the project to it in GTD.` },
   status: { label: 'Status', words: typed =>
-    `GTD moved the project note out of the ${typed} folder, because its own change to the project's status came later. To make the project ${typed}, change its status in GTD.` },
+    `GTD moved the project note out of the ${typed} folder, because its own change to the project's status came later. To make the project ${typed}, change its status in GTD or move the note to the ${typed} folder again.` },
   defer_date: { label: 'Defer date', words: typed => typed
     ? `GTD replaced the defer date in the project note, ${typed}, because its own change came later. To keep it, defer the project to it in GTD, or put it back in the note while the project is Active or Deferred and the date is still ahead.`
     : 'GTD wrote its defer date back into the project note after it was removed there, because its own change came later. To keep the project with no date, remove the date again in the note or change its status in GTD.' },

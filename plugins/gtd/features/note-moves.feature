@@ -13,6 +13,7 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       | Book summer camp  | Deferred | Family | 2027-03-01  |
       | Renew passport    | Done     | Family |             |
       | Learn the ukulele | Someday  |        |             |
+      | Fix the fence     | Active   | Home   |             |
 
   Rule: The folder is the status
 
@@ -139,24 +140,39 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       Then "Paint the fence" is Done
       And the thread "Fence quotes" is archived
 
-    Scenario: Nothing is archived on the first look after GTD is reloaded
+    Scenario: Nothing is archived on the first look after GTD is reloaded, then every linked thread is, running ones included
+      Given "Paint the fence" has a linked thread "Paint colours" with a turn running
       When the owner moves the note "Paint the fence" to the Done folder in Obsidian
       And GTD has looked at the note
       And GTD is reloaded
       And a minute later GTD has looked at the note again
       Then "Paint the fence" is Active
       And the thread "Fence quotes" is open
+      And the thread "Paint colours" is open
       When a minute later GTD has looked at the note again
       Then "Paint the fence" is Done
       And the thread "Fence quotes" is archived
+      And the thread "Paint colours" is archived
 
-    Scenario: A thread with a running turn is left open, unlike the Done button, and the rest are archived
-      Given "Paint the fence" has a linked thread "Paint colours" with a turn running
-      When the owner moves the note "Paint the fence" to the Done folder in Obsidian
+    Scenario: Fix the fence, with one linked thread still working and one idle, dragged from Active to Done, is Done and both threads are archived, as the Done button does
+      Given "Fix the fence" has a linked thread "Post prices" with a turn running
+      And "Fix the fence" has a linked thread "Gate hinges"
+      When the owner moves the note "Fix the fence" to the Done folder in Obsidian
       And GTD has looked at the note twice, a minute apart
-      Then "Paint the fence" is Done
-      And the thread "Fence quotes" is archived
-      And the thread "Paint colours" is open
+      Then "Fix the fence" is Done
+      And the thread "Post prices" is archived
+      And the thread "Gate hinges" is archived
+      And GTD asked BB to archive "Gate hinges" and "Post prices", once each
+      And the thread "Fence quotes" is open
+
+    Scenario: A note dragged into Done whose linked threads are all still working archives every one of them
+      Given "Fix the fence" has a linked thread "Post prices" with a turn running
+      And "Fix the fence" has a linked thread "Gate hinges" with a turn running
+      When the owner moves the note "Fix the fence" to the Done folder in Obsidian
+      And GTD has looked at the note twice, a minute apart
+      Then "Fix the fence" is Done
+      And the thread "Post prices" is archived
+      And the thread "Gate hinges" is archived
 
     Scenario: A thread no longer linked to the Project is left open
       Given the thread "Fence quotes" is no longer linked to "Paint the fence"
@@ -168,7 +184,7 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
     Scenario: Dragging a note into Done when GTD already has the Project Done archives nothing more
       Given Obsidian refuses to move notes
       And an agent marked "Paint the fence" Done
-      And "Paint the fence" has a linked thread "Paint colours"
+      And "Paint the fence" has a linked thread "Paint colours" with a turn running
       When the owner moves the note "Paint the fence" to the Done folder in Obsidian
       And Obsidian moves notes again
       And GTD has looked at the note twice, a minute apart
@@ -341,8 +357,30 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       And GTD logged one dropped move, with no names
       And the out-of-step view lists the status "Someday" as replaced today for "Paint the fence", saying:
         """
-        GTD moved the project note out of the Someday folder, because its own change to the project's status came later. To make the project Someday, change its status in GTD.
+        GTD moved the project note out of the Someday folder, because its own change to the project's status came later. To make the project Someday, change its status in GTD or move the note to the Someday folder again.
         """
+      When the owner moves the note "Paint the fence" to the Someday folder in Obsidian
+      And GTD has looked at the note
+      Then "Paint the fence" is Someday
+      And the out-of-step view lists no replaced edit for "Paint the fence"
+
+    Scenario: Dragged to Done, then marked Someday in GTD before GTD looked: moving the note to Done again marks it Done, with its thread archived
+      Given "Paint the fence" has a linked thread "Fence quotes"
+      When the owner moves the note "Paint the fence" to the Done folder in Obsidian
+      And before GTD looks at the note, an agent marks "Paint the fence" Someday
+      And GTD has looked at the note twice, a minute apart
+      Then "Paint the fence" is Someday
+      And its note is "Projects/Someday/Paint the fence.md"
+      And the thread "Fence quotes" is open
+      And the out-of-step view lists the status "Done" as replaced today for "Paint the fence", saying:
+        """
+        GTD moved the project note out of the Done folder, because its own change to the project's status came later. To make the project Done, change its status in GTD or move the note to the Done folder again.
+        """
+      When the owner moves the note "Paint the fence" to the Done folder in Obsidian
+      And GTD has looked at the note twice, a minute apart
+      Then "Paint the fence" is Done
+      And the thread "Fence quotes" is archived
+      And the out-of-step view lists no replaced edit for "Paint the fence"
 
     Scenario: Marked Done in GTD and moved there, then dragged to Someday: Someday stands
       Given an agent marked "Paint the fence" Done
@@ -362,33 +400,33 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       And the thread "Fence quotes" is open
       And the out-of-step view holds the actions of "Paint the fence" because two notes have its ID
 
-  Rule: A note found in Done again after the Project was reopened may be an old copy, and marks nothing Done
+  Rule: A note found in Done again after the Project was reopened is a move into Done like any other
+    It is marked Done after two looks a minute apart, and its linked threads are archived as the Done button does. While
+    GTD's own move of the note out of Done has not landed, the note in Done is GTD's later change not yet written, and
+    GTD's change wins. Two notes with the Project's ID are not a move.
 
     Background:
       Given "Renew passport" has a linked thread "Passport photos"
 
-    Scenario: Reopened in GTD, then found in the Done folder again, "Renew passport" stays open and nothing is archived
+    Scenario: Reopened in GTD, then found in the Done folder again, "Renew passport" is Done and its thread is archived
       Given an agent marks "Renew passport" Active
       When the owner moves the note "Renew passport" to the Done folder in Obsidian
       And GTD has looked at the note twice, a minute apart
-      Then "Renew passport" is Active
+      Then "Renew passport" is Done
       And its note is "Projects/Done/Renew passport.md", as the owner left it
-      And the thread "Passport photos" is open
-      And the out-of-step view says of "Renew passport":
-        """
-        The project note is back in the Done folder after the project was reopened, which may be an old copy of the note. GTD keeps the project open and leaves the note where it is until the project is marked Done in GTD, if that is what is meant, or the note is moved out of the Done folder.
-        """
-      And GTD logged one held move, with no names
+      And the thread "Passport photos" is archived
+      And the out-of-step view shows nothing for "Renew passport"
 
-    Scenario: Dragged out of Done and back again, "Renew passport" stays open and nothing is archived
+    Scenario: Dragged out of Done and back again, "Renew passport" is Done and its thread is archived
       When the owner moves the note "Renew passport" to the Active folder in Obsidian
       And GTD has looked at the note
-      And the owner moves the note "Renew passport" to the Done folder in Obsidian
-      And GTD has looked at the note twice, a minute apart
       Then "Renew passport" is Active
-      And the thread "Passport photos" is open
+      When the owner moves the note "Renew passport" to the Done folder in Obsidian
+      And GTD has looked at the note twice, a minute apart
+      Then "Renew passport" is Done
+      And the thread "Passport photos" is archived
 
-    Scenario: Reopened in GTD and dragged out of Done before GTD moved it, then found in Done again, "Renew passport" stays open
+    Scenario: Reopened in GTD and dragged out of Done before GTD moved it, then found in Done again, "Renew passport" is Done
       Given Obsidian refuses to move notes
       And an agent marks "Renew passport" Active
       When the owner moves the note "Renew passport" to the Active folder in Obsidian
@@ -396,8 +434,8 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       And GTD has looked at the note
       And the owner moves the note "Renew passport" to the Done folder in Obsidian
       And GTD has looked at the note twice, a minute apart
-      Then "Renew passport" is Active
-      And the thread "Passport photos" is open
+      Then "Renew passport" is Done
+      And the thread "Passport photos" is archived
 
     Scenario: Reopened in GTD, dragged to Someday, then dragged to Done, "Renew passport" is Done and its thread is archived
       Given an agent marks "Renew passport" Active
@@ -410,11 +448,39 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       And the thread "Passport photos" is archived
       And the out-of-step view shows nothing for "Renew passport"
 
-    Scenario: Held in Done after a reopen, then marked Done in GTD, "Renew passport" is Done and its thread is archived
+    Scenario: Reopened in GTD while its move of the note out of Done has not landed, "Renew passport" stays open across two looks and a reload
+      Given Obsidian refuses to move notes
+      And an agent marks "Renew passport" Active
+      When GTD has looked at the note twice, a minute apart
+      And GTD is reloaded
+      And a minute later GTD has looked at the note again
+      And a minute later GTD has looked at the note again
+      Then "Renew passport" is Active
+      And the thread "Passport photos" is open
+      And GTD took no move in
+      When Obsidian moves notes again
+      And GTD has looked at the note
+      Then "Renew passport" is Active
+      And its note is "Projects/Active/Renew passport.md"
+      And the thread "Passport photos" is open
+
+    Scenario: Reopened in GTD, with its note in both the Active and the Done folder, "Renew passport" stays open
       Given an agent marks "Renew passport" Active
-      When the owner moves the note "Renew passport" to the Done folder in Obsidian
+      When the owner copies the note "Renew passport" into the Done folder in Obsidian
       And GTD has looked at the note twice, a minute apart
-      And an agent marks "Renew passport" Done
+      Then "Renew passport" is Active
+      And the thread "Passport photos" is open
+      And the out-of-step view holds the actions of "Renew passport" because two notes have its ID
+
+    Scenario: Held by an earlier build as back in Done after a reopen, "Renew passport" is let go when GTD starts, and marked Done a minute after its first look
+      Given an agent marks "Renew passport" Active
+      And the owner moved the note "Renew passport" to the Done folder, and an earlier build held it as back in Done after a reopen
+      When GTD is reloaded
+      And GTD has looked at the note
+      Then "Renew passport" is Active
+      And the thread "Passport photos" is open
+      And the out-of-step view shows nothing for "Renew passport"
+      When a minute later GTD has looked at the note again
       Then "Renew passport" is Done
       And the thread "Passport photos" is archived
       And the out-of-step view shows nothing for "Renew passport"

@@ -235,8 +235,8 @@ test('an agent marks a Project Done while BB does not answer the archive: told w
   assert.equal(await answered(d.installation.restart(), 200), true);
 });
 
-/** A Project note in Active, with one linked thread, and a minute's look that the test runs. */
-async function dragged(t: TestContext) {
+/** A Project note in Active, with one linked thread and any others given, and a minute's look that the test runs. */
+async function dragged(t: TestContext, others: { id: string; status?: 'active' }[] = []) {
   let now = Date.UTC(2026, 11, 11, 18);
   const host = new ThreadHost();
   const installation = new Installation({ sdk: host.sdk(), clock: () => now,
@@ -245,9 +245,11 @@ async function dragged(t: TestContext) {
   const id = installation.project('Projects/Active/Paint the fence.md', '## TODO\n\n');
   installation.folders.push('Projects/Active', 'Projects/Done');
   await installation.imported();
-  host.add({ id: 'thr_quotes', title: 'Quotes', project: { source, id } });
-  installation.host.bb.storage.database().prepare('INSERT OR REPLACE INTO gtd_thread_links VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-    .run('thr_quotes', 'project', source, id, 'Quotes', 0, now, now);
+  for (const thread of [{ id: 'thr_quotes' }, ...others]) {
+    host.add({ ...thread, title: 'Quotes', project: { source, id } });
+    installation.host.bb.storage.database().prepare('INSERT OR REPLACE INTO gtd_thread_links VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(thread.id, 'project', source, id, 'Quotes', 0, now, now);
+  }
   const minute = () => installation.host.harness.behavior.runSchedule('production-action-delivery');
   const look = async () => { for (let i = 0; i < 3; i++) await minute(); };
   await look();
@@ -279,6 +281,24 @@ for (const ending of ['its own 20 seconds', 'the minute\'s 45 seconds'] as const
   await turns();
   await minute();
   assert.deepEqual(recorded(), { archived: 1 });
+});
+
+test('he drags a Project note with one thread still working and one idle into Done while BB does not answer the archive: GTD asks BB to archive the working thread, as the Done button does, stops at its 20 seconds and asks nothing more, and the Project is Done', async t => {
+  // The working thread comes first in GTD's record, so it is the first the Done button's archive reaches.
+  const { host, minute, lines, status } = await dragged(t, [{ id: 'thr_a_working', status: 'active' }]);
+  const clock = clocks(t);
+  const release = host.stall('threads.archive');
+  const running = minute();
+  await reaches(host, 'threads.archive');
+  clock.run(archive);
+  await running;
+  assert.equal(await status(), 'done');
+  // The one archive asked, as it reached BB.
+  assert.deepEqual(host.every.filter(call => call.startsWith('threads.archive ')), ['threads.archive {"threadId":"thr_a_working"}']);
+  assert.deepEqual(lines(), [line('threads.archive'), 'warn GTD project_done thread_archive_unconfirmed',
+    'info GTD note_fields stage=projection outcome=threads_archived unconfirmed=1']);
+  release();
+  await turns();
 });
 
 test('he starts a thread from a Project while BB does not answer: told within 30 seconds it may not have started, nothing is linked, GTD can stop for a reload, and a late start is linked once BB announces it and answered to the same request', async t => {

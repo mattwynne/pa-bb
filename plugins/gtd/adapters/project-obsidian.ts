@@ -487,7 +487,7 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       changed++;
     }
     // The note's folder is recorded once the note is there, even if its folder of supplementary notes cannot follow.
-    if (settled) edits?.placed(project, placeOf(destination), mark!, replacedStatus, place);
+    if (settled) edits?.placed(project, placeOf(destination), mark!, replacedStatus);
     // A companion folder follows its note, including after an interrupted earlier pass. One beside the note named only
     // in another letter case is its folder too, and moves only when the note's name changes. A folder renamed to
     // anything else is no longer the Project's.

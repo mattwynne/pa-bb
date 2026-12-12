@@ -31,14 +31,14 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
     warn: line => guarded.log.warn(line), diagnose: (stage, error, signal) => diagnose(stage, safeError(error, signal).code),
     list: (input, signal, owner) => list(input, signal, owner) };
   const operations = projectOperations(ports), areaOps = areaOperations(ports);
-  // A note moved into Done in Obsidian marks its Project Done as the page's Done does, archive included, but leaves a
-  // thread with a running turn open: nobody is at the keyboard when a file move triggers it.
+  // A note moved into Done in Obsidian runs the page's Done: the same call, archiving every linked thread, running ones
+  // included (Plan 076).
   gtd.doneFromNote.run = async (input, signal) => {
     const source = catalog.scope()?.source;
     if (!source) return { state: 'blocked' };
-    const outcome = await operations.change({ source, id: input.id, requestId: input.requestId }, { status: 'done' }, signal, { leaveRunning: true });
+    const outcome = await operations.change({ source, id: input.id, requestId: input.requestId }, { status: 'done' }, signal, {});
     if ('threads' in outcome && outcome.threads !== undefined) guarded.log.info(`GTD note_fields stage=projection outcome=threads_archived ${
-      outcome.threads === 'unconfirmed' ? 'unconfirmed=1' : `archived=${outcome.threads.archived} left_running=${outcome.threads.leftRunning}`}`);
+      outcome.threads === 'unconfirmed' ? 'unconfirmed=1' : `archived=${outcome.threads.archived}`}`);
     return outcome;
   };
   /** A bounded inventory read, with a diagnostic for a partial page or a failure. */

@@ -13,8 +13,8 @@ export type BaselineField = NoteField | 'name' | 'status';
  * A field as GTD last wrote it to the note or took it in: the note's text for it (`null` before GTD first looked) and
  * what it meant. `seen` is the last GTD change GTD knew of when it last found the note unedited. A hold names why an
  * edit was not taken in, and `held` the note's text it is about. `replaced` is the note's text GTD replaced when it last
- * wrote the field, until an edit is taken in: for the status, a Done folder GTD moved the note out of; for an Area or
- * defer date, only counted in the log when it comes back and is taken in (Plan 075).
+ * wrote an Area or defer date, until an edit is taken in, only counted in the log when it comes back and is taken in
+ * (Plan 075). The status keeps none: a note back in Done after a reopen is a move like any other (Plan 076).
  */
 export type Baseline = { note: string | null; value: string; seen: number; hold: string | null; held: string | null; replaced: string | null };
 export interface NoteFieldStore {
@@ -170,14 +170,9 @@ export function decideStatus({ place, baseline, status, changed, folderKept }: {
   if (baseline.hold && baseline.held === text) return { kind: 'standing' };
   // A folder renamed is not a move, whenever it happened.
   if (!folderKept) return hold('status_folder_renamed');
-  // Back in Done after the Project was reopened: it may be an old copy of the note, and Done archives threads, so it is
-  // not taken as a move. Any other folder is: a wrong take-in there is a status change the owner can see and undo.
-  if (place === 'done' && baseline.replaced === doneText) return hold('status_replaced');
   if (baseline.note === null && baseline.held === null) return hold('note_differs_status');
   return { kind: 'take_in', status: place };
 }
-/** The Done folder, as the status record keeps it: the folder a reopened Project's note was moved out of. */
-const doneText = JSON.stringify('done');
 /** The day after a local calendar date. */
 export const dayAfter = (date: string) => new Date(Date.parse(`${date}T12:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 /** A status as the owner reads it, for a move GTD replaced. */
@@ -202,7 +197,7 @@ export type NoteEditPorts = {
   /** GTD's status command, as the page's status change and Reopen use it. */
   setStatus(input: { requestId: string; id: string; status: 'active' | 'someday' }): ProjectOutcome;
   /**
-   * The page's Done operation, archiving the Project's linked threads with it, except a thread with a running turn.
+   * The page's Done operation, archiving the Project's linked threads with it, as the page's Done does (Plan 076).
    * Resolves once the archive has run or failed.
    */
   done(input: { requestId: string; id: string }, signal: AbortSignal): Promise<{ state: string }>;
@@ -351,7 +346,7 @@ export function noteEdits(ports: NoteEditPorts) {
       }
     });
   }
-  const statusCounts = { held: 0, note_differs_status: 0, status_folder_renamed: 0, status_replaced: 0 };
+  const statusCounts = { held: 0, note_differs_status: 0, status_folder_renamed: 0 };
   /** Record a folder GTD did not take as a move, counting a hold once when it starts. */
   function holdStatus(project: ProjectState, place: Place, reason: string) {
     const baseline = fields.get(project.id, 'status');
@@ -363,9 +358,7 @@ export function noteEdits(ports: NoteEditPorts) {
   /** Record the folder a moved note is in as taken in, and the note's defer date as GTD's starting point for that field. */
   function settleStatus(id: string, status: ProjectStatus, properties: Record<string, unknown>) {
     fields.undrop(id, droppedField.status);
-    // A move out of Done reopens the Project: until its status changes again, the note back in Done is held.
-    const reopened = fields.get(id, 'status').note === doneText && status !== 'done' ? doneText : null;
-    fields.put(id, 'status', { note: JSON.stringify(status), value: status, seen: fields.sequence(), hold: null, held: null, replaced: reopened });
+    fields.put(id, 'status', { note: JSON.stringify(status), value: status, seen: fields.sequence(), hold: null, held: null, replaced: null });
     // The status writes or removes the date: whatever the note shows for it now is GTD's to change.
     const raw = properties[noteKey.defer];
     fields.undrop(id, droppedField.defer);
@@ -586,7 +579,7 @@ export function noteEdits(ports: NoteEditPorts) {
        * Record the folder GTD put the note in or found it already in. `replaced` is a status folder the owner moved the
        * note to that GTD's later status change replaced, listed for seven days.
        */
-      placed(project: ProjectState, place: Place | null, mark: number, replaced?: Place, from?: Place | null) {
+      placed(project: ProjectState, place: Place | null, mark: number, replaced?: Place) {
         const at = ports.now();
         if (replaced !== undefined && replaced !== 'own') {
           ports.log.info('GTD note_fields stage=projection outcome=dropped field=status');
@@ -595,12 +588,8 @@ export function noteEdits(ports: NoteEditPorts) {
         const baseline = fields.get(project.id, 'status'), text = JSON.stringify(place);
         if (baseline.note === text && !baseline.hold && replaced === undefined) return;
         if (replaced === undefined) fields.undrop(project.id, droppedField.status);
-        // The note left Done, where GTD found it this pass or last recorded it, reopening the Project: a note found in Done
-        // again may be an old copy come back. Any other change of folder ends that.
-        const left = (from === 'done' || baseline.note === doneText) && text !== doneText ? doneText
-          : baseline.note === text ? baseline.replaced : null;
         fields.put(project.id, 'status', { note: text, value: project.status, seen: Math.max(mark, baseline.note === text ? baseline.seen : 0),
-          hold: null, held: null, replaced: left });
+          hold: null, held: null, replaced: null });
       },
       /** One line for the projector's pass, with counts only, when a folder began to be held. */
       flush() {

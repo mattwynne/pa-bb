@@ -140,6 +140,13 @@ When('it is 12 December 2026', async function (this: MoveWorld) {
   await this.installation!.host.harness.behavior.runSchedule('project-reactivation');
   await this.installation!.projected();
 });
+/** A build before Plan 076 held a note found in Done again after a reopen, recording the Done folder as the one it left. */
+Given('the owner moved the note {string} to the {word} folder, and an earlier build held it as back in Done after a reopen',
+  function (this: MoveWorld, name: string, status: string) {
+    move(this, name, folderOf[status]!);
+    db(this).prepare("UPDATE gtd_project_fields SET hold = 'status_replaced', held = ?, replaced = ? WHERE project_id = ? AND field = 'status'")
+      .run(JSON.stringify('done'), JSON.stringify('done'), this.current);
+  });
 /** GTD from before this slice kept no record of the folder it last put each note in. */
 async function startedTakingIn(world: MoveWorld) {
   db(world).prepare("DELETE FROM gtd_project_fields WHERE field = 'status'").run();
@@ -199,6 +206,10 @@ Given('{string} has the Action {string}', async function (this: MoveWorld, name:
 Then('the thread {string} is archived', function (this: MoveWorld, title: string) {
   assert.equal(this.bbThreads.threads.get(this.threadIds.get(title)!)!.archived, true);
 });
+Then('GTD asked BB to archive {string} and {string}, once each', function (this: MoveWorld, first: string, second: string) {
+  const ids = [first, second].map(title => this.threadIds.get(title)!);
+  assert.deepEqual(this.bbThreads.archiveCalls.filter(id => ids.includes(id)).sort(), ids.sort());
+});
 Then('the thread {string} is open', function (this: MoveWorld, title: string) {
   assert.ok(!this.bbThreads.threads.get(this.threadIds.get(title)!)!.archived);
 });
@@ -248,6 +259,8 @@ Then('GTD logged one held move, with no names', function (this: MoveWorld) {
 Then('the out-of-step view lists the status {string} as replaced today for {string}, saying:',
   async function (this: MoveWorld, typed: string, name: string, words: string) {
     const view = await this.installation!.rpcCall('readInStep', {}) as { dropped: { id: string; field: string; typed: string; at: number; words: string }[] };
+    // The agent's tool lists the same, in the same words.
+    assert.deepEqual((await this.installation!.tool('gtd_read_in_step', {})).dropped, view.dropped);
     assert.deepEqual(view.dropped.filter(entry => entry.id === project(this, name)).map(({ field, typed, at, words }) => ({ field, typed,
       // Replaced on one of the looks just taken.
       at: at <= this.now && at >= this.now - 120_000, words })),

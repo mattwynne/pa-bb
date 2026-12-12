@@ -240,11 +240,14 @@ test('a note\'s folder is a move only when it is neither the folder GTD last put
   assert.equal(status('someday', held).kind, 'standing');
   assert.deepEqual(status('done', held), { kind: 'take_in', status: 'done' });
   assert.equal(status('active', { ...active, hold: 'status_folder_renamed', held: JSON.stringify('done') }).kind, 'clear');
-  // Back in Done after a reopen: maybe an old copy, so held; GTD's own later change still wins. Only Done is guarded.
+  // Back in Done after a reopen is a move like any other (Plan 076), even with a Done folder an earlier build recorded as
+  // replaced; GTD's own later change still wins.
   const reopened = { ...active, replaced: JSON.stringify('done') };
-  assert.deepEqual(status('done', reopened), { kind: 'hold', reason: 'status_replaced' });
+  assert.deepEqual(status('done', reopened), { kind: 'take_in', status: 'done' });
   assert.deepEqual(status('someday', reopened), { kind: 'take_in', status: 'someday' });
   assert.deepEqual(status('done', reopened, { changed: 6 }), { kind: 'gtd', listed: true });
+  // Reopened in GTD, its own move of the note out of Done not yet landed: the note is where GTD last put it, and GTD's change wins.
+  assert.equal(status('done', baseline('done', JSON.stringify('done'))).kind, 'same');
   assert.deepEqual(status('active', { ...baseline('someday', JSON.stringify('someday')), replaced: JSON.stringify('active') }, { status: 'someday' }),
     { kind: 'take_in', status: 'active' });
 });
@@ -255,10 +258,10 @@ test('the day after a date crosses months, years and the change of clocks', () =
 });
 
 test('a move GTD replaced says which folder it moved the note out of and what keeps that status', () => {
-  assert.equal(droppedWords('status', 'Someday'), 'GTD moved the project note out of the Someday folder, because its own change to the project\'s status came later. To make the project Someday, change its status in GTD.');
+  for (const typed of ['Active', 'Deferred', 'Someday', 'Done'])
+    assert.equal(droppedWords('status', typed), `GTD moved the project note out of the ${typed} folder, because its own change to the project's status came later. To make the project ${typed}, change its status in GTD or move the note to the ${typed} folder again.`);
   for (const reason of ['note_differs_status', 'status_folder_renamed'])
     assert.match(holdWords('project', 'note', reason), /until .*the project's status is changed in GTD\.$/);
-  assert.match(holdWords('project', 'note', 'status_replaced'), /^The project note is back in the Done folder after the project was reopened.* until the project is marked Done in GTD, if that is what is meant, or the note is moved out of the Done folder\.$/);
 });
 
 test('a value GTD replaced, taken back in, is counted in one log line per field with no name or value, and its record kept until then', async () => {
@@ -312,7 +315,7 @@ test('GTD\'s write of an Area or a date changed to another date records the text
   assert.equal(rows.get('p1:defer')!.replaced, null);
 });
 
-test('at start, a hold an earlier build kept for an Area or date GTD replaced clears; every other hold is kept exactly as stored', () => {
+test('at start, a hold an earlier build kept for an Area or date GTD replaced, or a note back in Done after a reopen, clears; every other hold is kept exactly as stored', () => {
   const db = new Database(':memory:');
   db.exec(`CREATE TABLE gtd_project_journal (sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL, project_id TEXT NOT NULL, command TEXT NOT NULL,
       before_value TEXT, after_value TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
@@ -322,18 +325,19 @@ test('at start, a hold an earlier build kept for an Area or date GTD replaced cl
   const insert = db.prepare('INSERT INTO gtd_project_fields VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const kept = [['p1', 'area', 'area_unmatched'], ['p2', 'area', 'area_refused'], ['p3', 'defer', 'defer_unreadable'], ['p4', 'defer', 'defer_passed'],
     ['p5', 'defer', 'defer_status'], ['p6', 'area', 'note_differs_area'], ['p7', 'defer', 'note_differs_defer'], ['p8', 'name', 'note_differs_name'],
-    ['p9', 'name', 'name_unusable'], ['p10', 'status', 'note_differs_status'], ['p11', 'status', 'status_folder_renamed'],
-    ['p12', 'status', 'status_replaced'], ['p13', 'area', null]];
+    ['p9', 'name', 'name_unusable'], ['p10', 'status', 'note_differs_status'], ['p11', 'status', 'status_folder_renamed'], ['p13', 'area', null]];
   for (const [id, field, hold] of kept) insert.run(id, field, '"n"', 'v', 7, hold, hold && '"h"', field === 'status' ? '"done"' : '"r"');
   insert.run('p14', 'area', '["Areas/Garden.md"]', '["g"]', 7, 'area_replaced', '["Areas/Workshop.md"]', '["Areas/Workshop.md"]');
   insert.run('p15', 'defer', '"2027-01-22"', '2027-01-22', 7, 'defer_replaced', '"2027-01-15"', '"2027-01-15"');
+  insert.run('p16', 'status', '"active"', 'active', 7, 'status_replaced', '"done"', '"done"');
   const all = () => db.prepare('SELECT * FROM gtd_project_fields ORDER BY project_id, field').all() as Record<string, unknown>[];
   const before = all();
   sqliteNoteFields(db as never);
   const after = all();
-  // Only the two retired holds change: their hold and held text go, and the rest of the record stays.
-  assert.deepEqual(after.filter(row => !['p14', 'p15'].includes(row.project_id as string)), before.filter(row => !['p14', 'p15'].includes(row.project_id as string)));
-  assert.deepEqual(after.filter(row => ['p14', 'p15'].includes(row.project_id as string)), before.filter(row => ['p14', 'p15'].includes(row.project_id as string))
+  // Only the three retired holds change: their hold and held text go, and the rest of the record stays.
+  const retired = ['p14', 'p15', 'p16'];
+  assert.deepEqual(after.filter(row => !retired.includes(row.project_id as string)), before.filter(row => !retired.includes(row.project_id as string)));
+  assert.deepEqual(after.filter(row => retired.includes(row.project_id as string)), before.filter(row => retired.includes(row.project_id as string))
     .map(row => ({ ...row, hold: null, held: null })));
   db.close();
 });

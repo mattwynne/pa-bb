@@ -155,9 +155,6 @@
   ],
   "drag into done": [
     "threads.list {\"offset\":0,\"threadIds\":[\"thr_quotes\"],\"includeHidden\":true,\"limit\":1}",
-    "threads.list {\"archived\":false,\"offset\":0,\"includeHidden\":true,\"limit\":100}",
-    "threads.list {\"archived\":false,\"offset\":1,\"includeHidden\":true,\"limit\":100}",
-    "threads.list {\"offset\":0,\"threadIds\":[\"thr_quotes\"],\"includeHidden\":true,\"limit\":1}",
     "threads.list {\"offset\":0,\"threadIds\":[\"thr_quotes\"],\"includeHidden\":true,\"limit\":1}",
     "threads.archive {\"threadId\":\"thr_quotes\"}",
     "threads.list {\"offset\":0,\"threadIds\":[\"thr_quotes\"],\"includeHidden\":true,\"limit\":1}",
