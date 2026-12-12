@@ -1,6 +1,6 @@
 # 071 — GTD: the true reason when Obsidian cannot read a note, and "busy" taken for an answer
 
-**Status** · Built, checked and reviewed; go-live below.
+**Status** · Delivered 2026-12-12: built, checked, reviewed and live.
 
 Three parts:
 
@@ -236,4 +236,35 @@ The same reviewer re-read the fixes (`fddd8daf..490288bd`) and found each right.
 
 ## Go-live
 
-Pending.
+GTD was reloaded once, on 2026-12-12 at 10:16:22 UTC, from the source at `c10a5cb3`.
+
+**Before.** All of these were taken before the reload:
+
+- a consistent copy of GTD's database (SQLite's backup API; integrity ok);
+- checksums of the vault's Areas, Projects, People and Contexts folders (547 files);
+- `bb gtd catalog status`, `bb gtd catalog check` (156 Projects, no problems) and the in-step read: in step, nothing held, nothing gone, no owner with unwritten changes, nothing overdue.
+
+GTD had been quiet for 15 minutes: no change in its journals, requests or lists. An Inbox Zero session was open with plans waiting for the owner, and none was approved or running, then or since.
+
+**The running build** is the newest `server.cjs` under BB's plugin runtime folder. The reload wrote it at 10:16:23 UTC, and it holds `properties_unreadable`, a name only the new source has. The bundle before it did not.
+
+**After**, read over 20 minutes, which covers one full rotation of the TODO audit:
+
+- no Action, Project, Area or person changed. GTD's tables for them, its journals and its requests are identical to the copy taken before;
+- no vault file changed, and none is newer than the reload;
+- every job has run since the reload, and none is overdue;
+- the in-step read is in step, with nothing held, nothing gone and nothing waiting, and no note shown as unreadable;
+- `bb gtd catalog check`: 156 Projects, no problems;
+- the log has the same three start-up lines as earlier reloads, and no warnings;
+- a fresh agent session sees the same 48 GTD tools;
+- no Inbox Zero request reached GTD while it was stopping;
+- the first `inventoryRevision` after the reload was `<uuid>:3702000`: the recorded part ×1000, and no change yet in the copy. It was still that 20 minutes later, so no complete listing since the reload has marked any note unreadable.
+
+The six notes the trial counted sit deeper than the listings read properties, by reading. That would account for none being marked, but it is not confirmed by a run.
+
+**Minute runs.** The minute runs started 1.26 s after each minute, in all 16 minutes before the reload and all 21 after. None was skipped, and none started more than 3 s late. The start-up run came 2 s after the reload. Times of each minute's run (ms):
+
+- before: 1762 2102 4708 1921 1605 1742 1571 1631 4176 1289 1902 2097 2255 1697 4009 2522;
+- after: 6407 1630 1756 1732 1771 4250 1365 1721 2068 2200 1685 4385 1605 1747 1533 1707 1400 3975 1730 2289 2149.
+
+The first run after the reload includes the start-up conversation read.
