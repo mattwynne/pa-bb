@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto';
 import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
+import { avatarEdit, avatarOf, checkedNoteSection, delivered, firstSectionTask, header, noteSection, personBio, properties as noteProperties,
+  Refusal, replaceNoteSection, StandInLimit, syncConflictMessage, writeProperties } from './obsidian-stand-in-notes.ts';
 
 /**
  * The one stand-in for the Obsidian plugin: how it answers each RPC GTD calls, over a synthetic vault. The in-process
  * installation (`installation.ts`) keeps the vault in memory; the rendered review's test plugin
  * (`test/obsidian-stand-in-plugin.ts`) loads it from a folder on disk for each call. Both call `answer` here.
- * It answers as GTD expects the Obsidian plugin to; nothing checks it against the real plugin.
+ * `test/obsidian-agreement.test.ts` checks its answers against the real Obsidian plugin's (Plan 070). A form of note it
+ * does not model throws `StandInLimit`, which fails the scenario: extend the stand-in, with an agreement case.
  */
 export type StandInVault = {
   vaultId: string;
@@ -34,7 +37,13 @@ export type StandInVault = {
   refuseProperties?: boolean;
   /** Obsidian refuses to move or rename any note. */
   refuseMoves?: boolean;
-  /** Paths with an unresolved sync conflict: Obsidian lists no note there, refuses a checked read and refuses to create one. */
+  /**
+   * Paths with an unresolved sync conflict, in either shape iCloud leaves, as the Obsidian plugin tells them apart by the
+   * files there. With the note gone from `notes`, moved aside into numbered copies: Obsidian lists no note there,
+   * refuses every read (a checked read as a conflict, others with its sync-conflict message), every write, and a note
+   * created there. With the note still in `notes` and a conflict copy beside it: Obsidian lists the note and answers an
+   * unchecked read, but refuses a checked read as a conflict and a write as changed.
+   */
   conflictedNotes?: Set<string>;
   /** Each checked read Obsidian refused for a sync conflict, by path. */
   conflictReads?: string[];
@@ -61,6 +70,7 @@ export type PersonWrite = { method: 'savePersonAvatar' | 'savePersonBio'; path: 
   outcome: 'saved_locally_pending_sync' | 'not_saved'; photoSha?: string; sourceSha?: string | null; bioSha?: string };
 
 export const sha = (text: string | Uint8Array) => createHash('sha256').update(text).digest('hex');
+/** A step's quick reading of a note's properties, one per line, to find and check notes; not how the stand-in answers. */
 export const props = (text: string): Record<string, unknown> => {
   const front = /^---\n([\s\S]*?)\n---\n/.exec(text)?.[1] ?? '';
   return Object.fromEntries(front.split('\n').filter(Boolean).map(line => {
@@ -69,30 +79,42 @@ export const props = (text: string): Record<string, unknown> => {
     try { return [key, JSON.parse(value)]; } catch { return [key, value]; }
   }));
 };
-/** The note's single `## <heading>` section, as the Obsidian plugin exposes it. */
-const section = (note: string, name = 'TODO') => {
-  const heading = new RegExp(`^## ${name}\\r?$`, 'mi').exec(note);
-  const start = heading ? heading.index + heading[0].length + 1 : note.length;
-  const end = /^#{1,2} /m.exec(note.slice(start))?.index ?? note.length - start;
-  const trim = (text: string) => text.replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, '');
-  return {
-    section: heading ? trim(note.slice(start, start + end)) : '', valid: !!heading,
-    put: (draft: string) => heading ? note.slice(0, start) + '\n' + (trim(draft) ? trim(draft) + '\n\n' : '') + note.slice(start + end)
-      : note + `\n## ${name}\n\n` + trim(draft) + '\n',
-  };
-};
-// The stand-in's own photo line in a People note; the real plugin's format is its own tests' business.
-const photoLine = /^!\[Avatar\]\(<\.\/([^>]+)>\)(?: (https:\/\/\S+))?$/m;
-const imageMime = (bytes: Uint8Array) => bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 ? 'image/gif'
-  : bytes[0] === 0x89 && bytes[1] === 0x50 ? 'image/png' : bytes[0] === 0xff && bytes[1] === 0xd8 ? 'image/jpeg' : undefined;
+/** The image types the Obsidian plugin saves as a person's photo, by their bytes. */
+function imageType(bytes: Buffer) {
+  if (!bytes.length || bytes.length > 1024 * 1024) return undefined;
+  if (bytes.length >= 45 && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) &&
+      bytes.toString('ascii', 12, 16) === 'IHDR' && bytes.subarray(-8, -4).toString('ascii') === 'IEND') return { mime: 'image/png', ext: 'png' };
+  if (bytes.length >= 12 && bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex')) && bytes.readUInt16BE(bytes.length - 2) === 0xffd9)
+    return { mime: 'image/jpeg', ext: 'jpg' };
+  if (bytes.length >= 14 && /^GIF8[79]a$/.test(bytes.toString('ascii', 0, 6)) && bytes.at(-1) === 0x3b) return { mime: 'image/gif', ext: 'gif' };
+  if (bytes.length >= 20 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' &&
+      bytes.readUInt32LE(4) === bytes.length - 8) return { mime: 'image/webp', ext: 'webp' };
+  return undefined;
+}
+/** The note at a path, as the Obsidian plugin finds it: by its composed name, whichever form the file name is stored in. */
+function noteAt(vault: StandInVault, path: string): [string, string] | undefined {
+  const text = vault.notes.get(path);
+  if (text !== undefined) return [path, text];
+  const composed = path.normalize('NFC');
+  return [...vault.notes].find(([key]) => key.normalize('NFC') === composed);
+}
+/** Whether a folder exists: listed, or holding a note or file. */
+const folderExists = (vault: StandInVault, folder: string) => !folder || vault.folders.includes(folder) ||
+  [...vault.notes.keys(), ...vault.attachments.keys()].some(path => path.startsWith(folder + '/'));
 
 const counterEpoch = '00000000-0000-4000-8000-000000000000';
 const counters = new WeakMap<StandInVault, Map<string, { digest: string; count: number }>>();
 export async function answer(vault: StandInVault, method: string, input: any): Promise<unknown> {
+  try { return await answerOrRefuse(vault, method, input); }
+  catch (error) { throw error instanceof Refusal ? delivered(error) : error; }
+}
+async function answerOrRefuse(vault: StandInVault, method: string, input: any): Promise<unknown> {
   const fingerprint = sha('synthetic vault');
   switch (method) {
     case 'vaultLocations': return { vaults: [{ id: vault.vaultId, root: '', name: vault.name }], incomplete: false };
-    case 'gtdOwnershipScope': return { state: 'granted', fingerprint };
+    // A root other than the vault's own is GTD's only when it is a vault itself, with its own `.obsidian` folder.
+    case 'gtdOwnershipScope': return !input.root || vault.folders.includes(`${input.root}/.obsidian`)
+      ? { state: 'granted', fingerprint } : { state: 'denied' };
     case 'gtdOwnershipEvidence': return { fingerprint, pending: false, ...(input.requireAreaIdentityExclusions && { areaIdentityExclusions: true }) };
     case 'inventoryRevision': {
       if (vault.folderCounter === 'refused') throw new experimental_PluginRpcCallError({ code: 'transport_error', message: 'Synthetic counter refused' });
@@ -113,8 +135,11 @@ export async function answer(vault: StandInVault, method: string, input: any): P
       return {
         source: { vaultId: vault.vaultId, name: vault.name, cloudConnected: false, enabled: true, phase: 'idle', lastSuccess: null, failure: null },
         folders: vault.folders.filter(keep), incomplete: vault.incomplete,
-        notes: [...vault.notes].filter(([path]) => keep(path)).map(([path, text]) => ({ path, malformed: false,
-          properties: Object.fromEntries(Object.entries(props(text)).filter(([key]) => fields.has(key))) })),
+        // A note whose properties Obsidian cannot read is listed as malformed, with none.
+        notes: [...vault.notes].filter(([path]) => keep(path)).map(([path, text]) => {
+          const { valid, properties } = header(text);
+          return { path, malformed: !valid, properties: Object.fromEntries(Object.entries(properties).filter(([key]) => fields.has(key))) };
+        }),
       };
     }
   }
@@ -135,8 +160,8 @@ export async function answer(vault: StandInVault, method: string, input: any): P
     // As the Obsidian plugin does: one folder in a folder that exists, never over anything with the name in any letter case.
     const key = (path: string) => path.normalize('NFC').toLocaleLowerCase('und');
     const parent = input.path.includes('/') ? input.path.slice(0, input.path.lastIndexOf('/')) : '';
-    if (parent && !vault.folders.includes(parent)) return { operationId: input.operationId, outcome: 'not_created' };
-    const same = [...vault.folders, ...vault.notes.keys()].find(path => key(path) === key(input.path));
+    if (parent && !folderExists(vault, parent)) return { operationId: input.operationId, outcome: 'not_created' };
+    const same = [...vault.folders, ...vault.notes.keys(), ...vault.attachments.keys()].find(path => key(path) === key(input.path));
     if (same) return { operationId: input.operationId, outcome: same === input.path && vault.folders.includes(same) ? 'exists' : 'occupied' };
     vault.writes.push(method);
     vault.folders.push(input.path);
@@ -144,116 +169,147 @@ export async function answer(vault: StandInVault, method: string, input: any): P
   }
   if (method === 'createNote') {
     vault.createAttempts?.push(input.path);
-    if (vault.notes.has(input.path) || vault.conflictedNotes?.has(input.path))
+    if (noteAt(vault, input.path) || vault.conflictedNotes?.has(input.path))
       return { operationId: input.operationId, outcome: 'not_saved', reason: 'conflict' };
-    if (vault.refuseNotes) return { operationId: input.operationId, outcome: 'not_saved' };
+    // A note is made only in a folder that exists.
+    if (vault.refuseNotes || !folderExists(vault, input.path.slice(0, Math.max(0, input.path.lastIndexOf('/')))))
+      return { operationId: input.operationId, outcome: 'not_saved' };
     vault.writes.push(method);
     vault.notes.set(input.path, input.text);
     return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
   }
-  if (method === 'noteEvidence') await vault.gate?.();
-  if (method === 'noteEvidence' && vault.declinedNotes?.has(input.path) && !input.requiredSection)
-    throw new experimental_PluginRpcCallError({ code: 'invalid', message: 'Synthetic version declined' });
-  if (method === 'noteEvidence' && vault.versionsRefused && !input.requiredSection)
-    throw new experimental_PluginRpcCallError({ code: 'transport_error', message: 'Synthetic version refused' });
-  // Obsidian answers a checked read of a path with an unresolved sync conflict with a refusal, not as missing.
-  if (method === 'noteEvidence' && input.requireUnconflicted && vault.conflictedNotes?.has(input.path)) {
+  if (method === 'noteSaveReceipt') return vault.receipts.get(input.operationId) ?? null;
+  if (method === 'noteEvidence') {
+    await vault.gate?.();
+    if (vault.declinedNotes?.has(input.path) && !input.requiredSection)
+      throw new experimental_PluginRpcCallError({ code: 'invalid', message: 'Synthetic version declined' });
+    if (vault.versionsRefused && !input.requiredSection)
+      throw new experimental_PluginRpcCallError({ code: 'transport_error', message: 'Synthetic version refused' });
+    if (input.allowMissingSection && (!input.requireUnconflicted || !input.requiredSection)) throw new Refusal('invalid_section');
+  }
+  const found = noteAt(vault, input.path);
+  const conflicted = !!vault.conflictedNotes?.has(input.path);
+  // Obsidian answers a checked read of a path with an unresolved sync conflict with a refusal, in either shape.
+  if (method === 'noteEvidence' && input.requireUnconflicted && conflicted) {
     vault.conflictReads?.push(input.path);
     throw new experimental_PluginRpcCallError({ code: 'conflict', message: 'Inspect and resolve the note conflict before retrying.' });
   }
-  const note = vault.notes.get(input.path);
-  if (method === 'noteSaveReceipt') return vault.receipts.get(input.operationId) ?? null;
-  if (note === undefined) {
+  if (method === 'replayLocalMutation' && input.type !== 'section') throw new StandInLimit(`a replayed ${input.type} change`);
+  if (!found) {
+    // A section write at a missing note is not saved; a property write reads the note first, so it is refused as the read is.
+    if (method === 'writeNoteSection' || method === 'replayLocalMutation' || method === 'savePersonBio')
+      return { operationId: input.operationId, outcome: 'not_saved' };
+    if (method === 'savePersonAvatar')
+      return { operationId: input.operationId, attachmentOperationId: input.attachmentOperationId, outcome: 'not_saved' };
+    // A note moved aside by a sync conflict is not missing: Obsidian says so, rather than answering that it is gone.
+    if (conflicted) throw new Refusal('sync_conflict', syncConflictMessage);
     if (method === 'noteEvidence' && input.reportMissing) return null;
-    throw new Error(`Synthetic vault has no note for ${method}`);
+    if (['noteEvidence', 'readNoteSection', 'readSectionTask', 'readPerson', 'writeProperties', 'movePath'].includes(method)) {
+      if (method === 'movePath') return { operationId: input.operationId, outcome: 'not_moved' };
+      throw new Refusal('not_found');
+    }
+    throw new StandInLimit(`the call ${method}`);
   }
+  const [path, note] = found;
   switch (method) {
     case 'noteEvidence': {
-      const proof = { hash: sha(note), properties: props(note), receipt: null };
+      const proof = { hash: sha(note), properties: noteProperties(note), receipt: null };
       if (!input.requiredSection) return proof;
-      // Obsidian cannot read a section exactly when the note has two headings with its name.
-      if ((note.match(new RegExp(`^#+ ${input.requiredSection}[ \\t]*$`, 'gmi')) ?? []).length > 1)
-        throw new Error(`Synthetic note has two ${input.requiredSection} sections`);
-      const { section: text, valid } = section(note, input.requiredSection);
-      if (!valid && !input.allowMissingSection) throw new Error(`Synthetic note has no ${input.requiredSection} section`);
-      return { ...proof, section: text, ...(input.allowMissingSection && { sectionNewline: '\n', ...(!valid && { sectionMissing: true }) }) };
+      if (input.allowMissingSection) return { ...proof, ...checkedNoteSection(note, input.requiredSection) };
+      const section = noteSection(note, input.requiredSection);
+      if (!section.range || section.text.length > 16000 || !noteSection(note, input.requiredSection, 2).range) throw new Refusal('invalid_section');
+      return { ...proof, section: section.text };
     }
-    case 'readNoteSection': return { hash: sha(note), text: section(note, input.heading).section };
-    // A People note's profile, as the Obsidian plugin reads it, with the photo the stand-in saved.
+    case 'readNoteSection': return { hash: sha(note), text: noteSection(note, input.heading).text };
+    case 'readSectionTask': return { text: firstSectionTask(note, input.heading) };
+    // A People note's profile, as the Obsidian plugin reads it, with the photo GTD saved.
     case 'readPerson': {
-      const properties = Object.fromEntries(Object.entries(props(note)).filter(([key]) =>
-        ['name', 'organization', 'organisation', 'email'].includes(key) && typeof props(note)[key] === 'string'));
-      const bio = section(note, 'Bio').section;
-      const [, file, source] = photoLine.exec(note) ?? [];
-      const path = file && input.path.replace(/[^/]*$/, file);
-      const bytes = path ? vault.attachments.get(path) : undefined;
-      const mime = bytes && imageMime(bytes);
-      return { hash: sha(note), properties: { ...properties, ...(bio && { bio }) },
-        avatar: mime ? { path, mime, base64: Buffer.from(bytes!).toString('base64'), ...(source && { source }) } : null };
+      if (!path.startsWith((input.root ? input.root + '/' : '') + 'People/')) throw new Refusal('invalid_path');
+      const { valid, properties: read } = header(note);
+      const props = valid ? read : {};
+      if (props.avatar !== undefined || props.photo !== undefined || /!\[(?!Avatar\]\(<\.\/avatar-)|!\[\[/.test(note))
+        throw new StandInLimit('a People note photo other than the one GTD saves');
+      const properties: Record<string, unknown> = Object.fromEntries(['name', 'organization', 'organisation', 'email'].flatMap(key =>
+        typeof props[key] === 'string' && (props[key] as string).length <= 320 ? [[key, props[key]]] : []));
+      const bio = personBio(note, props.bio);
+      if (bio && bio.length <= 4096) properties.bio = bio;
+      const photo = avatarOf(note);
+      const file = photo && path.replace(/[^/]*$/, photo.file);
+      const bytes = file ? vault.attachments.get(file) : undefined;
+      const image = bytes && imageType(Buffer.from(bytes));
+      return { hash: sha(note), properties, avatar: image ? { path: file, mime: image.mime, base64: Buffer.from(bytes!).toString('base64'),
+        ...(photo!.source && { source: photo!.source }) } : null };
     }
-    // The section's first open task, as Obsidian reads it.
-    case 'readSectionTask': return { text: /^(?:[-*+]|\d+[.)]) \[[ /]\] (.+)$/m.exec(section(note, input.heading).section)?.[1] ?? null };
     case 'savePersonAvatar': {
       const bytes = Buffer.from(input.base64, 'base64');
-      const mime = imageMime(bytes);
-      const changed = sha(note) !== input.expectedHash;
+      const image = imageType(bytes);
+      const changed = sha(note) !== input.expectedHash || conflicted;
       const ids = { operationId: input.operationId, attachmentOperationId: input.attachmentOperationId };
       vault.personWrites.push({ method, path: input.path, expectedHash: input.expectedHash, photoSha: sha(bytes), sourceSha: input.source ? sha(input.source) : null,
-        outcome: changed || !mime ? 'not_saved' : 'saved_locally_pending_sync' });
-      if (!mime) return { ...ids, outcome: 'not_saved', reason: 'invalid_image' };
+        outcome: changed || !image ? 'not_saved' : 'saved_locally_pending_sync' });
+      if (!image) return { ...ids, outcome: 'not_saved', reason: 'invalid_image' };
       if (changed) return { ...ids, outcome: 'not_saved', reason: 'changed' };
-      const file = `avatar-${sha(bytes)}.${mime.slice(6)}`;
-      const attachmentPath = input.path.replace(/[^/]*$/, file);
+      const file = `avatar-${sha(bytes)}.${image.ext}`;
+      const attachmentPath = path.replace(/[^/]*$/, file);
       vault.writes.push(method);
       vault.attachments.set(attachmentPath, bytes);
-      const line = `![Avatar](<./${file}>)${input.source ? ' ' + input.source : ''}`;
-      vault.notes.set(input.path, photoLine.test(note) ? note.replace(photoLine, line) : note.replace(/\n*$/, '\n\n' + line + '\n'));
+      vault.notes.set(path, avatarEdit(note, file, input.source));
       return { ...ids, attachmentPath, outcome: 'saved_locally_pending_sync' };
     }
     case 'savePersonBio': {
-      const changed = sha(note) !== input.expectedHash;
+      const changed = sha(note) !== input.expectedHash || conflicted;
       vault.personWrites.push({ method, path: input.path, expectedHash: input.expectedHash, bioSha: sha(input.bio),
         outcome: changed ? 'not_saved' : 'saved_locally_pending_sync' });
       if (changed) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
+      const { valid, properties } = header(note);
+      if (!valid) return { operationId: input.operationId, outcome: 'not_saved', reason: 'invalid_section' };
+      // As the Obsidian plugin does: a legacy bio property goes, and the photo keeps a heading of its own below the bio.
+      let text = Object.hasOwn(properties, 'bio') ? writeProperties(note, { set: {}, remove: ['bio'] }) : note;
+      const section = noteSection(text, 'Bio', 2), photo = avatarOf(text);
+      const at = photo && text.indexOf('<!-- GTD person avatar -->');
+      if (section.range && at !== undefined && at >= section.range.start && at < section.range.end)
+        text = text.slice(0, at) + '## Photo' + (text.match(/\r?\n/)?.[0] ?? '\n').repeat(2) + text.slice(at);
       vault.writes.push(method);
-      vault.notes.set(input.path, section(note, 'Bio').put(input.bio));
+      vault.notes.set(path, replaceNoteSection(text, 'Bio', input.bio, 2));
       return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
     }
     // A save whose reply was lost is replayed with the same operation and expected version, as Obsidian does.
     case 'replayLocalMutation':
-      if (input.type !== 'section') throw new Error(`Synthetic vault does not replay ${input.type}`);
-    // falls through
     case 'writeNoteSection': {
       if (vault.refuseSections) return { operationId: input.operationId, outcome: 'not_saved', reason: 'invalid_section' };
-      if (sha(note) !== input.expectedHash) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
+      if (sha(note) !== input.expectedHash || conflicted) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
+      let next: string;
+      try { next = replaceNoteSection(note, input.heading, input.text, undefined, input.preserveTodo); }
+      catch (error) {
+        if (error instanceof Refusal) return { operationId: input.operationId, outcome: 'not_saved', reason: 'invalid_section' };
+        throw error;
+      }
       vault.writes.push(method);
-      vault.notes.set(input.path, section(note, input.heading).put(input.text));
-      vault.receipts.set(input.operationId, { outcome: 'saved_locally_pending_sync', hash: sha(vault.notes.get(input.path)!), previousHash: sha(note) });
+      vault.notes.set(path, next);
+      vault.receipts.set(input.operationId, { outcome: 'saved_locally_pending_sync', hash: sha(next), previousHash: sha(note) });
       return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
     }
     case 'movePath': {
-      if (sha(note) !== input.expectedHash || vault.notes.has(input.destination) || vault.refuseMoves)
+      if (sha(note) !== input.expectedHash || noteAt(vault, input.destination) || vault.refuseMoves || conflicted)
         return { operationId: input.operationId, outcome: 'not_moved' };
       vault.writes.push(method);
-      vault.notes.delete(input.path);
+      vault.notes.delete(path);
       vault.notes.set(input.destination, note);
       return { operationId: input.operationId, outcome: 'moved_locally_pending_sync' };
     }
     case 'writeProperties': {
-      if (sha(note) !== input.expectedHash || vault.refuseProperties) return { operationId: input.operationId, outcome: 'not_saved' };
+      if (sha(note) !== input.expectedHash || vault.refuseProperties || conflicted) return { operationId: input.operationId, outcome: 'not_saved' };
+      let next: string;
+      try { next = writeProperties(note, { set: input.set ?? {}, remove: input.remove ?? [] }); }
+      catch (error) {
+        if (error instanceof Refusal) return { operationId: input.operationId, outcome: 'not_saved' };
+        throw error;
+      }
       vault.writes.push(method);
       vault.propertyWrites.push(input.path);
-      // As the Obsidian plugin does: change only the named properties' lines, adding new ones last.
-      const line = (key: string, value: unknown) => `${key}: ${JSON.stringify(value)}`;
-      const [, front = null, rest = note] = /^---\n([\s\S]*?\n)?---\n([\s\S]*)$/.exec(note) ?? [];
-      const lines = (front ?? '').split('\n').slice(0, -1).filter(row => !(input.remove ?? []).includes(row.split(':')[0]));
-      for (const [key, value] of Object.entries(input.set ?? {})) {
-        const at = lines.findIndex(row => row.split(':')[0] === key);
-        if (at < 0) lines.push(line(key, value)); else lines[at] = line(key, value);
-      }
-      vault.notes.set(input.path, `---\n${lines.map(row => row + '\n').join('')}---\n${rest}`);
+      vault.notes.set(path, next);
       return { operationId: input.operationId, outcome: 'saved_locally_pending_sync' };
     }
-    default: throw new Error(`Synthetic vault does not support ${method}`);
+    default: throw new StandInLimit(`the call ${method}`);
   }
 }

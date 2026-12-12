@@ -343,7 +343,7 @@ test('a vault inside a folder: the scheduled pass follows the People folder', as
   const installation = new Installation({ settings: { vaultId: 'vault/Life', projectsFolder: 'Projects', areasFolder: 'Areas' }, rpc: ({ method }) =>
     method === 'vaultLocations' ? { vaults: [{ id: 'vault', root: 'Life', name: 'Synthetic' }], incomplete: false } : undefined });
   t.after(() => installation.host.harness.lifecycle.dispose());
-  installation.folders = ['Life', 'Life/People', 'Life/Projects', 'Life/Areas'];
+  installation.folders = ['Life', 'Life/.obsidian', 'Life/People', 'Life/Projects', 'Life/Areas'];
   installation.notes.set('Life/People/Avery Chen.md', '# Avery Chen\n');
   await installation.imported();
   const names = async () => ((await installation.host.harness.behavior.callRpc('listPeople', {})) as { people: { name: string }[] })

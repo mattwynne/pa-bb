@@ -417,4 +417,7 @@ setWorldConstructor(GtdWorld);
 After(function (this: GtdWorld) {
   this.db?.close();
   rmSync(this.directory, { recursive: true, force: true });
+  // A form of note the stand-in does not model fails the scenario, whatever GTD made of it (Plan 070).
+  const limits = (this as { installation?: { standInLimits: string[] } }).installation?.standInLimits ?? [];
+  if (limits.length) throw new Error(limits.join('\n'));
 });

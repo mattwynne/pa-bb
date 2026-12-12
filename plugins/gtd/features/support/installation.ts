@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../../server.ts';
 import { answer, type PersonWrite, type StandInVault } from './obsidian-stand-in.ts';
+import { StandInLimit } from './obsidian-stand-in-notes.ts';
 
 type Call = { pluginId: string; method: string; input: any };
 export type InstallationOptions = {
@@ -126,7 +127,16 @@ export class Installation implements StandInVault {
   }
 
   /** The Obsidian plugin's answers, from the one stand-in the rendered review also installs. */
-  private rpc(method: string, input: any) { return answer(this, method, input); }
+  private async rpc(method: string, input: any) {
+    try { return await answer(this, method, input); }
+    catch (error) {
+      // A form the stand-in does not model fails the scenario or test, whatever GTD makes of the refusal (Plan 070).
+      if (error instanceof StandInLimit) { this.standInLimits.push(error.message); console.error(error.message); process.exitCode = 1; }
+      throw error;
+    }
+  }
+  /** Each form of note the stand-in was asked about and does not model. */
+  readonly standInLimits: string[] = [];
 
   async cli(...argv: string[]) {
     const result = await this.host.harness.behavior.runCli(argv);

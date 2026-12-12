@@ -40,6 +40,8 @@ const typed = (value: string) => {
   const quoted = [...value.matchAll(/"([^"]+)"/g)].map(([, text]) => text!);
   return value.startsWith('the list of') || quoted.length > 1 ? JSON.stringify(quoted) : quoted[0]!;
 };
+/** The frontmatter line's value as Obsidian's Properties panel writes it: a link or name quoted, a list inline. */
+const written = (value: string) => { const text = typed(value); return text.startsWith('[') && !text.startsWith('[[') ? text : JSON.stringify(text); };
 /** Whether Obsidian refuses GTD's writes, so a change stays marked. */
 const refusing = (world: NoteWorld) => world.installation!.refuseProperties || world.installation!.refuseMoves;
 /** One pass of GTD's minute job, then the projection it wakes. While Obsidian refuses to save, the change stays marked. */
@@ -111,7 +113,7 @@ Given('the Area {string} was renamed in GTD from {string}', async function (this
   }
 });
 
-const changeArea = function (this: NoteWorld, name: string, value: string) { edit(this, project(this, name), 'area', typed(value)); };
+const changeArea = function (this: NoteWorld, name: string, value: string) { edit(this, project(this, name), 'area', written(value)); };
 When(/^the owner changes the Area in "([^"]+)"'s note to (.+)$/, changeArea);
 Given(/^the owner changed the Area in "([^"]+)"'s note to (.+) and GTD has looked at it$/, async function (this: NoteWorld, name: string, value: string) {
   changeArea.call(this, name, value);
@@ -161,12 +163,12 @@ async function started(world: NoteWorld) {
   await world.installation!.ready;
 }
 Given(/^"([^"]+)"'s note already named (.+) when GTD started taking in note edits$/, async function (this: NoteWorld, name: string, value: string) {
-  edit(this, project(this, name), 'area', typed(value));
+  edit(this, project(this, name), 'area', written(value));
   await started(this);
 });
 Given('GTD started taking in note edits', function (this: NoteWorld) { return started(this); });
 Given(/^"([^"]+)"'s note links to its Area as (.+)$/, async function (this: NoteWorld, name: string, value: string) {
-  edit(this, project(this, name), 'area', typed(value));
+  edit(this, project(this, name), 'area', written(value));
   await looked(this);
   this.loggedAt = messages(this).length;
 });

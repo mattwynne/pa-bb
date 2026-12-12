@@ -21,18 +21,21 @@ const hash = /^[0-9a-f]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const held = { timeout: 30_000 };
 
-// Synthetic images: each type by its signature, one GTD does not accept, and one over the 1 MiB limit.
+// Synthetic images: each type as the Obsidian plugin recognises it (signature and ending), one GTD does not accept, and one over the 1 MiB limit.
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aEtgAAAAASUVORK5CYII=';
-const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]).toString('base64');
-const gif = Buffer.from('GIF89a\x01\x00\x01\x00', 'latin1').toString('base64');
-const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x0c, 0, 0, 0]), Buffer.from('WEBPVP8 ')]).toString('base64');
+const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0xff, 0xd9]).toString('base64');
+const gif = Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00;', 'latin1').toString('base64');
+const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x0c, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.alloc(4)]).toString('base64');
 const bmp = Buffer.from('BM\x1e\x00\x00\x00\x00\x00', 'latin1').toString('base64');
 const tooLarge = 'A'.repeat(4 * Math.ceil(1024 * 1024 / 3) + 4);
 
 // Synthetic people. Avery has an organisation, an email, a bio, a photo and links; Jo has an empty note; Sam has no roles.
 const avery = 'People/Avery Example.md', jo = 'People/Jo Example.md', sam = 'People/Sam Example.md';
 const averyBio = 'Avery Example chairs the Example Garden Society.';
-const averyNote = '---\norganisation: Example Guild\nemail: avery@example.test\n---\n\n![Avatar](<./avatar-a.png>) https://example.org/avery\n\n' +
+/** Avery's photo, saved as the Obsidian plugin saves one: named by its bytes, in a block it manages. */
+const averyPhoto = `People/avatar-${sha(Buffer.from(png, 'base64'))}.png`;
+const averyNote = '---\norganisation: Example Guild\nemail: avery@example.test\n---\n\n<!-- GTD person avatar -->\n' +
+  `![Avatar](<./${averyPhoto.slice('People/'.length)}>)\n[Photo source](<https://example.org/avery>)\n\n` +
   `## Bio\n\n${averyBio}\n`;
 /** The links Avery's note gives a command: one public page with a token, two refused, and a second public page. */
 const averyLinks = ['https://example.org/profile/avery?session=synthetic', 'https://127.0.0.1/avery', 'http://example.org/plain',
@@ -85,21 +88,8 @@ class Outside {
     if (call.signal?.aborted && !this.answerAfterAbort) throw new DOMException('This operation was aborted', 'AbortError');
     const replaced = this.obsidian?.(call);
     if (replaced !== undefined) { if (replaced instanceof Error) throw replaced; return replaced; }
-    if (call.method === 'savePersonAvatar' && Buffer.from(call.input.base64, 'base64').subarray(8, 12).toString('latin1') === 'WEBP') {
-      // The stand-in keeps PNG, JPEG and GIF photos; the Obsidian plugin also keeps WebP.
-      const note = this.vault.notes.get(call.input.path)!;
-      const ids = { operationId: call.input.operationId, attachmentOperationId: call.input.attachmentOperationId };
-      if (sha(note) !== call.input.expectedHash) return { ...ids, outcome: 'not_saved', reason: 'changed' };
-      const attachmentPath = call.input.path.replace(/[^/]*$/, 'avatar-w.webp');
-      this.vault.attachments.set(attachmentPath, Buffer.from(call.input.base64, 'base64'));
-      this.vault.notes.set(call.input.path, note.replace(/!\[Avatar\]\(<[^>]+>\)[^\n]*/, '![Avatar](<./avatar-w.webp>)'));
-      return { ...ids, attachmentPath, outcome: 'saved_locally_pending_sync' };
-    }
     const value: any = await standIn(this.vault, call.method, call.input);
     if (call.method === 'readPerson') {
-      const note = this.vault.notes.get(call.input.path)!;
-      if (!value.avatar && note.includes('<./avatar-w.webp>'))
-        value.avatar = { path: 'People/avatar-w.webp', mime: 'image/webp', base64: Buffer.from(this.vault.attachments.get('People/avatar-w.webp')!).toString('base64') };
       if (call.input.references && call.input.path === avery) value.references = averyLinks;
     }
     return value;
@@ -154,7 +144,7 @@ async function people(t: TestContext, { imported = true, setup = () => {} }: { i
     out.vault = i;
     i.folders.push('People');
     i.notes.set(avery, averyNote);
-    i.attachments.set('People/avatar-a.png', Buffer.from(png, 'base64'));
+    i.attachments.set(averyPhoto, Buffer.from(png, 'base64'));
     i.notes.set(jo, '');
     i.notes.set(sam, '');
     i.notes.set('Areas/Home.md', table(['| [[People/Avery Example]] | Chair |']) + '\n## TODO\n\n');
@@ -276,7 +266,7 @@ test('reading a person: by ID or note path, with and without a profile, and ever
   const { d, out, id } = await people(t);
   const A = { source, id: id(avery) }, J = { source, id: id(jo) };
   const averyPage = { name: 'Avery Example', organization: 'Example Guild', bio: averyBio, photoContext: 'Example Garden Society',
-    initials: 'AE', version: sha(averyNote), avatar: { path: 'People/avatar-a.png', mime: 'image/png', base64: png, source: 'https://example.org/avery' },
+    initials: 'AE', version: sha(averyNote), avatar: { path: averyPhoto, mime: 'image/png', base64: png, source: 'https://example.org/avery' },
     href: href(id(avery)), obsidianHref: noteHref(avery) };
   const joPage = { name: 'Jo Example', initials: 'JE', version: sha(''), avatar: null, href: href(id(jo)), obsidianHref: noteHref(jo) };
   assert.deepEqual(await answer(d, d.rpc('readPerson', A)), quiet(averyPage));
@@ -699,7 +689,7 @@ test('the first photo lookup right after the import answers the note\'s version 
     { ...ids, outcome: 'not_saved', reason: 'expired' });
   out.clear();
   assert.deepEqual(await d.rpc('savePersonAvatar', { ...A, ...ids, expectedHash: found.version, selection: { kind: 'candidate', candidateId: gravatar } }),
-    { ...ids, attachmentPath: `People/avatar-${sha(Buffer.from(jpeg, 'base64'))}.jpeg`, outcome: 'saved_locally_pending_sync' });
+    { ...ids, attachmentPath: `People/avatar-${sha(Buffer.from(jpeg, 'base64'))}.jpg`, outcome: 'saved_locally_pending_sync' });
   assert.deepEqual(out.made().map(([method]) => method), ['savePersonAvatar', 'readPerson']);
 });
 
@@ -731,8 +721,8 @@ test('saving a photo: each accepted type, a candidate, and every refusal, throug
     tool: (input: object, signal?: AbortSignal) => d.tool('gtd_save_person_avatar', input, 'thr_caller', signal) };
   for (const [door, save] of Object.entries(doorsOf)) {
     // Each accepted type: saved, the page shows it at once with its type, and Obsidian is given the image and the source page only.
-    for (const [base64, mime, file] of [[png, 'image/png', `avatar-${sha(Buffer.from(png, 'base64'))}.png`], [jpeg, 'image/jpeg', `avatar-${sha(Buffer.from(jpeg, 'base64'))}.jpeg`],
-      [gif, 'image/gif', `avatar-${sha(Buffer.from(gif, 'base64'))}.gif`], [webp, 'image/webp', 'avatar-w.webp']]) {
+    for (const [base64, mime, file] of [[png, 'image/png', `avatar-${sha(Buffer.from(png, 'base64'))}.png`], [jpeg, 'image/jpeg', `avatar-${sha(Buffer.from(jpeg, 'base64'))}.jpg`],
+      [gif, 'image/gif', `avatar-${sha(Buffer.from(gif, 'base64'))}.gif`], [webp, 'image/webp', `avatar-${sha(Buffer.from(webp, 'base64'))}.webp`]]) {
       const op = ids(), expectedHash = version();
       out.clear();
       const caller = new AbortController();
@@ -1058,7 +1048,7 @@ test('the bio research GTD runs: what its hidden thread is given, and each call\
     out.vault = i;
     i.folders.push('People');
     i.notes.set(avery, averyNote);
-    i.attachments.set('People/avatar-a.png', Buffer.from(png, 'base64'));
+    i.attachments.set(averyPhoto, Buffer.from(png, 'base64'));
   }, { rpc: out.rpc as never, dependencies: { avatarFetch: out.avatarFetch as typeof fetch, publicRead: out.publicRead } });
   t.after(() => d.dispose());
   const personId = (await d.rpc('listPeople', {})).people[0].id;
@@ -1235,8 +1225,10 @@ test('a photo save whose 45 seconds pass is uncertain, not cancelled and sent on
   const before = await shown();
   const attachments = () => [...d.installation.attachments.keys()].sort();
   const kept = attachments();
-  const landed = `People/avatar-${sha(Buffer.from(jpeg, 'base64'))}.jpeg`;
-  const alone = `People/avatar-${sha(Buffer.from(png, 'base64'))}.png`;
+  const landed = `People/avatar-${sha(Buffer.from(jpeg, 'base64'))}.jpg`;
+  // A photo other than Avery's own, so the one it saves is a file of its own (the Obsidian plugin names a photo by its bytes).
+  const other = Buffer.from(png, 'base64'); other[43]! ^= 1;
+  const alone = `People/avatar-${sha(other)}.png`;
   // 1. Nothing is written: the limit runs out before the attachment, and the save then fails. 2. The attachment lands, and the limit runs out at the
   // note write, which never happens. 3. Both land after the limit has run out.
   for (const [n, order] of [[0, 'before_attachment'], [1, 'after_attachment'], [2, 'late']] as const) {
@@ -1244,13 +1236,13 @@ test('a photo save whose 45 seconds pass is uncertain, not cancelled and sent on
     out.clear();
     if (order === 'after_attachment') out.obsidian = call => {
       if (call.method !== 'savePersonAvatar') return undefined;
-      d.installation.attachments.set(alone, Buffer.from(png, 'base64'));
+      d.installation.attachments.set(alone, other);
       return new Promise(() => {});
     };
     else out.hold('savePersonAvatar');
     const ids = { operationId: `00000000-0000-4000-8000-00000000031${n}`, attachmentOperationId: `00000000-0000-4000-8000-00000000032${n}` };
     const save = answer(d, d.rpc('savePersonAvatar', { ...A, ...ids, expectedHash: before[1],
-      selection: { kind: 'image', base64: order === 'late' ? jpeg : png } }));
+      selection: { kind: 'image', base64: order === 'late' ? jpeg : other.toString('base64') } }));
     await until(() => out.calls.length === 1);
     clock.run(45_000, n);
     // Unconfirmed, with both of Obsidian's receipts to inspect, and one line. GTD stops waiting; the save is not cancelled.
