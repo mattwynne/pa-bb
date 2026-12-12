@@ -243,13 +243,16 @@ async function answerOrRefuse(vault: StandInVault, method: string, input: any): 
       const bytes = Buffer.from(input.base64, 'base64');
       const image = imageType(bytes);
       const changed = sha(note) !== input.expectedHash || conflicted;
+      // As the Obsidian plugin does: a note whose properties it cannot read is refused before anything is written (Plan 073).
+      const unreadable = !header(note).valid;
       const ids = { operationId: input.operationId, attachmentOperationId: input.attachmentOperationId };
       vault.personWrites.push({ method, path: input.path, expectedHash: input.expectedHash, photoSha: sha(bytes), sourceSha: input.source ? sha(input.source) : null,
-        outcome: changed || !image ? 'not_saved' : 'saved_locally_pending_sync' });
+        outcome: changed || !image || unreadable ? 'not_saved' : 'saved_locally_pending_sync' });
       if (!image) return { ...ids, outcome: 'not_saved', reason: 'invalid_image' };
       if (changed) return { ...ids, outcome: 'not_saved', reason: 'changed' };
       const file = `avatar-${sha(bytes)}.${image.ext}`;
       const attachmentPath = path.replace(/[^/]*$/, file);
+      if (unreadable) return { ...ids, outcome: 'not_saved', reason: 'invalid_section', attachmentPath };
       vault.writes.push(method);
       vault.attachments.set(attachmentPath, bytes);
       vault.notes.set(path, avatarEdit(note, file, input.source));
@@ -257,10 +260,10 @@ async function answerOrRefuse(vault: StandInVault, method: string, input: any): 
     }
     case 'savePersonBio': {
       const changed = sha(note) !== input.expectedHash || conflicted;
-      vault.personWrites.push({ method, path: input.path, expectedHash: input.expectedHash, bioSha: sha(input.bio),
-        outcome: changed ? 'not_saved' : 'saved_locally_pending_sync' });
-      if (changed) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
       const { valid, properties } = header(note);
+      vault.personWrites.push({ method, path: input.path, expectedHash: input.expectedHash, bioSha: sha(input.bio),
+        outcome: changed || !valid ? 'not_saved' : 'saved_locally_pending_sync' });
+      if (changed) return { operationId: input.operationId, outcome: 'not_saved', reason: 'changed' };
       if (!valid) return { operationId: input.operationId, outcome: 'not_saved', reason: 'invalid_section' };
       // As the Obsidian plugin does: a legacy bio property goes, and the photo keeps a heading of its own below the bio.
       let text = Object.hasOwn(properties, 'bio') ? writeProperties(note, { set: {}, remove: ['bio'] }) : note;
