@@ -151,6 +151,70 @@ Feature: GTD shows whether it and Obsidian agree
     And GTD's scheduled checks have run
     Then GTD has "Buy paint" done
 
+  # GTD asks Obsidian about each note missing from its listings, to find any a sync conflict holds. Obsidian refuses a note
+  # whose properties it cannot read with the words it gives when it cannot read any; GTD leaves that note out once its
+  # folder's listing confirms it, and the check goes on to the rest (Plan 073).
+  Scenario Outline: A sync conflict on one lost note is shown as a conflict while another lost note cannot be read, whichever comes first
+    Given GTD is installed over a vault with one of everything a page shows and the Projects "Weed the beds" and "Whitewash the wall", with a clock
+    And someone breaks the properties at the top of the Project note in Obsidian
+    And an agent renames the Project "Paint the fence" to "Paint the old fence"
+    And Obsidian holds the note of the Project "<conflicted>" in an unresolved sync conflict
+    When GTD's scheduled checks have run
+    Then the view holds these notes:
+      | name                | reason                |
+      | <conflicted>        | conflict              |
+      | Paint the old fence | properties_unreadable |
+    And the view lists nothing as gone
+    And the agent tool reads the same as the view
+
+    Examples:
+      | conflicted         | where                      |
+      | Weed the beds      | listed before the lost note |
+      | Whitewash the wall | listed after the lost note  |
+
+  Scenario: The saved sync conflicts stay across a restart while a lost note cannot be read
+    Given GTD is installed over a vault with one of everything a page shows and the Projects "Weed the beds" and "Whitewash the wall", with a clock
+    And someone breaks the properties at the top of the Project note in Obsidian
+    And an agent renames the Project "Paint the fence" to "Paint the old fence"
+    And Obsidian holds the note of the Project "Whitewash the wall" in an unresolved sync conflict
+    And GTD's scheduled checks have run
+    When the GTD plugin restarts
+    Then the view holds "Whitewash the wall" for the sync conflict
+    When GTD's scheduled checks have run
+    Then the view holds "Whitewash the wall" for the sync conflict
+
+  # A lost note Obsidian cannot read is asked about again each minute, alone, as before Plan 073: a sync conflict on it
+  # changes nothing a listing shows. Every other lost note is asked about when the listings change, and hourly.
+  Scenario: A lost note Obsidian cannot read is asked about each minute, and a lost note in a sync conflict waits for a change or the hour
+    Given GTD is installed over a vault with one of everything a page shows and the Projects "Weed the beds" and "Whitewash the wall", with a clock
+    And someone breaks the properties at the top of the Project note in Obsidian
+    And an agent renames the Project "Paint the fence" to "Paint the old fence"
+    And Obsidian holds the note of the Project "Whitewash the wall" in an unresolved sync conflict
+    And GTD's scheduled checks have run
+    When GTD's minute runs 5 times
+    Then in each of those minutes the check for sync conflicts asked about the Project note once and about "Whitewash the wall" not at all
+    When an hour passes with GTD's scheduled checks running
+    Then the check for sync conflicts has asked about "Whitewash the wall" again
+    When someone corrects the properties at the top of the Project note in Obsidian
+    And GTD's scheduled checks have run
+    Then the view holds these notes:
+      | name               | reason   |
+      | Whitewash the wall | conflict |
+
+  Scenario: Obsidian not answering stops the check for sync conflicts, which saves nothing, and the next check finds the conflict
+    Given GTD is installed over a vault with one of everything a page shows and the Projects "Weed the beds" and "Whitewash the wall", with a clock
+    And someone breaks the properties at the top of the Project note in Obsidian
+    And an agent renames the Project "Paint the fence" to "Paint the old fence"
+    And GTD's scheduled checks have run
+    When Obsidian stops answering reads of whole notes
+    And Obsidian holds the note of the Project "Whitewash the wall" in an unresolved sync conflict
+    And GTD's scheduled checks have run
+    Then the view lists "Whitewash the wall" as gone
+    And GTD logged once that the check for sync conflicts stopped because Obsidian did not answer
+    When Obsidian answers reads of whole notes again
+    And GTD's scheduled checks have run
+    Then the view holds "Whitewash the wall" for the sync conflict
+
   Scenario: An Area kept as a folder and a child Area are not reported gone
     Given GTD is installed over a vault that also has the Area folder "Areas/Garden" and the note "Areas/Home/Kitchen.md" with a Project filed in it
     And GTD's scheduled checks have run

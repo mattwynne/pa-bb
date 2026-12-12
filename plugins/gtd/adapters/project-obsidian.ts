@@ -19,7 +19,7 @@ import { areaLookup, areaNames, noteConflict, noteEvidence, projectFromNote, pro
 /** The vault operations the projection needs. Paths are vault-relative. */
 export interface ProjectVault {
   /** All notes and folders below the given folders, with the requested frontmatter fields. Throws unless complete. */
-  inventory(folders: string[], signal: AbortSignal): Promise<{ notes: { path: string; properties: Record<string, unknown> }[]; folders: string[] }>;
+  inventory(folders: string[], signal: AbortSignal): Promise<{ notes: { path: string; properties: Record<string, unknown>; malformed?: boolean }[]; folders: string[] }>;
   note(path: string, signal: AbortSignal): Promise<{ hash: string; properties: Record<string, unknown> } | null>;
   /** Throws unless the move was made. */
   move(path: string, destination: string, kind: 'note' | 'folder', expectedHash: string | undefined, signal: AbortSignal): Promise<void>;

@@ -6,7 +6,8 @@ import type { sqliteAreaStore } from '../adapters/area-sqlite.ts';
 import type { sqlitePeopleStore } from '../adapters/people-sqlite.ts';
 import type { sqliteConversationStore } from '../adapters/conversation-sqlite.ts';
 import type { projectActionOwnership } from '../adapters/project-action-ownership.ts';
-import { ObsidianBackend } from '../adapters/obsidian.ts';
+import { z } from 'zod';
+import { ObsidianBackend, rpcDeclined } from '../adapters/obsidian.ts';
 import { scopeFor, type SourceSelection } from '../adapters/settings.ts';
 import type { AreaStandards, StandardSource } from '../application/areas.ts';
 import type { Checks } from '../application/checks.ts';
@@ -186,26 +187,56 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
     });
   }
   // The notes a listing lacks are asked about when they change, and hourly, never every minute: Obsidian logs each
-  // conflicted read.
-  let unlistedLookedAt = '', unlistedCheckedAt = 0;
+  // conflicted read. A note the latest complete listings mark unreadable is part of what changes, so one corrected, or
+  // moved aside by a sync conflict, is asked about again at once. A note the check left out because Obsidian cannot read it
+  // is asked about each minute, one call, as before Plan 073: a conflict copy beside it changes nothing a listing shows.
+  let unlistedLookedAt = '', unlistedCheckedAt = 0, unlistedStopped = '', unlistedLeftOut: string[] = [];
   /** Whether an unresolved sync conflict holds each note a listing lacks, kept as GTD's copy for the in-step view. */
   async function lookAtUnlisted(signal: AbortSignal) {
-    const scope = catalog.scope(), paths = inStepView.unlisted().slice(0, UNLISTED_LIMIT), key = JSON.stringify([scope?.source, paths]);
-    if (!scope || key === unlistedLookedAt && Date.now() - unlistedCheckedAt < LANDING_CHECK_MS) return;
-    const vault = obsidianVault(projectionSdk, scope.source, scope.root), conflicted: string[] = [];
+    const scope = catalog.scope(), paths = inStepView.unlisted().slice(0, UNLISTED_LIMIT);
+    const marked = paths.filter(path => (['project', 'area', 'person'] as const).some(owner => unreadable.unreadable(owner, path)));
+    const key = JSON.stringify([scope?.source, paths, marked]);
+    if (!scope) return;
+    const vault = obsidianVault(projectionSdk, scope.source, scope.root), conflicted: string[] = [], refused: string[] = [];
+    if (key === unlistedLookedAt && Date.now() - unlistedCheckedAt < LANDING_CHECK_MS) {
+      // Each note left out still refused as before: nothing has changed. Any other answer is looked at in full now.
+      for (const path of unlistedLeftOut) {
+        const refusedAgain = await vault.note(path, signal).then(() => false, error => {
+          signal.throwIfAborted();
+          return !(error instanceof ProjectionHold) && rpcDeclined(error);
+        });
+        if (!refusedAgain) { unlistedLookedAt = ''; break; }
+      }
+      if (unlistedLookedAt) return;
+    }
+    // Obsidian refuses a note it cannot read with the words it gives when it cannot read any note (Plan 073): a refused note
+    // is left out only when a listing of its folder, taken now, marks its properties unreadable. Anything else Obsidian
+    // could not say stops the check: the copy stays as it was, and the next minute looks again.
+    const stopped = (reason: string) => {
+      if (reason !== unlistedStopped) log.warn(`GTD unlisted_notes outcome=stopped reason=${reason} looked_at=${paths.length} refused=${refused.length}`);
+      unlistedStopped = reason;
+    };
     for (const path of paths) {
       try { await vault.note(path, signal); } catch (error) {
         signal.throwIfAborted();
         if (error instanceof ProjectionHold && error.reason === 'conflict') conflicted.push(path);
-        // Obsidian could not say: the copy stays as it was, and the next minute looks again.
-        else return;
+        else if (rpcDeclined(error)) refused.push(path);
+        else return stopped(error instanceof z.ZodError ? 'invalid_answer' : 'unavailable');
       }
     }
-    unlistedLookedAt = key; unlistedCheckedAt = Date.now();
+    if (refused.length) {
+      const listed = await vault.inventory([...new Set(refused.map(path => posix.dirname(path)))], signal)
+        .then(({ notes }) => new Set(notes.filter(note => note.malformed).map(note => note.path)), () => { signal.throwIfAborted(); return undefined; });
+      if (!listed) return stopped('unavailable');
+      if (refused.some(path => !listed.has(path))) return stopped('refused');
+    }
+    if (unlistedStopped) log.info(`GTD unlisted_notes outcome=checked after=${unlistedStopped}`);
+    unlistedStopped = '';
+    unlistedLookedAt = key; unlistedCheckedAt = Date.now(); unlistedLeftOut = refused;
     const before = listings.notes('conflicts')?.items ?? [];
     if (listings.copyNotes('conflicts', { source: scope.source, folder: '', items: conflicted })) {
       unreadable.conflicts(before, conflicted);
-      log.info(`GTD unlisted_notes looked_at=${paths.length} conflicted=${conflicted.length}`);
+      log.info(`GTD unlisted_notes looked_at=${paths.length} conflicted=${conflicted.length}${refused.length ? ` unreadable=${refused.length}` : ''}`);
     }
   }
   /** One listing of the Contexts and Areas folders into GTD's copies. An incomplete listing changes nothing. */

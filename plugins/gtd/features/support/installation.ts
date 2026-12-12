@@ -82,6 +82,8 @@ export class Installation implements StandInVault {
   mailbox = new Map<string, unknown>();
   /** Obsidian is not running: every call to it fails. */
   offline = false;
+  /** Each checked read of a whole note, by path: the read the conflict check and the ID write make (Plan 073). */
+  checkedReads: string[] = [];
   /** Every call GTD made to the Obsidian plugin, by method, whether it was refused or answered. */
   vaultCalls: string[] = [];
   /** When set and true at the time of a call, the call goes to `wokenCalls` instead: one made after a change committed. */
@@ -117,6 +119,8 @@ export class Installation implements StandInVault {
       },
       plugins: { callRpc: async (call: Call) => {
         if (call.pluginId === 'obsidian') (vault.committed?.() ? vault.wokenCalls : vault.vaultCalls).push(call.method);
+        if (call.pluginId === 'obsidian' && call.method === 'noteEvidence' && call.input?.requireUnconflicted && !call.input.requiredSection)
+          vault.checkedReads.push(call.input.path);
         if (vault.offline && call.pluginId === 'obsidian') throw new Error('Obsidian is not connected');
         // Fastmail answers from the synthetic mailbox: a conversation it does not have is not found.
         return await vault.options.rpc?.(call) ?? (call.pluginId === 'fastmail' ? vault.mailbox.get(call.input.url) ?? { status: 'not_found' }

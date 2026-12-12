@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
+import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { fixture, offlineInstallation, offlineNotes } from '../features/support/offline.ts';
 
 type Call = { pluginId: string; method: string; input: any };
@@ -16,12 +17,12 @@ const shown = ({ method, input }: Call) => [method, input?.path ?? (input?.folde
 const unreadable = 'broken: [one\n';
 
 /** GTD over the offline vault and these extra notes, with its own clock, recording every call to Obsidian. */
-async function installed(extra: Record<string, string> = {}) {
+async function installed(extra: Record<string, string> = {}, answer: (call: Call) => unknown = () => undefined) {
   const clock = { now: Date.now() }, calls: Call[] = [];
   const notes = offlineNotes();
   for (const [path, text] of Object.entries(extra)) notes.set(path, text);
   const installation = await offlineInstallation(notes, { clock: () => clock.now,
-    rpc: async call => { if (call.pluginId === 'obsidian') calls.push(call); return undefined; } });
+    rpc: async call => { if (call.pluginId !== 'obsidian') return undefined; calls.push(call); return answer(call); } });
   const logs = () => (installation.host.harness.inspection.logEntries as { message: string }[]).map(entry => entry.message);
   /** One minute's run, a minute after the last by GTD's clock, with its calls and its log lines. */
   const minute = async () => {
@@ -53,12 +54,13 @@ const project = () => `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ]
  * it joins the notes missing from the listings. Beside it, another lost note holds an unresolved sync conflict, listed
  * before it, after it, or not at all.
  */
-for (const [name, conflicted] of [['after it', after], ['before it', before], ['none', undefined]] as const) {
+for (const [name, conflicted] of [['after it', after], ['before it', before], ['none', undefined], ['after it, with nothing unreadable', after]] as const) {
+  const control = name.includes('nothing unreadable');
   test(`a lost note Obsidian cannot read, with a sync conflict on another lost note ${name}: what each minute asks and shows`, async () => {
     const { installation, minute } = await installed({ [before]: project(), [after]: project() });
     const { projects } = await installation.host.harness.behavior.callRpc('browseInventory', { includeAreas: true }) as any;
     const id = projects.projects.find((row: any) => row.title === 'Paint the fence').id;
-    breaks(installation, P1);
+    if (!control) breaks(installation, P1);
     const renamed = await installation.tool('gtd_change_project', { source: 'vault', requestId: randomUUID(), id, name: 'Paint the old fence' });
     assert.equal(renamed.state, 'applied');
     if (conflicted) { installation.notes.delete(conflicted); installation.conflictedNotes.add(conflicted); }
@@ -71,22 +73,89 @@ for (const [name, conflicted] of [['after it', after], ['before it', before], ['
           !call.input.requiredSection).map(shown),
         calls: run.calls.length, unlisted: run.logs.filter(line => line.includes('unlisted_notes')) });
     }
-    // The first minute records the note missing; from the next the check asks about it, refused each time, and stops there.
-    const refused = 'noteEvidence Projects/Paint the fence.md checked';
+    // The first minute records the note missing. The next asks about every lost note once: the refused one is left out once
+    // its folder's listing confirms Obsidian cannot read it, and the check is saved. Each later minute asks about the note
+    // left out alone, one call, as before; the others wait for a change or the hour. The control, with the note readable,
+    // finds the conflict in the same minute and asks nothing more.
+    const refused = 'noteEvidence Projects/Paint the fence.md checked';  // refused, except in the control
     const expected = {
-      'after it': { asked: [[], [refused], [refused], [refused], [refused]], calls: [13, 13, 13, 13],
-        view: { holds: ['Paint the old fence: properties_unreadable'], gone: ['Tidy the shed'] }, saved: [] },
-      'before it': { asked: [[], ...Array(4).fill([`noteEvidence ${before} checked`, refused])], calls: [14, 14, 14, 14],
-        view: { holds: ['Paint the old fence: properties_unreadable'], gone: ['Fix the gate'] }, saved: [] },
-      none: { asked: [[], [refused], [refused], [refused], [refused]], calls: [13, 13, 13, 13],
-        view: { holds: ['Paint the old fence: properties_unreadable'], gone: [] }, saved: [] },
+      'after it': { asked: [[], [refused, `noteEvidence ${after} checked`], [refused], [refused], [refused]], calls: [15, 13, 13, 13],
+        view: { holds: ['Paint the old fence: properties_unreadable', 'Tidy the shed: conflict'], gone: [] }, saved: [after],
+        unlisted: ['GTD unlisted_notes looked_at=2 conflicted=1 unreadable=1'] },
+      'before it': { asked: [[], [`noteEvidence ${before} checked`, refused], [refused], [refused], [refused]], calls: [15, 13, 13, 13],
+        view: { holds: ['Fix the gate: conflict', 'Paint the old fence: properties_unreadable'], gone: [] }, saved: [before],
+        unlisted: ['GTD unlisted_notes looked_at=2 conflicted=1 unreadable=1'] },
+      none: { asked: [[], [refused], [refused], [refused], [refused]], calls: [14, 13, 13, 13],
+        view: { holds: ['Paint the old fence: properties_unreadable'], gone: [] }, saved: [], unlisted: [] },
+      // The readable note is read once more, in the first minute, by the projection that renames it.
+      'after it, with nothing unreadable': { asked: [[refused], [`noteEvidence ${after} checked`], [], [], []], calls: [13, 12, 12, 12],
+        view: { holds: ['Tidy the shed: conflict'], gone: [] }, saved: [after], unlisted: ['GTD unlisted_notes looked_at=1 conflicted=1'] },
     }[name];
     assert.deepEqual(runs.map(run => run.asked), expected.asked);
     // Every call of each minute after the first, which also reads the notes the change rotated in.
     assert.deepEqual(runs.slice(1).map(run => run.calls), expected.calls, JSON.stringify(runs.map(run => run.calls)));
     assert.deepEqual(await view(installation), expected.view);
     assert.deepEqual(savedConflicts(installation), expected.saved);
-    console.log(JSON.stringify({ case: name, runs }));
+    assert.deepEqual(runs.flatMap(run => run.unlisted), expected.unlisted);
+  });
+}
+
+/**
+ * Which failures stop the conflict check, saving nothing, and which leave one note out (Plan 073). Each failure meets the
+ * check's read of the lost note with the sync conflict, while "Paint the fence" is lost and cannot be read. A stopped check
+ * warns once, with its category and counts, and says once when it has checked again.
+ */
+const secret = 'PRIVATE-SENTINEL Paint the fence';
+const failures: [string, string, (call: Call, minute: Call[]) => unknown, string][] = [
+  ['Obsidian not answering', 'unavailable', call => { if (call.input?.path === after && call.method === 'noteEvidence') throw new Error(secret); },
+    'looked_at=2 refused=1'],
+  ['an answer that fails GTD\'s check', 'invalid_answer', call => call.input?.path === after && call.method === 'noteEvidence' ? { hash: secret } : undefined,
+    'looked_at=2 refused=1'],
+  ['a refusal its folder\'s listing does not confirm', 'refused', call => {
+    if (call.input?.path === after && call.method === 'noteEvidence')
+      throw new experimental_PluginRpcCallError({ code: 'handler_error', message: secret });
+  }, 'looked_at=2 refused=2'],
+  ['the confirming listing not answered', 'unavailable', (call, minute) => {
+    // The conflict check runs first in the minute, so the first single-folder listing of the Projects folder is its own.
+    if (call.method === 'vaultInventory' && call.input.folders.join() === 'Projects' &&
+        minute.filter(one => one.method === 'vaultInventory' && one.input.folders.join() === 'Projects').length === 1) throw new Error(secret);
+    // It fails first in the minute before the conflict is seen, and the warning is not repeated when it is.
+  }, 'looked_at=1 refused=1'],
+];
+for (const [failure, reason, fail, counts] of failures) {
+  test(`the conflict check stops, saving nothing, for ${failure}, and finds the conflict once it is answered`, async () => {
+    let failing = false;
+    const calls: Call[] = [];
+    const { installation, minute } = await installed({ [before]: project(), [after]: project() }, call => {
+      calls.push(call);
+      return failing ? fail(call, calls) : undefined;
+    });
+    const run = async () => { calls.length = 0; return minute(); };
+    const { projects } = await installation.host.harness.behavior.callRpc('browseInventory', { includeAreas: true }) as any;
+    breaks(installation, P1);
+    await installation.tool('gtd_change_project', { source: 'vault', requestId: randomUUID(),
+      id: projects.projects.find((row: any) => row.title === 'Paint the fence').id, name: 'Paint the old fence' });
+    await run();
+    failing = true;
+    installation.notes.delete(after);
+    installation.conflictedNotes.add(after);
+    const logged: string[] = [], asked: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const { logs, calls: made } = await run();
+      logged.push(...logs.filter(line => line.includes('unlisted_notes')));
+      asked.push(made.filter(call => call.method === 'noteEvidence' && call.input.requireUnconflicted && !call.input.requiredSection).length);
+    }
+    assert.deepEqual(savedConflicts(installation), []);
+    assert.deepEqual((await view(installation)).gone, ['Tidy the shed']);
+    // Asked each minute, as before: the notes the check could not finish with are asked about again the next minute.
+    assert.deepEqual(asked.slice(1), [2, 2, 2]);
+    assert.deepEqual(logged, [`GTD unlisted_notes outcome=stopped reason=${reason} ${counts}`]);
+    failing = false;
+    const { logs } = await run();
+    assert.deepEqual(logs.filter(line => line.includes('unlisted_notes')),
+      [`GTD unlisted_notes outcome=checked after=${reason}`, 'GTD unlisted_notes looked_at=2 conflicted=1 unreadable=1']);
+    assert.deepEqual(savedConflicts(installation), [after]);
+    assert.ok(!JSON.stringify(installation.host.harness.inspection.logEntries).includes('PRIVATE-SENTINEL'));
   });
 }
 

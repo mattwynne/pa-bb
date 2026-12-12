@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { Given, Then, When } from '@cucumber/cucumber';
+import { After, Given, Then, When } from '@cucumber/cucumber';
 import type { GtdWorld } from '../support/world.ts';
 import type { Installation } from '../support/installation.ts';
 import { holdWords } from '../../domain/hold-words.ts';
@@ -371,4 +371,85 @@ Then('the view holds the project for the sync conflict', async function (this: I
 Then('no place gives properties_unreadable for the project', async function (this: InStepWorld) {
   const found = await reasons(this, 'project');
   assert.ok(!Object.values(found).flat().includes('properties_unreadable'), JSON.stringify(found));
+});
+
+// A lost note Obsidian cannot read among the notes missing from the listings, and a People note it cannot read (Plan 073).
+type LostWorld = InStepWorld & { asked?: number; minutes?: string[][]; bbClock?: { real: () => number; skew: number } };
+/** BB's own clock, which the hourly and five-minute checks keep, moved on with GTD's for the rest of the scenario. */
+function moveBbClock(world: LostWorld, ms: number) {
+  if (!world.bbClock) {
+    const clock = world.bbClock = { real: Date.now, skew: 0 };
+    Date.now = () => clock.real() + clock.skew;
+  }
+  world.bbClock.skew += ms;
+}
+After(function (this: LostWorld) { if (this.bbClock) Date.now = this.bbClock.real; });
+const pathOf = (world: InStepWorld, title: string) => [...world.installation!.notes.keys()].find(path => path.endsWith(`/${title}.md`))!;
+Given('GTD is installed over a vault with one of everything a page shows and the Projects {string} and {string}, with a clock',
+  async function (this: InStepWorld, first: string, second: string) {
+    this.now = Date.now();
+    const notes = offlineNotes();
+    // The first is listed before "Paint the fence", the second after it.
+    notes.set(`Projects/Active/${first}.md`, `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Start\n`)
+      .set(`Projects/${second}.md`, `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Start\n`);
+    this.installation = await offlineInstallation(notes, { clock: () => this.now });
+  });
+Given('an agent renames the Project {string} to {string}', async function (this: InStepWorld, title: string, name: string) {
+  const { projects } = await this.installation!.rpcCall('browseInventory', { includeAreas: true }) as any;
+  const id = projects.projects.find((row: any) => row.title === title).id;
+  const renamed = await this.installation!.tool('gtd_change_project', { source: 'vault', requestId: randomUUID(), id, name });
+  assert.equal(renamed.state, 'applied', JSON.stringify(renamed));
+});
+Given('Obsidian holds the note of the Project {string} in an unresolved sync conflict', function (this: InStepWorld, title: string) {
+  // iCloud moves a conflicted note aside: Obsidian lists no note at its path.
+  const path = pathOf(this, title);
+  this.installation!.notes.delete(path);
+  this.installation!.conflictedNotes.add(path);
+});
+Then('the view holds these notes:', async function (this: InStepWorld, table) {
+  const held = (await view(this)).holds.map((hold: any) => ({ name: hold.name, reason: hold.reason }));
+  const sort = (rows: { name: string; reason: string }[]) => [...rows].sort((a, b) => (a.name + a.reason).localeCompare(b.name + b.reason));
+  assert.deepEqual(sort(held), sort(table.hashes()));
+});
+Then('the view holds {string} for the sync conflict', async function (this: InStepWorld, name: string) {
+  const held = (await view(this)).holds.filter((hold: any) => hold.name === name).map((hold: any) => hold.reason);
+  assert.deepEqual(held, ['conflict']);
+});
+Then('the view lists {string} as gone', async function (this: InStepWorld, name: string) {
+  const read = await view(this);
+  assert.deepEqual(read.gone.map((entity: any) => entity.name), [name]);
+  assert.ok(!read.holds.some((hold: any) => hold.name === name), JSON.stringify(read.holds));
+});
+const conflictReads = (world: InStepWorld, path: string) => world.installation!.checkedReads.filter(read => read === path).length;
+// The lost notes the check asks about; the installation's second Project sits in Projects, its first in Projects/Active.
+const lostPath = (title: string) => `Projects/${title}.md`;
+Given('GTD\'s minute runs {int} times', async function (this: LostWorld, times: number) {
+  this.minutes = [];
+  for (let i = 0; i < times; i++) {
+    const before = this.installation!.checkedReads.length;
+    this.now += minute;
+    await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+    this.minutes.push(this.installation!.checkedReads.slice(before));
+  }
+});
+Then('in each of those minutes the check for sync conflicts asked about the Project note once and about {string} not at all', function (this: LostWorld, title: string) {
+  assert.deepEqual(this.minutes!.map(paths => [paths.filter(path => path === project).length, paths.filter(path => path === lostPath(title)).length]),
+    this.minutes!.map(() => [1, 0]));
+  this.asked = conflictReads(this, lostPath(title));
+});
+Then('the check for sync conflicts has asked about {string} again', function (this: LostWorld, title: string) {
+  assert.ok(conflictReads(this, lostPath(title)) > this.asked!);
+});
+When('an hour passes with GTD\'s scheduled checks running', async function (this: LostWorld) {
+  this.now += 60 * minute;
+  moveBbClock(this, 60 * minute);
+  await checks(this);
+});
+When('Obsidian stops answering reads of whole notes', function (this: InStepWorld) { this.installation!.versionsRefused = true; });
+When('Obsidian answers reads of whole notes again', function (this: InStepWorld) { this.installation!.versionsRefused = false; });
+Then('GTD logged once that the check for sync conflicts stopped because Obsidian did not answer', function (this: InStepWorld) {
+  const lines = (this.installation!.host.harness.inspection.logEntries as { message: string }[]).map(entry => entry.message)
+    .filter(message => message.startsWith('GTD unlisted_notes outcome=stopped'));
+  assert.equal(lines.length, 1, JSON.stringify(lines));
+  assert.match(lines[0]!, /^GTD unlisted_notes outcome=stopped reason=unavailable looked_at=\d+ refused=\d+$/);
 });
