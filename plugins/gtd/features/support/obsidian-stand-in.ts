@@ -201,13 +201,12 @@ async function answerOrRefuse(vault: StandInVault, method: string, input: any): 
       return { operationId: input.operationId, outcome: 'not_saved' };
     if (method === 'savePersonAvatar')
       return { operationId: input.operationId, attachmentOperationId: input.attachmentOperationId, outcome: 'not_saved' };
+    // A move finds no source file, conflict or not (read from the plugin's code; not compared, Plan 070).
+    if (method === 'movePath') return { operationId: input.operationId, outcome: 'not_moved' };
     // A note moved aside by a sync conflict is not missing: Obsidian says so, rather than answering that it is gone.
     if (conflicted) throw new Refusal('sync_conflict', syncConflictMessage);
     if (method === 'noteEvidence' && input.reportMissing) return null;
-    if (['noteEvidence', 'readNoteSection', 'readSectionTask', 'readPerson', 'writeProperties', 'movePath'].includes(method)) {
-      if (method === 'movePath') return { operationId: input.operationId, outcome: 'not_moved' };
-      throw new Refusal('not_found');
-    }
+    if (['noteEvidence', 'readNoteSection', 'readSectionTask', 'readPerson', 'writeProperties'].includes(method)) throw new Refusal('not_found');
     throw new StandInLimit(`the call ${method}`);
   }
   const [path, note] = found;
