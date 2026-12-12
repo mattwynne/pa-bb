@@ -1,6 +1,6 @@
 # 069 — GTD: the last two reads that took in an unfinished edit, removed
 
-**Status** · Built; not yet live.
+**Status** · Live since 2026-12-11 (Vancouver time).
 
 Plan 068 made every read in the minute wait for a changed TODO section to settle. It left two paths that still took in a section as they found it ([068, found and left](068-gtd-every-read-waits-for-a-note-to-settle.md#found-and-left)). Nothing used either path, so this slice removes them instead of making them wait:
 
@@ -81,3 +81,31 @@ Non-test GTD source is 18,217 lines, against 18,287 at the slice's base (−70),
 - **New behaviour: 0.** The guarded SDK's existing refusal now also covers Area and defer-date writes; no new code decides anything.
 - **Port declarations and wiring: +9 −12.** The ownership adapter's wiring of the guarded SDK and the audit, the delivery's exports, the minute's call and the inventory's exports.
 - **Everything else: +18 −85.** The command and its catalog function, the readback and the writers only it used in the guarded SDK, the audit's command and fresh-listing switch, and their comments.
+
+## Go-live
+
+Live on 2026-12-11 at 22:28 (Vancouver time), with one reload. BB built a new server bundle from the checkout at the reload. Unlike the bundle before it, it holds neither the removed command's name nor its summary.
+
+Before it:
+- No Inbox Zero review was in progress: the board's threads were idle and nothing was applying.
+- GTD had made no change for hours. Over the last 15 minutes before the reload, none of its journals, requests, Actions, Projects or Areas changed.
+- Saved: a consistent backup of GTD's database, checksums of the vault's Areas, Projects, People and Contexts folders, `catalog status`, `catalog check` (156 Projects, no problems) and the in-step view (in step, no holds, nothing waiting, no owner with unwritten Action changes).
+
+Over the next 20 minutes, which is more than one full rotation of 11, with reads only:
+
+- No Action, Project or Area changed, and GTD's journal did not move. GTD's Action, Project, Area, People and owner records match the backup. No vault file changed (587 files, the same checksums), as expected with no unwritten changes.
+- Every job ran and none is overdue. The import runs only when needed and ran neither before nor after.
+- `gtd_read_in_step` agrees, with nothing held and nothing waiting. `catalog status` and `catalog check` agree with before.
+- The log shows the same three start-up lines as earlier starts, once each, and nothing else: no warning, nothing repeating.
+- A fresh agent session was offered the same 48 GTD tools.
+- The minute's work, 17 runs before and 21 or 22 after:
+
+  | Job | Median before | Median after |
+  |---|---|---|
+  | listings | 49 ms | 50 ms |
+  | projection | 96 ms | 97 ms |
+  | TODO audit | 1,322 ms | 1,337 ms |
+
+- Each minute's start, 15 minutes before and 20 after:
+  - **Listings:** no minute was skipped, and every scheduled start was 0.5 s into the minute. GTD also listed once at start-up, 2 s after the reload.
+  - **The reactivation check:** no minute was skipped. It starts about 2 s in, and about 4.4 s in every six minutes, behind the People check, both before and after the reload. In the first minute after the reload it started 6.0 s in.
