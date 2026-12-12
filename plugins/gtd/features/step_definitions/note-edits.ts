@@ -19,7 +19,7 @@ const project = (world: NoteWorld, name: string) => {
   return world.current;
 };
 const row = (world: NoteWorld, id: string) => db(world).prepare('SELECT * FROM gtd_projects WHERE id = ?').get(id) as
-  { title: string; status: string; area_ids: string; defer_until: string | null };
+  { title: string; status: string; area_ids: string; defer_until: string | null; pending: number };
 const areaId = (world: NoteWorld, title: string) => (db(world).prepare('SELECT id FROM gtd_areas WHERE title = ?').get(title) as { id: string }).id;
 const areaTitles = (world: NoteWorld, id: string) => (JSON.parse(row(world, id).area_ids) as string[]).map(area =>
   (db(world).prepare('SELECT title FROM gtd_areas WHERE id = ?').get(area) as { title: string }).title).sort();
@@ -153,6 +153,34 @@ const change = async function (this: NoteWorld, verb: string, name: string, valu
 const agentStep = /^(?:before GTD looks at the note, )?an agent (renames|moves|defers|files) "([^"]+)"(?: to "([^"]+)"| to Someday| until (\S+)| under "([^"]+)")$/;
 When(agentStep, async function (this: NoteWorld, verb: string, name: string, to?: string, until?: string, under?: string) {
   await change.call(this, verb, name, to ?? until ?? under);
+});
+
+/** An agent's change made while the note cannot be read: GTD accepts it, and its projection waits for the note. */
+When(/^while the note cannot be read, an agent (renames|moves|files) "([^"]+)"(?: to "([^"]+)"| to Someday| under "([^"]+)")$/,
+  async function (this: NoteWorld, verb: string, name: string, to?: string, under?: string) {
+    const id = project(this, name);
+    const input = verb === 'renames' ? { name: to } : verb === 'moves' ? { status: 'someday' } : { areaPaths: [areaId(this, under!)] };
+    const answer = await this.installation!.tool('gtd_change_project', { source: 'vault', requestId: randomUUID(), id, ...input });
+    assert.ok(['applied', 'renamed'].includes(answer.state ?? answer.outcome), JSON.stringify(answer));
+    this.current = id;
+  });
+When('GTD has looked at the note every minute for five minutes', { timeout: 120_000 }, async function (this: NoteWorld) {
+  for (let minute = 0; minute < 5; minute++) {
+    this.now += 60_000;
+    await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+    // While the note cannot be read, the projection does not settle: give it a moment, then carry on.
+    for (let attempt = 0; attempt < 30 && (await this.installation!.cli('catalog', 'status')).awaitingObsidian; attempt++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+  }
+});
+Then(/^GTD's change to "([^"]+)" is (waiting|written)$/, function (this: NoteWorld, name: string, state: string) {
+  assert.equal(row(this, project(this, name)).pending, state === 'waiting' ? 1 : 0);
+});
+Then('GTD made no second note for {string}', function (this: NoteWorld, name: string) {
+  const id = project(this, name);
+  const declaring = [...this.installation!.notes].filter(([, text]) => props(text).id === id);
+  assert.equal(declaring.length, 1);
+  assert.deepEqual(this.installation!.createAttempts.filter(path => path.startsWith('Projects/')), []);
 });
 
 Given('Obsidian refuses to save note properties', function (this: NoteWorld) { this.installation!.refuseProperties = true; });

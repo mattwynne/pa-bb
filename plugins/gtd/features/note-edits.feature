@@ -71,6 +71,27 @@ Feature: An Area or defer date typed into a Project note is taken in
       Then "Replace the dishwasher" is filed under "Budget"
       And the out-of-step view shows nothing for "Replace the dishwasher"
 
+    # GTD records a change it cannot write to an unreadable note as if the note had gone (Plan 071). It still makes no
+    # second note for the Project while it waits, and writes the change once the note is corrected.
+    Scenario Outline: A change GTD makes while the note cannot be read waits, and GTD makes no second note
+      When the owner types the Area into "Replace the dishwasher"'s note source as a bare link, [[Budget]], without quotes
+      And GTD has looked at the note
+      And while the note cannot be read, an agent <change>
+      And GTD has looked at the note every minute for five minutes
+      Then GTD made no second note for "Replace the dishwasher"
+      And GTD's change to "Replace the dishwasher" is waiting
+      When the owner changes the Area in "Replace the dishwasher"'s note to "[[Kitchen]]"
+      And GTD has looked at the note every minute for five minutes
+      Then GTD made no second note for "Replace the dishwasher"
+      And GTD's change to "Replace the dishwasher" is written
+      And the out-of-step view shows nothing for "Replace the dishwasher"
+
+      Examples:
+        | change                                                       |
+        | renames "Replace the dishwasher" to "Replace the old dishwasher" |
+        | moves "Replace the dishwasher" to Someday                    |
+        | files "Replace the dishwasher" under "Budget"                |
+
   Rule: An Area GTD cannot match is never guessed
 
     Scenario: A misspelt Area leaves the Project where it was, and the view says what clears it
