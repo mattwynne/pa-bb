@@ -8,6 +8,7 @@ import type { OwnerInventory, Review } from './owner-inventory.ts';
 import type { OwnerNotes } from './owner-notes.ts';
 import { bindingOf, ownerKind, sameIdentity, type OwnerKind, type productionActionRegistry, type Registry } from './project-action-registry.ts';
 import { ProjectionHold } from './project-obsidian.ts';
+import type { SettledCheck } from '../application/todo-look.ts';
 import type { TodoDelivery } from './todo-delivery.ts';
 import { observeTodo } from './todo-section.ts';
 import { scopeOf, type VaultAccess } from './vault-access.ts';
@@ -23,13 +24,15 @@ export const ownershipBatchLimit = 16;
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 type Registered = ReturnType<typeof productionActionRegistry>;
 
-export function ownerBinding({ db, registry, info, serial, access, snapshot, owners, delivery, forgetListing }: {
+export function ownerBinding({ db, registry, info, serial, access, snapshot, owners, delivery, forgetListing, settled }: {
   db: Db; registry: Pick<Registered, 'put' | 'generation' | 'path' | 'page'>; info: (message: string) => void;
   /** The owner lock: runs work for one owner after the work before it. */
   serial: <T>(generation: string, run: () => Promise<T>) => Promise<T>;
   access: Pick<VaultAccess, 'selection' | 'refreshAccess' | 'assertAccess'>; snapshot: OwnerNotes['snapshot'];
   owners: Pick<OwnerActions, 'actions' | 'owner' | 'current'> & { requests: Pick<OwnerActions['requests'], 'pending'> };
-  delivery: Pick<TodoDelivery, 'syncOrHold' | 'forgetIdentityHeld'>; forgetListing: OwnerInventory['forgetListing'] }) {
+  delivery: Pick<TodoDelivery, 'syncOrHold' | 'forgetIdentityHeld'>; forgetListing: OwnerInventory['forgetListing'];
+  /** Whether the rebind's delivery may take in a changed TODO section: only once it has settled (Plan 068). */
+  settled?: SettledCheck }) {
   const { put } = registry;
   const { selection, refreshAccess, assertAccess } = access;
   const { actions, owner, current, requests: { pending } } = owners;
@@ -106,7 +109,8 @@ export function ownerBinding({ db, registry, info, serial, access, snapshot, own
     else return;
     forgetIdentityHeld(generation);
     forgetListing('project');
-    await syncOrHold(registry.generation(generation)!, signal);
+    // The owner is bound to its new note above, at once; a changed TODO section is taken in once it has settled.
+    await syncOrHold(registry.generation(generation)!, signal, undefined, undefined, undefined, settled);
   }
   /**
    * Point a child Area's Action owner at where its note now is, after its parent's folder moved. Its TODO section

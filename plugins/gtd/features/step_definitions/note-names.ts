@@ -13,7 +13,9 @@ type NameWorld = GtdWorld & { installation?: Installation; now: number; table: R
   /** Each Project's row and note text, by the name it was given, as GTD first kept it. */
   kept: Map<string, { id: string; title: string; status: string; path: string; text: string }>;
   /** The note's text when the owner last renamed it. */
-  leftText?: string };
+  leftText?: string;
+  /** The line the owner cut from a note, and the ID of the Action it was. */
+  cut?: { line: string; id: string } };
 // Skipped until built; GTD_WIP runs them.
 Before({ tags: '@wip' }, () => process.env.GTD_WIP ? undefined : 'skipped');
 const folderOf = { Active: 'Projects/Active', Deferred: 'Projects/Deferred', Someday: 'Projects/Someday', Done: 'Projects/Done' } as const;
@@ -91,6 +93,30 @@ function rename(world: NameWorld, from: string, to: string, folder?: string) {
   world.leftText = note.text;
   mark(world);
 }
+const actionsOf = async (world: NameWorld) => (await world.installation!.rpcCall('readNoteActions',
+  { kind: 'project', source: 'vault', id: world.current })) as { actions: { id: string; text: string }[] };
+When('the owner cuts the line {string} from the note {string} in Obsidian', async function (this: NameWorld, title: string, name: string) {
+  const note = projectNote(this, name), line = `- [ ] ${title}\n`;
+  assert.ok(note.text.includes(line), title);
+  this.current = note.id;
+  this.cut = { line, id: (await actionsOf(this)).actions.find(action => action.text === title)!.id };
+  this.installation!.notes.set(note.path, note.text.replace(line, ''));
+});
+When('the owner pastes the line back into the note {string} in Obsidian', function (this: NameWorld, name: string) {
+  const note = projectNote(this, name);
+  this.installation!.notes.set(note.path, note.text.replace(/\n*$/, '\n') + this.cut!.line);
+});
+When('GTD looks a minute later', async function (this: NameWorld) {
+  this.now += 60_000;
+  await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+  await this.installation!.projected();
+});
+Then('it still has the Action {string}, as it was', async function (this: NameWorld, title: string) {
+  assert.deepEqual((await actionsOf(this)).actions.map(({ id, text }) => [id, text]), [[this.cut!.id, title]]);
+});
+Then('the note {string} lists {string}', function (this: NameWorld, name: string, title: string) {
+  assert.ok(projectNote(this, name).text.includes(`] ${title}\n`));
+});
 When('the owner renames the note {string} to {string} in Obsidian', function (this: NameWorld, from: string, to: string) {
   rename(this, from, to);
 });

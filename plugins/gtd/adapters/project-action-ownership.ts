@@ -50,12 +50,14 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       noteEdits.look({ projectId: row.projectId, generation: row.generation, source: row.source, root: row.root, path: row.path },
         properties, signal)) });
   const { observe, recordHold, syncOrHold } = delivery;
-  // What the minute's look remembers of each note, which the minute asks whether a changed TODO section has settled.
+  // What the minute's look remembers of each note. The minute and a projection's rebind both ask it whether a changed
+  // TODO section has settled.
   const look = todoLook();
   const { statusRow, status, activate, holdOwner, rebind, follow, attach } = ownerBinding({ db,
     registry: { put, generation: registry.generation, path: registry.path, page: registry.page }, info: message => bb.log.info(message),
     serial, access: { selection, refreshAccess, assertAccess }, snapshot,
-    owners: { actions, owner, current, requests: { pending } }, delivery: { syncOrHold, forgetIdentityHeld: delivery.forgetIdentityHeld }, forgetListing });
+    owners: { actions, owner, current, requests: { pending } }, delivery: { syncOrHold, forgetIdentityHeld: delivery.forgetIdentityHeld }, forgetListing,
+    settled: (owner, version, section) => look.readFound(owner, version, section, now()) });
   const { importAreas, importCatalog } = ownerImports({ catalog, areas,
     registry: { activePath: registry.activePath, activeBindings: registry.activeBindings, put }, access: { selection, refreshAccess }, snapshot,
     listing: { inventory, identity, inspect }, activate, initializeLocalActions });

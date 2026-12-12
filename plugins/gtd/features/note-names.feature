@@ -62,6 +62,21 @@ Feature: A Project note renamed in Obsidian renames the Project
       Then nothing more was written to the vault
       And GTD took one rename in
 
+  Rule: A renamed note's TODO edit is taken in once it has settled, while the rename is taken in at once
+
+    Scenario: A note renamed while a line is cut from it is followed at once, and the line pasted back is the same Action
+      Given "Book summer camp" has the Action "Compare the camps" and a linked thread
+      When the owner cuts the line "Compare the camps" from the note "Book summer camp" in Obsidian
+      And the owner renames the note "Book summer camp" to "Book the summer camps" in Obsidian
+      And GTD looks a minute later
+      Then GTD calls the Project "Book the summer camps" in every list
+      And it still has the Action "Compare the camps", as it was
+      When the owner pastes the line back into the note "Book the summer camps" in Obsidian
+      And GTD looks a minute later
+      And GTD looks a minute later
+      Then it still has the Action "Compare the camps", as it was
+      And the note "Book the summer camps" lists "Compare the camps"
+
   Rule: A Project's folder of supplementary notes follows its note
 
     Background:
