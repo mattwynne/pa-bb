@@ -87,15 +87,15 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
   }
   /**
    * Compare one owner note with GTD's record: a changed TODO section starts to settle, and is queued once a later look
-   * finds the same section. A note that has gone, or that Obsidian declines to show, is left to the rotation. Throws when
-   * Obsidian did not answer.
+   * finds the same section. A note that has gone is left to the rotation, as is one Obsidian declines to show, unless an
+   * edit in it has settled. Throws when Obsidian did not answer.
    */
   async function compare(row: Registry, signal: AbortSignal) {
     const { generation } = row;
     const evidence = await rpc('noteEvidence', { vaultId: row.source, path: row.path, reportMissing: true }, signal)
       .catch(error => { if (rpcDeclined(error)) return undefined; throw error; });
     // A note Obsidian declines to show is left to the rotation; an edit the rotation found in it still settles.
-    if (evidence === undefined) return look.notFollowed(generation, now());
+    if (evidence === undefined) return look.notFollowed(generation, now(), true);
     if (evidence === null) return look.notShown(generation);
     const { hash } = noteEvidence.parse(evidence);
     const prior = look.versionFound(lookOwner(row), hash, now());

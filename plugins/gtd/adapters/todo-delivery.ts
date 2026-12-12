@@ -174,8 +174,9 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
     const fields = takeIn && row.kind !== 'area' ? noteFields?.(row, observed.properties, signal) : undefined;
     if (fields) await fields.catch(() => warn('GTD note_fields stage=take_in outcome=failed'));
     // A TODO section that differs from GTD's record is taken in, and GTD's list written, only once it has settled
-    // (Plans 061 and 068). Until then the owner is left for later: nothing taken in, written or held.
-    if (settled && !sectionAsRead(row, observed) &&
+    // (Plans 061 and 068). Until then the owner is left for later: nothing taken in, written or held. The note GTD last
+    // read or wrote, byte for byte, is not an edit: its section is refilled as read.
+    if (settled && observed.hash !== row.baseline.hash && !sectionAsRead(row, observed) &&
         !settled({ generation: row.generation, held: !!row.hold }, observed.hash, sectionDigest(observed))) throw new Later(row.generation);
     row = await observe(row, observed, signal);
     const request = pending(row.generation);

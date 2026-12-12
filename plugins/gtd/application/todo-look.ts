@@ -30,7 +30,8 @@ export type LookOwner = { generation: string; held: boolean; record: string };
  */
 export type SettledCheck = (owner: { generation: string; held: boolean }, version: string, section: string) => boolean;
 type Settling = { version: string; section: string; look: number; at: number };
-export type Queued = { version: string; section: string };
+/** `unfollowed`: queued by `notFollowed`, without a comparison; a read Obsidian does not answer leaves it to the rotation. */
+export type Queued = { version: string; section: string; unfollowed?: true };
 /** What the look knew of a note before it read the note's TODO section. */
 export type Prior = { waiting?: Queued; first?: Settling };
 
@@ -167,13 +168,16 @@ export function todoLook() {
      * The look could not compare an owner note's version: Obsidian declined to show it or did not answer (Plan 068). A
      * changed TODO section first seen at an earlier look, at least `settleTime` before, is queued to be read once, as a
      * settled note is: the read takes it in if it finds the same section, and otherwise it starts to settle again. So a
-     * note the look cannot follow still settles from one look to the next. A note not settling is left as it is.
+     * note the look cannot follow still settles from one look to the next. Another note is left as it is, except that one
+     * Obsidian `declined` stops waiting, as a note not shown does, unless it waits for that one read.
      */
-    notFollowed(generation: string, now: number) {
+    notFollowed(generation: string, now: number, declined = false) {
       const first = settling.get(generation);
-      if (!first || first.look === look || now - first.at < settleTime) return;
-      settling.delete(generation);
-      queued.set(generation, { version: first.version, section: first.section });
+      if (first && first.look !== look && now - first.at >= settleTime) {
+        settling.delete(generation);
+        return void queued.set(generation, { version: first.version, section: first.section, unfollowed: true });
+      }
+      if (declined && !first && !queued.get(generation)?.unfollowed) stopWaiting(generation);
     },
     /** The settled notes the minute's batch picked to read, taken off the queue: picked once, read or held. */
     take(generations: string[]) {
@@ -188,12 +192,15 @@ export function todoLook() {
     /**
      * After the minute's batch, for one picked note: the version the delivery read, if any, whether the batch reached it,
      * and the hold it has now. Not reached, or Obsidian did not answer before GTD read it: queued again for the next
-     * minute. Read and held for a reason another read can clear: queued again for the next look, where it is read
+     * minute, unless it was queued without a comparison, which is left to the rotation. Read and held for a reason another read can clear: queued again for the next look, where it is read
      * without settling again, once; held so a second time in a row, it is left. Otherwise its version is looked at, and a
      * held note remembers the TODO section the delivery read, or the one queued when it held before reading.
      */
     afterRead(generation: string, found: Queued, read: { version?: string; section?: string; reached: boolean; hold?: string }) {
-      if (!read.version && (read.hold === 'unavailable' || !read.reached)) return void queued.set(generation, found);
+      if (!read.version && (read.hold === 'unavailable' || !read.reached)) {
+        if (read.reached && found.unfollowed) return;
+        return void queued.set(generation, found);
+      }
       if (read.version && read.hold && readAgainHolds.has(read.hold) && !retried.has(generation)) {
         retried.add(generation);
         held.delete(generation);

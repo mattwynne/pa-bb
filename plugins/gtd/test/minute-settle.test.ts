@@ -45,3 +45,24 @@ test('a note whose TODO section is half made has its Area taken in at the minute
   assert.deepEqual(await actions(), ['First step', 'Measure the gap']);
   assert.deepEqual(areas(id), ['Budget']);
 });
+
+test('a note as GTD last read or wrote it, byte for byte, is not an edit: its section is refilled and GTD\'s change written', async () => {
+  const installation = new Installation({ dependencies: { askActionThreadTitle: async () => { throw new Error('No model'); } } });
+  installation.notes.set('Areas/Kitchen.md', `---\nid: area-${randomUUID()}\n---\n\n## TODO\n\n`);
+  installation.folders.push('Areas/Kitchen');
+  const id = installation.project('Projects/Active/Fix the gate.md', '## TODO\n\n- [ ] First step\n', { area: 'Areas/Kitchen.md' });
+  await installation.imported();
+  const minute = async () => { await installation.nextMinute(); await installation.projected(); };
+  for (let i = 0; i < 3; i++) await minute();
+  const db = installation.host.bb.storage.database();
+  const path = [...installation.notes].find(([, text]) => props(text).id === id)![0];
+  const baseline = () => (JSON.parse((db.prepare('SELECT checkpoint FROM gtd_production_owners WHERE active = 1 AND path = ?')
+    .get(path) as { checkpoint: string }).checkpoint) as { baseline: { newline?: string } }).baseline;
+  assert.ok(baseline().newline);
+  // GTD's record of the section lacks how its lines end, as an older save left it; the note is unchanged.
+  db.prepare("UPDATE gtd_production_owners SET checkpoint = json_remove(checkpoint, '$.baseline.newline') WHERE active = 1 AND path = ?").run(path);
+  await installation.tool('gtd_add_action', { kind: 'project', source: 'vault', id, text: 'Oil the hinge' });
+  await minute();
+  assert.ok(baseline().newline);
+  assert.match(installation.notes.get(path)!, /- \[ \] Oil the hinge/);
+});

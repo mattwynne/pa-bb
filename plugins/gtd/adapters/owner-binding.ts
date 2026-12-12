@@ -109,8 +109,9 @@ export function ownerBinding({ db, registry, info, serial, access, snapshot, own
     else return;
     forgetIdentityHeld(generation);
     forgetListing('project');
-    // The owner is bound to its new note above, at once; a changed TODO section is taken in once it has settled.
-    await syncOrHold(registry.generation(generation)!, signal, undefined, undefined, undefined, settled);
+    // The owner is bound to its new note above, at once; a changed TODO section is taken in once it has settled. A
+    // note bound from GTD's local list was just taken in above, as before.
+    await syncOrHold(registry.generation(generation)!, signal, undefined, undefined, undefined, row.localOnly ? undefined : settled);
   }
   /**
    * Point a child Area's Action owner at where its note now is, after its parent's folder moved. Its TODO section
