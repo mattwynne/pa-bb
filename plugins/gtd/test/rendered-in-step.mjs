@@ -41,6 +41,13 @@ export function inStepView(state, now = Date.now()) {
     return { ...view, agree: false, attention: holds.length + gone.length + unfollowed.length + 1 + overdue.length, holds, gone, unfollowed,
       writing: { count: 2, waiting: 1 }, overdue };
   }
+  // A Project, Area and People note whose properties Obsidian cannot read, each held on its note (Plan 071).
+  if (state === 'unreadable') {
+    const holds = [hold('area', 'area-garden', 'Garden', 'note', 'properties_unreadable'),
+      hold('project', 'project-gate', 'Fix the gate', 'note', 'properties_unreadable'),
+      hold('person', 'person-avery', 'Avery Chen', 'person', 'properties_unreadable')];
+    return { ...view, agree: false, attention: holds.length, holds };
+  }
   // An Area, defer date, name or folder given to a Project note that GTD could not take in (Plans 058, 059): one of each, and one note held
   // for a projection failure and a field at once.
   if (state === 'note-edits') {
@@ -169,6 +176,17 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
   await fits();
   await capture('replaced');
 
+  state.value = 'unreadable';
+  await refresh.click();
+  await nav.getByRole('heading', { name: 'Not shown in Obsidian (3)' }).waitFor();
+  await named('3 to check');
+  for (const owner of ['area', 'project', 'person'])
+    await nav.getByText(holdWords(owner, owner === 'person' ? 'person' : 'note', 'properties_unreadable'), { exact: true }).waitFor();
+  assert.equal(await nav.locator('code').count(), 0, 'No category code is shown');
+  console.log(`in-step ${width}: unreadable note words as read: ${JSON.stringify(holdWords('project', 'note', 'properties_unreadable'))}`);
+  await fits();
+  await capture('unreadable');
+
   state.value = 'error';
   await refresh.click();
   const alert = nav.getByRole('alert');
@@ -188,7 +206,12 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
   await nav.getByText(holdWords('project', 'relationships', 'relationships_edited'), { exact: true }).waitFor();
   await fits();
   await capture('project-page');
+  state.value = 'page-unreadable';
+  await page.reload();
+  await nav.getByText(holdWords('project', 'todo', 'properties_unreadable'), { exact: true }).waitFor();
+  await fits();
+  await capture('project-page-unreadable');
   state.value = 'agree';
   console.log(`in-step ${width}: tab text as read: ${JSON.stringify(names)}`);
-  console.log(`in-step ${width}: tab by keyboard, heading focus, agree with job outcomes, a hold of each kind with links, a long list, each note-edit notice, error with Retry, page status lines`);
+  console.log(`in-step ${width}: tab by keyboard, heading focus, agree with job outcomes, a hold of each kind with links, a long list, each note-edit notice, notes whose properties cannot be read, error with Retry, page status lines`);
 }

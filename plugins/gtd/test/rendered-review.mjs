@@ -1,6 +1,7 @@
 import { checkFlowStartup, renderedFlow, writeFlowNotes } from './rendered-flow.mjs';
 import { importedCopy, installObsidianStandIn } from './obsidian-stand-in.mjs';
 import { inStepView, renderedInStep } from './rendered-in-step.mjs';
+import { bioSaved } from '../person-contract.ts';
 // Actual disposable BB host + built GTD app; all account/thread writes are synthetic.
 // Set BB_REVIEW_APP_ROOT to the installed bb-app package, BB_REVIEW_CHROME to Chrome.
 import { chromium } from 'playwright';
@@ -412,7 +413,7 @@ try {
       const method = new URL(route.request().url()).pathname.split('/').at(-1), input = route.request().postDataJSON();
       if (method === 'readInStep') return inStep.value === 'error'
         ? route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } })
-        : route.fulfill({ json: { ok: true, result: inStepView(['holds', 'long', 'note-edits', 'replaced'].includes(inStep.value) ? inStep.value : 'agree') } });
+        : route.fulfill({ json: { ok: true, result: inStepView(['holds', 'long', 'note-edits', 'replaced', 'unreadable'].includes(inStep.value) ? inStep.value : 'agree') } });
       if (method === 'readThreadLinks') return route.fulfill({ json: { ok: true,
         result: Object.fromEntries(input.threadIds.map(id => [id, threadLink(id)])) } });
       if (native) return route.continue();
@@ -593,6 +594,7 @@ try {
         }
         result ??= { version: actionVersion, actions: [] };
         if (inStep.value === 'page' && input.kind === 'project') result = { ...result, notUpdated: { id: input.id, reason: 'section_unreadable' } };
+        if (inStep.value === 'page-unreadable' && input.kind === 'project') result = { ...result, notUpdated: { id: input.id, reason: 'properties_unreadable' } };
       }
       if (method === 'readRelationships') {
         assert.notEqual(input.id, 'Areas/Folder/');
@@ -1113,6 +1115,26 @@ try {
       assert.deepEqual(await lastSave(), { method: 'savePersonBio', outcome: 'saved_locally_pending_sync', note: true, version: sha(edited),
         bioSha: sha(editedBio) });
       await page.screenshot({ path: join(artifacts, `person-bio-saved-${width}.png`) });
+      // Obsidian busy: the save is not made, the page says so, and the saved bio stays (Plan 071). The busy words are checked
+      // where the build's own contract has busy; a build without it shows what it says.
+      const savedNote = await readFile(path, 'utf8');
+      await page.route('**/api/v1/plugins/gtd/rpc/savePersonBio', route => route.fulfill({ json: { ok: true,
+        result: { operationId: route.request().postDataJSON().operationId, outcome: 'not_saved', reason: 'busy' } } }));
+      await draftBio.press('Enter');
+      await editor.waitFor({ timeout: 90000 });
+      await editor.fill('Avery Chen chairs the North Shore Arts Council.');
+      await saveBio.press('Enter');
+      const busy = profile.getByRole('status').filter({ hasText: /^Obsidian is busy, so the bio was not saved\.|^Could not save the bio\./ });
+      await busy.waitFor();
+      const said = await busy.textContent();
+      if (bioSaved.shape.reason.unwrap().options.includes('busy'))
+        assert.equal(said, 'Obsidian is busy, so the bio was not saved. Draft it again in a moment.');
+      await profile.getByText(editedBio, { exact: true }).waitFor();
+      assert.equal(await readFile(path, 'utf8'), savedNote, 'Nothing is saved while Obsidian is busy');
+      assert.equal(await profile.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      console.log(`person bio busy ${width}: status as read: ${JSON.stringify((await busy.ariaSnapshot()).split('\n')[0])}`);
+      await page.screenshot({ path: join(artifacts, `person-bio-busy-${width}.png`) });
+      await page.unroute('**/api/v1/plugins/gtd/rpc/savePersonBio');
       // With Obsidian unreachable, the directory, pills and person page show GTD's copy unchanged.
       await cli('plugin', 'disable', 'obsidian', '--json');
       await page.reload();
