@@ -269,7 +269,7 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
     }
   });
   /** Drafts this GTD made, by ID, for the note version they were researched from; each is valid for 15 minutes and saved once. */
-  const bioDrafts = new Map<string, { source: string; id: string; version: string; vault: string | undefined; expires: number }>();
+  const bioDrafts = new Map<string, { source: string; id: string; version: string; expires: number }>();
   /**
    * Research a bio from the note's public details. Only public links leave GTD, and a draft citing any other page is refused.
    * Once GTD is shutting down nothing is asked, and the answer says so.
@@ -287,7 +287,7 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       if (!result.sources.every(source => ports.citable(source.url))) throw new Error('invalid sources');
       const draftId = ports.newId();
       if (bioDrafts.size >= 64) bioDrafts.delete(bioDrafts.keys().next().value!);
-      bioDrafts.set(draftId, { ...ref, version: profile.version, vault: config.vaultId, expires: ports.now() + 15 * 60_000 });
+      bioDrafts.set(draftId, { ...ref, version: profile.version, expires: ports.now() + 15 * 60_000 });
       return { ...result, draftId };
     } catch (error) {
       if (ports.writes.closing() || ports.writes.lifetime.aborted) return { outcome: 'shutting_down' as const };
@@ -311,7 +311,8 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       const located = target(input, config);
       if (!draft || draft.expires <= ports.now() || draft.source !== input.source || draft.id !== input.id) return notSaved('expired');
       bioDrafts.delete(input.draftId);
-      if (config.vaultId !== draft.vault || signal.aborted) return notSaved('changed');
+      // The note resolved with today's settings, for the draft's source and reference, is the one it was drafted from.
+      if (signal.aborted) return notSaved('changed');
       dispatched = true;
       const result = await ports.notes.saveBio({ ...located, expectedHash: draft.version, operationId, bio: input.text }, signal);
       if (result.operationId !== operationId) throw new Error('receipt');
