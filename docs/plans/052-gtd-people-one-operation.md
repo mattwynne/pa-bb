@@ -132,7 +132,7 @@ People is finished as a subject. Before this slice the row read "11 of 11" and "
 - **A role on a Project or Area GTD no longer has is left out of a person's relationships, unpinned.** GTD keeps Projects and Areas after their notes are deleted, so no door reaches this in the tests.
 - **That the bio tool forgets its draft when shutdown begins during the review is not shown.** The host closes the open form, and the tool answers `not_saved` with nothing sent to Obsidian (pinned). The panel's save, which would show the draft is gone, is itself refused during shutdown.
 - **`savePersonBio`'s "vault changed" refusal cannot happen.** Changing the vault makes the note check refuse first (`unavailable`), or the draft's person no longer matches (`expired`). The branch is kept.
-  - **2026-12-12:** removed in [067](067-gtd-wrong-answers-and-dead-branches.md#dead-branches-removed).
+  - **2026-12-11:** removed in [067](067-gtd-wrong-answers-and-dead-branches.md#dead-branches-removed).
 - **The bio tool's empty-review rule is split between the door and the operation.** The door reads the submitted text with the contract's schema and passes nothing for an empty or malformed answer; the operation answers `not_saved`. Both paths are pinned.
 - **`person-avatar` still answers several GTD methods in the browser** (the photo search, the first bio draft, and the lists behind the People directory, the Relationships tables and the Area page), as [047](047-gtd-rendered-modes-and-area-thread-tool.md) records. Its checks on those lists test the page, not GTD. Saving a photo chosen from search results is not tested in it; the answer tests cover it.
 
@@ -147,7 +147,7 @@ Each is today's behaviour, pinned by a test, and moved unchanged:
 - **A lookup or a bio draft updates GTD's copy of the person's profile outside write admission, including during shutdown.** For the owner, this means a draft or photo search made while GTD is reloading can still refresh the name, organisation, bio or photo GTD shows for that person, where every other change made then is refused.
   - **2026-12-11:** closed in [066](066-gtd-stopping-answers-and-time-limits.md#faults-closed).
 - **`readPersonPortrait` for a person GTD does not have throws "GTD invalid source." once People are imported, but answers no photo before the import.** For the owner, this means nothing visible: the page asks for a portrait only for a person it has listed.
-  - **2026-12-12:** closed in [067](067-gtd-wrong-answers-and-dead-branches.md#wrong-answers-corrected): no photo in every case.
+  - **2026-12-11:** closed in [067](067-gtd-wrong-answers-and-dead-branches.md#wrong-answers-corrected): no photo in every case.
 
 ## Review
 

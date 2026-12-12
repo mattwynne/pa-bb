@@ -105,7 +105,7 @@ Handlers holding logic other than parse, call one operation, format. This update
 
 - **An agent listing Actions is not told that the list is held.** The panel's reads say why Obsidian's note does not show a list; `gtd_list_actions` does not. `gtd_read_in_step` lists every hold.
 - **`changeAreaAction` and `readAreaActions` are entry points nothing calls.** No other plugin in this repository calls them, and neither does GTD's panel. Only GTD's tests and the offline classification name them. They were kept.
-  - **2026-12-12:** removed in [050](050-gtd-remove-obsidian-owned-list-code.md). The `listActions` RPC, also unused, is removed in [067](067-gtd-wrong-answers-and-dead-branches.md#dead-branches-removed).
+  - **2026-12-11:** removed in [050](050-gtd-remove-obsidian-owned-list-code.md). The `listActions` RPC, also unused, is removed in [067](067-gtd-wrong-answers-and-dead-branches.md#dead-branches-removed).
 - **`mutationCommitState` answers `not_found` for an applied Project request.** It reports whether the Action store committed the request, and a Project request is committed in the Project catalog. No plugin in this repository calls it.
 
 ## Known faults, pinned and left
@@ -118,9 +118,9 @@ Each is today's behaviour, pinned by a test, and moved unchanged:
   - **2026-12-11:** closed in [066](066-gtd-stopping-answers-and-time-limits.md#faults-closed).
 - **Inbox Zero never reads the outcome after a request method throws.** During shutdown, `requestProjectCreation`, `addAction` and `changeAction` throw "GTD cancelled." Inbox Zero (`review-execution.ts`, `deliverGtd`) retries three times at once with the same request ID. Then a durable review delivers again later with the same ID, and any other review stops and marks the item for the owner ("GTD did not confirm receipt of the request."). It never reads `mutationOutcome` to learn whether the request was accepted. The reload rule "no Inbox Zero review in progress" is what keeps the owner from seeing this.
 - **An undo whose restore is not confirmed answers `unavailable`, and its token is spent.** If the restore comes back pending, needing attention, unchanged or changed, the person is told the undo is unavailable. On a list Obsidian owned, the restore might still have landed.
-  - **2026-12-12:** reachable and kept, with its test re-driven by the states a GTD-owned list returns; the restore tool's stopping words corrected in [067](067-gtd-wrong-answers-and-dead-branches.md#wrong-answers-corrected).
+  - **2026-12-11:** reachable and kept, with its test re-driven by the states a GTD-owned list returns; the restore tool's stopping words corrected in [067](067-gtd-wrong-answers-and-dead-branches.md#wrong-answers-corrected).
 - **An open undo window never holds the ownership import.** The import's ownership evidence compares the note's path with the undo window's owner, which is a GTD ID, so the two never match.
-  - **2026-12-12:** removed in [067](067-gtd-wrong-answers-and-dead-branches.md#dead-branches-removed).
+  - **2026-12-11:** removed in [067](067-gtd-wrong-answers-and-dead-branches.md#dead-branches-removed).
 
 ## Follow-up: remove what only an Obsidian-owned list can reach
 

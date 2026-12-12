@@ -156,7 +156,7 @@ No handler holds a rule of its own. Where the function a door calls is not in `a
 Each is today's behaviour, pinned by a test, and moved unchanged:
 
 - **`prefix-project-emoji` with an unknown `--source` still renames the Project by its ID.** For the owner, this means a command naming the wrong source still prefixes the Project with that ID, where every other command refuses.
-  - **2026-12-12:** closed in [067](067-gtd-wrong-answers-and-dead-branches.md#wrong-answers-corrected).
+  - **2026-12-11:** closed in [067](067-gtd-wrong-answers-and-dead-branches.md#wrong-answers-corrected).
 - **An Area Standard save during shutdown is still taken.** Standard saves do not pass write admission. For the owner, this means a Standard saved in the seconds while GTD is reloading is kept and reaches the note afterwards, where other changes made then are refused.
   - **2026-12-11:** kept as it is, and proven in [066](066-gtd-stopping-answers-and-time-limits.md#changes-taken-while-stopping-proven).
 - **`catalog check` lists problems in the Projects' generated-ID order.** For the owner, this means the order of the problems can differ between installations with the same notes; nothing is lost.
