@@ -144,7 +144,7 @@
     "threads.archive {\"threadId\":\"thread-<id4>\"}",
     "threads.list {\"offset\":0,\"threadIds\":[\"thread-<id5>\"],\"includeHidden\":true,\"limit\":1}",
     "threads.archive {\"threadId\":\"thread-<id5>\"}",
-    "threads.list {\"offset\":0,\"threadIds\":[\"thr_one\",\"thr_child\"],\"includeHidden\":true,\"limit\":2}",
+    "threads.list {\"offset\":0,\"threadIds\":[\"thr_one\"],\"includeHidden\":true,\"limit\":1}",
     "threads.archive {\"threadId\":\"thr_one\"}",
     "threads.list {\"offset\":0,\"threadIds\":[\"thr_suggested\"],\"includeHidden\":true,\"limit\":1}",
     "threads.archive {\"threadId\":\"thr_suggested\"}",

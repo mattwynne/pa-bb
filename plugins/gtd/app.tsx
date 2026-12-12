@@ -26,6 +26,7 @@ import { FoldableSection } from './foldable-section.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
 import { obsidianNoteActions, RowActions, type RowAction } from './row-actions.tsx';
 import { celebrateProject, ProjectFireworks } from './project-fireworks.tsx';
+import { doneThreadLink } from './domain/hold-words.ts';
 import './app.css';
 const key = (source: string, id: string) => JSON.stringify([source, id]);
 let inventoryRevision = 0;
@@ -652,6 +653,20 @@ function ThreadAssociations({ inventory }: { inventory: InventoryState }) {
   </>;
 }
 
+/** How the Project was marked Done, as GTD recorded it; an agent's thread is linked, not named (Plan 077). */
+function DoneReason({ done }: { done: NonNullable<Project['done']> }) {
+  const navigate = useBbNavigate();
+  const at = done.threadId ? done.words.indexOf(doneThreadLink) : -1;
+  return <p className="gtd-create-description gtd-done-reason">{at < 0 ? done.words : <>
+    {done.words.slice(0, at)}
+    <a href={`/threads/${encodeURIComponent(done.threadId!)}`} onClick={event => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault(); navigate.toThread(done.threadId!);
+    }}>{doneThreadLink}</a>
+    {done.words.slice(at + doneThreadLink.length)}
+  </>}</p>;
+}
+
 function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }) {
   const inventory = useInventory(true);
   const rpc = useRpc<typeof rpcContract>();
@@ -882,6 +897,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
           {area && <RowActions label={`Actions for Area ${area.title}`} actions={areaActions} />}
         </div>
       </header>
+      {project?.status === 'done' && project.done && <DoneReason done={project.done} />}
       {inventory.standalone && project?.status === 'deferred' && <p className="gtd-create-description">
         {project.deferUntil ? <>Deferred until <time dateTime={project.deferUntil}>{project.deferUntil}</time></>
           : 'Deferral date unknown'}

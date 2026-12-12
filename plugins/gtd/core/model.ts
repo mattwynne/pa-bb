@@ -18,6 +18,17 @@ export const projectSchema = z.object({
   /** Why the note is not updated: a hold category such as conflict, and the owner's words for it. */
   obsidianReason: z.object({ code: z.string().min(1).max(64), text: z.string().min(1).max(400) }).strict().optional(),
   notePath: z.string().max(1024).optional(),
+  /**
+   * How a Done Project was marked Done, when GTD recorded it (Plan 077): when; `gtd` (GTD's pages, or a direct call to its
+   * RPC), `agent` (with the thread it was asked from) or `note` (moved into the Done folder in Obsidian); what it did to the
+   * linked threads, absent while GTD does not know; and the words the Project's page shows.
+   */
+  done: z.object({
+    at: z.iso.datetime(), route: z.enum(['gtd', 'agent', 'note']), threadId: z.string().min(1).max(128).optional(),
+    threads: z.union([z.object({ linked: z.number().int().nonnegative(), archived: z.number().int().nonnegative(),
+      already: z.number().int().nonnegative(), leftOpen: z.number().int().nonnegative() }).strict(), z.literal('unconfirmed')]).optional(),
+    words: z.string().min(1).max(600),
+  }).strict().optional(),
 }).strict();
 export type Project = z.infer<typeof projectSchema>;
 export function projectAreaIds(project?: Project): readonly string[] {

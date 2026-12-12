@@ -51,9 +51,16 @@ export function sqliteInStepStore(db: Db): InStepStore {
   const dropped = db.prepare<[number], { id: string; name: string; field: string; typed: string; at: number }>(`
     SELECT d.project_id AS id, p.title AS name, d.field, d.typed, d.at FROM gtd_project_dropped d JOIN gtd_projects p ON p.id = d.project_id
     WHERE d.at > ? ORDER BY p.title, d.field`);
+  // The journal's route column is added by the Project store, which GTD starts first.
+  const doneFromNotes = db.prepare<[number], { id: string; name: string; at: number; threads: string | null }>(`
+    SELECT p.id, p.title AS name, j.at, j.threads FROM gtd_projects p JOIN gtd_project_journal j ON j.project_id = p.id
+    WHERE p.status = 'done' AND j.command = 'done' AND j.route = 'note' AND j.at > ? AND j.sequence = (SELECT max(k.sequence)
+      FROM gtd_project_journal k WHERE k.project_id = p.id AND k.command IN ('done', 'activate', 'someday', 'defer', 'reactivate'))
+    ORDER BY p.title`);
   return {
     transaction: run => db.transaction(run).deferred(),
     dropped: (since: number) => dropped.all(since),
+    doneFromNotes: (since: number) => doneFromNotes.all(since).map(row => ({ ...row, threads: row.threads === null ? null : JSON.parse(row.threads) })),
     holds: (id?: string) => holds.all(id ?? null, id ?? null) as ReturnType<InStepStore['holds']>,
     pending: () => pending.all().map(row => row.key),
     entities: () => entities.all(),

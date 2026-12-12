@@ -185,6 +185,8 @@ export const inStepView = z.object({
   // Information, not holds: an edit typed in a note that GTD's own later change replaced, listed for seven days.
   dropped: z.array(z.object({ owner: z.literal('project'), id: z.string(), name: z.string(), field: z.string().max(64), typed: z.string().max(256),
     at: time, words: z.string(), href: z.string() }).strict()),
+  // Information, not holds: a Project GTD marked Done because its note moved into the Done folder, for seven days (Plan 077).
+  doneFromNotes: z.array(z.object({ id: z.string(), name: z.string(), at: time, words: z.string(), href: z.string() }).strict()),
   jobs: z.array(z.object({ job: z.string(), intervalMs: time, startedAt: time.nullable(), finishedAt: time.nullable(),
     covered: z.number().int().nullable(), ms: time.nullable(), result: z.string().nullable(), okAt: time.nullable(), overdue: z.boolean() }).strict()),
   auditRotation: z.object({ owners: z.number().int().nonnegative(), perMinute: z.number().int().positive(), minutes: z.number().int().nonnegative() }).strict(),

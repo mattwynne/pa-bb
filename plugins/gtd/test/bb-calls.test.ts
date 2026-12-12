@@ -235,6 +235,26 @@ test('an agent marks a Project Done while BB does not answer the archive: told w
   assert.equal(await answered(d.installation.restart(), 200), true);
 });
 
+test('an agent marks a Project Done while a linked thread is mid-turn and BB does not answer its archive: unconfirmed within 20 seconds, nothing more asked', async t => {
+  const { d, fence } = await linked(t);
+  const clock = clocks(t);
+  // Since Plan 077 a thread mid-turn is archived like any other, so its archive is the one BB holds.
+  d.threads.threads.get('thr_paint')!.status = 'active';
+  d.threads.threads.get('thr_quotes')!.status = 'active';
+  const release = d.threads.stall('threads.archive');
+  t.after(release);
+  d.threads.every = [];
+  const done = d.tool('gtd_change_project', { ...fence, status: 'done' });
+  await reaches(d.threads, 'threads.archive');
+  clock.run(archive);
+  const answer = await done;
+  assert.deepEqual([answer.state, answer.project.status, answer.threadArchive], ['applied', 'done', 'unconfirmed']);
+  assert.deepEqual(warnings(d), [line('threads.archive'), 'warn GTD project_done thread_archive_unconfirmed']);
+  // One archive asked, and nothing after it.
+  assert.deepEqual(d.threads.every.filter(call => call.startsWith('threads.archive')).length, 1);
+  assert.ok(d.threads.every.at(-1)!.startsWith('threads.archive'), JSON.stringify(d.threads.every));
+});
+
 /** A Project note in Active, with one linked thread and any others given, and a minute's look that the test runs. */
 async function dragged(t: TestContext, others: { id: string; status?: 'active' }[] = []) {
   let now = Date.UTC(2026, 11, 11, 18);

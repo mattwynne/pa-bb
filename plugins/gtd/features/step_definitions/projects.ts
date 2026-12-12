@@ -57,13 +57,13 @@ function only(world: GtdWorld) {
   return projects[0];
 }
 When('I mark it Done', function (this: GtdWorld) {
-  this.outcome = this.projects.setStatus({ requestId: randomUUID(), id: only(this).id, status: 'done' });
+  this.outcome = this.projects.setStatus({ requestId: randomUUID(), id: only(this).id, status: 'done', route: { route: 'gtd' } });
 });
 When('I reopen it', function (this: GtdWorld) {
-  this.outcome = this.projects.setStatus({ requestId: randomUUID(), id: only(this).id, status: 'active' });
+  this.outcome = this.projects.setStatus({ requestId: randomUUID(), id: only(this).id, status: 'active', route: { route: 'gtd' } });
 });
 When('I move it to Someday', function (this: GtdWorld) {
-  this.outcome = this.projects.setStatus({ requestId: randomUUID(), id: only(this).id, status: 'someday' });
+  this.outcome = this.projects.setStatus({ requestId: randomUUID(), id: only(this).id, status: 'someday', route: { route: 'gtd' } });
 });
 When('I defer it until {word}', function (this: GtdWorld, date: string) {
   this.outcome = this.projects.defer({ requestId: randomUUID(), id: only(this).id, date });
@@ -149,10 +149,10 @@ Then('{string} no longer has that open Action', function (this: GtdWorld, projec
 
 Given('I marked {string} Done with request {string}', function (this: GtdWorld, title: string, requestId: string) {
   const project = this.create(title);
-  this.firstOutcome = this.projects.setStatus({ requestId, id: project.id, status: 'done' });
+  this.firstOutcome = this.projects.setStatus({ requestId, id: project.id, status: 'done', route: { route: 'gtd' } });
 });
 When('request {string} arrives again', function (this: GtdWorld, requestId: string) {
-  this.outcome = this.projects.setStatus({ requestId, id: only(this).id, status: 'done' });
+  this.outcome = this.projects.setStatus({ requestId, id: only(this).id, status: 'done', route: { route: 'gtd' } });
 });
 Then('the answer is the same as the first time', function (this: GtdWorld) {
   assert.equal(this.firstOutcome?.state, 'applied');

@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { JournalEntry, ProjectOutcome, ProjectState, ProjectStore } from '../application/projects.ts';
+import type { DoneRecord, DoneThreads } from '../domain/hold-words.ts';
 import type { Area, AreaBackend, Project, ProjectBackend } from '../core/model.ts';
 import { pathKey } from '../core/path-key.ts';
-import { holdWords } from '../domain/hold-words.ts';
+import { doneWords, holdWords } from '../domain/hold-words.ts';
 import { asRecorded, byReason, type UnreadableNotes } from '../application/unreadable-notes.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
@@ -21,15 +22,25 @@ type Row = { id: string; generation: string; title: string; status: ProjectState
 const state = (row: Row): ProjectState => ({ id: row.id, title: row.title, status: row.status,
   areaIds: JSON.parse(row.area_ids), deferUntil: row.defer_until });
 /** The listing shape shared with Obsidian-backed catalogs. */
-export function listedProject(project: ProjectState, failure?: string | null, notePath?: string | null): Project {
+export function listedProject(project: ProjectState, failure?: string | null, notePath?: string | null, done?: DoneRecord): Project {
   return { id: project.id, title: project.title, status: project.status, ...(notePath && { notePath }),
     ...(project.deferUntil !== null && { deferUntil: project.deferUntil }),
     ...(project.areaIds.length && { areaIds: project.areaIds }),
-    ...(failure && { obsidian: 'not_updated' as const, obsidianReason: { code: failure, text: holdWords('project', 'note', failure) } }) };
+    ...(failure && { obsidian: 'not_updated' as const, obsidianReason: { code: failure, text: holdWords('project', 'note', failure) } }),
+    ...(done && { done: listedDone(done) }) };
 }
+/** A recorded Done as the listing shows it: its counts, not the thread IDs it keeps, and its words. */
+const listedDone = (done: DoneRecord): NonNullable<Project['done']> => ({ at: new Date(done.at).toISOString(), route: done.route,
+  ...(done.threadId && { threadId: done.threadId }),
+  ...(done.threads && { threads: 'unconfirmed' in done.threads ? 'unconfirmed' as const
+    : { linked: done.threads.linked, archived: done.threads.archived, already: done.threads.already, leftOpen: done.threads.leftOpen } }),
+  words: doneWords(done) });
 
-/** `notes` gives the reason each list and count shows for a Project's note, from what GTD recorded. */
-export function sqliteProjectStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> = asRecorded) {
+/**
+ * `notes` gives the reason each list and count shows for a Project's note, from what GTD recorded. `clock` times each
+ * journal entry.
+ */
+export function sqliteProjectStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> = asRecorded, clock: () => number = Date.now) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS gtd_project_catalog (
       slot INTEGER PRIMARY KEY CHECK(slot = 1), scope TEXT NOT NULL, imported_at INTEGER NOT NULL
@@ -61,6 +72,11 @@ export function sqliteProjectStore(db: Db, notes: Pick<UnreadableNotes, 'reason'
   // Where the projector last found a held Project's note, when the owner had moved it (Plan 060).
   if (!db.prepare<[], { name: string }>('PRAGMA table_info(gtd_projects)').all().some(column => column.name === 'found'))
     db.exec('ALTER TABLE gtd_projects ADD COLUMN found TEXT');
+  // Who changed a Project's status, the agent's calling thread, and what a Done did to its linked threads (Plan 077). Rows
+  // written before have none of them.
+  const journalColumns = db.prepare<[], { name: string }>('PRAGMA table_info(gtd_project_journal)').all().map(column => column.name);
+  for (const column of ['route', 'thread_id', 'threads'])
+    if (!journalColumns.includes(column)) db.exec(`ALTER TABLE gtd_project_journal ADD COLUMN ${column} TEXT`);
   // Each Project's Area and defer date, and its note's name (Plan 059), as its note had them when GTD last wrote or took them in (Plan 058). A Project
   // with none yet starts from what GTD holds, from the latest GTD change on: its first look adopts a note that means
   // the same and holds one that differs, until one side changes it. A Project still marked for projection starts from
@@ -102,6 +118,15 @@ export function sqliteProjectStore(db: Db, notes: Pick<UnreadableNotes, 'reason'
     return row && { project: state(row), generation: row.generation, path: row.path };
   };
 
+  /** Each Done Project's latest Done, when it is the Project's latest status change and GTD recorded who made it. */
+  const dones = (): Map<string, DoneRecord> => new Map(db.prepare<[], { project_id: string; at: number; route: DoneRecord['route'];
+      thread_id: string | null; threads: string | null }>(`SELECT j.project_id, j.at, j.route, j.thread_id, j.threads
+      FROM gtd_projects p JOIN gtd_project_journal j ON j.project_id = p.id
+      WHERE p.status = 'done' AND j.command = 'done' AND j.route IS NOT NULL AND j.sequence = (SELECT max(k.sequence) FROM gtd_project_journal k
+        WHERE k.project_id = p.id AND k.command IN ('done', 'activate', 'someday', 'defer', 'reactivate'))`).all()
+      .map(row => [row.project_id, { at: row.at, route: row.route, ...(row.thread_id !== null && { threadId: row.thread_id }),
+        threads: row.threads === null ? null : JSON.parse(row.threads) as DoneThreads }]));
+
   const store: ProjectStore = {
     transaction: run => db.transaction(run).immediate(),
     list: () => allRows.all().map(state),
@@ -121,11 +146,12 @@ export function sqliteProjectStore(db: Db, notes: Pick<UnreadableNotes, 'reason'
     recordRequest(id, fingerprint, outcome) {
       db.prepare('INSERT INTO gtd_project_requests VALUES (?, ?, ?)').run(id, fingerprint, JSON.stringify(outcome));
     },
-    journal({ requestId, projectId, command, before, after }: JournalEntry) {
+    journal({ requestId, projectId, command, before, after, route }: JournalEntry) {
       // Once Areas are assigned in GTD, GTD's assignment is projected normally.
       if (command === 'assign') db.prepare('DELETE FROM gtd_project_unread_areas WHERE project_id = ?').run(projectId);
-      db.prepare(`INSERT INTO gtd_project_journal (request_id, project_id, command, before_value, after_value, at)
-        VALUES (?, ?, ?, ?, ?, ?)`).run(requestId, projectId, command, before && JSON.stringify(before), JSON.stringify(after), Date.now());
+      db.prepare(`INSERT INTO gtd_project_journal (request_id, project_id, command, before_value, after_value, at, route, thread_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(requestId, projectId, command, before && JSON.stringify(before), JSON.stringify(after), clock(),
+        route?.route ?? null, route?.route === 'agent' ? route.threadId ?? null : null);
     },
   };
 
@@ -148,8 +174,9 @@ export function sqliteProjectStore(db: Db, notes: Pick<UnreadableNotes, 'reason'
     async checkAccess(signal) { signal.throwIfAborted(); },
     async readProjects(signal) {
       signal.throwIfAborted();
+      const done = dones();
       return { source: source(selectedScope(), 'Projects'), complete: true, warnings: [],
-        projects: allRows.all().map(row => listedProject(state(row), shown(row), row.path)) };
+        projects: allRows.all().map(row => listedProject(state(row), shown(row), row.path, done.get(row.id))) };
     },
   };
   const areaBackend: AreaBackend = {
@@ -192,6 +219,15 @@ export function sqliteProjectStore(db: Db, notes: Pick<UnreadableNotes, 'reason'
       seedFields(null);
       return { aliased, skipped };
     }).immediate(),
+    /**
+     * What the Done a request made did to the Project's linked threads, written once, by the operation that made it Done,
+     * after its archive ended. A request that made no Done, or a Done already given its outcome, is left alone.
+     */
+    doneThreads(requestId: string, threads: DoneThreads) {
+      db.prepare(`UPDATE gtd_project_journal SET threads = ? WHERE request_id = ? AND command = 'done' AND threads IS NULL`)
+        .run(JSON.stringify(threads), requestId);
+    },
+    dones,
     journal: (limit = 20) => db.prepare<[number], { request_id: string; project_id: string; command: string;
       before_value: string | null; after_value: string }>(
       'SELECT request_id, project_id, command, before_value, after_value FROM gtd_project_journal ORDER BY sequence DESC LIMIT ?')
@@ -252,7 +288,9 @@ export function sqliteProjectStore(db: Db, notes: Pick<UnreadableNotes, 'reason'
     revision() {
       const actions = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gtd_production_action_journal'").get()
         ? db.prepare<[], { value: number }>('SELECT coalesce(max(sequence), 0) AS value FROM gtd_production_action_journal').get()!.value : 0;
-      const projects = db.prepare<[], { value: number }>('SELECT coalesce(sum(revision), 0) + count(failure) AS value FROM gtd_projects').get()!.value;
+      const projects = db.prepare<[], { value: number }>('SELECT coalesce(sum(revision), 0) + count(failure) AS value FROM gtd_projects').get()!.value
+        // A Done's thread outcome is written after the Done itself.
+        + db.prepare<[], { value: number }>('SELECT count(threads) AS value FROM gtd_project_journal').get()!.value;
       return epoch + ':' + (projects + actions);
     },
   };

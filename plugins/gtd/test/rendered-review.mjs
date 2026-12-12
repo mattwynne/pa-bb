@@ -3,6 +3,7 @@ import { importedCopy, installObsidianStandIn } from './obsidian-stand-in.mjs';
 import { inStepView, renderedInStep } from './rendered-in-step.mjs';
 import { bioSaved } from '../person-contract.ts';
 import * as bioPeople from '../domain/people.ts';
+import { doneWords } from '../domain/hold-words.ts';
 // Actual disposable BB host + built GTD app; all account/thread writes are synthetic.
 // Set BB_REVIEW_APP_ROOT to the installed bb-app package, BB_REVIEW_CHROME to Chrome.
 import { chromium } from 'playwright';
@@ -59,6 +60,23 @@ const statusProjects = [
   { id: 'Projects/Someday/Compare window treatments.md', title: 'Compare custom window treatments for the living room and both upstairs bedrooms', status: 'someday', label: 'Someday' },
   { id: 'Projects/Done/Replace the living room window.md', title: '🪟 Replace the living room window', status: 'done', label: 'Done' },
 ];
+/**
+ * Done Projects whose page says how they were marked Done (Plan 077): one per way and per thread outcome, the words from
+ * GTD's own word source. The Done Project above has no record, as one made Done before GTD recorded why.
+ */
+const doneAt = Date.UTC(2026, 11, 12, 21, 2);
+const doneCounts = (linked, archived, already = 0, leftOpen = 0) => ({ linked, archived, already, leftOpen });
+const doneReasons = [
+  { title: 'Repaint the fence', route: 'gtd', threads: doneCounts(3, 3) },
+  { title: 'Plan the reunion', route: 'agent', threadId: 'fixture1', threads: doneCounts(3, 2, 0, 1) },
+  { title: 'Book summer camp', route: 'note', threads: doneCounts(0, 0) },
+  { title: 'Renew passport', route: 'note', threads: 'unconfirmed' },
+  { title: 'Sell the bikes', route: 'gtd', threads: doneCounts(3, 1, 2) },
+  { title: 'Tidy the garage', route: 'agent', threadId: 'fixture2' },
+].map(({ title, route, threadId, threads }) => ({ id: `Projects/Done/${title}.md`, title, status: 'done', done: { at: new Date(doneAt).toISOString(), route,
+  ...(threadId && { threadId }), ...(threads && { threads }),
+  words: doneWords({ at: doneAt, route, threadId, threads: threads === 'unconfirmed' ? { unconfirmed: true, archivedIds: [] }
+    : threads ? { ...threads, archivedIds: [] } : null }) } }));
 const projectNote = legacyTitle => `---\ntitle: ${legacyTitle}\narea: Areas/Learning.md\n---\n`;
 const sha = value => createHash('sha256').update(value).digest('hex');
 let standIn, averyNote;
@@ -502,7 +520,8 @@ try {
         await heldRead;
         if (failInventory) return route.fulfill({ json: { ok: false, error: { code: 'handler_error', message: 'Synthetic failure' } } });
         const projects = mode === 'empty' ? [] : [{ id: projectId, title, status: projectStatus, areaId: assignedAreas[0], ...(assignedAreas.length > 1 ? { areaIds: assignedAreas } : {}) }];
-        if (mode === 'project-status') projects.push(...statusProjects.map(({ id, title, status }) => ({ id, title, status, areaId: assignedAreas[0] })));
+        if (mode === 'project-status') projects.push(...statusProjects.map(({ id, title, status }) => ({ id, title, status, areaId: assignedAreas[0] })),
+          ...doneReasons.map(project => ({ ...project, areaId: assignedAreas[0] })));
         if (extraProject) projects.push(extraProject);
         if (mode === 'area-mail') projects.push(
           { id: 'Projects/Unknown.md', title: 'Unknown mail', status: 'active', areaId: assignedAreas[0] },
@@ -1461,6 +1480,23 @@ try {
         if (project.status !== 'done') assert.notEqual(await badge.evaluate(el => getComputedStyle(el).backgroundColor), donePalette);
         if (project.status === 'someday') await page.screenshot({ path: join(artifacts, `project-status-long-${width}.png`) });
       }
+      // A Done Project made Done before GTD recorded why says nothing of it; each recorded Done says how, in GTD's words.
+      const reason = nav.locator('.gtd-done-reason');
+      await page.goto(`${base}${pathFor(done.id)}`);
+      await verifyBadge(done);
+      assert.equal(await reason.count(), 0);
+      for (const [index, project] of doneReasons.entries()) {
+        await page.goto(`${base}${pathFor(project.id)}`);
+        await verifyBadge({ ...project, label: 'Done' });
+        assert.equal(await reason.innerText(), project.done.words);
+        // An agent's thread is linked, not named, and opens in BB.
+        if (project.done.threadId) assert.equal(await reason.getByRole('link', { name: 'a thread', exact: true }).getAttribute('href'),
+          `/threads/${project.done.threadId}`);
+        else assert.equal(await reason.getByRole('link').count(), 0);
+        assert.equal(await nav.evaluate(el => el.scrollWidth > el.clientWidth), false);
+        await page.screenshot({ path: join(artifacts, `project-done-reason-${index + 1}-${width}.png`) });
+      }
+      console.log(`project-status ${width}: done reasons as read: ${JSON.stringify(doneReasons.map(project => project.done.words))}`);
       await page.goto(`${base}${pathFor('Projects/Removed.md')}`);
       await nav.getByText('This project is unavailable in the current inventory.').waitFor();
       assert.equal(await badge.count(), 0);

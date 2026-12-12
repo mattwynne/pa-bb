@@ -68,7 +68,11 @@ function InStep({ view }: { view: View }) {
     note="GTD's own later change replaced what these notes showed. Each is listed for seven days."
     rows={view.dropped.map(item => ({ key: `${item.id}:${item.field}`, name: item.name, href: item.href,
       detail: `Project · ${droppedLabel(item.field)} · ${time.format(item.at)}`, words: item.words }))} />;
-  if (view.agree) return <><p role="status" className="gtd-in-step-state">GTD and Obsidian agree. {checked}</p>{replaced}{jobs}</>;
+  const doneFromNotes = <Rows id="gtd-in-step-done" title="Projects marked Done from Obsidian"
+    note="GTD marked these projects Done because their notes were moved into the Done folder in Obsidian. Each is listed for seven days."
+    rows={view.doneFromNotes.map(item => ({ key: item.id, name: item.name, href: item.href,
+      detail: `Project · Done · ${time.format(item.at)}`, words: item.words }))} />;
+  if (view.agree) return <><p role="status" className="gtd-in-step-state">GTD and Obsidian agree. {checked}</p>{replaced}{doneFromNotes}{jobs}</>;
   return <>
     <div role="status" className="gtd-in-step-state">
       {view.overdue.map(({ job, okAt, words }) => <p key={job}>GTD has not finished {words} {since(okAt)}.</p>)}
@@ -84,6 +88,7 @@ function InStep({ view }: { view: View }) {
     <Rows id="gtd-in-step-unfollowed" title="Notes GTD does not follow" note="GTD has no project, Area or person for these notes and leaves them alone."
       rows={view.unfollowed.map(note => ({ key: `${note.folder}:${note.path}`, name: note.name, detail: `${folders[note.folder]} folder` }))} />
     {replaced}
+    {doneFromNotes}
     {jobs}
   </>;
 }

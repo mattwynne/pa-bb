@@ -106,7 +106,7 @@ function view(holds: Hold[], listed: string[] = ['Projects/Paint the fence.md'])
   const entities = [{ owner: 'project' as const, id: 'p1', name: 'Paint the fence', path: 'Projects/Paint the fence.md' },
     { owner: 'project' as const, id: 'p2', name: 'Sweep', path: 'Projects/Sweep.md' }];
   const store: InStepStore = { transaction: run => run(), holds: id => holds.filter(hold => !id || hold.id === id), pending: () => [],
-    entities: () => entities, dropped: () => [] };
+    entities: () => entities, dropped: () => [], doneFromNotes: () => [] };
   const copy = { source: 'vault', folder: 'Projects', items: entities.map(entity => entity.path) };
   return inStep({ store, jobs: checks({ put() {}, all: () => [], owners: () => 0 }, () => 0), imported: () => true, clock: () => 0,
     copies: () => ({ projects: copy }), undelivered: () => [], href: (owner, id) => `/${owner}/${id}`, unreadable: notes });

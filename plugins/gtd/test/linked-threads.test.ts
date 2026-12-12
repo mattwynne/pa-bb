@@ -70,20 +70,23 @@ test('Done archives an open linked thread, skips an archived one, and leaves Are
   await d.rpc('changeProject', { ...fence, change: { kind: 'reopen' } });
   d.threads.threads.get('thr_open')!.archived = false;
   const agent = await agentDoneCall(d, fence);
-  assert.deepEqual(agent, { answer: agentDone(fence.id, { threadsArchived: 1, threadsLeftRunning: 0, callerThreadLeftOpen: false }),
+  assert.deepEqual(agent, { answer: agentDone(fence.id, { threadsArchived: 1, callerThreadLeftOpen: false }),
     logs: [], archived: ['thr_archived', 'thr_open'], calls: [calls[0], ...openListing('thr_open', 'thr_area', 'thr_area_by_path', 'thr_gate'), ...calls.slice(1)] });
   noWalk(agent.calls);
 });
 
-test('Done leaves the caller\'s own thread and a thread mid-turn open, and reads nothing more for them', async t => {
+test('Done leaves the caller\'s own thread open, archives a thread mid-turn, and reads nothing more for the caller', async t => {
   const { d, fence } = await linked();
   t.after(() => d.dispose());
   d.threads.add({ id: 'thr_caller', status: 'active', project: fence }, { id: 'thr_running', status: 'active', project: fence }, { id: 'thr_idle', project: fence });
   await d.importLinks();
-  assert.deepEqual(await agentDoneCall(d, fence), { answer: agentDone(fence.id, { threadsArchived: 1, threadsLeftRunning: 1, callerThreadLeftOpen: true }),
-    logs: [], archived: ['thr_idle'],
+  // Since Plan 077 the thread mid-turn is archived like any other.
+  assert.deepEqual(await agentDoneCall(d, fence), { answer: agentDone(fence.id, { threadsArchived: 2, callerThreadLeftOpen: true }),
+    logs: [], archived: ['thr_idle', 'thr_running'],
     // The check after archiving reads only the threads Done did not leave open.
-    calls: [byId('thr_caller', 'thr_idle', 'thr_running'), ...openListing('thr_caller', 'thr_running', 'thr_idle'), byId('thr_idle'), 'archive thr_idle', byId('thr_idle')] });
+    calls: [byId('thr_caller', 'thr_idle', 'thr_running'), ...openListing('thr_caller', 'thr_running', 'thr_idle'), byId('thr_idle'), 'archive thr_idle',
+      byId('thr_running'), 'archive thr_running', byId('thr_idle', 'thr_running')] });
+  d.threads.threads.get('thr_running')!.archived = false;
   // The panel's Done keeps nothing open, and lists BB's threads only by ID.
   d.threads.threads.get('thr_idle')!.archived = false;
   await d.rpc('changeProject', { ...fence, change: { kind: 'reopen' } });
@@ -92,7 +95,7 @@ test('Done leaves the caller\'s own thread and a thread mid-turn open, and reads
   assert.ok(panel.calls.every(call => !call.startsWith('list ') || call.startsWith('list threadIds=')), JSON.stringify(panel.calls));
 });
 
-test('an agent\'s Done reads BB\'s open threads again when one left them while it listed, so a shifted page hides no running turn', async t => {
+test('an agent\'s Done reads BB\'s open threads again when one left them while it listed, so a shifted page hides nothing', async t => {
   const { d, fence } = await linked();
   t.after(() => d.dispose());
   // A linked thread exactly at the second page, with a child mid-turn: archiving a thread from the first page while Done lists
@@ -110,11 +113,12 @@ test('an agent\'s Done reads BB\'s open threads again when one left them while i
     return page;
   };
   const agent = await agentDoneCall(d, fence);
-  assert.deepEqual([agent.answer, agent.archived], [agentDone(fence.id, { threadsArchived: 0, threadsLeftRunning: 1, callerThreadLeftOpen: false }), ['thr_f000']]);
+  assert.deepEqual([agent.answer, agent.archived], [agentDone(fence.id, { threadsArchived: 2, callerThreadLeftOpen: false }),
+    ['thr_f000', 'thr_late', 'thr_late_child']]);
   assert.equal(agent.calls.filter(call => call === 'list archived=false offset=0 includeHidden=true limit=100').length, 2);
 });
 
-test('an agent\'s Done leaves open a linked thread whose turn, or whose child\'s, started after it listed BB\'s open threads', async t => {
+test('an agent\'s Done archives a linked thread whose turn, or whose child\'s, started after it listed BB\'s open threads', async t => {
   const { d, fence } = await linked();
   t.after(() => d.dispose());
   d.threads.add({ id: 'thr_caller', status: 'active' }, { id: 'thr_one', project: fence }, { id: 'thr_two', project: fence },
@@ -129,8 +133,10 @@ test('an agent\'s Done leaves open a linked thread whose turn, or whose child\'s
     return page;
   };
   const agent = await agentDoneCall(d, fence);
-  assert.deepEqual([agent.answer, agent.archived], [agentDone(fence.id, { threadsArchived: 1, threadsLeftRunning: 2, callerThreadLeftOpen: false }), ['thr_three']]);
-  assert.ok(agent.calls.includes(byId('thr_two', 'thr_two_child')), JSON.stringify(agent.calls));
+  // Since Plan 077 it reads each thread alone before its archive, as the page's Done does.
+  assert.deepEqual([agent.answer, agent.archived], [agentDone(fence.id, { threadsArchived: 4, callerThreadLeftOpen: false }),
+    ['thr_one', 'thr_three', 'thr_two', 'thr_two_child']]);
+  assert.ok(!agent.calls.includes(byId('thr_two', 'thr_two_child')), JSON.stringify(agent.calls));
 });
 
 test('a thread whose link changed to another Project while Done runs is not archived, and Done still succeeds', async t => {
@@ -184,7 +190,7 @@ test('a thread archived elsewhere while Done runs is answered as archived', asyn
     if (d.threads.calls.filter(call => call === byId('thr_elsewhere')).length === 3) queueMicrotask(() => { d.threads.threads.get('thr_elsewhere')!.archived = true; });
     return page;
   };
-  assert.deepEqual(await agentDoneCall(d, fence), { answer: agentDone(fence.id, { threadsArchived: 0, threadsLeftRunning: 0, callerThreadLeftOpen: false }),
+  assert.deepEqual(await agentDoneCall(d, fence), { answer: agentDone(fence.id, { threadsArchived: 0, callerThreadLeftOpen: false }),
     logs: [], archived: ['thr_elsewhere'],
     calls: [byId('thr_elsewhere'), ...openListing('thr_elsewhere'), byId('thr_elsewhere'), 'archive thr_elsewhere', 'get thr_elsewhere', byId('thr_elsewhere')] });
   // Archived before Done reached it: nothing to archive.

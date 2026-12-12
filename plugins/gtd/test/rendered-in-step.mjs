@@ -1,7 +1,7 @@
 // Rendered review of the GTD Obsidian view and the page status lines, with synthetic readInStep results in the contract's shape.
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { droppedWords, holdWords, jobWords } from '../domain/hold-words.ts';
+import { doneFromNoteWords, droppedWords, holdWords, jobWords } from '../domain/hold-words.ts';
 
 const minute = 60_000;
 const page64 = (panel, id) => `/plugins/gtd/${panel}/${Buffer.from(JSON.stringify(['one', id])).toString('base64url')}`;
@@ -21,7 +21,7 @@ export function inStepView(state, now = Date.now()) {
   });
   const hold = (owner, id, name, part, reason) => ({ owner, id, name, part, reason, words: holdWords(owner, part, reason),
     href: page64(panels[owner], id) });
-  const empty = { holds: [], gone: [], unfollowed: [], writing: { count: 0, waiting: 0 }, notListed: [], overdue: [], dropped: [] };
+  const empty = { holds: [], gone: [], unfollowed: [], writing: { count: 0, waiting: 0 }, notListed: [], overdue: [], dropped: [], doneFromNotes: [] };
   const view = { checkedAt: now - 20_000, agree: true, attention: 0, ...empty, jobs, auditRotation: { owners: 12, perMinute: 16, minutes: 1 } };
   if (state === 'agree') return view;
   if (state === 'holds') {
@@ -82,6 +82,19 @@ export function inStepView(state, now = Date.now()) {
       // A move into Done that GTD replaced can be made again in the note (Plan 076).
       entry('project-quilt', 'Finish the quilt', 'status', 'Done', 6 * 24 * 60 * minute)];
     return { ...view, attention: dropped.length, dropped };
+  }
+  // Projects marked Done because their notes moved into the Done folder (Plan 077), beside an edit GTD replaced: information,
+  // counted in the tab as replaced edits are, and GTD and Obsidian still agree.
+  if (state === 'done-from-notes') {
+    const done = (id, name, threads, ago) => ({ id, name, at: now - ago, words: doneFromNoteWords(threads), href: page64('projects', id) });
+    const counts = (linked, archived) => ({ linked, archived, already: 0, leftOpen: 0, archivedIds: [] });
+    const doneFromNotes = [done('project-fence', 'Fix the fence', counts(3, 3), 5 * minute),
+      done('project-camp', 'Book summer camp', counts(0, 0), 26 * 60 * minute),
+      done('project-passport', 'Renew passport', { unconfirmed: true, archivedIds: [] }, 3 * 24 * 60 * minute),
+      done('project-trim', 'Compare custom window treatments for the living room and both upstairs bedrooms', null, 6 * 24 * 60 * minute)];
+    const dropped = [{ owner: 'project', id: 'project-shed', name: 'Build the shed', field: 'status', typed: 'Someday', at: now - 60 * minute,
+      words: droppedWords('status', 'Someday'), href: page64('projects', 'project-shed') }];
+    return { ...view, attention: dropped.length + doneFromNotes.length, dropped, doneFromNotes };
   }
   // A long list: many holds with long names, as after a vault-wide edit.
   const holds = Array.from({ length: 60 }, (_, index) => hold('project', `project-${index}`,
@@ -175,6 +188,23 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
     await nav.getByText(droppedWords(field, typed), { exact: true }).waitFor();
   await fits();
   await capture('replaced');
+
+  state.value = 'done-from-notes';
+  await refresh.click();
+  await nav.getByRole('heading', { name: 'Projects marked Done from Obsidian (4)' }).waitFor();
+  await nav.getByRole('status').filter({ hasText: /^GTD and Obsidian agree\. Checked / }).waitFor();
+  await named('5 to check');
+  await nav.getByText('GTD marked these projects Done because their notes were moved into the Done folder in Obsidian. Each is listed for seven days.', { exact: true }).waitFor();
+  for (const threads of [{ linked: 3, archived: 3, already: 0, leftOpen: 0, archivedIds: [] }, { linked: 0, archived: 0, already: 0, leftOpen: 0, archivedIds: [] },
+    { unconfirmed: true, archivedIds: [] }, null]) await nav.getByText(doneFromNoteWords(threads), { exact: true }).waitFor();
+  const fence = nav.getByRole('link', { name: 'Fix the fence', exact: true });
+  assert.equal(await fence.getAttribute('href'), page64('projects', 'project-fence'));
+  // After the edits GTD replaced.
+  assert.ok(await nav.getByRole('heading', { name: 'Edits GTD replaced (1)' }).evaluate((replaced, done) =>
+    !!(replaced.compareDocumentPosition(done) & Node.DOCUMENT_POSITION_FOLLOWING), await nav.getByRole('heading', { name: 'Projects marked Done from Obsidian (4)' }).elementHandle()));
+  console.log(`in-step ${width}: done from notes as read: ${JSON.stringify(await nav.locator('#gtd-in-step-done').locator('..').innerText())}`);
+  await fits();
+  await capture('done-from-notes');
 
   state.value = 'unreadable';
   await refresh.click();

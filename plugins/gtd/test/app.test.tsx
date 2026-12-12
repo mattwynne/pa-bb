@@ -30,7 +30,10 @@ function setup(mode = 'normal', newThread = async () => ({ threadId: 'created' }
         if (mode === 'loading') await new Promise(() => {});
         return {
           projects: { source, projects: mode === 'empty' ? [] : [
-            { ...project, areaId: mode === 'nested' ? 'Areas/Learning/Committee/Meeting.md' : project.areaId },
+            { ...project, areaId: mode === 'nested' ? 'Areas/Learning/Committee/Meeting.md' : project.areaId,
+              ...(mode === 'done-agent' && { status: 'done', done: { at: '2026-12-12T21:02:00.000Z', route: 'agent', threadId: 'thr_agent',
+                words: 'Marked Done on 12 December 2026 at 2:02 pm by an agent in a thread. 1 linked thread was archived.' } }),
+              ...(mode === 'done-unknown' && { status: 'done' }) },
             ...(mode === 'nested' ? [{ id: 'Projects/Deferred/Tools.md', title: 'Deferred tools', status: 'deferred', areaId: project.areaId }] : []),
             ...(mode === 'counts' ? [
               { ...project, areaId: 'Areas/Learning/Committee/Meeting.md', id: 'Projects/Nested.md' },
@@ -822,4 +825,17 @@ test('the tool\'s review form after a save not saved shows the text he submitted
     expect([shown.submitted, shown.cancelled()]).toEqual([[], 1]);
     cleanup();
   }
+});
+
+test('a Done Project\'s page says how it was marked Done, linking the agent\'s thread; one with no record says nothing', async () => {
+  const slot = setup('done-agent', undefined, woodwork);
+  await slot.findByRole('heading', { name: project.title });
+  const reason = slot.container.querySelector('.gtd-done-reason')!;
+  expect(reason.textContent).toBe('Marked Done on 12 December 2026 at 2:02 pm by an agent in a thread. 1 linked thread was archived.');
+  expect(within(reason as HTMLElement).getByRole('link', { name: 'a thread' }).getAttribute('href')).toBe('/threads/thr_agent');
+  slot.lifecycle.unmount();
+  const none = setup('done-unknown', undefined, woodwork);
+  await none.findByRole('heading', { name: project.title });
+  expect(none.container.querySelector('.gtd-done-reason')).toBeNull();
+  none.lifecycle.unmount();
 });

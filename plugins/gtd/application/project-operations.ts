@@ -1,18 +1,31 @@
 import { safeError } from '../domain/errors.ts';
 import type { ChildArea, AreaCommands } from './areas.ts';
-import type { ProjectCommands, ProjectOutcome, ProjectState, ProjectStore } from './projects.ts';
+import type { ProjectCommands, ProjectOutcome, ProjectState, ProjectStore, StatusRoute } from './projects.ts';
+import type { DoneThreads } from '../domain/hold-words.ts';
 
 type Ref = { source: string; id: string };
 type Blocked = { state: 'blocked'; message: string };
-/** What archiving a Done Project's linked threads did: threads BB archived, and threads left open for the caller or a running turn. */
-export type ThreadsArchived = { archived: number; callerLeftOpen: boolean; leftRunning: number };
+/**
+ * What archiving a Done Project's linked threads did: every thread BB archived, whether a thread was left open for the
+ * caller, and the counts GTD records for the Done.
+ */
+export type ThreadsArchived = { archived: number; callerLeftOpen: boolean;
+  record: { linked: number; archived: number; already: number; leftOpen: number } };
+/** The linked threads a Done archived, as far as its archive got. */
+export type ArchiveProgress = { archivedIds: string[] };
+/** The most linked-thread IDs one Done's record keeps. */
+const keptIds = 50;
+const withIds = <T extends object>(threads: T, { archivedIds }: ArchiveProgress) =>
+  ({ ...threads, archivedIds: archivedIds.slice(0, keptIds), ...(archivedIds.length > keptIds && { idsOmitted: archivedIds.length - keptIds }) });
 export type ProjectChange = { name: string } | { status: 'active' | 'deferred' | 'someday' | 'done' } | { areaPaths: string[] };
 
 /** What the Project operations need from GTD: its catalog and commands, write admission, the import, and BB's threads. */
 export type ProjectPorts = {
   catalog: { store: Pick<ProjectStore, 'transaction' | 'get' | 'request'>; scope(): { source: string } | undefined;
     resolve(ref: Ref): { project: ProjectState } | undefined; aliasOwner(path: string): unknown;
-    alias(path: string, id: string): void; setBody(id: string, body: string): void };
+    alias(path: string, id: string): void; setBody(id: string, body: string): void;
+    /** Record what the Done a request made did to its linked threads, once. */
+    doneThreads(requestId: string, threads: DoneThreads): void };
   projects: ProjectCommands; areaCommands: AreaCommands;
   area(ref: Ref): { area: { id: string } } | undefined; areasReady(): boolean;
   /** Which child Area each nested note GTD has listed but does not yet know would become, from the configured Areas folder. */
@@ -22,8 +35,8 @@ export type ProjectPorts = {
   writes: { withWrite<T>(run: () => Promise<T>): Promise<T>; admit(signal: AbortSignal): void; lifetime: AbortSignal };
   blocked(): Blocked; waiting(): string; invalidate(): void; newId(): string;
   emoji: { leading(title: string): unknown; choose(title: string, signal: AbortSignal): Promise<string | undefined> };
-  /** Archive the unarchived threads linked to this Project, leaving open what would reach the `keep` thread or a running turn. */
-  archiveThreads(project: Ref, signal: AbortSignal, keep?: string): Promise<ThreadsArchived>;
+  /** Archive the unarchived threads linked to this Project, leaving open what would reach the `keep` thread. */
+  archiveThreads(project: Ref, signal: AbortSignal, keep: string | undefined, progress: ArchiveProgress): Promise<ThreadsArchived>;
   warn(line: string): void; diagnose(stage: 'project_create', error: unknown, signal: AbortSignal): void;
   /** One page of the Project listing, as every listing door reads it. */
   list(input: { status: 'active'; cursor?: string }, signal: AbortSignal, owner: string):
@@ -76,12 +89,12 @@ export function projectOperations(ports: ProjectPorts) {
       }
     });
   /** Apply one change to a catalog Project. Deferral has its own operation. */
-  async function apply(ref: Ref & { requestId?: string }, change: ProjectChange): Promise<ProjectOutcome> {
+  async function apply(ref: Ref & { requestId: string }, change: ProjectChange, route: StatusRoute): Promise<ProjectOutcome> {
     const record = catalog.resolve(ref);
     if (!record) return { state: 'not_found' };
-    const id = record.project.id, requestId = ref.requestId ?? ports.newId();
+    const id = record.project.id, requestId = ref.requestId;
     if ('name' in change) return projects.rename({ requestId, id, title: change.name });
-    if ('status' in change) return change.status === 'deferred' ? { state: 'invalid' } : projects.setStatus({ requestId, id, status: change.status });
+    if ('status' in change) return change.status === 'deferred' ? { state: 'invalid' } : projects.setStatus({ requestId, id, status: change.status, route });
     if (!ports.areasReady()) return { state: 'invalid' };
     const childArea = await ports.childAreas();
     // Each reference is an Area ID or a path GTD knows. A nested note GTD does not yet know becomes a child Area.
@@ -150,22 +163,31 @@ export function projectOperations(ports: ProjectPorts) {
       return createInCatalog({ requestId: input.operationId, title, areaIds: [], body: input.text, path: input.id }, signal);
     }),
     /**
-     * Rename, file or change the status of a Project. When it is Done, archive its linked threads; `archive.keep` names the
-     * calling thread, which is never archived, and a caller that names one leaves running turns alone.
+     * Rename, file or change the status of a Project, recording who changed a status (`route`). When it is Done, archive
+     * its linked threads; `keep` names the calling thread, which is never archived, nor any thread whose archive would
+     * reach it. The Done's journal entry then records what the archive did, or that it ended unconfirmed; if GTD stops
+     * first, it records nothing, and the Done says nothing of its threads (Plan 077).
      */
-    async change(ref: Ref & { requestId?: string }, change: ProjectChange, signal: AbortSignal, archive?: { keep?: string }) {
+    async change(ref: Ref & { requestId?: string }, change: ProjectChange, signal: AbortSignal,
+      { keep, route }: { keep?: string; route: StatusRoute }) {
       writes.admit(signal);
       if (!catalog.scope()) return ports.blocked();
       return writes.withWrite(async (): Promise<ProjectOutcome & { threads?: ThreadsArchived | 'unconfirmed' }> => {
         signal.throwIfAborted();
-        const outcome = await apply(ref, change);
-        if (!archive || !('status' in change) || change.status !== 'done' || !('project' in outcome)) return outcome;
+        const requestId = ref.requestId ?? ports.newId();
+        const outcome = await apply({ ...ref, requestId }, change, route);
+        if (!('status' in change) || change.status !== 'done' || !('project' in outcome)) return outcome;
         const { id } = outcome.project;
         // A replayed request answers what it did then: archive only a Project that is Done now.
         if (catalog.store.get(id)?.status !== 'done') return outcome;
-        try { return { ...outcome, threads: await ports.archiveThreads({ source: ref.source, id }, signal, archive.keep) }; }
-        catch {
+        const progress: ArchiveProgress = { archivedIds: [] };
+        try {
+          const threads = await ports.archiveThreads({ source: ref.source, id }, signal, keep, progress);
+          catalog.doneThreads(requestId, withIds(threads.record, progress));
+          return { ...outcome, threads };
+        } catch {
           ports.warn('GTD project_done thread_archive_unconfirmed');
+          if (!writes.lifetime.aborted) catalog.doneThreads(requestId, withIds({ unconfirmed: true as const }, progress));
           return { ...outcome, threads: 'unconfirmed' };
         }
       });

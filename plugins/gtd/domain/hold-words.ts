@@ -113,3 +113,50 @@ const dropped: Record<string, { label: string; words: (typed: string) => string 
 export const droppedWords = (field: string, typed: string) => dropped[field]?.words(typed)
   ?? 'GTD replaced what was typed in the project note, because its own change came later.';
 export const droppedLabel = (field: string) => dropped[field]?.label ?? field;
+
+/**
+ * What one Done did to the Project's linked threads (Plan 077): `linked` threads GTD's record linked; of them, those it
+ * `archived`, those BB showed `already` archived when Done read them, and those `leftOpen` for the agent that asked. A
+ * linked thread BB no longer had, or that left BB's open threads while Done listed them, is in none of the counts.
+ * `unconfirmed` when the archive ended without confirming. `archivedIds` are the linked threads it archived, at most 50,
+ * with `idsOmitted` counting any more.
+ */
+export type DoneThreads = ({ linked: number; archived: number; already: number; leftOpen: number } | { unconfirmed: true })
+  & { archivedIds: string[]; idsOmitted?: number };
+/** How a Project became Done, as GTD recorded it. `threads` is null while GTD does not know what its archive did. */
+export type DoneRecord = { at: number; route: 'gtd' | 'agent' | 'note'; threadId?: string; threads: DoneThreads | null };
+/** The owner's time, as GTD's Obsidian tab shows it: UTC−7. */
+const doneTime = new Intl.DateTimeFormat('en-GB', { timeZone: 'Etc/GMT+7', day: 'numeric', month: 'long', year: 'numeric',
+  hour: 'numeric', minute: '2-digit', hour12: true });
+/** The words an agent's Done links to the thread it was asked from, on the page. */
+export const doneThreadLink = 'a thread';
+const counted = (count: number, one: string, many: string) => count === 1 ? one : many;
+/** What a Done did to the linked threads, in one sentence; nothing when GTD does not know or there is nothing true to say. */
+function doneThreadWords(threads: DoneThreads | null) {
+  if (!threads) return undefined;
+  if ('unconfirmed' in threads) return 'GTD could not confirm that its linked threads were archived.';
+  if (!threads.linked) return 'It had no linked threads.';
+  const parts = ([[threads.archived, 'archived'], [threads.leftOpen, 'left open so the agent could finish its turn'], [threads.already, 'already archived']] as const)
+    .filter(([count]) => count > 0);
+  if (!parts.length) return undefined;
+  const [[first, what], ...rest] = parts;
+  return [`${first} ${counted(first, 'linked thread was', 'linked threads were')} ${what}`, ...rest.map(([count, what]) => `${count} ${counted(count, 'was', 'were')} ${what}`)].join('; ') + '.';
+}
+const archivedSome = (threads: DoneThreads | null) => !!threads && ('unconfirmed' in threads || threads.archived > 0);
+/** How a Project was marked Done and what that did to its linked threads, as its page and gtd_list_projects say it. */
+export function doneWords(record: DoneRecord) {
+  const when = doneTime.format(record.at);
+  const how = record.route === 'gtd' ? `Marked Done in GTD on ${when}.`
+    : record.route === 'note' ? `Marked Done on ${when} because its note was moved into the Done folder in Obsidian.`
+      : `Marked Done on ${when} by an agent${record.threadId ? ` in ${doneThreadLink}` : ''}.`;
+  return [how, doneThreadWords(record.threads),
+    archivedSome(record.threads) ? 'Reopening the project leaves its threads archived; unarchive any you want back in BB.' : undefined]
+    .filter(Boolean).join(' ');
+}
+/** What the Obsidian tab says of a Project marked Done because its note moved into the Done folder, for seven days. */
+export function doneFromNoteWords(threads: DoneThreads | null) {
+  return [doneThreadWords(threads), archivedSome(threads)
+    ? 'To undo, reopen the project in GTD, then unarchive its threads in BB; reopening leaves them archived.'
+    : threads ? 'To undo, reopen the project in GTD.'
+      : 'To undo, reopen the project in GTD; if any of its threads were archived, unarchive them in BB.'].filter(Boolean).join(' ');
+}

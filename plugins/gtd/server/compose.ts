@@ -73,7 +73,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   // reason for one of them gives that, unless a sync conflict holds it (Plan 071).
   const unreadable = unreadableNotes(path => !!listings.notes('conflicts')?.items.includes(path));
   // GTD's own stores. Until its first start imports a dataset, GTD serves none of it and changes nothing in the vault.
-  const catalog = sqliteProjectStore(db, unreadable);
+  const catalog = sqliteProjectStore(db, unreadable, reactivationClock);
   // Each Project's Area and defer date as its note had them when GTD last wrote or took them in (Plan 058).
   const noteFieldStore = sqliteNoteFields(db);
   const areaCatalog = sqliteAreaStore(db, unreadable);
@@ -129,7 +129,8 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     { create: (id, path) => production.initializeLocalActions(catalog.scope()!, id, id, 'area', path) },
     projectRules, () => 'area-' + randomUUID(), wakeProjection);
   edits = noteEdits({ fields: noteFieldStore, project: id => catalog.store.get(id), transaction: catalog.store.transaction,
-    defer: projects.defer, wake: projects.setStatus, setStatus: projects.setStatus,
+    defer: projects.defer, wake: input => projects.setStatus({ ...input, route: { route: 'note' } }),
+    setStatus: input => projects.setStatus({ ...input, route: { route: 'note' } }),
     done: (input, signal) => doneFromNote.run ? doneFromNote.run(input, signal) : Promise.resolve({ state: 'blocked' }), file: areaCmds.fileProject, reproject: generation => { catalog.reproject(generation); wakeProjection(); }, areaPath: areaCatalog.pathOf,
     generation: catalog.generation, rename: projects.rename,
     taken: (title, except) => catalog.store.list().some(other => other.id !== except && titleKey(other.title) === titleKey(title)),

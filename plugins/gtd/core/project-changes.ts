@@ -9,6 +9,7 @@ import { threadsById } from './thread-references.ts';
 import { bbLimits, withinBb } from '../adapters/time-limit.ts';
 import { areaIdsSchema, deferDate, statuses } from './model.ts';
 import { projectName, projectTitle, reference } from '../contract.ts';
+import type { ArchiveProgress, ThreadsArchived } from '../application/project-operations.ts';
 
 export const changeNames = ['gtd_browse_area_targets', 'gtd_defer_project', 'gtd_change_project'] as const;
 export const deferToolInput = z.object({
@@ -109,16 +110,16 @@ async function openThreads(bb: BbPluginApi, signal: AbortSignal) {
 /**
  * Archive the unarchived threads GTD's record links to a Project; BB archives each with everything under it. Each archive
  * first checks, under the thread's lock, that the record still links it and that BB still has it open. Given a `keep`
- * thread, leave open each linked thread whose archive would reach it or a turn that is pending, starting, running or stopping.
- * Each call to BB has its own limit; the first that runs out, or the caller giving up, ends the whole archive: no further
- * call is made, and the caller answers it unconfirmed (Plan 074).
+ * thread, leave open each linked thread whose archive would reach it; a thread with a turn pending, starting, running or
+ * stopping is archived like any other (Plan 077). Each call to BB has its own limit; the first that runs out, or the
+ * caller giving up, ends the whole archive: no further call is made, and the caller answers it unconfirmed (Plan 074).
+ * `progress` receives each linked thread archived as it goes, so an archive that ends unconfirmed still says which.
  */
-export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts, signal: AbortSignal, keep?: string) {
+export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts, signal: AbortSignal, keep?: string,
+  progress: ArchiveProgress = { archivedIds: [] }): Promise<ThreadsArchived> {
   const ids = [...new Set(ports.linked().threads.map(ref => ref.threadId))];
   const current = await threadsById(bb.sdk, bb.log, ids, signal);
-  const left = new Map<string, 'caller' | 'running' | 'unlisted'>();
-  /** For an agent's Done, the threads each linked thread's archive would reach, as BB's open threads showed them. */
-  const reach = new Map<string, string[]>();
+  const left = new Map<string, 'caller' | 'unlisted'>();
   if (keep !== undefined) {
     // What archiving a thread reaches is read from BB's open threads, as BB archives them: no BB call lists a thread's
     // hidden lifecycle dependents by ID.
@@ -128,33 +129,27 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
     for (const id of ids) {
       if (!open.some(t => t.id === id)) {
         // Open when Done read it, but not in the complete listing after: archived or deleted in between. What its archive
-        // would reach is not known, so Done leaves it alone, and does not count it as left running.
+        // would reach is not known, so Done leaves it alone, and does not count it as left open.
         if (current.get(id) && current.get(id)!.archivedAt == null) left.set(id, 'unlisted');
         continue;
       }
-      const reached = under(id);
-      reach.set(id, reached.map(t => t.id));
-      if (reached.some(t => t.id === keep)) left.set(id, 'caller');
-      else if (reached.some(t => !['idle', 'error'].includes(t.status))) left.set(id, 'running');
+      if (under(id).some(t => t.id === keep)) left.set(id, 'caller');
     }
   }
   const archived = new Set<string>();
+  const counted = () => { progress.archivedIds = ids.filter(id => archived.has(id)); };
   for (const threadId of ids) {
     if (!current.get(threadId) || current.get(threadId)!.archivedAt != null || left.has(threadId)) continue;
     signal.throwIfAborted();
     await ports.lock(threadId, async () => {
       if (!ports.stillLinked(threadId)) return;
-      // An agent's Done reads again, by ID, every thread the archive would reach: a turn that started since the listing keeps it open.
-      const now = await threadsById(bb.sdk, bb.log, reach.get(threadId) ?? [threadId], signal);
+      const now = await threadsById(bb.sdk, bb.log, [threadId], signal);
       if (!now.get(threadId) || now.get(threadId)!.archivedAt != null) return;
-      if (keep !== undefined && [...now.values()].some(t => t.archivedAt == null && !['idle', 'error'].includes(t.status))) {
-        left.set(threadId, 'running');
-        return;
-      }
       // BB is sent the archive without a signal: GTD stops waiting at its limit or when its caller gives up, and it may still land.
       const result = await withinBb(bb.log, 'threads.archive', bbLimits.archive, signal, () => bb.sdk.threads.archive({ threadId, signal }),
         { cancels: false, leaves: true });
       for (const id of result.archivedThreadIds) archived.add(id);
+      counted();
       if (!result.archivedThreadIds.includes(threadId) &&
           !(await withinBb(bb.log, 'threads.get', bbLimits.read, signal, limited => bb.sdk.threads.get({ threadId, signal: limited }))).archivedAt)
         throw new Error('Thread archive unconfirmed.');
@@ -164,8 +159,11 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
   const remaining = [...new Set(ports.linked().threads.map(ref => ref.threadId))].filter(id => !left.has(id));
   if ([...(await threadsById(bb.sdk, bb.log, remaining, signal)).values()].some(thread => thread.archivedAt == null))
     throw new Error('Thread archive incomplete.');
-  const reasons = [...left.values()];
-  return { archived: archived.size, callerLeftOpen: reasons.includes('caller'), leftRunning: reasons.filter(r => r === 'running').length };
+  const leftOpen = [...left.values()].filter(reason => reason === 'caller').length;
+  return { archived: archived.size, callerLeftOpen: leftOpen > 0,
+    // `linked` is GTD's record; a thread BB no longer had is in none of the other counts.
+    record: { linked: ids.length, archived: progress.archivedIds.length, leftOpen,
+      already: ids.filter(id => current.get(id) && current.get(id)!.archivedAt != null).length } };
 }
 
 /** Which child Area a nested note in a known top-level Area becomes: one gtd_browse_area_targets offers from GTD's copy of the Areas folder. */

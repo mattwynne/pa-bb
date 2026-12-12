@@ -1,4 +1,4 @@
-import { droppedWords, holdWords, jobWords, type HoldOwner, type HoldPart } from '../domain/hold-words.ts';
+import { doneFromNoteWords, droppedWords, holdWords, jobWords, type DoneThreads, type HoldOwner, type HoldPart } from '../domain/hold-words.ts';
 import { droppedMs } from './note-edits.ts';
 import type { Checks, Job } from './checks.ts';
 import type { AreaTarget, ListingCopy } from './listings.ts';
@@ -16,6 +16,8 @@ export interface InStepStore {
   entities(): { owner: HoldOwner; id: string; name: string; path: string }[];
   /** Each edit in a Project note GTD's own later change replaced after `since`, ordered by name and field. */
   dropped(since: number): { id: string; name: string; field: string; typed: string; at: number }[];
+  /** Each Project GTD marked Done after `since` because its note moved into the Done folder, while that is still its latest status change. */
+  doneFromNotes(since: number): { id: string; name: string; at: number; threads: DoneThreads | null }[];
 }
 export type InStepSources = {
   store: InStepStore;
@@ -101,9 +103,10 @@ export function inStep(sources: InStepSources) {
       });
     },
     read() {
-      const { holds: recorded, waiting, compared: { copies, entities, gone: listedGone, conflicts, unfollowed }, replaced } = sources.store.transaction(() => {
+      const { holds: recorded, waiting, compared: { copies, entities, gone: listedGone, conflicts, unfollowed }, replaced, notesDone } = sources.store.transaction(() => {
         const holds = sources.store.holds();
-        return { holds, waiting: pending(), compared: compare(holds), replaced: sources.store.dropped(sources.clock() - droppedMs) };
+        return { holds, waiting: pending(), compared: compare(holds), replaced: sources.store.dropped(sources.clock() - droppedMs),
+          notesDone: sources.store.doneFromNotes(sources.clock() - droppedMs) };
       });
       // A note held by a sync conflict is held on its note, once, whatever else GTD recorded for it.
       const part = (owner: HoldOwner): HoldPart => owner === 'person' ? 'person' : 'note';
@@ -135,16 +138,19 @@ export function inStep(sources: InStepSources) {
       // Edits GTD's own later change replaced: GTD and Obsidian agree, but the owner sees what was typed, for a week.
       const dropped = replaced.map(entry => ({ owner: 'project' as const, ...entry, words: droppedWords(entry.field, entry.typed),
         href: sources.href('project', entry.id) }));
+      // Projects marked Done because their notes moved into the Done folder: information too, listed as replaced edits are.
+      const doneFromNotes = notesDone.map(({ id, name, at, threads }) => ({ id, name, at, words: doneFromNoteWords(threads),
+        href: sources.href('project', id) }));
       return {
         // Every comparison has run at least once since this time; null until each has.
         checkedAt: finished.includes(null) ? null : Math.min(...finished as number[]),
         agree: !entries.length && !gone.length && !unfollowed.length && !writing.count && !notListed.length && !overdue.length,
         // What the tab counts: anything that waits for the owner or for longer than a few passes.
-        attention: entries.length + gone.length + unfollowed.length + writing.waiting + overdue.length + dropped.length,
+        attention: entries.length + gone.length + unfollowed.length + writing.waiting + overdue.length + dropped.length + doneFromNotes.length,
         holds: entries,
         gone: gone.map(({ owner, id, name }) => ({ owner, id, name, words: holdWords(owner, owner === 'person' ? 'person' : 'note', 'note_missing'),
           href: sources.href(owner, id) })),
-        unfollowed, writing, notListed, overdue, dropped, jobs: status.jobs, auditRotation: status.auditRotation,
+        unfollowed, writing, notListed, overdue, dropped, doneFromNotes, jobs: status.jobs, auditRotation: status.auditRotation,
       };
     },
   };

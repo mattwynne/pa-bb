@@ -26,7 +26,7 @@ Given('the Active Project {string} with a note and a companion folder', async fu
 });
 
 When('I mark {string} Done', async function (this: GtdWorld, title: string) {
-  this.outcome = this.projects.setStatus({ requestId: randomUUID(), id: this.byTitle(title).id, status: 'done' });
+  this.outcome = this.projects.setStatus({ requestId: randomUUID(), id: this.byTitle(title).id, status: 'done', route: { route: 'gtd' } });
   await this.catchUp();
 });
 When('I defer {string} until {word} and assign it to {string}', async function (this: GtdWorld, title: string, date: string, area: string) {
@@ -38,7 +38,7 @@ When('I defer {string} until {word} and assign it to {string}', async function (
 Given('I mark {string} Done and then reopen it', async function (this: GtdWorld, title: string) {
   const { id } = this.byTitle(title);
   for (const status of ['done', 'active'] as const) {
-    assert.equal(this.projects.setStatus({ requestId: randomUUID(), id, status }).state, 'applied');
+    assert.equal(this.projects.setStatus({ requestId: randomUUID(), id, status, route: { route: 'gtd' } }).state, 'applied');
     await this.catchUp();
   }
 });
@@ -47,7 +47,7 @@ When('Obsidian is connected again', async function (this: GtdWorld) {
   await this.settle();
 });
 Given('a move to Done stopped after the note moved and before its companion folder did', function (this: GtdWorld) {
-  assert.equal(this.projects.setStatus({ requestId: randomUUID(), id: this.byTitle('Paint the fence').id, status: 'done' }).state, 'applied');
+  assert.equal(this.projects.setStatus({ requestId: randomUUID(), id: this.byTitle('Paint the fence').id, status: 'done', route: { route: 'gtd' } }).state, 'applied');
   const entries = this.vault!.entries;
   entries.set('Projects/Done/Paint the fence.md', entries.get(active + '.md')!);
   entries.delete(active + '.md');
