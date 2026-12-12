@@ -15,7 +15,9 @@ type NameWorld = GtdWorld & { installation?: Installation; now: number; table: R
   /** The note's text when the owner last renamed it. */
   leftText?: string;
   /** The line the owner cut from a note, and the ID of the Action it was. */
-  cut?: { line: string; id: string } };
+  cut?: { line: string; id: string };
+  /** The ID of the Action the Project was given, and the line the owner is typing. */
+  givenAction?: { id: string; title: string }; typing?: string };
 // Skipped until built; GTD_WIP runs them.
 Before({ tags: '@wip' }, () => process.env.GTD_WIP ? undefined : 'skipped');
 const folderOf = { Active: 'Projects/Active', Deferred: 'Projects/Deferred', Someday: 'Projects/Someday', Done: 'Projects/Done' } as const;
@@ -73,6 +75,7 @@ Given('{string} has the Action {string} and a linked thread', async function (th
   const id = this.projectIds.get(name)!;
   const added = await this.installation!.tool('gtd_add_action', { source: 'vault', id, kind: 'project', text: action });
   assert.equal(added.outcome, 'saved_in_gtd', JSON.stringify(added));
+  this.givenAction = { id: (await actionsFor(this, id)).actions.find(row => row.text === action)!.id, title: action };
   // A thread BB has, linked to the Project in GTD's record.
   this.installation!.links.set('thread-1', id);
   db(this).prepare('INSERT OR REPLACE INTO gtd_thread_links VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
@@ -93,8 +96,9 @@ function rename(world: NameWorld, from: string, to: string, folder?: string) {
   world.leftText = note.text;
   mark(world);
 }
-const actionsOf = async (world: NameWorld) => (await world.installation!.rpcCall('readNoteActions',
-  { kind: 'project', source: 'vault', id: world.current })) as { actions: { id: string; text: string }[] };
+const actionsFor = async (world: NameWorld, id: string) => (await world.installation!.rpcCall('readNoteActions',
+  { kind: 'project', source: 'vault', id })) as { actions: { id: string; text: string; status: string }[] };
+const actionsOf = (world: NameWorld) => actionsFor(world, world.current);
 When('the owner cuts the line {string} from the note {string} in Obsidian', async function (this: NameWorld, title: string, name: string) {
   const note = projectNote(this, name), line = `- [ ] ${title}\n`;
   assert.ok(note.text.includes(line), title);
@@ -257,4 +261,36 @@ Then('the out-of-step view lists no replaced name for {string}', async function 
 });
 Then('the out-of-step view holds the actions of {string} because two notes have its ID', async function (this: NameWorld, _title: string) {
   assert.deepEqual((await view(this)).holds.filter(hold => hold.id === this.current).map(hold => [hold.part, hold.reason]), [['todo', 'binding']]);
+});
+
+// GTD's own change to a Project while the owner edits its TODO section.
+When('the owner types {string} as a new line under TODO in the note {string} in Obsidian', function (this: NameWorld, text: string, name: string) {
+  const note = projectNote(this, name);
+  this.typing = `- [ ] ${text}\n`;
+  this.installation!.notes.set(note.path, note.text.replace(/\n*$/, '\n') + this.typing);
+});
+When('the owner finishes the line as {string} in the note {string} in Obsidian', function (this: NameWorld, text: string, name: string) {
+  const note = projectNote(this, name);
+  assert.ok(note.text.includes(this.typing!));
+  this.installation!.notes.set(note.path, note.text.replace(this.typing!, `- [ ] ${text}\n`));
+});
+When('the owner ticks the line {string} in the note {string} in Obsidian', function (this: NameWorld, title: string, name: string) {
+  const note = projectNote(this, name);
+  assert.ok(note.text.includes(`- [ ] ${title}\n`), title);
+  this.installation!.notes.set(note.path, note.text.replace(`- [ ] ${title}\n`, `- [x] ${title}\n`));
+});
+Then('the note {string} is in {string}', function (this: NameWorld, name: string, folder: string) {
+  assert.equal(posix.dirname(projectNote(this, name).path), folder);
+});
+Then(/^the Project's Actions are "([^"]+)", the same Action as before(?:, and "([^"]+)", a new one)?$/,
+  async function (this: NameWorld, title: string, added?: string) {
+    const actions = (await actionsOf(this)).actions;
+    assert.deepEqual(actions.slice(0, 1).map(({ id, text }) => [id, text]), [[this.givenAction!.id, title]]);
+    assert.deepEqual(actions.slice(1).map(({ text }) => text), added ? [added] : []);
+    if (added) assert.notEqual(actions[1]!.id, this.givenAction!.id);
+  });
+Then(/^"([^"]+)" is (not yet )?Done in GTD, and is the same Action as before$/, async function (this: NameWorld, title: string, not?: string) {
+  const actions = (await actionsOf(this)).actions;
+  assert.deepEqual(actions.map(({ id, text }) => [id, text]), [[this.givenAction!.id, title]]);
+  assert.equal(actions[0]!.status === 'done', !not);
 });

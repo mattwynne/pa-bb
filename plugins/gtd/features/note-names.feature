@@ -77,6 +77,52 @@ Feature: A Project note renamed in Obsidian renames the Project
       Then it still has the Action "Compare the camps", as it was
       And the note "Book the summer camps" lists "Compare the camps"
 
+  Rule: GTD's own change to a Project does not take in an edit he has not finished
+    GTD writes a Project's defer date, Area, status folder and name to its note itself. The read after such a write takes
+    in a changed TODO section only once it has settled, as every other read does. These scenarios pass on the build
+    before plan 069 too: plan 068 made that read wait.
+
+    Scenario: GTD defers a Project while a line is cut from its note, and the line pasted back is the same Action
+      Given "Plan the garden" has the Action "Buy seeds" and a linked thread
+      When the owner cuts the line "Buy seeds" from the note "Plan the garden" in Obsidian
+      And an agent defers "Plan the garden" until 2027-04-01
+      Then the note "Plan the garden" is in "Projects/Deferred"
+      And it still has the Action "Buy seeds", as it was
+      When the owner pastes the line back into the note "Plan the garden" in Obsidian
+      And GTD looks a minute later
+      And GTD looks a minute later
+      Then it still has the Action "Buy seeds", as it was
+      And the note "Plan the garden" lists "Buy seeds"
+
+    Scenario: GTD renames a Project while he is half-way through a line, and the half line is not an action until his typing has stopped
+      Given "Passport stuff" has the Action "Book the photos" and a linked thread
+      When the owner types "Renew the pass" as a new line under TODO in the note "Passport stuff" in Obsidian
+      And an agent renames "Passport stuff" to "Renew both passports"
+      Then the note "Renew both passports" lists "Book the photos"
+      And the Project's Actions are "Book the photos", the same Action as before
+      When the owner finishes the line as "Renew the passports" in the note "Renew both passports" in Obsidian
+      And GTD looks a minute later
+      Then the Project's Actions are "Book the photos", the same Action as before
+      When GTD looks a minute later
+      Then the Project's Actions are "Book the photos", the same Action as before, and "Renew the passports", a new one
+
+    Scenario: GTD moves a Project to Someday while he ticks a line, and the tick is Done once it settles
+      Given "Plan the garden" has the Action "Buy seeds" and a linked thread
+      When the owner ticks the line "Buy seeds" in the note "Plan the garden" in Obsidian
+      And an agent moves "Plan the garden" to Someday
+      Then the note "Plan the garden" is in "Projects/Someday"
+      And "Buy seeds" is not yet Done in GTD, and is the same Action as before
+      When GTD looks a minute later
+      Then "Buy seeds" is Done in GTD, and is the same Action as before
+
+    Scenario: GTD files a Project under another Area while its TODO section is untouched, and its Action is as it was
+      Given "Plan the garden" has the Action "Buy seeds" and a linked thread
+      When an agent files "Plan the garden" under "Family"
+      And GTD looks a minute later
+      And GTD looks a minute later
+      Then the Project's Actions are "Buy seeds", the same Action as before
+      And the note "Plan the garden" lists "Buy seeds"
+
   Rule: A Project's folder of supplementary notes follows its note
 
     Background:
