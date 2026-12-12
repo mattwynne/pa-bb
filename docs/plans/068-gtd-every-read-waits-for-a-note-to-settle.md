@@ -1,6 +1,6 @@
 # 068 — GTD: the slow round waits for a note to settle too
 
-**Status** · Built and reviewed; going live.
+**Status** · Live since 2026-12-11 (Vancouver time).
 
 Plan 061 made the minute's look wait until a changed TODO section has stayed the same for a look before it takes the section in, so a line cut and not yet pasted is not taken in. The rotation, which reads 16 notes a minute, did not wait. If its read landed between a cut and a paste, the Action was deleted and the paste made a new one with a new ID ([061, known gaps](061-gtd-todo-edit-taken-in-within-two-minutes.md#known-gaps)). Other reads did not wait either: plan 058's edited notes, plan 062's writes and a projection's rebind after a rename or move.
 
@@ -100,4 +100,31 @@ Non-test GTD source is 18,287 lines, against 18,207 at the slice's base (+80), c
 
 ## Go-live
 
-To follow.
+Live on 2026-12-11 (Vancouver time), with one reload. BB built the new server bundle from the checkout at the reload, and it holds the new look.
+
+Before it:
+- No Inbox Zero review was in progress, and GTD had been quiet for over two hours.
+- Saved: a consistent backup of GTD's database, checksums of the vault's Areas, Projects, People and Contexts folders, `catalog status`, `catalog check` (156 Projects, no problems) and the in-step view (in step, no holds, nothing waiting, no owner with unwritten Action changes).
+
+Over the next 21 minutes, which is more than one full rotation of 11, with reads only:
+
+- No Project, Area or Action changed, and GTD's journal did not move. No vault file changed (660 entries, the same checksums), as expected with no unwritten changes.
+- Every job ran and none is overdue. The import runs only when needed and ran neither before nor after.
+- The in-step view and `gtd_read_in_step` agree, with nothing held and nothing waiting. `catalog check` agrees with before.
+- The log shows the same three start-up lines as the last start, once each, and nothing else: no warning, nothing repeating.
+- A fresh agent session was offered the same 48 GTD tools, in the same order.
+- The minute's work, 19 runs before and 21 after:
+
+  | Job | Median before | Median after |
+  |---|---|---|
+  | listings | 61 ms | 58 ms |
+  | projection | 124 ms | 127 ms |
+  | TODO audit | 1,593 ms | 1,582 ms |
+
+  The first TODO audit after the reload took 6.6 s, because the first look checks every note once.
+- Each minute's start, 15 minutes before and 20 after:
+  - **Listings:** no minute was skipped, and every start was within 0.7 s of the minute.
+  - **The reactivation check:**
+    - it did not run in the minute of the reload, which began 4 s before that minute;
+    - in the first minute after, it started 7.2 s into the minute, against its usual 2.2 s;
+    - every five minutes it starts about 5 s in, behind the People check, both before and after the reload.
