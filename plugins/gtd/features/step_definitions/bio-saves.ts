@@ -45,7 +45,7 @@ Given('an installation with the People note {string}', async function (this: Bio
   bio.installation.notes.set(path(name), '---\norganization: Example Co\n---\n');
   await bio.installation.imported();
 });
-After(async function (this: BioWorld) {
+After({ tags: '@bio-saves' }, async function (this: BioWorld) {
   if (clock !== undefined) { mock.timers.reset(); clock = undefined; }
   await this.bio?.installation.host.harness.lifecycle.dispose();
 });

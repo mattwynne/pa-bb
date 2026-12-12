@@ -1,4 +1,4 @@
-@installation
+@installation @bio-saves
 Feature: A bio that was not saved keeps the text he edited
   On a person's page the owner drafts a bio from public sources, edits it, and saves it into the People note. When
   Obsidian does not save it and saving the same draft again could work, he saves it again. Otherwise his text stays for him
