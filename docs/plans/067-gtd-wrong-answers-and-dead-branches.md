@@ -21,11 +21,11 @@ Each has a test that failed before its fix.
 
 **The add.** The page never reuses an operation ID. A retry after a lost reply is a new request with the same Project, link and title, and it gets `already_linked` as before. A panel test shows this.
 
-**The `legacy_pending` words.** Today's code no longer records this hold. The words can show only for a hold an older build stored, and the owner's database has none. A trial on copies of the owner's data gives no holds on either build, so the new words do not appear there.
+**The `legacy_pending` words.** Today's code no longer records this hold. The words can show only for a hold an older build stored, and the owner's database has none. A trial on copies of the owner's data gives no holds on either build, so the new words do not appear there. An older build may have stored this hold for an earlier reason, a change still in the request queue from before GTD kept its own projects. For such a row the new words name the wrong cause. Obsidian's pending flag also covers any GTD move under way in the vault, not only one touching this note.
 
 ## Dead branches removed
 
-- **The import's hold for an open undo window** ([048](048-gtd-actions-and-plugin-requests-one-operation.md#known-faults-pinned-and-left), [065](065-gtd-remove-the-unreachable-request-queue.md#found-and-left)). An undo window is keyed by the Project's or Area's GTD ID, but the import asks about a note path, so the two match only if a folder is named exactly a GTD ID. Even then the window protects nothing: a conversion needs the import to have finished. Removed: `ownershipEvidence`, its `legacyEvidence` parameter through the import adapters and composition, and its test.
+- **The import's hold for an open undo window** ([048](048-gtd-actions-and-plugin-requests-one-operation.md#known-faults-pinned-and-left), [065](065-gtd-remove-the-unreachable-request-queue.md#found-and-left)). An undo window is keyed by the Project's or Area's GTD ID, but the import asks about a note path, so the two match only if a folder is named exactly a GTD ID. A conversion needs only the Project import, so a window can be open while the Area import runs, but the Area import compares it with Area note paths, which never name a GTD ID in practice. Removed: `ownershipEvidence`, its `legacyEvidence` parameter through the import adapters and composition, and its test.
   - The Area import never asks Obsidian about pending saves: it reads notes by `noteEvidence` and never calls `gtdOwnershipEvidence`. The removed loop was its only source of `pending_change`, so no other source existed.
   - The Project import's own `legacy_pending` hold, from Obsidian's pending save, is untouched.
 - **`savePersonBio`'s "vault changed" refusal** ([052](052-gtd-people-one-operation.md#known-gaps)). A draft records its source and person, and the save resolves the note under today's settings. If the vault ID changed, the request's source either fails the note check (`invalid_source`) or differs from the draft's (`expired`). If only the vault root changed, the note's path is no longer directly in the new People folder, so the note check refuses. Only the half that compared the vault setting is removed; a save cut short still answers `changed`.
@@ -48,6 +48,7 @@ For the owner, the Project page lists all 41 from GTD's copy. GTD writes the one
 
 - The page's words after a restore refused while stopping (above).
 - A take-in can leave a Project with more than 40 active and snoozed conversations (above).
+- The `legacy_pending` words can name the wrong cause for a hold an older build stored (above). The owner's database has none.
 
 ## Proof
 
@@ -69,6 +70,18 @@ For the owner, the Project page lists all 41 from GTD's copy. GTD writes the one
 - **A trial on fresh copies** of the owner's database and the vault's Areas, Projects, People and Contexts folders ran on both builds, through start-up and two full rotations (173 owners, 12 minutes each). Lists, counts, holds, in-step, every table except job runs, the vault and the logs are identical. No write was attempted.
 - **Each minute's work** on those copies, 24 quiet runs per build: median 215 ms (most 325) on the base build, 212 ms (most 358) on the final build.
 - **Inbox Zero's own tests** give the same counts on both builds: 6 scenarios, 37 steps and 72 unit tests, all passing.
+
+## Rendered review
+
+One run of each build, in a disposable BB with synthetic data, at 1280 and 390 px. It covered every default mode and `person-avatar`, which uses GTD's real portrait read and bio save. The base build's first run failed on a click on GTD's sidebar entry in BB's own chrome; its one rerun passed. Both builds passed all 56 mode and width states, with identical check lines and identical accessibility and result files. No page changed: this slice touches no page code. The new restore and photo-save words are tool answers only. The `legacy_pending` words appear only for a hold an older build stored, so no page shows them.
+
+## Review
+
+An independent read-only review found no correctness fault. It confirmed the restore's stopping words: the restore is refused before it runs, undo windows live only in memory, and the stopping flag is never cleared before the reload. It also found no caller left for any removed name, and no removed branch still reachable.
+
+- **Fixed in this plan:** this plan said a conversion needs the import to have finished. That holds only for the Project import; the Area import can still be running.
+- **Recorded, not changed:** the `legacy_pending` words for a hold an older build stored. See [Found and left](#found-and-left).
+- **No change needed:** the restore test no longer names `pending`, `needs_attention` or `unchanged`. A GTD-owned list returns these only to a replay recorded before the upgrade, and the one line that answers `unavailable` is still tested.
 
 ## Size
 
