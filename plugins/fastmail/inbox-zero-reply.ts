@@ -18,6 +18,8 @@ export const inboxZeroReplyContract = {
   inboxZeroReplyTrace: { input: exact.extend({ identity: hash, since: z.iso.datetime(), sentEmailId: id.optional() }),
     output: z.strictObject({ drafts: z.array(candidate).max(10), sent: z.array(candidate).max(10),
       responses: z.array(candidate).max(10), incomplete: z.boolean() }) },
+  inboxZeroOwnMessages: { input: exact.extend({ emailIds: z.array(id).min(1).max(20) }),
+    output: z.strictObject({ own: z.array(id).max(20) }) },
 };
 type Anchor = z.infer<typeof exact>;
 const addresses = z.array(z.object({ email: address })).max(64).nullable();
@@ -117,4 +119,38 @@ export async function inboxZeroReply(token: string | undefined, fetcher: typeof 
       return { drafts, sent, responses, incomplete };
     },
   };
+}
+
+/**
+ * Read-only. Of the given messages, return those the owner wrote in the anchor's conversation:
+ * a draft only in the Drafts role mailbox, or a sent copy only in the Sent role mailbox, from one
+ * verified sending identity. Received mail, missing messages and anything else are not returned.
+ */
+export async function inboxZeroOwnMessages(token: string | undefined, fetcher: typeof fetch, signal: AbortSignal,
+  { emailIds, ...anchor }: z.infer<typeof inboxZeroReplyContract.inboxZeroOwnMessages.input>) {
+  if (!token || token.length > 8192 || /[^\x21-\x7e]/.test(token)) return invalid('token_missing_or_invalid');
+  const client = new Jmap(token, fetcher, signal);
+  await client.open(true);
+  if (client.accountId !== anchor.accountId) return invalid('account_mismatch');
+  const ids = [...new Set([anchor.emailId, ...emailIds])];
+  const result = z.object({ list: z.array(message.pick({ id: true, threadId: true, mailboxIds: true, keywords: true, from: true }))
+    .max(ids.length), notFound: z.array(id).max(ids.length) })
+    .parse(await client.call('Email/get', { ids, properties: ['id', 'threadId', 'mailboxIds', 'keywords', 'from'] }, 'inbox_zero_own_messages'));
+  const rows = new Map(result.list.map(row => [row.id, row]));
+  if (rows.size !== result.list.length || result.list.length + result.notFound.length !== ids.length ||
+      ![...rows.keys(), ...result.notFound].every(value => ids.includes(value))) return invalid('message_mismatch');
+  const source = rows.get(anchor.emailId);
+  if (!source) return invalid('unavailable_reply_source');
+  const boxes = (await client.mailboxes()).boxes;
+  const identities = await client.verifiedSendingAddresses();
+  const own = emailIds.filter(emailId => {
+    const row = rows.get(emailId);
+    const mailboxIds = Object.keys(row?.mailboxIds ?? {});
+    if (!row || row.threadId !== source.threadId || row.keywords.$junk || !mailboxIds.length) return false;
+    const roles = new Set(mailboxIds.map(mailboxId => boxes.get(mailboxId)?.role ?? null));
+    const draft = Boolean(row.keywords.$draft);
+    if (roles.size !== 1 || ![...roles][0] || (draft ? !roles.has('drafts') : !roles.has('sent'))) return false;
+    return identities.has(addressOf(row.from) ?? '');
+  });
+  return { own };
 }

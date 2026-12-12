@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { inboxZeroReply } from '../inbox-zero-reply.ts';
+import { inboxZeroOwnMessages, inboxZeroReply } from '../inbox-zero-reply.ts';
 
 const accountId = 'u10203040';
 const original = 'Moriginal';
@@ -73,4 +73,37 @@ test('a shared Message-ID does not coalesce conflicting recipients', async () =>
   const selected = await reply.trace('2026-12-10T18:00:00Z', 'Mright');
   assert.deepEqual(selected.responses, []);
   assert.equal(selected.incomplete, true);
+});
+
+test('own messages admit only the owner’s drafts and sent copies in the reviewed conversation', async () => {
+  const mail = {
+    Moriginal: rows.Moriginal,
+    Mdraft: rows.Mdraft,
+    Mforward: { ...make('Mforward', drafts, null, 'reader@example.org', 'family@example.org', { '$draft': true }) },
+    Msent: { ...make('Msent', sent, original, 'reader@example.org', respondent) },
+    Mresponse: rows.Mresponse,
+    MspoofedInbox: make('MspoofedInbox', inbox, original, 'reader@example.org', 'reader@example.org'),
+    MforeignDraft: make('MforeignDraft', drafts, original, 'another@example.org', respondent, { '$draft': true }),
+    MundraftedDraftBox: make('MundraftedDraftBox', drafts, original, 'reader@example.org', respondent),
+    MsentAndInbox: { ...make('MsentAndInbox', sent, original, 'reader@example.org', respondent), mailboxIds: { [sent]: true, [inbox]: true } },
+    MotherThread: { ...make('MotherThread', sent, original, 'reader@example.org', respondent), threadId: 'Tother' },
+    MjunkDraft: make('MjunkDraft', drafts, original, 'reader@example.org', respondent, { '$draft': true, '$junk': true }),
+  };
+  const methods = [];
+  const provider = (url, init) => {
+    if (url.endsWith('/session')) return allowProvider()(url, init);
+    const [[method, input, tag]] = JSON.parse(init.body).methodCalls;
+    methods.push(method);
+    assert.ok(['Mailbox/get', 'Email/get', 'Identity/get'].includes(method), 'read-only methods only');
+    if (method !== 'Email/get') return allowProvider()(url, init);
+    assert.deepEqual(input.properties, ['id', 'threadId', 'mailboxIds', 'keywords', 'from']);
+    const found = input.ids.filter(id => mail[id]);
+    return Response.json({ methodResponses: [[method, { accountId, list: found.map(id => mail[id]),
+      notFound: input.ids.filter(id => !mail[id]) }, tag]] });
+  };
+  const emailIds = [...Object.keys(mail).filter(id => id !== original), 'Mdeleted'];
+  const { own } = await inboxZeroOwnMessages(auth, provider, AbortSignal.timeout(3000), { accountId, emailId: original, emailIds });
+  assert.deepEqual(own, ['Mdraft', 'Mforward', 'Msent']);
+  assert.ok(methods.every(method => method.endsWith('/get')));
+  await assert.rejects(inboxZeroOwnMessages(auth, provider, AbortSignal.timeout(3000), { accountId: 'u99999999', emailId: original, emailIds }));
 });

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
 import { archiveContract, inboxZeroMail, inboxZeroMailContract, mailReadContract } from './inbox-zero.js';
-import { inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
+import { inboxZeroOwnMessages, inboxZeroReply, inboxZeroReplyContract } from './inbox-zero-reply.js';
 import * as sdk from '@get-bb/plugin-sdk';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { rpcContract, type ArchiveDateStatus } from './contract.js';
@@ -331,6 +331,8 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
         if (reply.source.identity !== identity) throw new EmailUrlError('inbox_zero_reply', 'identity_changed');
         return reply.trace(since, sentEmailId);
       }),
+    inboxZeroOwnMessages: (input, context) => inboxZeroAccess(context, 'inbox_zero_own_messages',
+      (_mail, token, signal) => inboxZeroOwnMessages(token, jmapFetch ?? fetch, signal, input)),
   }, { experimental_discoverable: false });
   bb.rpc.register(inboxZeroMailContract, {
     inboxZeroRelated: (input, context) => inboxZeroAccess(context, 'inbox_zero_related', mail => mail.related(input)),
