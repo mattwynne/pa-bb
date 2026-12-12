@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mock } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { After, Given, Then, When } from '@cucumber/cucumber';
 import { Installation } from '../support/installation.ts';
 import { answer as standIn, sha } from '../support/obsidian-stand-in.ts';
@@ -18,6 +19,7 @@ type Bio = {
   /** Each bio save Obsidian was asked for: its version and text. */
   sent: { expectedHash: string; bio: string }[];
   draftId?: string; drafted?: string; text?: string; answer?: Saved;
+  tool?: Promise<any>; toolAnswer?: any; form?: string;
 };
 type BioWorld = GtdWorld & { bio?: Bio };
 const path = (name: string) => `People/${name}.md`;
@@ -119,4 +121,62 @@ Then('the Bio section of the People note {string} holds {string} once', function
 });
 Then('the People note {string} has no Bio section', function (this: BioWorld, name: string) {
   assert.doesNotMatch(bioOf(this, name), /## Bio/);
+});
+
+// The tool: an agent's call, with the review forms he answers in the thread.
+async function nextForm(world: BioWorld) {
+  for (let tries = 0; tries < 1000; tries++) {
+    const pending = harness(world).inspection.pendingInteractions.find(form => form.id !== world.bio!.form);
+    if (pending) { world.bio!.form = pending.id; return pending; }
+    await setImmediate();
+  }
+  assert.fail('Expected a review form');
+}
+When('an agent drafts a bio for {string}', async function (this: BioWorld, name: string) {
+  const bio = this.bio!;
+  bio.tool = harness(this).behavior.callAgentTool('gtd_draft_person_bio', person(name), { threadId: 'operator' })
+    .then(result => { bio.toolAnswer = result; return result; });
+  await nextForm(this);
+});
+When('an agent drafts a bio for {string} and he submits {string}', async function (this: BioWorld, name: string, text: string) {
+  const bio = this.bio!;
+  bio.tool = harness(this).behavior.callAgentTool('gtd_draft_person_bio', person(name), { threadId: 'operator' })
+    .then(result => { bio.toolAnswer = result; return result; });
+  harness(this).behavior.submitInteraction((await nextForm(this)).id, text);
+});
+When('he submits {string}', async function (this: BioWorld, text: string) {
+  const pending = harness(this).inspection.pendingInteractions.find(form => form.id === this.bio!.form);
+  assert.ok(pending, 'Expected the open review form');
+  harness(this).behavior.submitInteraction(pending.id, text);
+});
+Then('the review form shows him {string} with {string}, and Save bio is {word}', async function (this: BioWorld, text: string, words: string, offered: string) {
+  const { payload } = await nextForm(this);
+  const { notSaved, ...form } = payload as { text: string; sources: unknown; notSaved: Saved };
+  assert.deepEqual(form, { text, sources });
+  assert.equal(bioSaveWords(notSaved), words);
+  assert.equal(bioRetryable(notSaved), offered === 'offered');
+});
+Then('the agent has no answer yet', async function (this: BioWorld) {
+  for (let turn = 0; turn < 20; turn++) await setImmediate();
+  assert.equal(this.bio!.toolAnswer, undefined);
+});
+When('he closes the review form', function (this: BioWorld) {
+  harness(this).behavior.cancelInteraction(this.bio!.form!);
+});
+const toolAnswer = async (world: BioWorld) => {
+  const result = await world.bio!.tool!;
+  assert.equal(result.isError, undefined);
+  assert.equal(result.content.length, 1);
+  return { text: result.content[0].text as string, answer: JSON.parse(result.content[0].text) };
+};
+Then('the agent is told the bio was saved, and not his text', async function (this: BioWorld) {
+  const { text, answer } = await toolAnswer(this);
+  assert.deepEqual(Object.keys(answer).sort(), ['operationId', 'outcome']);
+  assert.equal(answer.outcome, 'saved_locally_pending_sync');
+  assert.doesNotMatch(text, /Alex paints/);
+});
+Then('the agent is told the People note changed, and not his text', async function (this: BioWorld) {
+  const { text, answer } = await toolAnswer(this);
+  assert.deepEqual({ ...answer, operationId: 'X' }, { operationId: 'X', outcome: 'not_saved', reason: 'changed' });
+  assert.doesNotMatch(text, /Alex paints/);
 });

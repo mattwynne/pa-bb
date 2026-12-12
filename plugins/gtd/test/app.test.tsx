@@ -769,3 +769,32 @@ test('Save bio pressed twice quickly while the first save is out sends one save'
   await settle();
   expect(bioShown(slot).save).toBe(true);
 });
+
+test('the tool\'s review form after a save not saved shows the text he submitted and the answer, to save again or only to close', async () => {
+  const interaction = app.pendingInteractions.find(p => p.id === 'person-bio')!;
+  const form = (notSaved?: object) => {
+    const submitted: unknown[] = [];
+    let cancelled = 0;
+    const slot = renderSlot(interaction, { interaction: { id: 'i-' + Math.random(), rendererId: 'person-bio', title: 'Bio', payload: { text: typed.trim(), sources: bioSources, ...(notSaved && { notSaved }) } } as any,
+      submit: async (value: unknown) => { submitted.push(value); }, cancel: async () => { cancelled++; } });
+    return { slot, submitted, cancelled: () => cancelled };
+  };
+  const operationId = '01900000-0000-7000-8000-000000000001';
+  const retry = form({ operationId, outcome: 'not_saved', reason: 'busy' });
+  expect(bioShown(retry.slot)).toEqual({ text: typed.trim(), readOnly: false, save: true, dismiss: 'Cancel',
+    status: ['Obsidian is busy, so the bio was not saved. Save it again in a moment.'], focus: 'text' });
+  fireEvent.click(retry.slot.getByRole('button', { name: 'Save bio' }));
+  await settle();
+  expect(retry.submitted).toEqual([typed.trim()]);
+  cleanup();
+  for (const [notSaved, words] of [[{ operationId, outcome: 'not_saved', reason: 'changed' }, 'The People note changed. Draft a new bio to review the current note. Your text is still here to copy.'],
+    [{ operationId, outcome: 'uncertain' }, `Save unconfirmed. Check Obsidian receipt ${operationId}. Your text is still here to copy.`]] as const) {
+    const shown = form(notSaved);
+    expect(bioShown(shown.slot)).toEqual({ text: typed.trim(), readOnly: true, save: false, dismiss: 'Close', status: [words], focus: 'text' });
+    fireEvent.submit(shown.slot.getByRole('textbox', { name: 'Bio draft' }).closest('form')!);
+    fireEvent.click(shown.slot.getByRole('button', { name: 'Close' }));
+    await settle();
+    expect([shown.submitted, shown.cancelled()]).toEqual([[], 1]);
+    cleanup();
+  }
+});

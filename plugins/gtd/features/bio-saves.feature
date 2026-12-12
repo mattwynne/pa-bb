@@ -64,3 +64,21 @@ Feature: A bio that was not saved keeps the text he edited
     Then he is told "This draft expired. Draft a new bio. Your text is still here to copy."
     And Obsidian was asked to save the bio 1 times, each at the version the bio was drafted from
     And the Bio section of the People note "Alex Example" holds "Alex paints fences in Example Town." once
+
+  Scenario: The tool shows him the text he submitted when Obsidian was busy, and saves what he submits next
+    Given Obsidian is busy for the next bio save
+    When an agent drafts a bio for "Alex Example" and he submits "Alex paints fences."
+    Then the review form shows him "Alex paints fences." with "Obsidian is busy, so the bio was not saved. Save it again in a moment.", and Save bio is offered
+    When he submits "Alex paints fences and gates."
+    Then the agent is told the bio was saved, and not his text
+    And the Bio section of the People note "Alex Example" holds "Alex paints fences and gates."
+
+  Scenario: The tool shows him his text to copy when the People note changed, and answers once he closes it
+    When an agent drafts a bio for "Alex Example"
+    And someone edits the People note "Alex Example" in Obsidian
+    And he submits "Alex paints fences."
+    Then the review form shows him "Alex paints fences." with "The People note changed. Draft a new bio to review the current note. Your text is still here to copy.", and Save bio is absent
+    And the agent has no answer yet
+    When he closes the review form
+    Then the agent is told the People note changed, and not his text
+    And the People note "Alex Example" has no Bio section

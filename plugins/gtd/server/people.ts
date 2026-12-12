@@ -34,7 +34,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     warn: line => guarded.log.warn(line) });
   guarded.agents.registerTool({
     name: 'gtd_draft_person_bio', parameters: personReference,
-    description: 'On request, draft a short public bio for one exact GTD People note. Opens an editable review form with source links. Saves only after the user selects Save bio. Inspect the Obsidian receipt before retrying an unconfirmed save.',
+    description: 'On request, draft a short public bio for one exact GTD People note. Opens an editable review form with source links. Saves only after the user selects Save bio. Inspect the Obsidian receipt before retrying an unconfirmed save. If the bio is not saved, the form shows the user their reviewed text again, to save again where that can work or otherwise to copy; the tool answers once they have finished, so do not start another draft meanwhile.',
     async execute(input, context) {
       try {
         const result = await operations.reviewBio(input, context.signal, async payload => {

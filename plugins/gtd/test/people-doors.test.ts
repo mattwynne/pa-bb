@@ -639,10 +639,10 @@ test('the bio tool drafts, asks the owner, saves, and forgets the draft on every
   t.mock.method(crypto, 'randomUUID', () => (draftId = generate()));
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
-  const form = async () => {
+  const form = async (after?: string) => {
     for (let tries = 0; tries < 200; tries++) {
       const pending = harness.inspection.pendingInteractions[0];
-      if (pending) return pending;
+      if (pending && pending.id !== after) return pending;
       await setImmediate();
     }
     assert.fail('Expected the review form');
@@ -677,9 +677,12 @@ test('the bio tool drafts, asks the owner, saves, and forgets the draft on every
   assert.deepEqual(await run(A, id => harness.behavior.submitInteraction(id, { text: 'not words' })),
     { shown: reviewForm(`Bio for ${id(avery)}`), reused: 'expired', result: quiet({ parts: [{ outcome: 'not_saved' }] }) });
   assert.deepEqual(out.made().map(([method]) => method), ['readPerson', 'readPerson', 'readPerson']);
-  // The save refused: its answer, and the draft is gone.
+  // The save refused: its answer once he closes the form that shows him his text (Plan 072), and the draft is gone.
   out.obsidian = call => call.method === 'savePersonBio' ? { operationId: call.input.operationId, outcome: 'not_saved', reason: 'changed' } : undefined;
-  const refused = await run(A, id => harness.behavior.submitInteraction(id, 'A reviewed synthetic bio.'));
+  const refused = await run(A, id => {
+    harness.behavior.submitInteraction(id, 'A reviewed synthetic bio.');
+    void form(id).then(shown => harness.behavior.cancelInteraction(shown.id));
+  });
   out.obsidian = undefined;
   assert.deepEqual(refused, { shown: reviewForm(`Bio for ${id(avery)}`), reused: 'expired',
     result: quiet({ parts: [{ operationId: refused.result.answer.parts[0].operationId, outcome: 'not_saved', reason: 'changed' }] }) });
@@ -1169,6 +1172,74 @@ test('the bio research GTD runs: what its hidden thread is given, and each call\
 });
 
 // Answers the independent review found unpinned. Added after the move; each also passes on the code before it.
+
+test('the bio tool shows him his text again after a save not saved: to save again where that may work, otherwise to copy (Plan 072)', held, async t => {
+  const { d, out, id } = await people(t);
+  const A = { source, id: id(avery) };
+  const harness = d.installation.host.harness;
+  const sources = [{ title: 'Board', url: 'https://example.org/profile/avery' }];
+  out.research = async () => ({ outcome: 'draft', text: 'A synthetic draft.', sources });
+  /** Runs the tool, answering each form it opens in turn; returns each form's payload and the tool's answer. */
+  const run = async (replies: ((id: string) => void)[]) => {
+    const call = answer(d, toolParts(d, 'gtd_draft_person_bio', A));
+    const shown: unknown[] = [];
+    let last: string | undefined;
+    for (const reply of replies) {
+      let pending;
+      for (let tries = 0; tries < 400 && !(pending = harness.inspection.pendingInteractions.find(p => p.id !== last)); tries++) await setImmediate();
+      assert.ok(pending, 'Expected a review form');
+      shown.push({ title: pending.title, rendererId: pending.rendererId, payload: pending.payload });
+      last = pending.id;
+      reply(pending.id);
+    }
+    const result = await call;
+    assert.deepEqual(harness.inspection.pendingInteractions, [], 'no form is left open');
+    return { shown, result };
+  };
+  const submit = (text: string) => (id: string) => harness.behavior.submitInteraction(id, text);
+  const close = (id: string) => harness.behavior.cancelInteraction(id);
+  const title = `Bio for ${id(avery)}`;
+  const form = (text: string, notSaved?: object) => ({ title, rendererId: 'person-bio', payload: { text, sources, ...(notSaved && { notSaved }) } });
+  const answers: object[] = [{ outcome: 'not_saved', reason: 'busy' }, { outcome: 'not_saved', reason: 'busy' }];
+  out.obsidian = call => call.method === 'savePersonBio' && answers.length ? { operationId: call.input.operationId, ...answers.shift() } : undefined;
+  // Busy twice: he is shown the text he submitted each time, with the answer; the third save is saved.
+  out.clear();
+  const busy = await run([submit('His first synthetic bio.'), submit('His second synthetic bio.'), submit('His third synthetic bio.')]);
+  const ops = out.made().filter(([method]) => method === 'savePersonBio').map(([, input]) => input.operationId);
+  assert.deepEqual(busy, { shown: [form('A synthetic draft.'),
+    form('His first synthetic bio.', { operationId: ops[0], outcome: 'not_saved', reason: 'busy' }),
+    form('His second synthetic bio.', { operationId: ops[1], outcome: 'not_saved', reason: 'busy' })],
+  result: quiet({ parts: [{ operationId: ops[2], outcome: 'saved_locally_pending_sync' }] }) });
+  assert.deepEqual(out.made().filter(([method]) => method === 'savePersonBio').map(([, input]) => input.bio),
+    ['His first synthetic bio.', 'His second synthetic bio.', 'His third synthetic bio.']);
+  assert.equal(new Set(ops).size, 3);
+  // Busy, then he cancels the form that offers to save again: not saved, as any cancel.
+  answers.push({ outcome: 'not_saved', reason: 'busy' });
+  assert.deepEqual((await run([submit('His synthetic bio.'), close])).result, quiet({ parts: [{ outcome: 'not_saved' }] }));
+  // Changed, then uncertain: a form shows his text to copy with the answer, and only once he closes it does the tool answer.
+  for (const reply of [{ outcome: 'not_saved', reason: 'changed' }, { outcome: 'uncertain' }]) {
+    answers.push(reply);
+    out.clear();
+    const shown = await run([submit('His synthetic bio.'), close]);
+    const [op] = out.made().filter(([method]) => method === 'savePersonBio').map(([, input]) => input.operationId);
+    assert.deepEqual(shown, { shown: [form('A synthetic draft.'), form('His synthetic bio.', { operationId: op, ...reply })],
+      result: quiet({ parts: [{ operationId: op, ...reply }] }) });
+  }
+  // A form showing an answer that fails: the answer stands, with a line.
+  answers.push({ outcome: 'not_saved', reason: 'changed' });
+  const requestInput = d.installation.host.bb.ui.requestInput.bind(d.installation.host.bb.ui);
+  let opened = 0;
+  const mock = t.mock.method(d.installation.host.bb.ui, 'requestInput', async (...args: Parameters<typeof requestInput>) => {
+    if (++opened === 2) throw new Error('PRIVATE_FORM_SENTINEL');
+    return requestInput(...args);
+  });
+  const failed = await run([submit('His synthetic bio.')]);
+  mock.mock.restore();
+  assert.deepEqual(failed.result, logged({ parts: [{ operationId: failed.result.answer.parts[0].operationId, outcome: 'not_saved', reason: 'changed' }] },
+    'warn GTD person_bio_review unavailable'));
+  // His text is in no answer and no line.
+  assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /PRIVATE_|Avery|synthetic bio/);
+});
 
 test('the bio tool when GTD begins to shut down while the owner reviews the draft', held, async t => {
   const { d, out, id } = await people(t);

@@ -350,18 +350,34 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
     }
   });
   /**
-   * Draft a bio, have the owner review it, and save what they submit. The draft is forgotten however the review ends.
-   * The review answers the submitted text, or none when cancelled or empty; it throws when the form fails.
-   * Throws, after its line, when the review or the save does not complete.
+   * Draft a bio, have the owner review it, and save what they submit. While a save is not saved and saving again may work,
+   * the review shows them the text they submitted again, with the reason, and saves what they submit next. Any other answer
+   * that is not saved shows them their text to copy, and the tool answers once they close it. The draft is forgotten however
+   * the review ends. The review answers the submitted text, or none when cancelled, closed or empty; it throws when the form
+   * fails. Throws, after its line, when the review or a save does not complete.
    */
-  const reviewBio = async (ref: Ref, signal: AbortSignal, review: (draft: { text: string; sources: { title: string; url: string }[] }) => Promise<string | undefined>,
+  const reviewBio = async (ref: Ref, signal: AbortSignal,
+    review: (form: { text: string; sources: { title: string; url: string }[]; notSaved?: BioSaved }) => Promise<string | undefined>,
     operationId: () => string) => {
     const draft = await drafting(ref, signal);
     if (draft.outcome !== 'draft') return draft;
     try {
-      const text = await review({ text: draft.text, sources: draft.sources });
-      if (!text) return { outcome: 'not_saved' as const };
-      return await saveBio({ ...ref, draftId: draft.draftId, text, operationId: operationId() }, signal);
+      let form: Parameters<typeof review>[0] = { text: draft.text, sources: draft.sources };
+      for (;;) {
+        let text: string | undefined;
+        try { text = await review(form); }
+        catch (error) {
+          // A form showing an answer already given only shows it; the answer stands.
+          if (!form.notSaved) throw error;
+          ports.warn('GTD person_bio_review unavailable');
+          return form.notSaved;
+        }
+        if (form.notSaved && !bioRetryable(form.notSaved)) return form.notSaved;
+        if (!text) return { outcome: 'not_saved' as const };
+        const saved = await saveBio({ ...ref, draftId: draft.draftId, text, operationId: operationId() }, signal);
+        if (saved.outcome === 'saved_locally_pending_sync') return saved;
+        form = { text, sources: draft.sources, notSaved: saved };
+      }
     } catch {
       ports.warn('GTD person_bio_review unavailable');
       throw new Error('review incomplete');
