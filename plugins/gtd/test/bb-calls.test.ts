@@ -21,6 +21,12 @@ async function reaches(host: ThreadHost, method: string) {
   for (let i = 0; i < 2000 && !host.waiting.includes(method); i++) await new Promise(resolve => i < 200 ? setImmediate(resolve) : setTimeout(resolve, 1));
   assert.ok(host.waiting.includes(method), `${method} reached BB`);
 }
+/** Waits until a new call of this method reaches the stand-in BB, after the first `from` calls it has had. */
+async function arrives(host: ThreadHost, method: string, from: number) {
+  const arrived = () => host.every.slice(from).some(call => call.startsWith(`${method} `));
+  for (let i = 0; i < 2000 && !arrived(); i++) await new Promise(resolve => i < 200 ? setImmediate(resolve) : setTimeout(resolve, 1));
+  assert.ok(arrived(), `${method} reached BB again`);
+}
 const turns = async (n = 50) => { for (let i = 0; i < n; i++) await new Promise(resolve => setImmediate(resolve)); };
 /** GTD's limits, and the minute's own 45 seconds, run out by the test. */
 function clocks(t: TestContext) {
@@ -194,7 +200,7 @@ test('Done\'s reads at their limits answer the same: the threads by ID, the open
   }
 });
 
-test('an agent marks a Project Done while BB does not answer the archive: told within 20 seconds it is unconfirmed, and at once if the agent gives up first', async t => {
+test('an agent marks a Project Done while BB does not answer the archive: told within 20 seconds it is unconfirmed, and at once if the agent gives up first, when GTD stops waiting too', async t => {
   const { d, fence } = await linked(t);
   const clock = clocks(t);
   const release = d.threads.stall('threads.archive');
@@ -207,11 +213,14 @@ test('an agent marks a Project Done while BB does not answer the archive: told w
   assert.deepEqual(warnings(d), [line('threads.archive'), 'warn GTD project_done thread_archive_unconfirmed']);
   // The agent gives up: GTD stops waiting at once, with no time-limit line.
   const controller = new AbortController();
+  const from = d.threads.every.length;
   const again = d.tool('gtd_change_project', { ...fence, status: 'done' }, 'thr_caller', controller.signal);
-  await reaches(d.threads, 'threads.archive');
+  await arrives(d.threads, 'threads.archive', from);
   controller.abort();
   assert.equal(await answered(again), true);
   assert.deepEqual(warnings(d), ['warn GTD project_done thread_archive_unconfirmed']);
+  // GTD stops waiting too: nothing holds its stop for a reload, though BB still has the archive and its limit has not run out.
+  assert.equal(await answered(d.installation.restart(), 200), true);
 });
 
 /** A Project note in Active, with one linked thread, and a minute's look that the test runs. */
