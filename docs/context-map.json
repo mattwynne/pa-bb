@@ -1,0 +1,56 @@
+{
+  "title": "Observed today: PA for BB context map",
+  "system": "PA for BB",
+  "width": 780,
+  "height": 430,
+  "seed": 1,
+  "contexts": [
+    { "name": "Inbox Zero", "x": 108, "y": 90, "rx": 86, "ry": 35, "note": "Review" },
+    { "name": "GTD", "x": 385, "y": 125, "rx": 102, "ry": 43, "note": "Projects and Actions" }
+  ],
+  "outside": [
+    { "name": "Fastmail", "lines": ["Fastmail", "Live mail"], "x": 151, "y": 282, "rx": 84, "ry": 35 },
+    { "name": "Gmail", "lines": ["Gmail", "Live mail"], "x": 407, "y": 282, "rx": 84, "ry": 35 },
+    { "name": "MsgVault", "lines": ["MsgVault", "Archived mail"], "x": 663, "y": 90, "rx": 93, "ry": 35 },
+    { "name": "Obsidian", "lines": ["Obsidian", "Vault notes"], "x": 663, "y": 282, "rx": 93, "ry": 35 }
+  ],
+  "relationships": [
+    {
+      "from": "Inbox Zero",
+      "to": "Fastmail",
+      "pattern": "upstream-downstream",
+      "crosses": "Messages and mailbox membership for review, plus an archive request and its outcome."
+    },
+    {
+      "from": "Inbox Zero",
+      "to": "GTD",
+      "pattern": "upstream-downstream",
+      "crosses": "Project or Area references and captured follow-up Actions."
+    },
+    {
+      "from": "GTD",
+      "to": "Fastmail",
+      "pattern": "upstream-downstream",
+      "crosses": "Verified conversation links and live correspondence metadata, including unread state."
+    },
+    {
+      "from": "GTD",
+      "to": "Gmail",
+      "pattern": "upstream-downstream",
+      "crosses": "Verified conversation links and live correspondence metadata, including unread state."
+    },
+    {
+      "from": "GTD",
+      "to": "MsgVault",
+      "pattern": "upstream-downstream",
+      "crosses": "Archived mail search results used to find a conversation to attach."
+    },
+    {
+      "from": "GTD",
+      "to": "Obsidian",
+      "pattern": "upstream-downstream",
+      "crosses": "People profiles from notes, and project and Action state, role associations, and saved correspondence projected into notes."
+    }
+  ],
+  "key": { "x": 44, "y": 340, "columns": 2, "column_width": 320 }
+}

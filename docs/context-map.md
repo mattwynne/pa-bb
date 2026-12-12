@@ -4,22 +4,21 @@ PA works in the domain of personal assistance. It gathers existing information, 
 
 ## Observed today
 
-Arrows point from the context that uses information or an operation to the context that supplies it.
+Inbox Zero and GTD are the PA bounded contexts shown here. Dashed outlines mark external providers and software, including MsgVault even when it runs locally. Arrows point toward the supplier. The relationships are classified as upstream/downstream. The map leaves subdomain classifications open. [Map source](context-map.json)
 
-```mermaid
-flowchart TB
-    accTitle: Observed today — mail review, GTD, and reference
-    accDescr: Inbox Zero uses Fastmail for review and GTD to capture follow-up. GTD uses live mail for correspondence status, MsgVault for finding conversations, and Obsidian for People profiles and note views. MsgVault uses live mail to verify links.
-    Review["Inbox Zero"] -->|"Reviews Fastmail"| Mail["Live mail provider"]
-    Review -->|"Captures follow-up"| GTD["GTD"]
-    GTD -->|"Reads correspondence status"| Mail
-    GTD -->|"Finds mail to attach"| Archive["MsgVault"]
-    Archive -->|"Verifies original links"| Mail
-    GTD -->|"Reads profiles and updates note views"| Notes["Obsidian"]
-```
+![Observed today. Inbox Zero depends on Fastmail and GTD. GTD depends on Fastmail, Gmail, MsgVault, and Obsidian. The table below describes each dependency.](context-map.svg)
+
+| Context | Depends on | Relationship | What crosses the boundary |
+| --- | --- | --- | --- |
+| Inbox Zero | Fastmail | Upstream / downstream | Messages and mailbox membership for review, plus an archive request and its outcome. |
+| Inbox Zero | GTD | Upstream / downstream | Project or Area references and captured follow-up Actions. |
+| GTD | Fastmail | Upstream / downstream | Verified conversation links and live correspondence metadata, including unread state. |
+| GTD | Gmail | Upstream / downstream | Verified conversation links and live correspondence metadata, including unread state. |
+| GTD | MsgVault | Upstream / downstream | Archived mail search results used to find a conversation to attach. |
+| GTD | Obsidian | Upstream / downstream | People profiles from notes, and project and Action state, role associations, and saved correspondence projected into notes. |
 
 - **Live mail and Inbox Zero.** The live provider owns messages, unread state, and mailbox membership. Inbox Zero owns the review, its evidence, approval, and completion. Review helps capture and clarify Fastmail for GTD. A review can finish once the follow-up is captured and the approved steps are complete, while the GTD Action stays open. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail) · [Review guidance](../plugins/inbox-zero/skills/inbox-review/SKILL.md)
-- **GTD and correspondence.** GTD owns project and Action tracking and each project's saved correspondence state. Archiving correspondence moves a saved conversation to Archived in the project. Archiving a message changes its mailbox membership at the provider. MsgVault searches archived copies and can verify a link to a conversation in the originating live mailbox when needed. [GTD Actions](../plugins/gtd/README.md#actions) · [Project correspondence](../plugins/gtd/docs/project-email-correspondence.md) · [Archive contract](../plugins/gtd/core/correspondence-tools.ts) · [MsgVault](../plugins/msgvault/README.md)
+- **GTD and correspondence.** GTD owns project and Action tracking and each project's saved correspondence state. Archiving correspondence moves a saved conversation to Archived in the project. Archiving a message changes its mailbox membership at the provider. PA searches archived copies in MsgVault and uses the originating mail provider to verify a conversation link when needed. [GTD Actions](../plugins/gtd/README.md#actions) · [Project correspondence](../plugins/gtd/docs/project-email-correspondence.md) · [Archive contract](../plugins/gtd/core/correspondence-tools.ts) · [MsgVault](../plugins/msgvault/README.md)
 - **GTD and Obsidian.** The vault keeps the notes. Documented GTD-owned records, such as project and Action state, have views in Obsidian. [GTD note views](../plugins/gtd/docs/design-heuristics.md)
 - **People and roles.** People notes own the profiles. GTD displays a copy with fields such as name, organisation, bio, and photo. GTD owns the role associations for its Projects and Areas. A Project or Area's Relationships section links to People profiles. From a Person, GTD can look up the Projects and Areas that record a role for them. [GTD role associations](../plugins/gtd/README.md#people-and-roles) · [Profile copies and navigation](../plugins/gtd/README.md#people-bios-and-photos) · [Reverse lookup contract](../plugins/gtd/server/people.ts)
 
