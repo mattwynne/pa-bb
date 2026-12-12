@@ -254,7 +254,7 @@ export function correspondenceOperations<P extends { id: string; status: string 
     areaScans.set(key, scan);
     return scan;
   }
-  /** Save a conversation its provider confirms. A repeated operation ID answers its first outcome. */
+  /** Save a conversation its provider confirms. The same request again answers its first outcome; another under its operation ID, a conflict. */
   const add = async (input: Reference & { url: string; title: string; status?: 'active' | 'archived'; expectedHash?: string;
     operationId: string }, signal: AbortSignal) => {
     const { operationId } = input;
@@ -267,9 +267,9 @@ export function correspondenceOperations<P extends { id: string; status: string 
     if (!mailProvider(input.url)) return { code: 'unsupported' as const, nextAction: 'Supply a verified Fastmail or Gmail conversation URL.' };
     const current = view(input);
     if (!current) return notSaved(current === null ? 'not_read' : 'unknown');
-    // A repeated request returns its first outcome.
-    const prior = app.outcome('conversation:' + operationId);
-    if (prior) return result(prior);
+    // A repeated operation ID is answered by the store, which compares the request, without asking the provider again.
+    const save = () => app.add({ ...request(input, input.url), title: input.title, state: input.status ?? 'active' });
+    if (app.outcome('conversation:' + operationId)) return result(save());
     if (input.expectedHash && input.expectedHash !== current.version) return { state: 'not_saved' as const, operationId, reason: 'changed' as const,
       nextAction: 'Review the current correspondence before approving another write.' };
     const existing = current.conversations.find(row => row.url === input.url);
@@ -278,7 +278,7 @@ export function correspondenceOperations<P extends { id: string; status: string 
     signal.throwIfAborted();
     if (verified.status !== 'ok') return { code: 'mail_unverified' as const, mailStatus: verified.status,
       nextAction: 'Check the link and the connected mailbox before adding it.' };
-    return result(app.add({ ...request(input, input.url), title: input.title, state: input.status ?? 'active' }));
+    return result(save());
   };
   return { view, read, open, archive, change, refresh, add, findArchived, verifyArchived, areaMailStatus };
 }

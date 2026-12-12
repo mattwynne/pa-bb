@@ -248,12 +248,14 @@ test('addCorrespondence and the add tool answer each outcome, to the panel, to I
   mail.calls.length = 0;
   // GTD keeps the title as a note reads it back.
   assert.deepEqual((await d.rpc('readCorrespondence', P)).active.links.at(-1), { title: 'Receipt for paint', url: receipt });
-  // The same request again answers its first outcome. So does the same operation ID for another link (a known fault):
-  // it says that link was added, under that link's conversation ID, though it was not.
-  assert.deepEqual(await d.rpc('addCorrespondence', { ...P, url: receipt, title: 'Receipt', operationId: first }),
+  // The same request again, its title as GTD keeps it, answers its first outcome. The same operation ID for anything else
+  // (another link, title, status or Project) is a conflict, as for archive and snooze: nothing is added and no provider asked.
+  assert.deepEqual(await d.rpc('addCorrespondence', { ...P, url: receipt, title: 'Receipt  for paint', operationId: first }),
     { state: 'added', operationId: first, status: 'active', conversationId: id(receipt) });
-  assert.deepEqual(await d.plugin('addCorrespondence', { ...P, url: late, title: 'Late', operationId: first }),
-    { state: 'added', operationId: first, status: 'active', conversationId: id(late) });
+  const conflict = quiet({ state: 'not_saved', operationId: first, nextAction: refusals.conflict });
+  for (const other of [{ url: late, title: 'Late' }, { url: receipt, title: 'Receipt' }, { url: receipt, title: 'Receipt for paint', status: 'archived' },
+    { id: fullId, url: receipt, title: 'Receipt for paint' }])
+    assert.deepEqual(await answer(d, d.plugin('addCorrespondence', { ...P, ...other, operationId: first })), conflict);
   assert.equal((await d.rpc('readCorrespondence', P)).active.links.some((link: { url: string }) => link.url === late), false);
   // A link the Project has, with its state, under a new operation ID.
   assert.deepEqual(await d.rpc('addCorrespondence', { ...P, url: survey, title: 'Survey', operationId: op() }),
@@ -285,8 +287,11 @@ test('addCorrespondence and the add tool answer each outcome, to the panel, to I
   mail.status.set(lost, ok());
   assert.deepEqual(await d.rpc('addCorrespondence', { source, id: fullId, url: lost, title: 'Lost', operationId: fullOp }),
     { code: 'invalid_section', nextAction: refusals.full });
-  assert.deepEqual(await d.rpc('addCorrespondence', { source, id: fullId, url: lost, title: 'Lost', status: 'archived', operationId: fullOp }),
+  // The refusal is the operation ID's outcome: the same request answers it again; asking for Archived under it is a conflict.
+  assert.deepEqual(await d.rpc('addCorrespondence', { source, id: fullId, url: lost, title: 'Lost', operationId: fullOp }),
     { code: 'invalid_section', nextAction: refusals.full });
+  assert.deepEqual(await d.rpc('addCorrespondence', { source, id: fullId, url: lost, title: 'Lost', status: 'archived', operationId: fullOp }),
+    { state: 'not_saved', operationId: fullOp, nextAction: refusals.conflict });
   const archivedOp = op();
   assert.deepEqual(await d.rpc('addCorrespondence', { source, id: fullId, url: lost, title: 'Lost', status: 'archived', operationId: archivedOp }),
     { state: 'added', operationId: archivedOp, status: 'archived', conversationId: id(lost) });
@@ -312,6 +317,8 @@ test('addCorrespondence and the add tool answer each outcome, to the panel, to I
     quiet({ state: 'added', operationId: third, status: 'active', conversationId: id(toolUrl) }));
   assert.deepEqual(await tool({ url: toolUrl, title: 'Tool', operationId: op() }),
     quiet({ state: 'already_linked', status: 'active', conversationId: id(toolUrl) }));
+  assert.deepEqual(await tool({ url: fm('tool-other'), title: 'Tool', operationId: third }),
+    quiet({ isError: true, answer: { state: 'not_saved', operationId: third, nextAction: refusals.conflict } }));
   assert.deepEqual(await tool({ url: web + '3', title: 'Web', operationId: op() }),
     quiet({ isError: true, answer: { code: 'unsupported', nextAction: 'Supply a verified Fastmail or Gmail conversation URL.' } }));
   assert.deepEqual(await tool({ url: fm('unknown'), title: 'Unknown', operationId: op() }),

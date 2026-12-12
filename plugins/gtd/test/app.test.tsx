@@ -590,6 +590,47 @@ test('while email refreshes in the background the conversation controls stay usa
   slot.lifecycle.unmount();
 });
 
+test('attaching again after a lost reply sends the same Project, link and title under a new operation ID', async () => {
+  const gmail = 'https://mail.google.com/mail/u/0/#inbox/FMfcgzT';
+  const adds: { source: string; id: string; url: string; title: string; operationId: string }[] = [];
+  const panel = app.navPanels.find(panel => panel.path === woodwork.panel)!;
+  const slot = renderSlot(panel, { subPath: woodwork.subPath ?? '' }, { rpc: {
+    inventoryRevision: async () => null,
+    browseInventory: async () => ({ projects: { source, projects: [project], complete: true, warnings: [] },
+      areas: { source, areas: [{ id: 'Areas/Learning.md', title: 'Learning' }], complete: true, warnings: [] } }),
+    readNoteActions: async () => ({ version: 'a'.repeat(64), actions: [] }),
+    readRelationships: async () => ({ state: 'ready', peopleFolder: 'People', relationships: [] }),
+    readThreadLinks: async () => ({}),
+    readLinkedThreads: async () => [],
+    readCorrespondence: async () => ({ active: { links: [] }, archived: { links: [] }, snoozed: { links: [] } }),
+    refreshCorrespondence: async () => ({ correspondence: { active: { links: [] }, archived: { links: [] }, snoozed: { links: [] } },
+      returned: [], snoozedMailIncomplete: false, mail: [] }),
+    findArchivedMail: async () => ({ status: 'ok', partial: false, hasMore: false,
+      matches: [{ account: 'a'.repeat(64), id: 7, email: 'person@example.com', subject: 'Plane blades', from: null, sentAt: null }] }),
+    verifyArchivedMail: async () => ({ status: 'verified', url: gmail, title: 'Plane blades' }),
+    addCorrespondence: async (input: never) => {
+      adds.push(input);
+      // The first reply is lost; GTD saved the link, so the second request finds it linked.
+      if (adds.length === 1) throw new Error('Synthetic lost reply');
+      return { state: 'already_linked', status: 'active', conversationId: 'c'.repeat(64) };
+    },
+  }, sidebarThreads: { status: 'ready', threads: [] } } as never);
+  fireEvent.click(await slot.findByText('Find and attach'));
+  fireEvent.change(slot.getByLabelText('Search archived mail'), { target: { value: 'plane' } });
+  fireEvent.click(slot.getByRole('button', { name: 'Search' }));
+  fireEvent.click(await slot.findByRole('button', { name: 'Verify Plane blades in person@example.com' }));
+  fireEvent.click(await slot.findByRole('button', { name: 'Attach verified conversation' }));
+  await slot.findByText('The conversation could not be attached. Refresh email and try again.');
+  const again = await slot.findByRole('button', { name: 'Attach verified conversation' });
+  await vi.waitFor(() => expect(again.hasAttribute('disabled')).toBe(false));
+  fireEvent.click(again);
+  await slot.findByText('Conversation is already linked in active.');
+  // The page never repeats an operation ID: its second attempt is a new request, answered from what GTD has.
+  expect(adds.map(({ operationId: _id, ...request }) => request)).toEqual([0, 1].map(() => ({ source: ref.source, id: ref.id, url: gmail, title: 'Plane blades' })));
+  expect(adds[1]!.operationId).not.toBe(adds[0]!.operationId);
+  slot.lifecycle.unmount();
+});
+
 test('a long Archived list shows its newest 40 first and reveals older ones 40 at a time, with no mail lookups', async () => {
   const gmail = 'https://mail.google.com/mail/u/0/#inbox/FMfcgzS';
   const archived = Array.from({ length: 90 }, (_, n) => ({ title: `Old ${90 - n}`, url: `${gmail}${90 - n}` }));
