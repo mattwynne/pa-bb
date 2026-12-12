@@ -53,8 +53,11 @@ export type ThreadBb = {
   deleted(threadId: string, signal: AbortSignal): Promise<boolean>;
   /** Write a link to the thread's metadata in BB, the copy the previous build reads. */
   copy(threadId: string, link: ThreadLink | null): Promise<void>;
-  /** Whether an earlier copy of the thread's link, which GTD stopped waiting for at its limit, may still land. */
-  landing(threadId: string): boolean;
+  /**
+   * Whether BB's copy of the thread's link may be older than GTD's record: a copy GTD stopped waiting for at its limit may
+   * have landed after a later one, and no copy BB confirmed has followed it.
+   */
+  inDoubt(threadId: string): boolean;
   /** Every GTD link BB holds in thread metadata, with each thread's copy; the walk's warnings when it is incomplete. */
   scan(signal: AbortSignal): Promise<{ links: ScannedLink[]; warnings: string[] }>;
   /** The threads GTD started for a request, found among the threads GTD started since `since` (all of them when null). */
@@ -84,7 +87,7 @@ export type ThreadLinkPorts = {
   threads: { linkFor(target: Target, signal: AbortSignal, suggestion: boolean): Promise<ThreadLink>;
     resolveTarget(target: Target, signal: AbortSignal): Promise<{ title: string }> };
   record: ThreadLinkStore;
-  bb: Pick<ThreadBb, 'threads' | 'copy' | 'landing'>;
+  bb: Pick<ThreadBb, 'threads' | 'copy' | 'inDoubt'>;
   lock: PerThread;
   clock(): number;
   /** Tell the pages that show a thread's link that it changed. */
@@ -134,8 +137,8 @@ export function threadLinkOperations(ports: ThreadLinkPorts) {
     ports.changed(threadId);
     try {
       await bb.copy(threadId, link);
-      // An earlier copy that may still land could leave BB older than GTD's record: it stays marked until a copy follows it.
-      if (!bb.landing(threadId)) record.copyFailed(threadId, false, ports.clock());
+      // An earlier copy that may land after this one could leave BB older than GTD's record: it stays marked until a copy follows it.
+      if (!bb.inDoubt(threadId)) record.copyFailed(threadId, false, ports.clock());
     } catch {
       ports.warn('GTD thread_link_copy unconfirmed');
       record.copyFailed(threadId, true, ports.clock());
@@ -276,13 +279,13 @@ export function threadLinkRecord(ports: ThreadRecordPorts) {
   let lastPass: { finishedAt: number; refreshed: number; changed: number; gone: number; startsFound: number } | undefined;
   /**
    * Record the thread GTD started for a request, as BB holds its links, under the thread's lock. Only once per request, and only
-   * while GTD records no link for the thread and no copy GTD stopped waiting for may still land on it, so a change made since
-   * is never undone by BB's older copy (Plan 074).
+   * while GTD records no link for the thread and BB's copy of it is not in doubt, so a change made since is never undone by
+   * BB's older copy (Plan 074).
    */
   const recordStart = (requestId: string, threadId: string, links: ThreadLink[], copy: ThreadCopy) => ports.lock(threadId, async () => {
     const recorded = record.transaction(() => {
       if (!starts.found(requestId, threadId)) return false;
-      if (!record.links([threadId]).length && !bb.landing(threadId))
+      if (!record.links([threadId]).length && !bb.inDoubt(threadId))
         for (const link of links) record.add(threadId, link, copy, ports.clock());
       return true;
     });

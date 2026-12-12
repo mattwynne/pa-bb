@@ -417,6 +417,32 @@ test('a late link copy that lands after a later one leaves the thread counted, a
   stalled();
 });
 
+test('a found start does not take back a link he removed, when the copy of the link landed after the copy of its removal', async t => {
+  const { d, fence } = await linked(t);
+  const clock = clocks(t);
+  d.threads.loseReply = true;
+  await d.rpc('newThread', { ...fence, requestId: randomUUID() });
+  d.threads.loseReply = false;
+  const started = [...d.threads.threads.values()].at(-1)!;
+  delete started.project;
+  // He links it; the copy reaches its limit.
+  const release = d.threads.stall('threads.updatePluginMetadata');
+  const link = d.rpc('associate', { threadId: started.id, project: fence });
+  await reaches(d.threads, 'threads.updatePluginMetadata');
+  clock.run(read);
+  assert.equal(await link, null);
+  // He removes it; that copy lands at once. Then the first lands: BB holds the link again.
+  d.threads.stall(() => false);
+  assert.equal(await d.rpc('associate', { threadId: started.id, project: null }), null);
+  release();
+  await turns();
+  assert.deepEqual(d.threads.threads.get(started.id)!.project, fence);
+  // The minute's lookup finds the start, and GTD keeps what he did.
+  await pass(d);
+  assert.deepEqual(links(d, started.id), []);
+  assert.equal((await status(d)).threadLinks.copyFailures, 1);
+});
+
 test('a found start takes BB\'s copy, as before, when BB refused the copy of a later change at once', async t => {
   const { d, fence } = await linked(t);
   d.threads.loseReply = true;

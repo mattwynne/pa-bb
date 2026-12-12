@@ -38,6 +38,11 @@ export async function threadsById(sdk: Sdk, log: Log, threadIds: string[], signa
 export function bbThreads(sdk: Sdk, pluginId: string, log: Log): ThreadBb {
   /** The threads with a copy GTD stopped waiting for that may still land, and how many. */
   const landing = new Map<string, number>();
+  /**
+   * The threads whose copy in BB may be older than GTD's record, because a copy GTD stopped waiting for may have landed after
+   * a later one. Cleared by a later copy BB confirms that was sent when none was still landing.
+   */
+  const doubted = new Set<string>();
   const read = <T>(operation: string, signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>) =>
     withinBb(log, operation, bbLimits.read, signal, run);
   return {
@@ -53,14 +58,18 @@ export function bbThreads(sdk: Sdk, pluginId: string, log: Log): ThreadBb {
         return status === 404 || code === 'thread_not_found' || /not found/i.test(message ?? '');
       }
     },
-    /** Not cancelled at its limit: GTD stops waiting, and the copy may still land. */
+    /** Not cancelled at its limit: GTD stops waiting, the copy may still land, and BB's copy is in doubt until one follows it. */
     async copy(threadId, link) {
+      const alone = !landing.has(threadId);
       const sending = sdk.threads.updatePluginMetadata({ threadId, ...(link
         ? { set: { [link.kind]: { source: link.source, id: link.id } }, remove: [link.kind === 'project' ? 'area' : 'project'] }
         : { remove: ['project', 'area'] }) });
-      try { await withinBb(log, 'threads.updatePluginMetadata', bbLimits.copy, unending, () => sending, { cancels: false }); }
-      catch (error) {
+      try {
+        await withinBb(log, 'threads.updatePluginMetadata', bbLimits.copy, unending, () => sending, { cancels: false });
+        if (alone) doubted.delete(threadId);
+      } catch (error) {
         if (error instanceof TimeLimitReached) {
+          doubted.add(threadId);
           landing.set(threadId, (landing.get(threadId) ?? 0) + 1);
           void sending.then(() => undefined, () => undefined).then(() => {
             const left = landing.get(threadId)! - 1;
@@ -70,7 +79,7 @@ export function bbThreads(sdk: Sdk, pluginId: string, log: Log): ThreadBb {
         throw error;
       }
     },
-    landing: threadId => landing.has(threadId),
+    inDoubt: threadId => doubted.has(threadId),
     /** Every thread, open then archived, 100 per page with one metadata call per page. The import is its only use. */
     async scan(signal) {
       const links: ScannedLink[] = [], warnings = new Set<string>(), seen = new Set<string>();
