@@ -6,7 +6,7 @@ import { checklist, deckRpc } from '../deck-contract.ts';
 import { registerDeck } from '../deck-registration.ts';
 import { reviewMail } from '../review-mail.ts';
 import { historyMigration, reviewHistory } from '../review-history.ts';
-import { planFixture, venue } from './plan-fixture.mjs';
+import { planFixture, venue, venueRow } from './plan-fixture.mjs';
 
 function fixture(t, options) {
   const f = planFixture(options);
@@ -157,7 +157,7 @@ test('Checklist validation bounds the full list and safely handles active-form t
 });
 
 for (const [name, change, reason] of [
-  ['mailbox membership', f => { f.control.member = false; }, 'membership_changed'],
+  ['mailbox membership', f => { f.control.member = false; f.control.stray.push({ ...venueRow, emailId: 'Mnew' }); }, 'membership_changed'],
   ['source', f => { f.control.identity = 'changed'; }, 'source_changed'],
   ['related mail', f => { f.control.related.push({ original: { id: 'Mrelated' } }); }, 'related_changed'],
 ]) test('archive holds when ' + name + ' changes', async t => {
@@ -173,6 +173,44 @@ for (const [name, change, reason] of [
   assert.equal(f.email().result.archiveState, 'not_run');
   assert.deepEqual(f.writes, []);
   assert.match(f.logs.join('\n'), new RegExp('stage=plan_archive reason=' + reason));
+});
+
+test('a conversation that already left the folder finishes as Done without an archive', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(historyMigration);
+  const history = reviewHistory(db);
+  const f = fixture(t, { history });
+  await f.prepare();
+  await f.ready([]);
+  f.host.busy = true;
+  const input = f.decision();
+  await f.deck.approve(input, f.threadId);
+  f.control.member = false;
+  f.host.busy = false;
+  await f.until(() => f.email().status === 'done');
+  assert.equal(f.email().result.archiveState, 'already_moved');
+  assert.equal(f.email().result.sentence, 'Already moved out of Screener before Inbox Zero archived it.');
+  assert.equal(f.email().attention, undefined);
+  assert.deepEqual(f.writes, []);
+  assert.doesNotMatch(f.logs.join('\n'), /stage=plan_archive/);
+  const events = history.read({ sessionId: input.sessionId, limit: 100 }).events;
+  assert.equal(events.find(event => event.event === 'archive_outcome').archiveState, 'already_moved');
+});
+
+test('a partial move out of the folder still needs the owner', async t => {
+  const f = fixture(t, { rows: [venueRow, { ...venueRow, emailId: 'Mvenue2' }] });
+  await f.prepare();
+  assert.equal(f.email().emailCount, 2);
+  await f.ready([]);
+  f.host.busy = true;
+  await f.deck.approve(f.decision(), f.threadId);
+  f.control.gone.add('Mvenue');
+  f.host.busy = false;
+  await f.until(() => f.email().status === 'needs_you');
+  assert.equal(f.email().result.archiveState, 'not_run');
+  assert.deepEqual(f.writes, []);
+  assert.match(f.logs.join('\n'), /stage=plan_archive reason=membership_changed/);
 });
 
 test('uncertain archive is kept for manual verification and never replayed', async t => {
@@ -192,23 +230,28 @@ test('uncertain archive is kept for manual verification and never replayed', asy
   assert.doesNotMatch(f.logs.join('\n'), /PRIVATE_BODY|SYNTHETIC_SECRET/);
 });
 
-test('a verified native reply draft admits the changed thread version, but a new received message does not', async () => {
+test('the owner’s own drafts and sent copies admit the changed thread version, but received mail does not', async () => {
   const box = { emailId: 'Mvenue', accountId: 'synthetic', mailboxIds: ['screener'], identity: 'a'.repeat(64) };
   const before = { sources: [{ ...box, version: 'b'.repeat(64) }], memberIds: ['Mvenue'] };
-  const target = { anchorId: 'Mvenue' };
-  const time = '2026-03-01T17:00:00Z';
-  const mail = reviewMail(async (method, _input, schema) => {
-    if (method === 'inboxZeroReplySource') return schema.parse({
-      source: { identity: box.identity, receivedAt: time, correspondent: 'dana@example.com' },
-    });
-    assert.equal(method, 'inboxZeroReplyTrace');
-    return schema.parse({ drafts: [{ id: 'Mdraft', subject: 'Re: Venue', receivedAt: time,
-      url: 'https://app.fastmail.com/mail/Archive/Tvenue.Mdraft' }], sent: [], incomplete: false });
+  const target = { accountId: 'synthetic', anchorId: 'Mvenue' };
+  const calls = [];
+  const mail = reviewMail(async (method, input, schema) => {
+    assert.equal(method, 'inboxZeroOwnMessages');
+    assert.equal(input.emailId, 'Mvenue');
+    calls.push(input.emailIds);
+    // Fastmail verifies these as the owner's drafts or sent copies. Mreceived is inbound mail from someone else.
+    return schema.parse({ own: input.emailIds.filter(id => ['Mdraft', 'Mforward', 'Msent'].includes(id)) });
   });
-  const after = { sources: [{ ...box, version: 'c'.repeat(64) }], memberIds: ['Mdraft', 'Mvenue'] };
-  assert.equal(await mail.archiveSource(target, before, after), true);
-  assert.equal(await mail.archiveSource(target, before, { ...after, memberIds: [...after.memberIds, 'Mnew'] }), false);
-  assert.equal(await mail.archiveSource(target, before, { ...after, sources: [{ ...box, identity: 'd'.repeat(64) }] }), false);
+  const after = memberIds => ({ sources: [{ ...box, version: 'c'.repeat(64) }], memberIds });
+  assert.equal(await mail.archiveSource(target, before, after(['Mdraft', 'Mforward', 'Mvenue'])), true);
+  // The owner sent the reply before the archive: the draft is gone and a sent copy joined.
+  assert.equal(await mail.archiveSource(target, before, after(['Msent', 'Mvenue'])), true);
+  assert.equal(await mail.archiveSource(target, before, after(['Mdraft', 'Mreceived', 'Mvenue'])), false);
+  assert.equal(await mail.archiveSource(target, before, { ...after(['Mdraft', 'Mvenue']), sources: [{ ...box, identity: 'd'.repeat(64) }] }), false);
+  assert.equal(await mail.archiveSource(target, { ...before, memberIds: ['Mold', 'Mvenue'] }, after(['Mdraft', 'Mvenue'])), false);
+  const many = Array.from({ length: 21 }, (_, index) => 'Mdraft' + index);
+  assert.equal(await mail.archiveSource(target, before, after([...many, 'Mvenue'])), false);
+  assert.deepEqual(calls, [['Mdraft', 'Mforward'], ['Msent'], ['Mdraft', 'Mreceived']]);
 });
 
 test('registration retires 005 without replay and preserves legacy paged history', async () => {

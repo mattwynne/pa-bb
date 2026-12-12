@@ -1225,19 +1225,27 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   async function archivePlan(session: Session, item: Conversation, signal: AbortSignal) {
     if (item.archiveStarted) return archiveStopped(session, item, 'dispatch_unconfirmed', item.archivedCount ?? 0);
     const mail = target(session, item);
-    let snapshot: MailSnapshot;
+    let snapshot: MailSnapshot | undefined;
     try {
       const before = item.source!;
-      if ((await members(session, item)).length !== item.emailIds.length) throw new ReviewCheckError('archive', 'membership_changed');
-      snapshot = await ports.review.readMail(mail);
-      if (!await ports.review.archiveSource(mail, before, snapshot)) throw new ReviewCheckError('archive', 'source_changed');
-      const related = await ports.review.readRelatedSnapshot(mail, snapshot);
-      if (!item.related || item.related.incomplete || related.incomplete)
-        throw new ReviewCheckError('archive', 'related_unverified');
-      const review = live(session.id);
-      if (related.matches.some(match => !item.related!.matches.some(old => old.original.id === match.original.id)) ||
-          candidates(review, item).some(match => !item.candidateIds?.includes(match.emailId)))
-        throw new ReviewCheckError('archive', 'related_changed');
+      const present = await members(session, item);
+      if (!present.length) {
+        // Every reviewed email left the folder another way. Done only if nothing in this conversation remains there.
+        const { rows } = await reviewCheck('conversation_membership', () =>
+          ports.conversation(session.mailbox, new Date().toISOString(), item.conversationId, signal), item.emailIds[0]);
+        if (rows.length) throw new ReviewCheckError('archive', 'membership_changed');
+      } else if (present.length !== item.emailIds.length) throw new ReviewCheckError('archive', 'membership_changed');
+      else {
+        snapshot = await ports.review.readMail(mail);
+        if (!await ports.review.archiveSource(mail, before, snapshot)) throw new ReviewCheckError('archive', 'source_changed');
+        const related = await ports.review.readRelatedSnapshot(mail, snapshot);
+        if (!item.related || item.related.incomplete || related.incomplete)
+          throw new ReviewCheckError('archive', 'related_unverified');
+        const review = live(session.id);
+        if (related.matches.some(match => !item.related!.matches.some(old => old.original.id === match.original.id)) ||
+            candidates(review, item).some(match => !item.candidateIds?.includes(match.emailId)))
+          throw new ReviewCheckError('archive', 'related_changed');
+      }
       // Recheck Checklist and the host after the provider reads. New work or a newly opened interaction must settle.
       const latest = await readPlan(item.threadId!);
       const host = await ports.state(item.threadId!);
@@ -1249,6 +1257,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       return;
     }
     signal.throwIfAborted();
+    if (!snapshot) {
+      const folder = session.folder.split('/').at(-1) || session.folder;
+      return edit(session.id, item.conversationId, row => finished(row, 'already_moved',
+        `Already moved out of ${folder} before Inbox Zero archived it.`));
+    }
     item = edit(session.id, item.conversationId, row => { row.archiveStarted = true; return row; });
     let count = 0;
     for (const row of snapshot.sources) {

@@ -21,6 +21,7 @@ const pkg = fileURLToPath(new URL('../', import.meta.url));
 const accountId = 'u12345678';
 const subject = 'Spring workshop venue';
 const otherSubject = 'March venue newsletter';
+const movedSubject = 'Venue deposit receipt';
 const revised = [venue[0], 'Add the deposit call and reply reminder to Spring workshop venue.', venue[2]];
 const argument = name => process.argv[process.argv.indexOf(name) + 1];
 
@@ -149,6 +150,7 @@ async function renderedReview() {
   const prepare = join(root, 'prepare');
   const drift = join(root, 'drift');
   const needsOwner = join(root, 'needs-owner');
+  const moved = join(root, 'moved');
   await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
   const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
     ...(process.env.npm_config_cache ? { npm_config_cache: process.env.npm_config_cache } : {}), BB_SERVER_PORT: String(port),
@@ -174,14 +176,18 @@ async function renderedReview() {
     await writeFile(join(directory, 'server.js'), `
 import { z } from 'zod';
 import { appendFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const effect = operation => appendFile(${JSON.stringify(effects)}, JSON.stringify(operation) + '\\n');
 const accountId = ${JSON.stringify(accountId)};
 const rows = [{ emailId: 'Mvenue', conversationId: 'Tvenue', subject: ${JSON.stringify(subject)} },
-  { emailId: 'Mnews', conversationId: 'Tnews', subject: ${JSON.stringify(otherSubject)} }];
+  { emailId: 'Mnews', conversationId: 'Tnews', subject: ${JSON.stringify(otherSubject)} },
+  { emailId: 'Mmoved', conversationId: 'Tmoved', subject: ${JSON.stringify(movedSubject)} }];
 const sourceRow = id => rows.find(row => row.emailId === id);
 const archived = new Set();
+// The owner moves the receipt out of the folder in Fastmail before Review archives it.
+const gone = id => archived.has(id) || id === 'Mmoved' && existsSync(${JSON.stringify(moved)});
 const applied = [];
 let drafted = false;
 const members = id => drafted && id === 'Mvenue' ? [id, 'Mdraft'] : [id];
@@ -193,11 +199,11 @@ const source = ({ emailId }) => ({ accountId, emailId, mailboxIds: [archived.has
 const handlers = {
   inboxZeroFolders: () => ({ accountId, folders: [{ id: 'screener', path: 'Screener', inbox: false }, { id: 'empty', path: 'Empty folder', inbox: false }] }),
   inboxZeroReviewPage: ({ mailboxId }) => {
-    const eligible = mailboxId === 'empty' ? [] : rows.filter(row => !archived.has(row.emailId));
+    const eligible = mailboxId === 'empty' ? [] : rows.filter(row => !gone(row.emailId));
     return { status: 'page', state: 'fixed', total: eligible.length, rows: eligible };
   },
-  inboxZeroReviewConversation: ({ conversationId }) => ({ rows: rows.filter(row => row.conversationId === conversationId && !archived.has(row.emailId)) }),
-  inboxZeroReviewMetadata: ({ emailIds, skim }) => ({ rows: emailIds.map(sourceRow).map(row => ({ ...row, inFolder: !archived.has(row.emailId),
+  inboxZeroReviewConversation: ({ conversationId }) => ({ rows: rows.filter(row => row.conversationId === conversationId && !gone(row.emailId)) }),
+  inboxZeroReviewMetadata: ({ emailIds, skim }) => ({ rows: emailIds.map(sourceRow).map(row => ({ ...row, inFolder: !gone(row.emailId),
     ...(skim ? { skim: { subject: row.subject, receivedAt: time, sender: 'dana@example.com', preview: 'Can you confirm 14 March?' } } : {}) })) }),
   inboxZeroOriginal: input => ({ ...source(input), original: original(input.emailId), sender: 'dana@example.com' }),
   previewArchive: input => ({ ...source(input), conversationId: sourceRow(input.emailId).conversationId }),
@@ -205,8 +211,7 @@ const handlers = {
   readMailEvidence: input => ({ ...source(input), messages: [{ ...original(input.emailId), text: 'Can you confirm 14 March?' }],
     coverage: { total: 1, incomplete: false }, sender: 'dana@example.com' }),
   inboxZeroRelated: () => ({ matches: [], incomplete: false }),
-  inboxZeroReplySource: input => ({ source: { ...source(input), receivedAt: time, correspondent: 'dana@example.com' } }),
-  inboxZeroReplyTrace: () => ({ drafts: drafted ? [original('Mdraft')] : [], sent: [], incomplete: false }),
+  inboxZeroOwnMessages: input => ({ own: drafted ? input.emailIds.filter(id => id === 'Mdraft') : [] }),
   syntheticVenueEffect: async ({ stage }) => {
     if (stage !== ['project', 'action', 'draft'][applied.length]) throw new Error('Wrong plan order');
     await effect(stage);
@@ -370,9 +375,17 @@ export default bb => {
     await approve.click();
     await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tnews').status === 'done',
       'The archive-off empty plan did not reach Done');
+    await panel.getByRole('heading', { name: movedSubject }).waitFor();
+    await writeFile(moved, '');
+    assert.equal(await archive.isChecked(), true);
+    await approve.click();
+    await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tmoved').status === 'done',
+      'The receipt that already left the folder did not reach Done');
     await tab('Done').click();
     await panel.getByText('Plan complete. The email stays in the mailbox.').waitFor();
     await panel.getByText('Archived the email.').waitFor();
+    await panel.getByText('Already moved out of Screener before Inbox Zero archived it.').waitFor();
+    assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
     await screenshot('done');
     assert.deepEqual(errors, []);
     const logs = await cli('plugin', 'logs', 'inbox-zero', '-n', '40');

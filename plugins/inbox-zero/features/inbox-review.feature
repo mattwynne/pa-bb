@@ -41,3 +41,18 @@ Feature: Approve the email thread's Inbox Zero plan
     And a related message arrives before the plan has finished
     When the plan has finished
     Then Review leaves the email for the owner to check
+
+  Scenario: An email already moved out of the folder finishes as Done
+    Given a ready plan for the venue email
+    When I approve on the board with archive enabled
+    And the venue email leaves the folder before the plan has finished
+    When the plan has finished
+    Then the board records that the email had already moved
+
+  Scenario: New mail in the folder holds the approved archive after the reviewed email moved
+    Given a ready plan for the venue email
+    When I approve on the board with archive enabled
+    And the venue email leaves the folder before the plan has finished
+    And a new message in the same conversation arrives in the folder
+    When the plan has finished
+    Then Review leaves the email for the owner to check

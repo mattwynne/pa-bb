@@ -1,6 +1,6 @@
 import { After, Given, Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
-import { planFixture, venue } from '../../test/plan-fixture.mjs';
+import { planFixture, venue, venueRow } from '../../test/plan-fixture.mjs';
 
 After(async function () { await this.review?.deck.dispose(); });
 async function prepare() {
@@ -104,5 +104,17 @@ Then('Review leaves the email for the owner to check', async function () {
   const f = this.review;
   await f.until(() => f.email().status === 'needs_you');
   assert.equal(f.email().result.archiveState, 'not_run');
+  assert.deepEqual(f.writes, []);
+});
+When('the venue email leaves the folder before the plan has finished', function () { this.review.control.member = false; });
+When('a new message in the same conversation arrives in the folder', function () {
+  this.review.control.stray.push({ ...venueRow, emailId: 'Mnew' });
+});
+Then('the board records that the email had already moved', async function () {
+  const f = this.review;
+  await f.until(() => f.email().status === 'done');
+  assert.equal(f.email().result.archiveState, 'already_moved');
+  assert.match(f.email().result.sentence, /^Already moved out of Screener/);
+  assert.equal(f.email().attention, undefined);
   assert.deepEqual(f.writes, []);
 });

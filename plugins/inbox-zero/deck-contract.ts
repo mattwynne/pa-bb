@@ -54,7 +54,7 @@ const attentionThread = z.discriminatedUnion('state', [
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
 const result = z.object({
   status: z.enum(['done', 'needs_you']), sentence: z.string().max(600),
-  archiveState: z.enum(['confirmed', 'unconfirmed', 'partial', 'not_run']).optional(),
+  archiveState: z.enum(['confirmed', 'unconfirmed', 'partial', 'not_run', 'already_moved']).optional(),
   automatic: z.string().max(400).optional(),
   markedDoneAt: z.number().int().positive().optional(),
 });

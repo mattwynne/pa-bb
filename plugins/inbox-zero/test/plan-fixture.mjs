@@ -16,10 +16,11 @@ const conversationId = 'Tvenue';
 const threadId = 'thread-venue';
 const subject = 'Spring workshop venue';
 const row = { emailId, conversationId, subject };
+export const venueRow = row;
 const mail = { message: { id: emailId, subject, receivedAt: '2026-03-01T17:00:00Z',
   url: 'https://app.fastmail.com/mail/Archive/Tvenue.Mvenue?u=12345678' } };
 
-export function planFixture({ history, initial } = {}) {
+export function planFixture({ history, initial, rows = [row] } = {}) {
   let state = initial ?? { revision: 0, session: null };
   const logs = [];
   const sends = [];
@@ -29,17 +30,20 @@ export function planFixture({ history, initial } = {}) {
   const control = {
     todos: [], checklistIssue: null, summaryIssue: null, member: true, identity: 'original',
     related: [], archive: 'confirmed', spawn: true, binding: true,
+    // Reviewed emails no longer in the folder, and other conversation mail now in it.
+    gone: new Set(), stray: [],
   };
+  const inFolder = emailId => control.member && !control.gone.has(emailId);
   const store = { read: () => structuredClone(state), save(next) {
     history?.record(state.session, next.session);
     state = JSON.parse(JSON.stringify(next));
   } };
   const ports = {
     folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
-    page: async () => ({ status: 'page', state: 'fixed', total: 1, rows: [row] }),
-    conversation: async () => ({ rows: [row] }),
+    page: async () => ({ status: 'page', state: 'fixed', total: rows.length, rows }),
+    conversation: async () => ({ rows: [...rows.filter(item => inFolder(item.emailId)), ...control.stray] }),
     skim: async () => ({ rows: [] }),
-    membership: async () => [{ ...row, inFolder: control.member }],
+    membership: async (_mailbox, emailIds) => emailIds.map(id => ({ ...rows.find(item => item.emailId === id), inFolder: inFolder(id) })),
     find: async () => control.spawn ? threadId : undefined,
     parent: async () => 'review-parent',
     spawn: async () => { control.spawn = true; return threadId; },

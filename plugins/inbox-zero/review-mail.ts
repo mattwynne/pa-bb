@@ -16,9 +16,7 @@ export const evidence = source.extend({
   sender: z.email().optional(),
   bodyUnavailable: bodyUnavailable.optional(),
 });
-const replySource = z.object({ source: z.object({ identity: hash, receivedAt: original.shape.receivedAt, correspondent: z.email() }) });
-const replyMessage = mailCard.shape.message;
-const replyTrace = z.object({ drafts: z.array(replyMessage).max(10), sent: z.array(replyMessage).max(10), incomplete: z.boolean() });
+const ownMessages = z.object({ own: z.array(mailId).max(20) });
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
 type RpcInput = Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>;
 type Call = <T extends z.ZodType>(method: string, input: RpcInput, schema: T, signal?: AbortSignal) => Promise<z.output<T>>;
@@ -92,29 +90,26 @@ export function reviewMail(mail: Call) {
     return { sources, mail: metadata.mail, memberIds: [...members].sort() };
   }
 
-  async function traceReply(anchor: MailSnapshot['sources'][number]) {
-    const input = { accountId: anchor.accountId, emailId: anchor.emailId };
-    const { source: reply } = await mail('inboxZeroReplySource', input, replySource);
-    if (reply.identity !== anchor.identity) throw new ReviewCheckError('archive_freshness', 'source_mismatch');
-    return mail('inboxZeroReplyTrace', { ...input, identity: anchor.identity, since: reply.receivedAt }, replyTrace);
-  }
-
 
   async function readRelatedSnapshot(target: MailTarget, snapshot: MailSnapshot) {
     const query = snapshot.mail.message.subject.replace(/^(?:(?:re|fwd?):\s*)+/i, '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 160);
     return mail('inboxZeroRelated', { accountId: target.accountId, emailId: target.anchorId, query: query || '(no subject)' }, related);
   }
 
-  /** A native reply draft can add a thread member. Verify that every addition is a reply draft for this exact source. */
+  /**
+   * The plan's drafts, and replies or forwards the owner sends, can add conversation members.
+   * Admit only additions Fastmail verifies as the owner's own drafts or sent copies; received mail still blocks.
+   */
   async function archiveSource(target: MailTarget, before: MailSnapshot, after: MailSnapshot) {
     if (!isDeepStrictEqual(before.sources.map(({ version, ...row }) => row), after.sources.map(({ version, ...row }) => row))) return false;
     if (isDeepStrictEqual(before.sources, after.sources) && isDeepStrictEqual(before.memberIds, after.memberIds)) return true;
     const old = before.memberIds ?? [];
     const latest = after.memberIds ?? [];
     const added = latest.filter(id => !old.includes(id));
-    if (!old.length || !added.length || old.some(id => !latest.includes(id))) return false;
-    const trace = await traceReply(after.sources.find(row => row.emailId === target.anchorId)!);
-    return !trace.incomplete && added.every(id => trace.drafts.some(draft => draft.id === id));
+    if (!old.length || !added.length || added.length > 20 || old.some(id => !latest.includes(id))) return false;
+    const { own } = await reviewCheck('archive_own_messages', () => mail('inboxZeroOwnMessages',
+      { accountId: target.accountId, emailId: target.anchorId, emailIds: added }, ownMessages), target.anchorId);
+    return added.every(id => own.includes(id));
   }
 
   function archive(row: MailSnapshot['sources'][number], mailboxId: string, signal: AbortSignal) {
