@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import type { PluginPendingInteractionProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { bioRetryable } from './domain/people.ts';
@@ -37,9 +37,11 @@ export function BioForm({ draft, notSaved, onSave, onCancel }: {
   const save = useRef<HTMLButtonElement>(null);
   const sending = useRef(false);
   const locked = !!notSaved && !bioRetryable(notSaved);
-  useEffect(() => { editor.current?.focus(); }, []);
-  // After a save not saved: Save bio again where it is offered, otherwise his text, to copy.
-  useEffect(() => { if (answered) (locked ? editor : save).current?.focus(); }, [answered]);
+  const words = useId();
+  // His text when the form opens; once a save was not saved, Save bio again where it is offered, otherwise his text, to copy.
+  useEffect(() => { ((answered || notSaved) && !locked ? save : editor).current?.focus(); }, [answered]);
+  // A form that opens with an answer already in it is announced through the control that takes focus.
+  const described = !saving && notSaved ? words : undefined;
   const approved = bioText.safeParse(text).data;
 
   return <form className="gtd-person-form gtd-bio-form" onSubmit={async event => {
@@ -52,15 +54,15 @@ export function BioForm({ draft, notSaved, onSave, onCancel }: {
     finally { sending.current = false; setSaving(false); setAnswered(value => value + 1); }
   }}>
     <label>Bio draft<textarea ref={editor} value={text} maxLength={600} rows={4} disabled={saving} readOnly={locked}
-      onChange={event => setText(event.target.value)} /></label>
+      aria-describedby={described} onChange={event => setText(event.target.value)} /></label>
     <div>Sources<ul>{draft.sources.map((source, index) => <li key={index}>
       <a href={source.url} target="_blank" rel="noreferrer">{source.title} · {new URL(source.url).hostname}</a>
     </li>)}</ul></div>
     <div className="gtd-bio-actions">
-      {!locked && <button type="submit" ref={save} disabled={saving || !approved}>{saving ? 'Saving…' : 'Save bio'}</button>}
+      {!locked && <button type="submit" ref={save} aria-describedby={described} disabled={saving || !approved}>{saving ? 'Saving…' : 'Save bio'}</button>}
       <button type="button" disabled={saving} onClick={onCancel}>{locked ? 'Close' : 'Cancel'}</button>
     </div>
-    <p role="status">{!saving && notSaved ? bioSaveWords(notSaved) : ''}</p>
+    <p role="status" id={words}>{!saving && notSaved ? bioSaveWords(notSaved) : ''}</p>
     {error && <p role="alert">Could not confirm submission. Check the People note before trying again.</p>}
   </form>;
 }

@@ -172,6 +172,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
   const [bioUnconfirmed, setBioUnconfirmed] = useState(false);
   const [bioAnswer, setBioAnswer] = useState<BioSaved>();
   const draftButton = useRef<HTMLButtonElement>(null);
+  const bioStatusLine = useRef<HTMLParagraphElement>(null);
   const [results, setResults] = useState<Results>();
   const [choice, setChoice] = useState<string>();
   const [upload, setUpload] = useState<{ mime: string; base64: string }>();
@@ -207,10 +208,11 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
   }
 
   function closeDraft() {
-    // Closing an unconfirmed save keeps its receipt in view, without his text.
-    if (bioAnswer?.outcome === 'uncertain') setBioStatus(`Save unconfirmed. Check Obsidian receipt ${bioAnswer.operationId}.`);
+    // Closing an unconfirmed save keeps its receipt in view, without his text, and focus on it: Draft bio is held.
+    const unconfirmed = bioAnswer?.outcome === 'uncertain';
+    if (unconfirmed) setBioStatus(`Save unconfirmed. Check Obsidian receipt ${bioAnswer.operationId}.`);
     setDraft(undefined); setBioAnswer(undefined);
-    requestAnimationFrame(() => draftButton.current?.focus());
+    requestAnimationFrame(() => (unconfirmed ? bioStatusLine : draftButton).current?.focus());
   }
 
   /** Save his text from the open draft. A save not saved leaves the form open with his text, to save again or to copy. */
@@ -224,7 +226,11 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
     if (!alive.current) return;
     if (result.outcome === 'uncertain') setBioUnconfirmed(true);
     if (result.outcome === 'saved_locally_pending_sync') { setBioStatus(bioSaveWords(result)); closeDraft(); }
-    else setBioAnswer(result);
+    else {
+      // His text goes with the draft, so the form shows it again if the page has to reload around it.
+      setDraft(current => current && { ...current, text });
+      setBioAnswer(result);
+    }
     refresh(value => value + 1);
   }
 
@@ -310,7 +316,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
       {page.bio && <p>{page.bio}</p>}
       {draft ? <BioForm key={draft.draftId} draft={draft} notSaved={bioAnswer} onSave={saveBio} onCancel={closeDraft} />
         : <button type="button" ref={draftButton} disabled={drafting || bioUnconfirmed} onClick={() => void draftBio()}>Draft bio</button>}
-      {(drafting || bioStatus) && <p role="status">{drafting ? 'Researching public sources…' : bioStatus}</p>}
+      {(drafting || bioStatus) && <p role="status" ref={bioStatusLine} tabIndex={-1}>{drafting ? 'Researching public sources…' : bioStatus}</p>}
     </div>
     <PersonRelationships record={record} />
     {page.noteMissing && <p role="status">This person's People note is missing. GTD shows the last copy it made.</p>}

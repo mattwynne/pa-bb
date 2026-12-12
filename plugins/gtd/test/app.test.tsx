@@ -663,18 +663,19 @@ test('a long Archived list shows its newest 40 first and reveals older ones 40 a
 
 // ---- The bio form on the person page, and the tool's review form, after a save that was not saved (Plan 072) ----
 const bioPerson = { source: 'one', id: 'person-1' };
+const bioRecord = { name: 'Avery Example', initials: 'AE', version: 'a'.repeat(64), avatar: null, href: '/x', bio: 'Old bio.' };
 const bioDraftId = '11111111-1111-4111-8111-111111111111';
 const bioSources = [{ title: 'Board', url: 'https://example.org/a' }];
 /** His edits, with a space at the end he typed: the form keeps them as typed and saves them trimmed. */
 const typed = 'My edited synthetic bio. ';
 type BioReply = (input: { operationId: string; text: string; draftId: string }) => unknown;
 /** The person page with a draft open and his text typed in; `replies` answer each save in turn. */
-async function bioPage(replies: BioReply[]) {
+async function bioPage(replies: BioReply[], readPerson: () => Promise<unknown> = async () => bioRecord) {
   const saves: { operationId: string; text: string; draftId: string }[] = [];
   const pending: (() => void)[] = [];
   const panel = app.navPanels.find(p => p.path === 'people')!;
   const slot = renderSlot(panel, { subPath: recordDestination('people', bioPerson.source, bioPerson.id).subPath ?? '' }, { rpc: {
-    readPerson: async () => ({ name: 'Avery Example', initials: 'AE', version: 'a'.repeat(64), avatar: null, href: '/x', bio: 'Old bio.' }),
+    readPerson,
     readPersonPortrait: async () => null,
     listPersonRelationships: async () => ({ relationships: [] }),
     draftPersonBio: async () => ({ outcome: 'draft', draftId: bioDraftId, text: 'A synthetic draft.', sources: bioSources }),
@@ -687,6 +688,8 @@ async function bioPage(replies: BioReply[]) {
 }
 const settle = () => act(async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setTimeout(resolve, 5)); });
 const bioAnswer = (outcome: string, reason?: string): BioReply => input => ({ operationId: input.operationId, outcome, ...(reason && { reason }) });
+/** The words the focused control is described by, as a screen reader reads them on focus. */
+const described = () => document.getElementById(document.activeElement?.getAttribute('aria-describedby') ?? '')?.textContent ?? null;
 /** What the open form shows: his text, whether Save bio is offered, what Close or Cancel reads, the status words and the focus. */
 function bioShown(slot: ReturnType<typeof renderSlot>) {
   const editor = slot.queryByRole('textbox', { name: 'Bio draft' }) as HTMLTextAreaElement | null;
@@ -707,6 +710,7 @@ for (const [reason, words] of [
   fireEvent.click(slot.getByRole('button', { name: 'Save bio' }));
   await settle();
   expect(bioShown(slot)).toEqual({ text: typed, readOnly: false, save: true, dismiss: 'Cancel', status: [words], focus: 'save' });
+  expect(described()).toBe(words);
   fireEvent.click(slot.getByRole('button', { name: 'Save bio' }));
   await settle();
   expect(saves.map(({ draftId, text }) => [draftId, text])).toEqual([[bioDraftId, typed.trim()], [bioDraftId, typed.trim()]]);
@@ -745,7 +749,25 @@ for (const [name, reply] of [['uncertain', bioAnswer('uncertain')], ['a thrown c
     await settle();
     expect((slot.getByRole('button', { name: 'Draft bio' }) as HTMLButtonElement).disabled).toBe(true);
     expect(slot.getByRole('status').textContent).toBe(receipt);
+    // Draft bio is held, so focus goes to the receipt rather than being lost.
+    expect(document.activeElement).toBe(slot.getByRole('status'));
   });
+
+test('a bio save not saved keeps his text even if the person page has to load again around the form', async () => {
+  let reads = 0;
+  const { slot, saves } = await bioPage([bioAnswer('not_saved', 'busy'), bioAnswer('saved_locally_pending_sync')],
+    async () => { if (++reads === 2) throw new Error('synthetic'); return bioRecord; });
+  fireEvent.click(slot.getByRole('button', { name: 'Save bio' }));
+  await settle();
+  // The reload after the answer failed: the bio section is gone until Retry.
+  expect(slot.queryByRole('textbox', { name: 'Bio draft' })).toBeNull();
+  fireEvent.click(await slot.findByRole('button', { name: 'Retry' }));
+  await settle();
+  expect(bioShown(slot)).toMatchObject({ text: typed.trim(), readOnly: false, save: true });
+  fireEvent.click(slot.getByRole('button', { name: 'Save bio' }));
+  await settle();
+  expect(saves.map(({ draftId, text }) => [draftId, text])).toEqual([[bioDraftId, typed.trim()], [bioDraftId, typed.trim()]]);
+});
 
 test('a saved bio closes the form and says so, as before', async () => {
   const { slot, saves } = await bioPage([bioAnswer('saved_locally_pending_sync')]);
@@ -782,7 +804,9 @@ test('the tool\'s review form after a save not saved shows the text he submitted
   const operationId = '01900000-0000-7000-8000-000000000001';
   const retry = form({ operationId, outcome: 'not_saved', reason: 'busy' });
   expect(bioShown(retry.slot)).toEqual({ text: typed.trim(), readOnly: false, save: true, dismiss: 'Cancel',
-    status: ['Obsidian is busy, so the bio was not saved. Save it again in a moment.'], focus: 'text' });
+    status: ['Obsidian is busy, so the bio was not saved. Save it again in a moment.'], focus: 'save' });
+  // The form opens with the answer already in it, so it is announced through the control that has focus.
+  expect(described()).toBe('Obsidian is busy, so the bio was not saved. Save it again in a moment.');
   fireEvent.click(retry.slot.getByRole('button', { name: 'Save bio' }));
   await settle();
   expect(retry.submitted).toEqual([typed.trim()]);
@@ -791,6 +815,7 @@ test('the tool\'s review form after a save not saved shows the text he submitted
     [{ operationId, outcome: 'uncertain' }, `Save unconfirmed. Check Obsidian receipt ${operationId}. Your text is still here to copy.`]] as const) {
     const shown = form(notSaved);
     expect(bioShown(shown.slot)).toEqual({ text: typed.trim(), readOnly: true, save: false, dismiss: 'Close', status: [words], focus: 'text' });
+    expect(described()).toBe(words);
     fireEvent.submit(shown.slot.getByRole('textbox', { name: 'Bio draft' }).closest('form')!);
     fireEvent.click(shown.slot.getByRole('button', { name: 'Close' }));
     await settle();
