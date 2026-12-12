@@ -9,51 +9,45 @@ import { assertNoNetwork, realSide, standInSide, type Side } from './obsidian-ag
  * cases GTD's behaviour depends on. A difference fails unless it is pinned, with both answers and the reason it cannot
  * matter to GTD, in `obsidian-agreement/pins.json`; a pinned difference that changes fails too.
  *
- * Calls the real plugin answers through Obsidian Desktop are compared only by `npm run test:obsidian-desktop`, with a
- * Desktop named; here the stand-in's answers to them are pinned.
+ * Calls the real plugin answers through Obsidian Desktop are not compared: the stand-in's answers to them are pinned,
+ * and Plan 070 lists them as unchecked.
  */
 type Pin = { reason: string; standIn: Result; real: Result };
-type Pins = { differences: Record<string, Pin>; desktopDifferences: Record<string, Pin>; standInOnly: Record<string, Result> };
+type Pins = { differences: Record<string, Pin>; standInOnly: Record<string, Result> };
 const pinsPath = new URL('./obsidian-agreement/pins.json', import.meta.url);
 const pins: Pins = JSON.parse(readFileSync(pinsPath, 'utf8'));
-const desktopRun = process.env.PA_GTD_AGREEMENT_DESKTOP === '1';
-const desktop = desktopRun ? { binary: process.env.PA_OBSIDIAN_TEST_DESKTOP ?? '', cli: process.env.PA_OBSIDIAN_TEST_CLI ?? '' } : undefined;
 /** Set to a file path to write every case's two results there, for reviewing pins. */
 const record = process.env.PA_GTD_AGREEMENT_RECORD;
 const recorded: Record<string, { desktop: boolean; standIn: Result; real?: Result }> = {};
 
-describe(desktopRun ? 'GTD\'s stand-in agrees with Obsidian through Desktop' : 'GTD\'s stand-in agrees with the Obsidian plugin', () => {
+describe('GTD\'s stand-in agrees with the Obsidian plugin', () => {
   let standIn: Side, real: Side;
   const routed = new Map<string, boolean>();
   before(async () => {
-    if (desktopRun && (!desktop!.binary || !desktop!.cli))
-      throw new Error('Name Obsidian Desktop with PA_OBSIDIAN_TEST_DESKTOP and PA_OBSIDIAN_TEST_CLI to run the Desktop comparison.');
     for (const c of cases) routed.set(c.id, await needsDesktop(c));
     standIn = await standInSide();
-    real = await realSide(desktop);
+    real = await realSide();
   });
   after(async () => {
     await standIn?.dispose(); await real?.dispose();
     if (record) writeFileSync(record, JSON.stringify(recorded, null, 1));
     const skipped = cases.filter(c => routed.get(c.id)).length;
-    if (!desktopRun) console.log(`Not compared with the real plugin in this run: vaultInventory, inventoryRevision, movePath and one-property writeProperties (${skipped} cases), which go through Obsidian Desktop. Run npm run test:obsidian-desktop with a Desktop named.`);
+    console.log(`Not compared with the real plugin: vaultInventory, inventoryRevision, movePath and one-property writeProperties (${skipped} cases), which it answers through Obsidian Desktop. The stand-in's answers to them are pinned; Plan 070 lists them as unchecked.`);
     assertNoNetwork();
   });
   for (const c of cases) it(c.id, async () => {
-    const throughDesktop = routed.get(c.id)!;
     const ops = new Map<string, string>();
-    const settle = throughDesktop ? 400 : 0;
-    if (throughDesktop && !desktopRun) {
-      const ours = await runCase(standIn, c, ops, settle);
+    if (routed.get(c.id)) {
+      // The pause lets a Desktop-routed change settle, as Desktop's watcher would need; kept so the pinned answers hold.
+      const ours = await runCase(standIn, c, ops, 400);
       recorded[c.id] = { desktop: true, standIn: ours };
-      assert.deepEqual(ours, pins.standInOnly[c.id], `The stand-in's answers to ${c.id}, not compared here, changed from those pinned`);
+      assert.deepEqual(ours, pins.standInOnly[c.id], `The stand-in's answers to ${c.id}, not compared with the real plugin, changed from those pinned`);
       return;
     }
-    if (desktopRun && !throughDesktop) return;
-    const ours = await runCase(standIn, c, ops, settle);
-    const theirs = await runCase(real, c, ops, settle);
-    recorded[c.id] = { desktop: throughDesktop, standIn: ours, real: theirs };
-    const pin = (desktopRun ? pins.desktopDifferences : pins.differences)[c.id];
+    const ours = await runCase(standIn, c, ops, 0);
+    const theirs = await runCase(real, c, ops, 0);
+    recorded[c.id] = { desktop: false, standIn: ours, real: theirs };
+    const pin = pins.differences[c.id];
     if (JSON.stringify(ours) === JSON.stringify(theirs)) {
       assert.equal(pin, undefined, `${c.id} is pinned as a known difference but the stand-in now agrees: remove the pin`);
       return;

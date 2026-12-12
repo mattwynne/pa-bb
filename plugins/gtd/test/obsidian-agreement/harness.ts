@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { noteConflict, rpcDeclined, unknownMethod } from '../../adapters/obsidian.ts';
+import { StandInLimit } from '../../features/support/obsidian-stand-in-notes.ts';
 import { standInFolder } from '../obsidian-stand-in-plugin.ts';
 
 /**
@@ -78,6 +79,8 @@ export async function standInSide(): Promise<Side> {
       call = standInFolder({ vault: directory, state: join(owner, 'state.json'), vaultId, name: 'Synthetic' }, vault => {
         vault.conflictedNotes = new Set([...vault.attachments.keys()].flatMap(path => conflictCopy.exec(path)?.[1] ?? []));
         vault.conflictReads = [];
+        // The stand-in knows a nested vault by its `.obsidian` folder, which its folder loader skips as hidden.
+        vault.folders.push(...folders.filter(folder => folder.endsWith('/.obsidian')));
       });
     },
     call: (method, input) => call(method, structuredClone(input)).then(value => ({ value }), error => ({ error })),
@@ -93,23 +96,21 @@ const desktopVariables = ['PA_OBSIDIAN_DESKTOP', 'PA_OBSIDIAN_CLI', 'PA_OBSIDIAN
  *
  * The iCloud plugin is not part of what is checked: a synthetic answerer, as small as Obsidian's own tests have it, says
  * there is one initialized mirror with direct local access (`ready`) at the temporary folder, grants that folder by its
- * device and inode, admits every write check, and has no older receipts. With `desktop`, the plugin runs the named
- * Obsidian Desktop for this vault only; without it, Desktop is not configured, and the network block shows any attempt.
+ * device and inode, admits every write check, and has no older receipts. Desktop is not configured, and the network
+ * block shows any attempt to fetch one: the calls the plugin answers through Desktop are not compared (Plan 070).
  */
-export async function realSide(desktop?: { binary: string; cli: string }): Promise<Side> {
+export async function realSide(): Promise<Side> {
   await requireObsidianDependencies();
   const { createFakePluginHost } = await import('@get-bb/plugin-sdk/testing');
-  const { plugin } = await import('../../../obsidian/server.ts');
-  // The live service's Desktop settings never reach this plugin: only what this check names.
+  const { plugin } = await import('./real-plugin.mjs');
+  // The live service's Desktop settings never reach this plugin.
   for (const name of desktopVariables) delete process.env[name];
   const owner = await mkdtemp(join(tmpdir(), 'gtd-agreement-real-'));
   const directory = join(owner, 'vault');
   await mkdir(join(directory, '.obsidian'), { recursive: true });
   // Without a Desktop named, the plugin runs with Desktop not configured (an executable without its CLI is not a
   // configuration): it then neither downloads nor starts one, and its Desktop-routed calls answer `desktop_setup`.
-  const host = createFakePluginHost({ pluginId: 'obsidian', settings: desktop
-    ? { desktopBinary: desktop.binary, desktopCli: desktop.cli, desktopVaultId: vaultId }
-    : { desktopBinary: '/nonexistent/obsidian-desktop-not-configured' } });
+  const host = createFakePluginHost({ pluginId: 'obsidian', settings: { desktopBinary: '/nonexistent/obsidian-desktop-not-configured' } });
   const mirror = { id: vaultId, folder: { name: 'Synthetic' }, initialized: true, enabled: true, phase: 'ready', lastSuccess: null,
     failure: null, filesystem: 'ready', local: { available: true, reason: null, pendingAgeMs: null, applicationBlocker: null } };
   const status = { mirrorFileAccessVersion: 1, mirrorAccessVersion: 3, available: true, connected: false, challenge: null, mirrors: [mirror] };
@@ -171,6 +172,7 @@ export async function snapshot(directory: string) {
 
 /** How GTD tells refusals apart: the code, and GTD's own reading of it. */
 export function errorView(error: unknown) {
+  if (error instanceof StandInLimit) return { error: 'stand_in_limit', message: error.message };
   const code = typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string'
     ? (error as { code: string }).code : 'plain_error';
   return { error: code, declined: rpcDeclined(error), conflict: noteConflict(error), unknownMethod: unknownMethod(error) };

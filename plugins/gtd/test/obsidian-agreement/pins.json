@@ -1,1 +1,768 @@
-{"differences":{},"desktopDifferences":{},"standInOnly":{}}
+{
+ "differences": {
+  "properties-limit-multi-line": {
+   "reason": "A form the stand-in does not model. Any scenario that meets it fails outright with a StandInLimit naming the form; it never reaches GTD as an Obsidian answer. The real plugin's answer is kept beside it for whoever extends the stand-in.",
+   "standIn": {
+    "steps": [
+     {
+      "noteEvidence": {
+       "error": "stand_in_limit",
+       "message": "The stand-in Obsidian does not model a value continued over several lines: extend features/support/obsidian-stand-in-notes.ts, with an agreement case (Plan 070)"
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\nnote: one\n  two\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+     }
+    }
+   },
+   "real": {
+    "steps": [
+     {
+      "noteEvidence": {
+       "hash": "d9442d214a24a3d2c1efa543ef07b4e2389c60b939b88359fd547a89239814dc",
+       "properties": {
+        "id": "project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d",
+        "note": "one two"
+       },
+       "receipt": null
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\nnote: one\n  two\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+     }
+    }
+   }
+  },
+  "properties-limit-anchor": {
+   "reason": "A form the stand-in does not model. Any scenario that meets it fails outright with a StandInLimit naming the form; it never reaches GTD as an Obsidian answer. The real plugin's answer is kept beside it for whoever extends the stand-in.",
+   "standIn": {
+    "steps": [
+     {
+      "noteEvidence": {
+       "error": "stand_in_limit",
+       "message": "The stand-in Obsidian does not model a YAML anchor, alias, tag, block scalar or reserved indicator: extend features/support/obsidian-stand-in-notes.ts, with an agreement case (Plan 070)"
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\na: &x one\nb: *x\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+     }
+    }
+   },
+   "real": {
+    "steps": [
+     {
+      "noteEvidence": {
+       "error": "handler_error",
+       "declined": true,
+       "conflict": false,
+       "unknownMethod": false
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\na: &x one\nb: *x\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+     }
+    }
+   }
+  },
+  "properties-limit-block-scalar": {
+   "reason": "A form the stand-in does not model. Any scenario that meets it fails outright with a StandInLimit naming the form; it never reaches GTD as an Obsidian answer. The real plugin's answer is kept beside it for whoever extends the stand-in.",
+   "standIn": {
+    "steps": [
+     {
+      "noteEvidence": {
+       "error": "stand_in_limit",
+       "message": "The stand-in Obsidian does not model a value continued over several lines: extend features/support/obsidian-stand-in-notes.ts, with an agreement case (Plan 070)"
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\nnote: |\n  one\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+     }
+    }
+   },
+   "real": {
+    "steps": [
+     {
+      "noteEvidence": {
+       "hash": "0c3ae3bba14b314d901c9c6e73ced48e883c2549ae7a27fed68995fb0dfb3578",
+       "properties": {
+        "id": "project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d",
+        "note": "one\n"
+       },
+       "receipt": null
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\nnote: |\n  one\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+     }
+    }
+   }
+  },
+  "todo-limit-comment": {
+   "reason": "A form the stand-in does not model. Any scenario that meets it fails outright with a StandInLimit naming the form; it never reaches GTD as an Obsidian answer. The real plugin's answer is kept beside it for whoever extends the stand-in.",
+   "standIn": {
+    "steps": [
+     {
+      "noteEvidence": {
+       "error": "stand_in_limit",
+       "message": "The stand-in Obsidian does not model an Obsidian %% comment: extend features/support/obsidian-stand-in-notes.ts, with an agreement case (Plan 070)"
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n%% hidden %%\n- [ ] One\n"
+     }
+    }
+   },
+   "real": {
+    "steps": [
+     {
+      "noteEvidence": {
+       "hash": "cb650a948921d60cad892bfbb4ab0bf4c192aad4f0e96a520d9f0f0dfd80873a",
+       "properties": {
+        "id": "project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d"
+       },
+       "receipt": null,
+       "section": "%% hidden %%\n- [ ] One",
+       "sectionNewline": "\n"
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n%% hidden %%\n- [ ] One\n"
+     }
+    }
+   }
+  },
+  "todo-limit-html": {
+   "reason": "A form the stand-in does not model. Any scenario that meets it fails outright with a StandInLimit naming the form; it never reaches GTD as an Obsidian answer. The real plugin's answer is kept beside it for whoever extends the stand-in.",
+   "standIn": {
+    "steps": [
+     {
+      "noteEvidence": {
+       "error": "stand_in_limit",
+       "message": "The stand-in Obsidian does not model HTML in a note it reads sections of: extend features/support/obsidian-stand-in-notes.ts, with an agreement case (Plan 070)"
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n<div>\n\n- [ ] One\n\n</div>\n"
+     }
+    }
+   },
+   "real": {
+    "steps": [
+     {
+      "noteEvidence": {
+       "hash": "33913e88f374989e1e2b7b84561dbe7bf9c5149cd26ac156f8eeb8f89836dd9c",
+       "properties": {
+        "id": "project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d"
+       },
+       "receipt": null,
+       "section": "<div>\n\n- [ ] One\n\n</div>",
+       "sectionNewline": "\n"
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n<div>\n\n- [ ] One\n\n</div>\n"
+     }
+    }
+   }
+  },
+  "replay-after-save": {
+   "reason": "The stand-in answers a replay of an already-saved change with not_saved/changed; the real plugin refuses it (declined). GTD replays only after noteSaveReceipt answers that the change is absent (todo delivery's settle step), so it never replays a change Obsidian has saved, and both answers leave the change for the next look.",
+   "standIn": {
+    "steps": [
+     {
+      "writeNoteSection": {
+       "operationIdEchoed": true,
+       "outcome": "saved_locally_pending_sync"
+      }
+     },
+     {
+      "replayLocalMutation": {
+       "operationIdEchoed": true,
+       "outcome": "not_saved",
+       "reason": "changed"
+      }
+     },
+     {
+      "noteSaveReceipt": {
+       "outcome": "saved_locally_pending_sync",
+       "hash": "9b250fe83323fe742707a5d160c5deaafd371035c3bae61702e1078fd6334dd2",
+       "previousHash": "af8cafadd67b79af2cd4e025e224292363025a63d677d57e197891d579cd75c6"
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n- [ ] Saved\n\n"
+     }
+    }
+   },
+   "real": {
+    "steps": [
+     {
+      "writeNoteSection": {
+       "operationIdEchoed": true,
+       "outcome": "saved_locally_pending_sync"
+      }
+     },
+     {
+      "replayLocalMutation": {
+       "error": "handler_error",
+       "declined": true,
+       "conflict": false,
+       "unknownMethod": false
+      }
+     },
+     {
+      "noteSaveReceipt": {
+       "outcome": "saved_locally_pending_sync",
+       "hash": "9b250fe83323fe742707a5d160c5deaafd371035c3bae61702e1078fd6334dd2",
+       "previousHash": "af8cafadd67b79af2cd4e025e224292363025a63d677d57e197891d579cd75c6"
+      }
+     }
+    ],
+    "disk": {
+     "folders": [
+      "Projects"
+     ],
+     "files": {
+      "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n- [ ] Saved\n\n"
+     }
+    }
+   }
+  }
+ },
+ "standInOnly": {
+  "properties-one": {
+   "steps": [
+    {
+     "writeProperties": {
+      "operationIdEchoed": true,
+      "outcome": "saved_locally_pending_sync"
+     }
+    },
+    {
+     "noteEvidence": {
+      "hash": "2cd239e1247be755fffeb13ca44433a7ae15e91973c05269bcefefc3d4806e41",
+      "properties": {
+       "id": "project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d",
+       "area": "[[Areas/Garden]]"
+      },
+      "receipt": null
+     }
+    }
+   ],
+   "disk": {
+    "folders": [
+     "Projects"
+    ],
+    "files": {
+     "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\narea: \"[[Areas/Garden]]\"\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+    }
+   }
+  },
+  "move-note": {
+   "steps": [
+    {
+     "movePath": {
+      "operationIdEchoed": true,
+      "outcome": "moved_locally_pending_sync"
+     }
+    },
+    {
+     "noteEvidence": {
+      "hash": "af8cafadd67b79af2cd4e025e224292363025a63d677d57e197891d579cd75c6",
+      "properties": {
+       "id": "project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d"
+      },
+      "receipt": null
+     }
+    }
+   ],
+   "disk": {
+    "folders": [
+     "Areas",
+     "People",
+     "Projects",
+     "Projects/Deferred",
+     "Projects/Done",
+     "Projects/Someday"
+    ],
+    "files": {
+     "Projects/Done/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+    }
+   }
+  },
+  "move-note-destination-exists": {
+   "steps": [
+    {
+     "movePath": {
+      "operationIdEchoed": true,
+      "outcome": "not_moved"
+     }
+    }
+   ],
+   "disk": {
+    "folders": [
+     "Areas",
+     "People",
+     "Projects",
+     "Projects/Deferred",
+     "Projects/Done",
+     "Projects/Someday"
+    ],
+    "files": {
+     "Projects/Done/Plan: Q3.md": "## TODO\n",
+     "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+    }
+   }
+  },
+  "move-note-stale": {
+   "steps": [
+    {
+     "movePath": {
+      "operationIdEchoed": true,
+      "outcome": "not_moved"
+     }
+    }
+   ],
+   "disk": {
+    "folders": [
+     "Areas",
+     "People",
+     "Projects",
+     "Projects/Deferred",
+     "Projects/Done",
+     "Projects/Someday"
+    ],
+    "files": {
+     "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+    }
+   }
+  },
+  "move-folder": {
+   "steps": [
+    {
+     "movePath": {
+      "operationIdEchoed": true,
+      "outcome": "moved_locally_pending_sync"
+     }
+    }
+   ],
+   "disk": {
+    "folders": [
+     "Areas",
+     "Areas/Home",
+     "Areas/Ops: Home",
+     "People",
+     "Projects",
+     "Projects/Deferred",
+     "Projects/Done",
+     "Projects/Someday"
+    ],
+    "files": {
+     "Areas/Home/Ops: Home.md": "## TODO\n"
+    }
+   }
+  },
+  "move-folder-destination-exists": {
+   "steps": [
+    {
+     "movePath": {
+      "operationIdEchoed": true,
+      "outcome": "not_moved"
+     }
+    }
+   ],
+   "disk": {
+    "folders": [
+     "Areas",
+     "Areas/Home",
+     "Areas/Ops: Home",
+     "People",
+     "Projects",
+     "Projects/Deferred",
+     "Projects/Done",
+     "Projects/Someday"
+    ],
+    "files": {
+     "Areas/Ops: Home/Ops: Home.md": "## TODO\n"
+    }
+   }
+  },
+  "inventory-nested": {
+   "steps": [
+    {
+     "vaultInventory": {
+      "source": {
+       "vaultId": "vault",
+       "name": "Synthetic",
+       "cloudConnected": false,
+       "enabled": true,
+       "phase": "idle",
+       "lastSuccess": null,
+       "failure": null
+      },
+      "incomplete": false,
+      "folders": [
+       "Areas",
+       "Areas/Garden",
+       "People",
+       "Projects",
+       "Projects/Deferred",
+       "Projects/Done",
+       "Projects/Own folder",
+       "Projects/Own folder/Deep",
+       "Projects/Plan: Q3",
+       "Projects/Someday"
+      ],
+      "notes": [
+       {
+        "path": "Areas/Garden/Beds.md",
+        "properties": {
+         "area": "x"
+        },
+        "malformed": false
+       },
+       {
+        "path": "Areas/Ops: Home.md",
+        "properties": {},
+        "malformed": false
+       },
+       {
+        "path": "People/Alex Example.md",
+        "properties": {},
+        "malformed": false
+       },
+       {
+        "path": "Projects/Broken.md",
+        "properties": {},
+        "malformed": true
+       },
+       {
+        "path": "Projects/Own folder/Deep/Deeper.md",
+        "properties": {},
+        "malformed": false
+       },
+       {
+        "path": "Projects/Plan: Q3.md",
+        "properties": {},
+        "malformed": false
+       },
+       {
+        "path": "Projects/Plan: Q3/Supporting.md",
+        "properties": {},
+        "malformed": false
+       }
+      ]
+     }
+    },
+    {
+     "vaultInventory": {
+      "source": {
+       "vaultId": "vault",
+       "name": "Synthetic",
+       "cloudConnected": false,
+       "enabled": true,
+       "phase": "idle",
+       "lastSuccess": null,
+       "failure": null
+      },
+      "incomplete": false,
+      "folders": [
+       "Projects",
+       "Projects/Deferred",
+       "Projects/Done",
+       "Projects/Own folder",
+       "Projects/Own folder/Deep",
+       "Projects/Plan: Q3",
+       "Projects/Someday"
+      ],
+      "notes": [
+       {
+        "path": "Projects/Broken.md",
+        "properties": {},
+        "malformed": true
+       },
+       {
+        "path": "Projects/Own folder/Deep/Deeper.md",
+        "properties": {
+         "id": "deep"
+        },
+        "malformed": false
+       },
+       {
+        "path": "Projects/Plan: Q3.md",
+        "properties": {
+         "id": "project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d"
+        },
+        "malformed": false
+       },
+       {
+        "path": "Projects/Plan: Q3/Supporting.md",
+        "properties": {
+         "id": "x"
+        },
+        "malformed": false
+       }
+      ]
+     }
+    },
+    {
+     "vaultInventory": {
+      "source": {
+       "vaultId": "vault",
+       "name": "Synthetic",
+       "cloudConnected": false,
+       "enabled": true,
+       "phase": "idle",
+       "lastSuccess": null,
+       "failure": null
+      },
+      "incomplete": false,
+      "folders": [
+       "Areas",
+       "Areas/Garden"
+      ],
+      "notes": [
+       {
+        "path": "Areas/Garden/Beds.md",
+        "properties": {},
+        "malformed": false
+       },
+       {
+        "path": "Areas/Ops: Home.md",
+        "properties": {
+         "id": "area-1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f"
+        },
+        "malformed": false
+       }
+      ]
+     }
+    },
+    {
+     "vaultInventory": {
+      "source": {
+       "vaultId": "vault",
+       "name": "Synthetic",
+       "cloudConnected": false,
+       "enabled": true,
+       "phase": "idle",
+       "lastSuccess": null,
+       "failure": null
+      },
+      "incomplete": false,
+      "folders": [
+       "People"
+      ],
+      "notes": [
+       {
+        "path": "People/Alex Example.md",
+        "properties": {
+         "id": "person-1",
+         "contact_id": 42
+        },
+        "malformed": false
+       }
+      ]
+     }
+    },
+    {
+     "vaultInventory": {
+      "source": {
+       "vaultId": "vault",
+       "name": "Synthetic",
+       "cloudConnected": false,
+       "enabled": true,
+       "phase": "idle",
+       "lastSuccess": null,
+       "failure": null
+      },
+      "incomplete": false,
+      "folders": [],
+      "notes": []
+     }
+    }
+   ],
+   "disk": {
+    "folders": [
+     "Areas",
+     "Areas/Garden",
+     "People",
+     "Projects",
+     "Projects/Deferred",
+     "Projects/Done",
+     "Projects/Own folder",
+     "Projects/Own folder/Deep",
+     "Projects/Plan: Q3",
+     "Projects/Someday"
+    ],
+    "files": {
+     "Areas/Garden/Beds.md": "---\narea: x\n---\n",
+     "Areas/Ops: Home.md": "---\nid: area-1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f\n---\n",
+     "People/Alex Example.md": "---\nid: person-1\ncontact_id: 42\n---\n",
+     "Projects/Broken.md": "---\nid: [x\n---\n",
+     "Projects/Own folder/Deep/Deeper.md": "---\nid: deep\n---\n",
+     "Projects/Plan: Q3/Supporting.md": "---\nid: x\n---\n",
+     "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n",
+     "Projects/notes.txt": "sha256:e3ba549f277972ada12bb20c08fc4594a7c28ebf4760a859685862fd85280960"
+    }
+   }
+  },
+  "inventory-conflicts": {
+   "steps": [
+    {
+     "vaultInventory": {
+      "source": {
+       "vaultId": "vault",
+       "name": "Synthetic",
+       "cloudConnected": false,
+       "enabled": true,
+       "phase": "idle",
+       "lastSuccess": null,
+       "failure": null
+      },
+      "incomplete": false,
+      "folders": [
+       "Areas",
+       "Projects",
+       "Projects/Deferred",
+       "Projects/Done",
+       "Projects/Someday"
+      ],
+      "notes": [
+       {
+        "path": "Projects/Plan: Q3.md",
+        "properties": {
+         "id": "project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d"
+        },
+        "malformed": false
+       }
+      ]
+     }
+    }
+   ],
+   "disk": {
+    "folders": [
+     "Areas",
+     "People",
+     "Projects",
+     "Projects/Deferred",
+     "Projects/Done",
+     "Projects/Someday"
+    ],
+    "files": {
+     "Areas/Ops: Home.md.icloud-conflict1": "## TODO\n",
+     "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n",
+     "Projects/Plan: Q3.md.icloud-conflict1": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n- [ ] Call the plumber\n- [ ] Book a room\n"
+    }
+   }
+  },
+  "counter-edit-behind-obsidian": {
+   "steps": [
+    {
+     "inventoryRevision": {
+      "counter": "answered"
+     }
+    },
+    {
+     "inventoryRevision": {
+      "counter": "unchanged"
+     }
+    },
+    {
+     "inventoryRevision": {
+      "counter": "unchanged"
+     }
+    },
+    {
+     "inventoryRevision": {
+      "counter": "unchanged"
+     }
+    },
+    {
+     "inventoryRevision": {
+      "counter": "unchanged"
+     }
+    },
+    {
+     "inventoryRevision": {
+      "counter": "unchanged"
+     }
+    },
+    {
+     "inventoryRevision": {
+      "counter": "unchanged"
+     }
+    }
+   ],
+   "disk": {
+    "folders": [
+     "Areas",
+     "Elsewhere",
+     "People",
+     "Projects",
+     "Projects/Deferred",
+     "Projects/Done",
+     "Projects/Someday"
+    ],
+    "files": {
+     "Elsewhere/Other.md": "changed",
+     "Projects/Plan: Q3.md": "---\nid: project-0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d\n---\n\n## TODO\n\n- [ ] Edited on the phone\n"
+    }
+   }
+  }
+ }
+}

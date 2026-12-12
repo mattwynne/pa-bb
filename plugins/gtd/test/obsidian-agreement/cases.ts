@@ -16,7 +16,7 @@ export type Step =
   | { remove: string[] };
 export type Case = { id: string; files?: Files; folders?: string[]; steps: Step[] };
 
-/** Calls the real plugin answers through Obsidian Desktop: compared only in the Desktop run (`npm run test:obsidian-desktop`). */
+/** Calls the real plugin answers through Obsidian Desktop: not compared; the stand-in's answers are pinned (Plan 070). */
 export function desktopRouted(step: Step) {
   if (!('call' in step)) return false;
   if (['vaultInventory', 'inventoryRevision', 'movePath'].includes(step.call)) return true;
@@ -79,6 +79,38 @@ export const cases: Case[] = [
   { id: 'evidence-colon-area-folder', files: { 'Areas/Ops: Home/Ops: Home.md': project() }, steps: [todo('Areas/Ops: Home/Ops: Home.md')] },
   { id: 'evidence-decomposed-name', files: { ['Projects/Café.md'.normalize('NFD')]: project() }, steps: [evidence('Projects/Café.md'), todo('Projects/Café.md')] },
 
+  // ---- Property forms the owner's notes hold, and the ones Obsidian refuses (Plan 070) ----
+  ...([
+    ['quoted', `area: "[[Areas/Ops: Home]]"\nname: 'It''s here'\n`],
+    ['plain', 'status: waiting on parts\nurl: https://example.com/a?b=c\n'],
+    ['block-list', 'area:\n  - "[[Areas/Garden]]"\n  - "[[Areas/Ops: Home]]"\ntags:\n- one\n- two\n'],
+    ['inline-list', 'area: ["[[Areas/Garden]]", "[[Areas/Ops: Home]]"]\ntags: [friend, family]\n'],
+    ['empty', 'area:\nperson: \naliases: []\n'],
+    ['empty-list-item', 'area:\n  -\n  - "[[Areas/Garden]]"\n'],
+    ['numbers-booleans', 'priority: 2\nweight: -1.5\nflag: true\nother: False\nnothing: null\n'],
+    ['dates', 'defer-until: 2026-12-01\ncreated: 2026-12-01T09:30:00Z\n'],
+    ['comments', '# a comment\nnote: plain words # a comment\narea: "[[Areas/Garden]]" # why\n'],
+    ['bare-link', 'area: [[Areas/Garden]]\n'],
+    ['bare-links-list', 'area: [[[Areas/Garden]], [[Areas/Ops: Home]]]\n'],
+    ['malformed-flow', 'broken: [one\n'],
+    ['malformed-quote', 'broken: "one\n'],
+    ['duplicate-key', 'area: a\narea: b\n'],
+    ['nested-colon', 'note: one: two\n'],
+    ['flow-map', 'where: {a: 1}\n'],
+    ['nested-map', 'where:\n  city: Paris\n'],
+    ['bad-date', 'created: 2026-02-30\n'],
+    ['bad-defer-date', 'defer-until: 2026-02-30\n'],
+    ['tags-not-list', 'tags: friend\n'],
+    ['unclosed-frontmatter', 'area: x\n## TODO\n'],
+  ] as const).map(([name, front]) => ({ id: `properties-form-${name}`, files: { [P]: name === 'unclosed-frontmatter' ? `---\n${front}` : project(undefined, `id: ${id}\n${front}`) },
+    steps: [evidence(P), todo(P)] })),
+  // Forms the stand-in does not model: it fails the scenario that meets one, and these pin the real plugin's answer beside it.
+  ...([
+    ['multi-line', 'note: one\n  two\n'],
+    ['anchor', 'a: &x one\nb: *x\n'],
+    ['block-scalar', 'note: |\n  one\n'],
+  ] as const).map(([name, front]) => ({ id: `properties-limit-${name}`, files: { [P]: project(undefined, `id: ${id}\n${front}`) }, steps: [evidence(P)] })),
+
   // ---- Sync conflicts, in both shapes iCloud leaves ----
   { id: 'conflict-copy-beside-note', files: { [P]: project(), [`${P}.icloud-conflict1`]: project('## TODO\n\n- [ ] Elsewhere\n') },
     steps: [evidence(P), checked(P), todo(P), read(P), task(P)] },
@@ -87,6 +119,12 @@ export const cases: Case[] = [
   { id: 'conflict-create-at-moved-aside-name', files: { [`${A}.icloud-conflict1`]: '## TODO\n' }, steps: [create(A, '## TODO\n')] },
   { id: 'conflict-write-beside-copy', files: { [P]: project(), [`${P}.icloud-conflict1`]: project('## TODO\n') },
     steps: [todoWrite(P, '- [ ] Written')] },
+  { id: 'conflict-properties-beside-copy', files: { [P]: project(), [`${P}.icloud-conflict1`]: project('## TODO\n') },
+    steps: [properties(P, { area: '[[Areas/Garden]]', priority: 3 })] },
+  { id: 'conflict-section-beside-copy', files: { [A]: '## TODO\n\n- [ ] Keep\n', [`${A}.bb-conflict1`]: '## TODO\n' },
+    steps: [sectionWrite(A, 'Standard', 'New.')] },
+  { id: 'conflict-moved-aside-writes', files: { [`${P}.icloud-conflict1`]: project(), [`${P}.icloud-conflict2`]: project('## TODO\n') },
+    steps: [todoWrite(P, '- [ ] Written'), task(P), properties(P, { area: '[[Areas/Garden]]', priority: 3 })] },
 
   // ---- The TODO section GTD reads (owner-notes.ts) ----
   { id: 'todo-plain', files: { [P]: project() }, steps: [todo(P)] },
@@ -105,6 +143,13 @@ export const cases: Case[] = [
   { id: 'todo-ends-at-level-one', files: { [P]: project('## TODO\n\n- [ ] One\n\n# Next\n\nAfter.\n') }, steps: [todo(P)] },
   { id: 'todo-fence-inside-section', files: { [P]: project('## TODO\n\n- [ ] One\n\n```\n## Not a heading\n```\n\n- [ ] Two\n') },
     steps: [todo(P), read(P)] },
+
+  { id: 'todo-heading-in-list', files: { [P]: project('- item\n  ## TODO\n- [ ] After\n') }, steps: [todo(P), read(P)] },
+  { id: 'todo-heading-in-quote', files: { [P]: project('> ## TODO\n> - [ ] Quoted\n') }, steps: [todo(P), read(P)] },
+  { id: 'todo-unclosed-fence-no-heading', files: { [P]: project('## Notes\n\n```\ncode\n') }, steps: [todo(P)] },
+  { id: 'todo-setext-heading', files: { [P]: project('TODO\n--\n\n- [ ] Setext\n') }, steps: [todo(P), read(P)] },
+  { id: 'todo-limit-comment', files: { [P]: project('## TODO\n\n%% hidden %%\n- [ ] One\n') }, steps: [todo(P)] },
+  { id: 'todo-limit-html', files: { [P]: project('## TODO\n\n<div>\n\n- [ ] One\n\n</div>\n') }, steps: [todo(P)] },
 
   // ---- Other sections the projection reads (project-obsidian.ts) ----
   { id: 'section-read-relationships', files: { [A]: '---\nid: ' + areaId + '\n---\n\n## Relationships\n\n- [[People/Alex Example]]\n\n## TODO\n' },
@@ -160,6 +205,13 @@ export const cases: Case[] = [
   { id: 'write-section-draft-with-todo', files: { [A]: '## Standard\n\nOld.\n\n## TODO\n\n- [ ] Keep\n' },
     steps: [sectionWrite(A, 'Standard', 'New.\n\n## TODO\n\n- [ ] Smuggled')] },
 
+  { id: 'write-section-after-todo-mid-note', files: { [A]: '## TODO\n\n- [ ] Keep\n\n## Notes\n\nWords.\n' },
+    steps: [sectionWrite(A, 'Standard', 'New.'), evidence(A, { requireUnconflicted: true, requiredSection: 'Standard', allowMissingSection: true })] },
+  { id: 'write-section-no-final-newline', files: { [A]: '## Notes\n\nWords.' }, steps: [sectionWrite(A, 'Standard', 'New.')] },
+  { id: 'write-section-draft-with-fence', files: { [A]: '## TODO\n\n- [ ] Keep\n' }, steps: [sectionWrite(A, 'Standard', '```\nopen fence')] },
+  { id: 'write-todo-draft-lower-heading', files: { [P]: project() }, steps: [todoWrite(P, '- [ ] One\n\n### Detail\n\nWords'), todo(P)] },
+  { id: 'write-todo-unchanged', files: { [P]: project() }, steps: [todoWrite(P, '- [ ] Call the plumber\n- [ ] Book a room'), receipt(P)] },
+
   // ---- Notes and folders GTD creates (project-obsidian.ts) ----
   { id: 'create-note', folders, steps: [create(A, `---\nid: ${areaId}\n---\n\n## TODO\n`), evidence(A)] },
   { id: 'create-note-exists', files: { [A]: '## TODO\n' }, steps: [create(A, '## Other\n')] },
@@ -179,6 +231,18 @@ export const cases: Case[] = [
   { id: 'properties-stale', files: { [P]: project() }, steps: [properties(P, { id, area: '[[A]]' }, [], true)] },
   { id: 'properties-windows-line-endings', files: { [P]: crlf(project()) }, steps: [properties(P, { area: '[[Areas/Garden]]', 'defer-until': '2026-12-01' }), todo(P)] },
   { id: 'properties-one', files: { [P]: project() }, steps: [properties(P, { area: '[[Areas/Garden]]' }), evidence(P)] },
+
+  { id: 'properties-over-block-list', files: { [P]: project(undefined, `id: ${id}\narea:\n  - "[[Areas/Garden]]"\n  - "[[Areas/Ops: Home]]"\npriority: 2\n`) },
+    steps: [properties(P, { area: '[[Areas/Garden]]', priority: 3 }), evidence(P)] },
+  { id: 'properties-remove-block-list', files: { [P]: project(undefined, `id: ${id}\narea:\n  - "[[Areas/Garden]]"\npriority: 2\n`) },
+    steps: [properties(P, { priority: 3 }, ['area']), evidence(P)] },
+  { id: 'properties-set-list', files: { [P]: project() }, steps: [properties(P, { area: ['[[Areas/Garden]]', '[[Areas/Ops: Home]]'], 'defer-until': '2026-12-01' }), evidence(P)] },
+  { id: 'properties-with-comment', files: { [P]: project(undefined, `id: ${id}\narea: "[[A]]" # filed\npriority: 2\n`) },
+    steps: [properties(P, { area: '[[Areas/Garden]]', priority: 3 }), evidence(P)] },
+  { id: 'properties-value-below-key', files: { [P]: project(undefined, `id: ${id}\narea:\n  "[[Areas/Garden]]"\npriority: 2\n`) },
+    steps: [evidence(P), properties(P, { area: '[[Areas/Ops: Home]]', priority: 3 }), evidence(P)] },
+  { id: 'properties-missing-note', steps: [properties(P, { area: '[[Areas/Garden]]', priority: 3 })] },
+  { id: 'properties-bare-link', files: { [P]: project(undefined, `id: ${id}\narea: [[A]]\n`) }, steps: [properties(P, { area: '[[Areas/Garden]]', priority: 3 })] },
 
   // ---- Moves (project-obsidian.ts), through Desktop ----
   { id: 'move-note', files: { [P]: project() }, folders, steps: [move(P, 'Projects/Done/Plan: Q3.md'), evidence('Projects/Done/Plan: Q3.md')] },
@@ -228,6 +292,20 @@ export const cases: Case[] = [
     { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person),
       operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: png.toString('base64'), source: 'https://example.com/alex' }) },
     personRead()] },
+  { id: 'person-save-avatar-then-bio', files: { [person]: '---\nname: Alex Example\n---\n\n## Bio\n\nGrows tomatoes.\n' }, steps: [
+    { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person),
+      operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: png.toString('base64') }) },
+    { call: 'savePersonBio', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person), operationId: c.op('bio'), bio: 'Keeps bees.' }) },
+    personRead()] },
+  { id: 'person-legacy-bio', files: { [person]: '---\nname: Alex Example\nbio: Old words.\n---\n' }, steps: [personRead(),
+    { call: 'savePersonBio', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person), operationId: c.op('bio'), bio: 'Keeps bees.' }) },
+    personRead()] },
+  ...([['jpeg', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 0xff, 0xd9])], ['jpeg-truncated', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46])],
+    ['gif', Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00;', 'latin1')],
+    ['webp', Buffer.concat([Buffer.from('RIFF'), Buffer.from([12, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.alloc(4)])]] as const).map(([name, bytes]) => ({
+    id: `person-save-avatar-${name}`, files: { [person]: '---\nname: Alex Example\n---\n' }, steps: [
+      { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person),
+        operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: bytes.toString('base64') }) }, personRead()] })),
   { id: 'person-save-avatar-not-an-image', files: { [person]: '---\nname: Alex Example\n---\n' }, steps: [
     { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person),
       operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: Buffer.from('not an image at all').toString('base64') }) }] },
@@ -278,7 +356,8 @@ export type Result = { steps: unknown[]; disk: Awaited<ReturnType<typeof snapsho
 export async function runCase(side: Side, c: Case, ops: Map<string, string>, settle = 0): Promise<Result> {
   await side.reset(c.files ?? {}, c.folders ?? []);
   const context: Context = {
-    hash: async path => sha(await import('node:fs/promises').then(fs => fs.readFile(`${side.directory}/${path}`))),
+    // A note that is not there has no version: GTD would send the one it last read, here a stand-in for it.
+    hash: async path => sha(await import('node:fs/promises').then(fs => fs.readFile(`${side.directory}/${path}`)).catch(() => 'no note')),
     op: name => { if (!ops.has(name)) ops.set(name, noteOperationId()); return ops.get(name)!; },
   };
   const last: { counter?: string | null } = {};
