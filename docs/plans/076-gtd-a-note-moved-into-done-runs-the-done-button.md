@@ -9,7 +9,7 @@
 **Once GTD accepts a move into Done, it runs the page's Done:** the same operation, called the same way, so every linked thread is treated as the button treats it, running ones included.
 
 - When a move into Done counts is unchanged: two looks at least a minute apart, the first kept in memory so the first pass after a reload archives nothing; the Project not already Done; no second note with the Project's ID (`duplicate_id`); the folder GTD last knew still there; GTD's later change wins; an unresolved sync conflict holds.
-- **A note back in Done after a reopen is a move like any other.** The `status_replaced` hold, its words, its count in the held-move log line and the reopen memory behind it are removed. A hold of that kind an earlier build stored is cleared when GTD starts (its hold and held text, as [plan 075](075-gtd-a-replaced-area-or-date-back-in-the-note-is-taken-in.md) did), and the note is then judged as any note in Done: the first look notices it, a look a minute later marks it Done.
+- **A note back in Done after a reopen is a move like any other.** The `status_replaced` hold, its words, its count in the held-move log line and the reopen memory behind it are removed. A reopen memory already stored is left in place, unread, until that Project's status is next written, which clears it. A hold of that kind an earlier build stored is cleared when GTD starts (its hold and held text, as [plan 075](075-gtd-a-replaced-area-or-date-back-in-the-note-is-taken-in.md) did), and the note is then judged as any note in Done: the first look notices it, a look a minute later marks it Done.
 - **GTD's own reopen still wins while its move of the note out of Done has not landed.** GTD records the folder it last put the note in. Until its move lands, that is still Done, so the note in Done is where GTD left it, not a move, and GTD keeps trying to move it. The record is in the database, so this holds across both looks and a reload.
 - **There is no page to answer,** so the outcome is logged and recorded as before: `GTD note_fields stage=projection outcome=threads_archived archived=N` (or `unconfirmed=1`) and `… outcome=taken_in field=status to=done`, with the journal's `obsidian:` request ID.
 - **The seven-day words for a move GTD replaced** now offer moving the note again, which is a later change and is taken in, for Done as for every other status: "… To make the project Done, change its status in GTD or move the note to the Done folder again." The page and `gtd_read_in_step` get them from the same function.
@@ -51,13 +51,14 @@ An old copy of a reopened Project's note, arriving late in Done from a device th
 - **It lands beside the moved note:** two notes have the Project's ID, nothing is taken from either and nothing archived.
 - **It leaves Done again before GTD's second look,** a minute after the first.
 - **Obsidian reports a sync conflict on it:** the take-in reads the note and holds it.
-- **The folder GTD last knew the note in has gone,** taken as a folder rename and held.
 
-It is not caught when the old copy ends up **alone in Done after GTD's move landed**: a late sync that replaces the move rather than adding a copy, the newer copy deleted, a restore from Obsidian's trash, iCloud's Recently Deleted or a backup, or an agent's move. After two looks a minute apart the Project is Done and every linked thread is archived, including threads linked since the reopen and running ones. Nothing is shown; only the two log lines. The way back is Reopen in GTD and unarchive in BB; a turn already interrupted stays interrupted.
+The folder-renamed guard is not among these: it holds only when the folder GTD moved the note to has itself gone, which an old copy does not cause.
+
+It is not caught when the old copy ends up **alone in Done after GTD's move landed**: a late sync that replaces the move rather than adding a copy, the newer copy deleted, a restore from Obsidian's trash, iCloud's Recently Deleted or a backup, or an agent's move. A named case of the late sync: GTD's move is only on this machine while it waits to sync, and if the iCloud mirror fails before uploading it and is rebuilt as a fresh mirror, iCloud's copy, still in Done, comes back alone. Plan 060's known gaps lead the same way: a folder of his own renamed to a Done name such as "Completed" before GTD looks, and a sync that stops part-way. After two looks a minute apart the Project is Done and every linked thread is archived, including threads linked since the reopen and running ones. Each of these now also stops running turns. Nothing is shown; only the two log lines. The way back is Reopen in GTD and unarchive in BB; a turn already interrupted stays interrupted.
 
 ## A thread archived mid-turn
 
-From BB 0.50.1's server: the SDK's archive archives the thread and everything under it at once. A turn that is running keeps running for BB's 30-second undo window. BB's clean-up of archived threads, every 10 seconds, then stops it as the Stop button does. A turn that is queued, starting or stopping is stopped at once. Unarchived within the 30 seconds, the turn carries on; after that it has been interrupted and is not resumed. The page's Done has always done this.
+From BB 0.50.1's server: the SDK's archive archives the thread and everything under it at once. A turn that is running keeps running for BB's 30-second undo window; one that ends by itself in that time is not interrupted. BB's clean-up of archived threads runs every 10 seconds, so 30 to 40 seconds after the archive it sends the turn a stop request (once, where the Stop button retries) and closes the thread's terminals. A turn that is queued, starting or stopping is stopped at once. Unarchived within the 30 seconds, the turn carries on; after that it has been interrupted and is not resumed. The archive also sends the provider its archive command and starts BB's retirement sweep: once the stopped thread no longer holds its environment, a worktree environment can be retired after its provider's grace period (five minutes by default). The page's Done has always done this.
 
 ## The cost and its bound
 
@@ -67,7 +68,7 @@ From BB 0.50.1's server: the SDK's archive archives the thread and everything un
 
 ## What the owner could notice
 
-- A note he drags into Done archives every linked thread, including one still working, which BB then stops about 30 seconds later.
+- A note he drags into Done archives every linked thread, including one still working, which BB then stops 30 to 40 seconds later; a worktree thread's environment can then be retired.
 - A note he moves back into Done after reopening the Project is marked Done a minute or two later, instead of being held.
 - The seven-day list's sentence for a replaced move offers moving the note again.
 - On his data, nothing at once: no Project was held, no note sat in Done for a Project not Done, and no Done Project had an open linked thread.
@@ -110,7 +111,18 @@ From BB 0.50.1's server: the SDK's archive archives the thread and everything un
 
 Non-test GTD source is 18,618 lines, against 18,633 at base (−15), counted as in [plan 058](058-gtd-note-area-and-defer-date-taken-in.md#size): the hold, its words, count and reopen memory removed (−12); the `leaveRunning` option removed (−4); the start-up clearing's comment (+1). The drag's call changed in place.
 
+## Review
+
+One independent read-only review (Claude Code, Opus) of the diff, the code it touches and BB 0.50.1's server. Nothing to fix in the code; the drag and the button make the same call, recognition is unchanged apart from the removed hold, and the surfaces and logs change only as declared.
+
+- **The skill's next sentence** still sends an agent to the page's **Archive linked threads** button, and says nothing of an unconfirmed archive or a thread missing from BB's open list. Left, as the skill's correction was to change only the one sentence; raised with the lead.
+- **A thread archived mid-turn** was described loosely: corrected to 30 to 40 seconds, a single stop request, terminals closed and environment retirement.
+- **What still protects him from an old copy:** the folder-renamed guard is not one, and the iCloud fresh-mirror case and plan 060's known gaps were missing. Corrected.
+- **A duplicate does not forget the first look:** left, under Found and left, since changing it would change when a move counts.
+- **A stored reopen memory** stays until the status is next written: unread, and now said so.
+
 ## Found and left
 
 - **The agent's tool still leaves other threads' running turns open,** not only its own thread and what its archive would reach. That is more than protecting the calling agent, and the owner has not been asked about it.
+- **A look that finds two notes with the Project's ID does not forget the first look.** Done alone at one look, a duplicate at the next, the newer copy deleted: the look after that marks Done without a fresh minute alone in Done. This predates the plan; before, only a deliberate drag could reach it, and now a reopened Project can too. Changing it would change when a move into Done counts, which this plan does not.
 - Plan 075's list of what protects him from an old copy still says a note back in Done after a reopen is held; this plan replaces that line.
