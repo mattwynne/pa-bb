@@ -86,7 +86,9 @@ The reviewer re-read the fixes. Its re-read found one problem: a note whose comp
 ## Found and left
 
 - **The on-request `bb gtd ownership sync`** still takes in a TODO section as it finds it. He would meet this only if he ran that command while editing a note's TODO section.
+  - *2026-12-12:* nothing ran the command, and [plan 069](069-gtd-remove-the-two-unsettled-reads.md) removes it.
 - **The readback after GTD writes a Project note's properties** (a defer date, for example) still takes in the TODO section as it finds it. He would meet this only if GTD wrote that note's properties in the seconds he was typing under its TODO.
+  - *2026-12-12:* GTD's own property writes never used this readback. They go through the projection, whose rebind already waits as this plan describes. The readback belonged to the guarded SDK's Area and defer-date writes, which nothing made, and [plan 069](069-gtd-remove-the-two-unsettled-reads.md) removes that unreachable code.
 - **A rebound owner shows as not held for a minute or two** if its TODO section is settling; the settled read holds it again if the reason remains. GTD's writes stay blocked meanwhile because the note is settling.
 - **An inventory hold waits for the next read** when a read is left to settle, as it already did when a note changed under a read.
 
