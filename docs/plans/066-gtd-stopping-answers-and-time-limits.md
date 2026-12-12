@@ -1,6 +1,6 @@
 # 066 — GTD: every door answers in words while it stops, and every call to another plugin has its own time limit
 
-**Status** · Built; review and go-live pending.
+**Status** · Live since 2026-12-11.
 
 While GTD stops for a reload or a BB restart, some doors threw instead of answering, one answered that there was nothing to see, and some kept asking outside services or refreshing GTD's copy of a person. Some calls to other plugins had no time limit of their own: if MsgVault or Obsidian stopped answering, the page or the agent waited until it gave up. This slice closes the faults [048](048-gtd-actions-and-plugin-requests-one-operation.md#known-faults-pinned-and-left), [051](051-gtd-mail-one-operation.md#known-faults-pinned-and-left) and [052](052-gtd-people-one-operation.md#known-faults-pinned-and-left) recorded, and proves the changes [051](051-gtd-mail-one-operation.md#known-faults-pinned-and-left) and [053](053-gtd-cli-and-last-handlers-one-operation.md#known-faults-pinned-and-left) left GTD taking while it stops.
 
@@ -123,4 +123,12 @@ The same reviewer re-read the fix and ran the suite on it: 355 tests passing, no
 
 ## Go-live
 
-TODO.
+Live on 2026-12-11 (Vancouver time) with one reload. Before it: no Inbox Zero review in progress, GTD quiet for over 15 minutes, a consistent backup of GTD's database, checksums of the vault's Areas, Projects, People and Contexts folders, `catalog status`, `catalog check` (156 Projects, no problems) and the in-step view (in step, no holds, no owner with unwritten Action changes). Over the next 21 minutes, more than one full rotation (173 owners, 11 minutes), with reads only:
+
+- No Project, Area or Action changed, and GTD's journal did not move. No vault file changed (660 entries, the same checksums), as expected with no unwritten changes. No BB thread's archived state changed.
+- Every job ran and none is overdue, including the hourly history job. The import runs only when needed and ran neither before nor after.
+- The in-step view and `catalog check` agree with before.
+- The log shows the same three start-up lines as earlier starts, once each, and nothing else: no warning, no time-limit line, nothing repeating.
+- A fresh agent session was offered the same 48 GTD tools, in the same order.
+- The minute's work, 25 runs before and 22 after: listings median 74 and 49 ms, projection 133 and 97 ms, TODO audit 1,658 and 1,346 ms.
+- Each minute's start, 15 minutes before and 20 after: one run skipped, the reactivation check in the minute of the reload, which stopped the old instance before that minute's run began; the new one ran the next minute. Runs started more than 3 seconds after their usual second three times: once before the reload (5.9 s) and twice after, in the minute after the reload (4.1 s) and once 18 minutes later, when both every-minute jobs started 10 s late together with no memory or processor pressure.
