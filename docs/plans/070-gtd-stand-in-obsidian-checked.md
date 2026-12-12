@@ -149,7 +149,7 @@ One difference this read found was this slice's own: the corrected stand-in refu
 
 ## Also fixed
 
-- **A Mail test depended on start-up timing.** Since GTD's every-minute delivery job was removed, the projection of the start and of the first change could finish while the test's snooze waited. Its log line then landed in the snooze's answer, which failed in some checkouts and not in others. GTD's writes were the same either way. The check now sets projection lines aside, as the same test already did for the unsnooze.
+- **Two Mail tests depended on start-up timing.** Since GTD's every-minute delivery job was removed (8136cbec), the start's projection runs on its own turns, woken by whichever call comes next. Its line could land in a check of a test's own lines, so the test failed in some checkouts and not in others. GTD's writes were the same either way. The Mail tests now set aside a projection line that completed with nothing failed; a projection held or failed is still checked.
 - **The rendered reviews' stand-in plugin** now takes the new notes module into the disposable BB, which it otherwise could not build. It now serves `replayLocalMutation` too. A review fails if GTD met a form the stand-in does not model.
 
 ## For the writer of the next story
@@ -161,8 +161,38 @@ One difference this read found was this slice's own: the corrected stand-in refu
 
 ## Review
 
-REVIEW-PLACEHOLDER
+An independent read-only review (Claude Code, Opus) checked the range against the brief's questions. It confirmed:
+- the 18 calls are exactly what GTD sends;
+- the real side is the plugin's own code, with nothing inside it mocked;
+- the Desktop routing matches the plugin's;
+- refusals are compared through GTD's own classifiers, not trivially;
+- the pins' reasons hold, and no scenario was weakened;
+- fixtures are synthetic, and no code that runs in the owner's BB changed.
+
+Its findings:
+
+1. **The stand-in refused two frontmatter forms the real plugin reads,** as ordinary refusals, not as forms it does not model: a `#` inside a quoted value or flow list, and a comment line between list items. Fixed, with five new cases, including writes over them.
+2. **This plan overstated the moved-aside conflict candidate.** Checked reads do get a conflict. Narrowed to the unchecked reads.
+3. **The comparison does not run GTD's strict reply schemas.** Not done: the schemas are private to GTD source this slice does not change, and copying them would be a copied constant. Recorded under unchecked, with the one mismatch found by reading (`busy`).
+4. **A stand-in limit did not fail a scenario whose world keeps its installation under another name.** Fixed with one record that all installations share. Node tests still fail the run rather than the test; recorded under found and left.
+
+The re-read of those fixes found nothing new. A later change, setting aside the Mail tests' projection lines, was re-read twice. The first re-read found that the filter also hid a projection held or failed. It now sets aside only a projection that completed with nothing failed.
 
 ## Proof
 
-PROOF-PLACEHOLDER
+Measured in disposable clones of the base and the final commit, in scratch jobs:
+
+| | Base | Final |
+|---|---|---|
+| `npm test` | 373 pass, 34.7 s | 522 pass (149 of them the agreement check), 38.6 s |
+| Agreement check alone | — | 149 pass, 4.6 s |
+| `npm run spec` | 469 + 72 scenarios, 115.6 s | 471 + 72 scenarios, 133.1 s |
+| `npm run test:ui` | 39 pass | 39 pass |
+| tsc | clean | clean |
+| Built `dist/server.js` (sha256) | `992c64c6…5d641be924` | `992c64c6…5d641be924`, byte-identical |
+
+Before the fix, two Mail tests failed in some checkouts and passed in others. Each now passes repeatedly in this worktree and in a separate checkout at another path.
+
+**Rendered reviews.** The stand-in's answers to the rendered reviews' setup changed (the person page's photo and bio saves), so the three reviews that use the stand-in ran on both builds in a disposable BB: `person-avatar`, `flow-history` and the mention review. Both builds passed at both widths, with identical check lines and identical result files. The final build's run also shows that the stand-in plugin builds with its new notes module, and that no review met a form the stand-in does not model.
+
+**Nothing ran against the owner's BB.** No plugin was reloaded. No vault, mirror, backup or GTD database was read or written by any check. Obsidian Desktop was not launched in this slice.
