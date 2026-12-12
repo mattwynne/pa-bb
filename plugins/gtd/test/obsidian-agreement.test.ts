@@ -26,30 +26,30 @@ const recorded: Record<string, { desktop: boolean; standIn: Result; real?: Resul
 const answers: { side: string; id: string; call: string; input: unknown; value: unknown }[] = [];
 /**
  * GTD's own checks are stricter than the Obsidian plugin's contract in five places, on purpose (Plan 071). Each is
- * named here, with the answer fields that meet it, so a reader does not "fix" it; the contract-driven check below
- * accepts them and nothing else.
+ * named here, with the answer fields that meet it and exactly what its check refuses, so a reader does not "fix" it;
+ * the contract-driven check below accepts these refusals and nothing else.
  */
 type Answer = Record<string, any>;
-const deliberate: { call: string; checks: string[]; fields: string[]; reason: string;
+const deliberate: { call: string; fields: string[]; refusals: string[]; reason: string;
   /** For a check the field-by-field variants cannot reach: an answer the contract allows that the check refuses. */
   example?: (answer: Answer, input: Answer) => Answer }[] = [
-  { call: 'noteEvidence', checks: ['noteSnapshot'], fields: ['sectionMissing', 'sectionNewline'],
+  { call: 'noteEvidence', fields: ['sectionMissing', 'sectionNewline'], refusals: ['noteSnapshot refuses (answer)'],
     reason: 'A missing TODO section is read with the line ending the plugin would write it with; the plugin always sends sectionNewline with sectionMissing.' },
-  { call: 'noteEvidence', checks: ['noteSnapshot', 'checkedSectionEvidence'], fields: ['section'],
+  { call: 'noteEvidence', fields: ['section'], refusals: ['noteSnapshot refuses section', 'checkedSectionEvidence refuses section'],
     reason: 'GTD reads a section only when it names one; the plugin always sends the section it was asked for, or refuses.' },
-  { call: 'gtdOwnershipEvidence', checks: ['areaGuardEvidence'], fields: ['areaIdentityExclusions'],
+  { call: 'gtdOwnershipEvidence', fields: ['areaIdentityExclusions'], refusals: ['areaGuardEvidence refuses areaIdentityExclusions'],
     reason: 'GTD asks for Area identity exclusions; a plugin that does not confirm them is too old to guard Area notes.' },
-  { call: 'vaultInventory', checks: ['inventorySchema'], fields: ['source'],
+  { call: 'vaultInventory', fields: ['source'], refusals: ['inventorySchema refuses source.failure'],
     reason: 'GTD keeps a source\'s phase to 64 characters and its failure to 128, as its own model does; iCloud\'s failures are short codes.',
     example: answer => ({ ...answer, source: { ...answer.source, failure: 'x'.repeat(129) } }) },
-  { call: 'replayLocalMutation', checks: ['sectionSaveResult'], fields: ['outcome'],
+  { call: 'replayLocalMutation', fields: ['outcome'], refusals: ['sectionSaveResult refuses outcome, (answer)'],
     reason: 'GTD replays only TODO sections, which never answer with a move\'s shape.',
     example: (answer, input) => ({ vaultId: input.vaultId, path: input.path, destination: 'Projects/Elsewhere.md',
       operationId: answer.operationId, outcome: 'moved_locally_pending_sync' }) },
 ];
-/** The deliberate check, if any, that a refusal of an answer differing in one field is. */
+/** The deliberate check, if any, that a refusal of an answer differing in one top-level field is: by the field and the exact refusal. */
 const known = (call: string, field: string, refusal: string) => deliberate.find(d => d.call === call &&
-  d.checks.some(check => refusal.startsWith(`${check} refuses`)) && d.fields.includes(field.split('.')[0]));
+  d.fields.includes(field) && d.refusals.includes(refusal));
 
 describe('GTD\'s stand-in agrees with the Obsidian plugin', () => {
   let standIn: Side, real: Side;
@@ -96,8 +96,10 @@ describe('GTD\'s stand-in agrees with the Obsidian plugin', () => {
     assert.ok(pin, `The stand-in differs from the real Obsidian plugin in ${c.id}:\n stand-in: ${JSON.stringify(ours)}\n real:     ${JSON.stringify(theirs)}`);
     assert.deepEqual({ standIn: ours, real: theirs }, { standIn: pin.standIn, real: pin.real }, `The known difference in ${c.id} changed`);
   }
-  // Answers the contract allows that no case met: each other choice of each enum or literal field, and each optional
-  // field left out, from an answer a side gave. GTD's checks accept them all but the deliberate five (Plan 071).
+  // Answers the contract allows that no case met, made from each answer a side gave: each other choice of each top-level
+  // enum or literal field, and each optional top-level field left out. Nested fields, null for a nullable field, other
+  // booleans and string lengths are not varied; the deliberate checks the variants cannot reach have an example each.
+  // GTD's checks accept them all but the deliberate five (Plan 071).
   it('GTD\'s own checks accept every answer the Obsidian plugin\'s contract allows, but five deliberate ones', () => {
     const refused = new Set<string>(), met = new Set<string>(), metDeliberate = new Set<(typeof deliberate)[number]>();
     for (const { call, input, value } of answers) {
@@ -113,7 +115,7 @@ describe('GTD\'s stand-in agrees with the Obsidian plugin', () => {
         const example = d.example(value as Answer, input as Answer);
         assert.ok(contract.safeParse(example).success, `The contract no longer allows the example of ${d.call} ${d.fields.join('/')}`);
         const found = refusals(call, input, example);
-        if (found.length && found.every(refusal => d.checks.some(check => refusal.startsWith(`${check} refuses`)))) metDeliberate.add(d);
+        if (found.length && found.every(refusal => d.refusals.includes(refusal))) metDeliberate.add(d);
         else refused.add(`${call} example: ${found.join('; ') || 'accepted'}`);
       }
     }
