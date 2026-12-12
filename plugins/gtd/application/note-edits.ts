@@ -231,7 +231,7 @@ export type NoteOwner = { projectId: string; generation: string; path: string };
 export function noteEdits(ports: NoteEditPorts) {
   const { fields } = ports;
   const counts = { taken_in: 0, held: 0, gtd_won: 0, stale: 0 };
-  // Take-ins of the text GTD's last write of the field replaced: how an old copy of a note come back shows afterwards.
+  // Take-ins of the text GTD's last write of the field replaced, whether an old copy of the note come back or a deliberate put-back.
   const takenBack: Record<NoteField, number> = { area: 0, defer: 0 };
   // The listed text each Project was last looked at for, so a difference that stands is not read every minute.
   const examined = new Map<string, string>();
@@ -288,9 +288,9 @@ export function noteEdits(ports: NoteEditPorts) {
               held(refused(field).reason);
               break;
             }
-            if (text === baseline.replaced) takenBack[field]++;
             settled(null);
             counts.taken_in++;
+            if (text === baseline.replaced) takenBack[field]++;
           }
         }
         // A link GTD would write differently, to the same Areas, is rewritten once in GTD's form.

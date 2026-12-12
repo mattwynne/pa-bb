@@ -134,7 +134,7 @@ test('each field hold says what clears it, and a note held for several reasons s
   assert.deepEqual([droppedWords('area', 'Budget'), droppedWords('area', ''), droppedWords('defer_date', '2027-05-01'), droppedWords('defer_date', '')], [
     'GTD replaced the Areas in the project note, Budget, because its own change came later. To keep them, put them back in the note or file the project under them in GTD.',
     'GTD wrote its Areas back into the project note after they were removed there, because its own change came later. To keep the project with no Area, remove its Areas again in the note or in GTD.',
-    'GTD replaced the defer date in the project note, 2027-05-01, because its own change came later. To keep it, put that date back in the note or defer the project to it in GTD.',
+    'GTD replaced the defer date in the project note, 2027-05-01, because its own change came later. To keep it, defer the project to it in GTD, or put it back in the note while the project is Active or Deferred and the date is still ahead.',
     'GTD wrote its defer date back into the project note after it was removed there, because its own change came later. To keep the project with no date, remove the date again in the note or change its status in GTD.']);
   assert.equal(holdWords('project', 'note', 'save_refused,area_unmatched'),
     `${holdWords('project', 'note', 'save_refused')} ${holdWords('project', 'note', 'area_unmatched')}`);

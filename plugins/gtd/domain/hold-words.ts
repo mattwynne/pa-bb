@@ -108,7 +108,7 @@ const dropped: Record<string, { label: string; words: (typed: string) => string 
   status: { label: 'Status', words: typed =>
     `GTD moved the project note out of the ${typed} folder, because its own change to the project's status came later. To make the project ${typed}, change its status in GTD.` },
   defer_date: { label: 'Defer date', words: typed => typed
-    ? `GTD replaced the defer date in the project note, ${typed}, because its own change came later. To keep it, put that date back in the note or defer the project to it in GTD.`
+    ? `GTD replaced the defer date in the project note, ${typed}, because its own change came later. To keep it, defer the project to it in GTD, or put it back in the note while the project is Active or Deferred and the date is still ahead.`
     : 'GTD wrote its defer date back into the project note after it was removed there, because its own change came later. To keep the project with no date, remove the date again in the note or change its status in GTD.' },
 };
 export const droppedWords = (field: string, typed: string) => dropped[field]?.words(typed)

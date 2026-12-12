@@ -322,6 +322,13 @@ Feature: An Area or defer date typed into a Project note is taken in
       Then "Replace the dishwasher" is filed under "Garden"
       And the out-of-step view shows nothing for "Replace the dishwasher"
 
+    Scenario: Filing the Project in GTD under the note's Area clears the notice at once, with no look
+      Given GTD has looked at the note
+      When an agent files "Replace the dishwasher" under "Budget"
+      Then "Replace the dishwasher" is filed under "Budget"
+      And its note still says "[[Budget]]"
+      And the out-of-step view shows nothing for "Replace the dishwasher"
+
     Scenario: Filing the Project in GTD afterwards writes GTD's Area to the note
       Given GTD has looked at the note
       When an agent files "Replace the dishwasher" under "Garden"
@@ -388,7 +395,7 @@ Feature: An Area or defer date typed into a Project note is taken in
       And GTD has looked at the note
       Then the out-of-step view lists the defer date typed in "Book summer camp"'s note, "2027-05-01", as replaced today, saying:
         """
-        GTD replaced the defer date in the project note, 2027-05-01, because its own change came later. To keep it, put that date back in the note or defer the project to it in GTD.
+        GTD replaced the defer date in the project note, 2027-05-01, because its own change came later. To keep it, defer the project to it in GTD, or put it back in the note while the project is Active or Deferred and the date is still ahead.
         """
 
     Scenario: The entry clears itself after seven days
