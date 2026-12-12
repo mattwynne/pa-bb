@@ -338,7 +338,7 @@ test('prefixing Project titles with an emoji', async t => {
   await a.cli('one, by note path --json', ['prefix-project-emoji', '--source', source, '--id', 'Projects/Done/Clean the gutters.md', '--json']);
   await a.cli('one, not found', ['prefix-project-emoji', '--source', source, '--id', 'project-nope']);
   await a.cli('one, aborted', ['prefix-project-emoji', '--source', source, '--id', id('Fix the gate')], { signal: AbortSignal.abort() });
-  // Today an unknown source is not refused: the ID alone names the Project.
+  // An unknown source is refused as an unknown Project, and nothing is renamed.
   await a.cli('one, unknown source --json', ['prefix-project-emoji', '--source', 'other', '--id', id('Paint the fence'), '--json']);
   await a.cli('active, limit 1', ['prefix-active-projects', '--limit', '1']);
   await a.cli('active, limit 5 --json', ['prefix-active-projects', '--limit', '5', '--json']);

@@ -1262,20 +1262,20 @@
    "logs": []
   },
   "one, unknown source --json": {
-   "exitCode": 0,
-   "stdout": "{\"state\":\"renamed\",\"id\":\"project-<id5>\"}",
+   "exitCode": 2,
+   "stdout": "{\"state\":\"blocked\",\"id\":\"project-<id5>\",\"message\":\"Exact project not found. List GTD projects for its current ID.\"}",
    "stderr": "",
    "logs": []
   },
   "active, limit 1": {
    "exitCode": 0,
-   "stdout": "renamed: \"project-<id6>\"",
+   "stdout": "renamed: \"project-<id5>\"",
    "stderr": "",
    "logs": []
   },
   "active, limit 5 --json": {
    "exitCode": 0,
-   "stdout": "{\"results\":[{\"state\":\"renamed\",\"id\":\"project-<id7>\"},{\"state\":\"renamed\",\"id\":\"project-<id8>\"}]}",
+   "stdout": "{\"results\":[{\"state\":\"renamed\",\"id\":\"project-<id6>\"},{\"state\":\"renamed\",\"id\":\"project-<id7>\"},{\"state\":\"renamed\",\"id\":\"project-<id8>\"}]}",
    "stderr": "",
    "logs": []
   },

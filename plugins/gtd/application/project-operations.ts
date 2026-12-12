@@ -34,9 +34,9 @@ export type ProjectPorts = {
 export function projectOperations(ports: ProjectPorts) {
   const { catalog, projects, areaCommands, writes } = ports;
   /** Prefix a catalog Project's title with one emoji the helper chooses. */
-  async function prefixEmoji(id: string, signal: AbortSignal) {
+  async function prefixEmoji(id: string, signal: AbortSignal, given = id) {
     const project = catalog.store.get(id);
-    if (!project) return { state: 'blocked' as const, id, message: 'Exact project not found. List GTD projects for its current ID.' };
+    if (!project) return { state: 'blocked' as const, id: given, message: 'Exact project not found. List GTD projects for its current ID.' };
     if (ports.emoji.leading(project.title)) return { state: 'skipped' as const, id };
     try {
       const emoji = await ports.emoji.choose(project.title, AbortSignal.any([signal, writes.lifetime]));
@@ -99,7 +99,8 @@ export function projectOperations(ports: ProjectPorts) {
   const prefix = (ref: Ref, signal: AbortSignal) => writes.withWrite(async () => {
     try {
       if (!catalog.scope()) return { state: 'blocked' as const, id: ref.id, message: ports.waiting() };
-      return await prefixEmoji(catalog.resolve(ref)?.project.id ?? ref.id, signal);
+      // A reference GTD does not resolve, including one naming another source, is an unknown Project.
+      return await prefixEmoji(catalog.resolve(ref)?.project.id ?? '', signal, ref.id);
     } finally { ports.invalidate(); }
   });
   return {

@@ -159,10 +159,16 @@ test('gtd_create_project_note and gtd_prefix_project_emoji answer their outcomes
 });
 
 test('the emoji tool renames and skips once a helper answers', async t => {
-  const d = await doors(i => { i.project('Projects/Example.md'); i.project('Projects/Taken.md'); }, { dependencies: { chooseEmoji: async () => '🅿️' } });
+  let asked = 0;
+  const d = await doors(i => { i.project('Projects/Example.md'); i.project('Projects/Taken.md'); }, { dependencies: { chooseEmoji: async () => { asked++; return '🅿️'; } } });
   t.after(() => d.dispose());
   const id = (title: string) => d.installation.cli('projects', '--json').then((page: any) => page.projects.find((p: any) => p.title === title).id);
   const example = await id('Example');
+  // A source GTD does not have is refused as an unknown Project, as every other door refuses it; the helper is not asked.
+  assert.deepEqual(await answer(d, d.tool('gtd_prefix_project_emoji', { source: 'other', id: example })),
+    { answer: { state: 'blocked', id: example, message: 'Exact project not found. List GTD projects for its current ID.' }, logs: [] });
+  assert.equal(asked, 0);
+  assert.equal(await id('Example'), example);
   assert.deepEqual(await answer(d, d.tool('gtd_prefix_project_emoji', { source, id: example })), { answer: { state: 'renamed', id: example }, logs: [] });
   assert.deepEqual(await answer(d, d.tool('gtd_prefix_project_emoji', { source, id: example })), { answer: { state: 'skipped', id: example }, logs: [] });
   // A prefixed title another Project already has.
