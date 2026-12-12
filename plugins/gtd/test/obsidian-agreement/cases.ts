@@ -296,6 +296,12 @@ export const cases: Case[] = [
     ({ vaultId, root: '', path: person, expectedHash: await c.hash(person), operationId: c.op('bio'), bio: 'Keeps bees.' }) }, personRead()] },
   { id: 'person-save-bio-stale', files: { [person]: '---\nname: Alex Example\n---\n' }, steps: [{ call: 'savePersonBio', input: (c: Context) =>
     ({ vaultId, root: '', path: person, expectedHash: sha('stale'), operationId: c.op('bio'), bio: 'Keeps bees.' }) }] },
+  // A second save at the version the first was made against, after the first reached the note: refused as changed, and the note
+  // keeps the first bio once (Plan 072). GTD's bio saves rest on this when he saves a draft again.
+  { id: 'person-save-bio-twice', files: { [person]: '---\nname: Alex Example\n---\n' }, steps: [
+    { call: 'savePersonBio', input: (c: Context) => ({ vaultId, root: '', path: person, expectedHash: sha('---\nname: Alex Example\n---\n'), operationId: c.op('bio'), bio: 'Keeps bees.' }) },
+    { call: 'savePersonBio', input: (c: Context) => ({ vaultId, root: '', path: person, expectedHash: sha('---\nname: Alex Example\n---\n'), operationId: c.op('bio-again'), bio: 'Keeps bees.' }) },
+    personRead()] },
   { id: 'person-save-avatar', files: { [person]: '---\nname: Alex Example\n---\n\n## Bio\n\nGrows tomatoes.\n' }, steps: [
     { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person),
       operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: png.toString('base64'), source: 'https://example.com/alex' }) },
