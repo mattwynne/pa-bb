@@ -1,0 +1,48 @@
+{
+  "title": "Intended design: Filing and People and Relationships",
+  "width": 890,
+  "height": 500,
+  "seed": 1,
+  "shapes": [
+    { "id": "email", "x": 120, "y": 66, "rx": 86, "ry": 31, "label": "Email intake" },
+    { "id": "pdf", "x": 345, "y": 66, "rx": 98, "ry": 34, "label": "Direct PDF" },
+    { "id": "filing", "x": 226, "y": 188, "rx": 92, "ry": 39, "label": "Filing", "lines": ["One filing rule"], "outline": "thick" },
+    { "id": "index", "x": 115, "y": 356, "rx": 98, "ry": 39, "label": "Document index", "lines": ["Future"] },
+    { "id": "storage", "x": 389, "y": 356, "rx": 105, "ry": 42, "label": "Storage account", "lines": ["or Obsidian vault"] },
+    { "id": "gtd", "x": 705, "y": 66, "rx": 98, "ry": 33, "label": "GTD Projects", "outline": "thick" },
+    { "id": "people", "x": 705, "y": 238, "rx": 151, "ry": 39, "label": "People and Relationships", "lines": ["Person profile"], "outline": "thick" },
+    { "id": "notes", "x": 705, "y": 356, "rx": 118, "ry": 40, "label": "Obsidian", "lines": ["People notes"] }
+  ],
+  "links": [
+    { "from": "email", "to": "filing", "style": "dashed", "arrow": "end" },
+    { "from": "pdf", "to": "filing", "style": "dashed", "arrow": "end" },
+    { "from": "filing", "to": "storage", "style": "dashed", "arrow": "end" },
+    { "from": "index", "to": "storage", "style": "dashed", "arrow": "end" },
+    { "from": "gtd", "to": "people", "via": [[556, 112], [556, 186]], "style": "dashed", "arrow": "end" },
+    { "from": "people", "to": "gtd", "via": [[851, 186], [851, 112]], "style": "dashed", "arrow": "end" },
+    { "from": "people", "to": "notes", "style": "dashed", "arrow": "end" }
+  ],
+  "notes": [
+    { "x": 386, "y": 232, "text": "Saves file or", "size": 19 },
+    { "x": 386, "y": 253, "text": "transcript note", "size": 19 },
+    { "x": 250, "y": 302, "text": "Reads links", "size": 19 },
+    { "x": 250, "y": 323, "text": "and metadata", "size": 18 },
+    { "x": 624, "y": 139, "text": "Opens Person", "size": 19 },
+    { "x": 624, "y": 161, "text": "profile", "size": 19 },
+    { "x": 774, "y": 127, "text": "Looks up active", "size": 19 },
+    { "x": 774, "y": 149, "text": "and completed", "size": 19 },
+    { "x": 774, "y": 171, "text": "Projects", "size": 19 },
+    { "x": 764, "y": 298, "text": "Draws on", "size": 19 }
+  ],
+  "key": {
+    "x": 33,
+    "y": 426,
+    "title": "Intended design",
+    "columns": 2,
+    "column_width": 390,
+    "items": [
+      { "label": "Intended dependency or lookup", "style": "dashed", "arrow": "end" },
+      { "label": "PA models", "outline": "thick" }
+    ]
+  }
+}

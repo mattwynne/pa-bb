@@ -1,0 +1,39 @@
+{
+  "title": "Contacts vision: who holds what",
+  "width": 880,
+  "height": 448,
+  "seed": 1,
+  "shapes": [
+    { "id": "agent", "x": 302, "y": 86, "rx": 82, "ry": 34, "label": "BB agent" },
+    { "id": "contacts", "x": 218, "y": 229, "rx": 103, "ry": 41, "label": "Contacts plugin", "lines": ["Provider adapters"] },
+    { "id": "books", "x": 165, "y": 365, "rx": 140, "ry": 52, "label": "Owning address books", "lines": ["Fastmail, iCloud,", "Google, or local"] },
+    { "id": "notes", "x": 504, "y": 264, "rx": 111, "ry": 39, "label": "Obsidian vault", "lines": ["Person notes"] },
+    { "id": "gtd", "x": 757, "y": 308, "rx": 84, "ry": 35, "label": "GTD" },
+    { "id": "archive", "x": 542, "y": 93, "rx": 98, "ry": 38, "label": "MsgVault", "lines": ["Communications history"] },
+    { "id": "mail", "x": 770, "y": 56, "rx": 93, "ry": 43, "label": "Email", "lines": ["and imported chats"] },
+    { "id": "linkedin", "x": 758, "y": 186, "rx": 103, "ry": 38, "label": "LinkedIn export", "lines": ["Observed identities"] }
+  ],
+  "links": [
+    { "from": "agent", "to": "contacts", "arrow": "end" },
+    { "from": "contacts", "to": "books", "arrow": "end" },
+    { "from": "agent", "to": "archive", "arrow": "end" },
+    { "from": "agent", "to": "notes", "arrow": "end" },
+    { "from": "gtd", "to": "notes", "arrow": "end" },
+    { "from": "notes", "to": "contacts", "style": "dashed", "arrow": "end" },
+    { "from": "mail", "to": "archive", "arrow": "end" },
+    { "from": "linkedin", "to": "archive", "arrow": "end" }
+  ],
+  "notes": [
+    { "x": 160, "y": 148, "text": "Find, compare, edit", "size": 19 },
+    { "x": 274, "y": 305, "text": "Read or write", "size": 19 },
+    { "x": 423, "y": 66, "text": "Look up", "size": 19 },
+    { "x": 475, "y": 164, "text": "Read or capture", "size": 19 },
+    { "x": 701, "y": 241, "text": "Read project roles", "size": 19 }
+  ],
+  "key": {
+    "x": 445,
+    "y": 356,
+    "title": "Contacts vision",
+    "items": [{ "label": "References a card", "style": "dashed", "arrow": "end" }]
+  }
+}

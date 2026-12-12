@@ -20,6 +20,7 @@
 - For any plugin UI planning, implementation, or review, load the project-local `bb-plugin-ux` skill at `.agents/skills/bb-plugin-ux/SKILL.md`. Its rendered-BB review is a delivery gate, not a passing-build substitute.
 - Every user operation available in a plugin UI must also be available to an authorized agent through a supported tool. Follow the UI and agent parity standard in `docs/ux-standards.md`.
 - Keep Docker and Ansible in sync when changing shared runtime prerequisites or version/checksum pins. Review both `Dockerfile` and `provisioning/`, extend `docker/test_dockerfile.py` to catch drift, and document intentional platform or runtime differences.
+- Use Sketch for diagrams in published documentation. Follow the [diagram workflow](CONTRIBUTING.md#diagrams-in-published-documentation).
 - Public documentation must describe portable requirements, not private deployments. Keep hostnames, private addresses, machine IDs, usernames, home paths, and personal provisioning details out of briefs, ADRs, and public references. Keep deployment notes in private infrastructure documentation.
 - For plugin backend changes and reviews, follow `docs/o11y-standards.md`; test failure diagnostics without exposing account content or credentials.
 - Once implementation passes its gates, load `.agents/skills/release-and-deploy/SKILL.md` and follow its verify, apply, commit/push and feedback steps, subject to explicit deployment/publication holds.

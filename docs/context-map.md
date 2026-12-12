@@ -28,20 +28,9 @@ GTD supports assigning Actions to an Area or project and tagging them with ordin
 
 ## Intended design
 
-Dashed arrows show intended dependencies and lookups. Each points from the context requesting information or an operation to the one supplying it.
+Thick outlines mark the PA models in this design. Dashed arrows point toward the context or system supplying the information or operation.
 
-```mermaid
-flowchart TB
-    accTitle: Intended design — Filing and People and Relationships
-    accDescr: Email intake and a directly supplied PDF use one Filing rule. Filing uses connected storage or Obsidian. A GTD Project opens the Person profile in People and Relationships. The profile looks up active and completed Projects in GTD. People and Relationships draws on Obsidian People notes. A future document index reads links and metadata from storage and Obsidian.
-    Email["Email intake"] -. "Uses the filing rule" .-> Filing["Filing"]
-    PDF["Directly supplied PDF"] -. "Uses the filing rule" .-> Filing
-    Filing -. "Saves a file or transcript note" .-> Storage["Storage account or Obsidian vault"]
-    Index["Future document index"] -. "Reads links and metadata" .-> Storage
-    GTD["GTD Projects"] -. "Opens Person profile" .-> People["People and Relationships<br/>Person profile"]
-    People -. "Looks up active and completed Projects" .-> GTD
-    People -. "Draws on" .-> Notes["Obsidian People notes"]
-```
+![Intended design. Email intake and a directly supplied PDF use one Filing rule. Filing saves to a storage account or Obsidian vault, where a future index looks up links and metadata. GTD Projects open Person profiles, which look up active and completed GTD Projects and draw on Obsidian People notes.](context-map-intended.svg)
 
 - **Filing.** Author one rule for both email intake and a directly supplied PDF. The rule identifies which document to file, its destination, and its form. For example, file an electricity bill as an original PDF in a Utilities folder, whether it arrives by email or is supplied directly. A destination could be a folder in a connected storage account such as Google Drive, iCloud Drive, or OneDrive, or a folder in an Obsidian vault for a transcript saved as a note. These are proposed destination choices. PA would own the rule, the provider or vault would hold the filed item, and adapters would handle identity, saving, and confirmation.
 - **People and Relationships.** A separate bounded context would own Person identity and relationships to the owner, including ties through organisations or communities. Plugin placement is open. One stable Person could be represented by several contact cards or addresses, such as a personal email and a work email. New contacts from Fastmail or Apple Contacts and correspondence evidence found through MsgVault could inform identity. Obsidian People notes could hold relationship knowledge. Address books would continue to own their contact details.

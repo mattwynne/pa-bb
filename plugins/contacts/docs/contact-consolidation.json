@@ -1,0 +1,17 @@
+{
+  "title": "Contacts vision: find and consolidate one person's cards",
+  "width": 850,
+  "height": 196,
+  "seed": 1,
+  "shapes": [
+    { "id": "search", "x": 105, "y": 85, "rx": 81, "ry": 44, "label": "Search", "lines": ["Cards and groups"] },
+    { "id": "approve", "x": 317, "y": 85, "rx": 97, "ry": 44, "label": "Approve changes", "lines": ["After comparing cards"] },
+    { "id": "save", "x": 535, "y": 85, "rx": 89, "ry": 44, "label": "Save and verify", "lines": ["Read back the card"] },
+    { "id": "show", "x": 745, "y": 85, "rx": 90, "ry": 44, "label": "Show result", "lines": ["Saved card and", "remaining sources"] }
+  ],
+  "links": [
+    { "from": "search", "to": "approve", "arrow": "end" },
+    { "from": "approve", "to": "save", "arrow": "end" },
+    { "from": "save", "to": "show", "arrow": "end" }
+  ]
+}

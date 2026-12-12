@@ -48,6 +48,21 @@ The application entrypoint and reusable Ansible roles live under `provisioning/`
 
 Run its manifest and syntax checks when changing provisioning. Those checks do not prove an applied host or an idempotent repeat run; record private deployment verification in the infrastructure project.
 
+## Diagrams in published documentation
+
+Use [Sketch](.agents/skills/sketch/SKILL.md) for diagrams in published docs. For an observed DDD map that describes dependencies between bounded contexts, use the [context-map wrapper](.agents/skills/context-map/SKILL.md) where it fits. Use plain Sketch for other diagrams, including proposed designs and workflows.
+
+Keep the JSON spec and generated SVG beside the Markdown. Embed the SVG with informative alt text. Edit the JSON when the diagram changes, then regenerate the SVG. Both tools require Node 22.18 or later. Run the applicable commands from the repository root, substituting your own paths:
+
+```sh
+node .agents/skills/sketch/bin/sketch.mts check docs/diagram.json
+node .agents/skills/sketch/bin/sketch.mts render docs/diagram.json docs/diagram.svg
+node .agents/skills/context-map/bin/context-map.mts draw docs/context-map.json
+node .agents/skills/context-map/bin/context-map.mts check docs/context-map.json
+```
+
+Inspect the generated SVG in a browser for readable labels, clear arrow directions, and useful spacing. Commit the spec and SVG together. When an observed context map includes a relationship table, regenerate it with the wrapper's `table` command.
+
 ## Integration checks and screenshots
 
 [Verification fixtures](fixtures/README.md) contain standalone generated-data checks. A reusable [local disposable integration-test environment](docs/problems/local-integration-test-environment.md) is still needed; that note links to the earlier experiment in Git.
