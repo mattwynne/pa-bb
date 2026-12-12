@@ -1,8 +1,9 @@
 // Answers of the Action operations that are hard to reach through a front door: a thread start whose in-progress write
-// fails, a conversion GTD had already made, the undo cap, an undo whose restore is not confirmed, and the import's
+// fails, a conversion GTD had already made, the undo cap, an undo whose restore saves nothing, and the import's
 // ownership evidence.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { GtdStopping } from '../domain/errors.ts';
 import { actionOperations, type ActionChangeInput, type ActionPorts } from '../application/action-operations.ts';
 
 const signal = new AbortController().signal;
@@ -55,8 +56,9 @@ test('a conversion GTD had already made offers an undo but no emoji prefix; 128 
   assert.deepEqual(await operations.restoreConverted({ undoToken: 'token-129' }, signal), { state: 'restored' });
 });
 
-test('an undo whose restore is not confirmed answers unavailable, and its token is spent', async () => {
-  for (const state of ['pending', 'needs_attention', 'unchanged', 'changed'] as const) {
+test('an undo whose restore saves nothing answers unavailable, and its token is spent', async () => {
+  // An operation ID used for another change, an Action with the same words added meanwhile, a list no longer GTD's.
+  for (const state of ['changed', 'invalid_section', 'unavailable'] as const) {
     let restoring = false;
     const { operations } = actions({ change: () => restoring ? state : 'local' });
     const { undoToken } = await operations.convertToProject({ ...target, line: 1, version: 'v1', name: 'Paint' }, signal) as { undoToken: string };
@@ -65,6 +67,21 @@ test('an undo whose restore is not confirmed answers unavailable, and its token 
     restoring = false;
     assert.deepEqual(await operations.restoreConverted({ undoToken }, signal), { state: 'unavailable' }, state);
   }
+});
+
+test('a restore refused because GTD is stopping leaves its token unspent; only this run of GTD knows it', async () => {
+  let stopping = false;
+  const { operations, changes } = actions({ withWrite: (async (run: () => Promise<unknown>) => {
+    if (stopping) throw new GtdStopping();
+    return run();
+  }) as ActionPorts<ActionChangeInput>['withWrite'] });
+  const { undoToken } = await operations.convertToProject({ ...target, line: 1, version: 'v1', name: 'Paint' }, signal) as { undoToken: string };
+  stopping = true;
+  await assert.rejects(operations.restoreConverted({ undoToken }, signal), GtdStopping);
+  assert.deepEqual(changes, []);
+  // Refused before it ran, so the window is as it was; a restart starts with none.
+  stopping = false;
+  assert.deepEqual(await operations.restoreConverted({ undoToken }, signal), { state: 'restored' });
 });
 
 test('ownership evidence: an open undo touching the note, its folder or a note inside it holds the import until it closes', async () => {

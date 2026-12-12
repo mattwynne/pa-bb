@@ -7,6 +7,7 @@ import { threadSuggestions } from '../core/thread-suggestions.ts';
 import type { Gtd } from './compose.ts';
 import type { ActionSurface } from './actions.ts';
 import { answerTool, plainText, type Handlers } from './answers.ts';
+import { refusedWhileStopping, shuttingDown } from '../core/model.ts';
 
 const notRecorded = 'GTD has not recorded its thread links yet.';
 /** A link request that names both a Project and an Area, or neither. */
@@ -45,12 +46,16 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
       const { threadId } = await startAreaRelationshipReview(input, context.signal, apply === true);
       return { threadId, threadLink: `@thread:${threadId}` };
     }, plainText('Area relationship review start was not confirmed. Inspect threads before attempting recovery with the same request ID.'));
+  /** `stopping` words a refusal because GTD is shutting down, where the tool has its own. */
   function registerActionWorkflow<T>(name: string, parameters: z.ZodType<T>, description: string,
-    run: (input: T, signal: AbortSignal) => Promise<unknown>) {
+    run: (input: T, signal: AbortSignal) => Promise<unknown>, stopping?: string) {
     guarded.agents.registerTool({ name, description, parameters, async execute(input, context) {
       if (name !== 'gtd_suggest_action_project_name') suggestions.observeAction(context, name);
       try { return { content: [{ type: 'text', text: JSON.stringify(await run(input, context.signal)) }] }; }
-      catch { return { isError: true, content: [{ type: 'text', text: 'Action workflow did not complete. Check the current state before retrying.' }] }; }
+      catch (error) {
+        return { isError: true, content: [{ type: 'text', text: stopping && refusedWhileStopping(error) ? stopping
+          : 'Action workflow did not complete. Check the current state before retrying.' }] };
+      }
     } });
   }
   const versionedTarget = 'Use the exact source, note ID, kind, line, and version from a fresh gtd_list_actions result.';
@@ -61,7 +66,9 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
   registerActionWorkflow('gtd_create_project_from_action', rpcContract.createProjectFromAction.input,
     `When explicitly requested, create a project in the action's Area and remove the original action after verifying project creation. ${versionedTarget} Supply the intended project name. Omit operationId to generate a UUIDv7. If the reply is lost, list the actions and projects before retrying.`, actions.convertToProject);
   registerActionWorkflow('gtd_restore_converted_action', rpcContract.undoActionProjectRemoval.input,
-    'When explicitly requested, restore an action removed by conversion using its returned, short-lived undo token. Restoring the action keeps the new project. Omit operationId to generate a UUIDv7. If the reply is lost, list the actions before retrying.', actions.restoreConverted);
+    'When explicitly requested, restore an action removed by conversion using its returned, short-lived undo token. Restoring the action keeps the new project. Omit operationId to generate a UUIDv7. If the reply is lost, list the actions before retrying.', actions.restoreConverted,
+    // The undo windows live in this run of GTD only: refused while it stops, the undo cannot be made afterwards.
+    shuttingDown('the action was not restored', 'Its undo ends when GTD stops; add the action again if it is still wanted.'));
   answerTool(guarded, {
     name: 'gtd_create_project_thread', parameters: newThreadInput,
     description: 'Create a personal conversation only when the user requests it, linked to an existing GTD project. Supply exact source.id and backend project id from gtd_list_projects, using the values exactly as returned. Optional title (240 chars) and summary (4000 chars) are context only; the new thread acknowledges readiness and waits. Retain requestId (UUID): completed duplicates return the original threadId. On uncertainty inspect threads, never automatically retry or use a new requestId. No notes or accounts are changed.',

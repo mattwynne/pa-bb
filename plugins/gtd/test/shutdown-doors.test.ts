@@ -139,7 +139,9 @@ test('after shutdown begins, each door answers as it does today', async () => {
     gtd_delete_action: { isError: true, answer: actionStopped },
     gtd_suggest_action_project_name: { state: 'blocked' },
     gtd_create_project_from_action: { isError: true, answer: workflow },
-    gtd_restore_converted_action: { isError: true, answer: workflow },
+    // The undo window lives in this run of GTD only, so the words do not ask for another attempt.
+    gtd_restore_converted_action: { isError: true, answer: stopping('the action was not restored',
+      'Its undo ends when GTD stops; add the action again if it is still wanted.') },
     gtd_start_action_thread: { isError: true, answer: workflow },
     // Projects and Areas.
     changeProject: cancelled, createProject: cancelled,
