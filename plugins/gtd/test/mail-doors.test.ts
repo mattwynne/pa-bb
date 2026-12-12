@@ -84,7 +84,12 @@ async function mailDoors(t: TestContext, imported = true) {
 const line = (text: string) => text.replace(/correlation_id=(\S+)/, (_, value) => { assert.match(value, uuid); return 'correlation_id=ID'; })
   .replace(/elapsed_ms=\d+/, 'elapsed_ms=N');
 /** Calls a door and returns its answer with the log lines it wrote. */
-const answer = async (d: Doors, call: Promise<any>) => ({ answer: await call, logs: d.logs().map(line) });
+/**
+ * The log lines written since the last call, without the projection's. The projection runs on its own turns, woken by
+ * whichever call comes next, so where its line lands depends on timing; no test here is about it.
+ */
+const mailLogs = (d: Doors) => d.logs().filter(text => !text.includes('GTD projection'));
+const answer = async (d: Doors, call: Promise<any>) => ({ answer: await call, logs: mailLogs(d).map(line) });
 const quiet = (value: unknown) => ({ answer: value, logs: [] });
 
 const fenceLists = {
@@ -567,7 +572,7 @@ test('one lookup serves both doors: one call per conversation in flight, and at 
   assert.equal((await tool).active[0].status, 'ok');
   assert.deepEqual(await area, [{ id: porch, state: 'clear' }, { id: attic, state: 'unread' }]);
   assert.deepEqual(mail.made(), [['fastmail', 'fastmailConversationStatus', quote], ['google-workspace', 'gmailConversationStatus', invoice]]);
-  assert.deepEqual(d.logs(), []);
+  assert.deepEqual(mailLogs(d), []);
   mail.calls.length = 0;
   // Four in flight from the Project door: a fifth conversation, from either door, is answered unavailable without a call.
   mail.hold();
@@ -679,7 +684,7 @@ test('readAreaMailStatus shares a scan by its key, runs at most three, and check
   const all = [{ id: porch, state: 'clear' }, { id: attic, state: 'unread' }];
   assert.deepEqual(await Promise.all(scans), [all, [{ id: porch, state: 'clear' }], [{ id: barnId, state: 'incomplete' }]]);
   assert.deepEqual(await joined, all);
-  assert.deepEqual(d.logs(), []);
+  assert.deepEqual(mailLogs(d), []);
   // The settings change while a scan runs: it answers that the source is unavailable.
   mail.calls.length = 0;
   mail.hold();
@@ -787,10 +792,7 @@ test('an add repeated with a stale version, a snooze whose date passes while its
   now = noon + 24 * 60 * 60_000;
   t.after(() => { now = noon; });
   mail.release();
-  // The snooze is blocked. The projection of the start and of the add runs on its own turns and may land
-  // meanwhile, as the unsnooze's does below.
-  const snoozed = await answer(d, snooze);
-  assert.deepEqual({ ...snoozed, logs: snoozed.logs.filter(text => !text.includes('GTD projection')) }, quiet({ state: 'blocked', reason: 'date_due' }));
+  assert.deepEqual(await answer(d, snooze), quiet({ state: 'blocked', reason: 'date_due' }));
   now = noon;
   // Booking has unread mail, but is returned to Active by hand while the refresh waits: the refresh does not report it.
   mail.calls.length = 0;
