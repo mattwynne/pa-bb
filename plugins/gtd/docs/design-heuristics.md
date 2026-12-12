@@ -46,5 +46,5 @@ Because of this, these safeguards against sync artefacts were removed ([do the o
 
 - **Show state.** A new Project shows Busy while it settles.
 - **Report problems where they start.** An unexpected folder under Projects is flagged when it is created, not when a note is later moved into it.
-- **One canonical home.** A Project's full correspondence archive lives in its own note, linked from the working project note.
+- **One owner.** A Project's full correspondence archive lives in its own note, linked from the working project note ([the central idea](../../../docs/design-heuristics.md#the-central-idea)).
 - **Size to the real setup.** GTD requires a local copy of the vault rather than working against a remote one.
