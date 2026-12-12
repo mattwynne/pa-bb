@@ -77,7 +77,7 @@ From BB 0.50.1's server: the SDK's archive archives the thread and everything un
 
 **Tests fail first.** The first commit pins today's three ways of Done, green on base. The final scenarios and tests, run against base's source, fail where meant to: 9 of 63 note-move scenarios, the 6 drag comparisons, the drag without an archive answer, the recorded calls and 3 unit tests. Those meant to pass on both pass on both: GTD's move not yet landed, the note in both folders, a Project already Done, and reopened, made Someday, then dragged to Done.
 
-| | Base `736ea641` | Final `f7398396` |
+| | Base `736ea641` | Final, rebased (`fdef21cf`) |
 |---|---|---|
 | `npm test` | 589 pass | 597 pass |
 | `npm run spec` | 511 + 72 scenarios | 515 + 72 scenarios |
@@ -96,14 +96,14 @@ From BB 0.50.1's server: the SDK's archive archives the thread and everything un
 
 **Surfaces.** The agent tools, RPC methods and contracts, the CLI and its help, schedules, services, events, settings, mentions and the offline classification table are byte-identical, base and final. Outside them, the `gtd-projects` skill's sentence on what `gtd_change_project` does to linked threads was corrected in its own commit: it said the archive state was left as it was.
 
-**On copies of the owner's data.** Fresh copies of GTD's database (SQLite backup API; integrity ok) and the vault's Areas, Projects, People and Contexts folders, settled once on base. Counted on the copy: no Project held with `status_replaced` and none with the reopen memory, no other hold, no note in Done whose Project is not Done, no Done Project with an open linked thread. Each build then ran start-up and 22 minutes, one full rotation and quiet minutes:
+**On copies of the owner's data.** Fresh copies of GTD's database (SQLite backup API; integrity ok) and the vault's Areas, Projects, People and Contexts folders, settled once on base. Counted on the copy: no Project held with `status_replaced` and none with the reopen memory, no other hold, no note in Done whose Project is not Done, no Done Project with an open linked thread. Run again after rebasing, base `84c91073` (the `origin/main` rebased onto, with no GTD change) against final `fdef21cf`. Each build ran start-up and 22 minutes, one full rotation and quiet minutes:
 
 - no writes, no archive call, and the vault unchanged;
 - tables (times masked), lists, actions, holds and the out-of-step answer identical, apart from each job's measured duration;
 - every Obsidian and BB call, minute by minute, identical; BB was asked one read by ID each minute;
 - logs identical.
 
-**Inbox Zero's tests**, the same on both: 8 scenarios, 50 steps and 74 tests, all passing.
+**Inbox Zero's tests**, the same on both: 8 scenarios, 50 steps and 76 tests, all passing (74 before the rebase, on `736ea641` and `f7398396`).
 
 **Rendered review** of the out-of-step view, one run of each build, both widths, in BB's own app with synthetic data. Base: the note-edits state shows 13 notices, `status_replaced` among them; the replaced state 5 edits. Final: 12 notices, each once; the replaced state 6 edits with the new sentences, Done among them, whole at 390 px. The checks, the Obsidian tab's accessible names ("12 to check", "6 to check") and the result passed. The scenarios check that `gtd_read_in_step` lists the same replaced edits in the same words as the page.
 
