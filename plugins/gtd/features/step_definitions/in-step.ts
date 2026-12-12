@@ -23,9 +23,14 @@ const edit = (world: InStepWorld, path: string, change: (note: string) => string
 const project = 'Projects/Paint the fence.md', home = 'Areas/Home.md';
 async function checks(world: InStepWorld) {
   const { behavior } = world.installation!.host.harness;
-  // Two passes, as the minute's schedule gives a change written in one pass the next to settle.
-  for (const name of ['production-action-delivery', 'production-action-delivery', 'project-reactivation', 'flow-history'])
-    await behavior.runSchedule(name);
+  // Two passes, as the minute's schedule gives a change written in one pass the next to settle. The second is a minute
+  // after the first by GTD's clock, so a TODO edit the first saw has settled.
+  await behavior.runSchedule('production-action-delivery');
+  if (world.installation!.ownClock) {
+    world.now += minute;
+    await behavior.runSchedule('production-action-delivery');
+  } else await world.installation!.nextMinute();
+  for (const name of ['project-reactivation', 'flow-history']) await behavior.runSchedule(name);
 }
 async function standard(world: InStepWorld, text: string) {
   const fx = await fixture(world.installation!);

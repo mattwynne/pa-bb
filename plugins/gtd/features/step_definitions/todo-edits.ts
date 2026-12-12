@@ -63,8 +63,9 @@ Given('the note will change once more while GTD reads it', function (this: EditW
     this.installation!.notes.set(path, note(this).replace('] Paint the fence\n', '] Paint the fence and the gate\n'));
   };
 });
-When("GTD's TODO audit runs", async function (this: EditWorld) {
-  await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+When("GTD's TODO audit runs", async function (this: EditWorld) { await this.installation!.nextMinute(); });
+When("GTD's TODO audit runs twice, a minute apart", async function (this: EditWorld) {
+  for (let pass = 0; pass < 2; pass++) await this.installation!.nextMinute();
 });
 Given('Obsidian is not answering', function (this: EditWorld) { this.installation!.offline = true; });
 Given('Obsidian answers again', function (this: EditWorld) { this.installation!.offline = false; });
@@ -154,7 +155,7 @@ Given('an agent marks {string} in progress in GTD', async function (this: EditWo
 Given("the note's tasks are numbered, and GTD has taken that in", async function (this: EditWorld) {
   let n = 0;
   setNote(this, note(this).replace(/^- \[/gm, () => `${++n}. [`));
-  for (let pass = 0; pass < 2; pass++) await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+  for (let pass = 0; pass < 2; pass++) await this.installation!.nextMinute();
   assert.equal((await read(this)).notUpdated, undefined);
 });
 Then(/^GTD's page lists (.+)$/, async function (this: EditWorld, expected: string) {

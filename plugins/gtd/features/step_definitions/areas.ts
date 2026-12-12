@@ -126,7 +126,9 @@ When('someone changes the Action {string} to {string} in the note {string}',
     notes.set(path, notes.get(path)!.replace(`- [ ] ${from}\n`, `- [ ] ${to}\n`));
   });
 When('GTD checks Obsidian for changes', async function (this: AreaWorld) {
+  // The minute that sees a TODO edit, then the next, by which it has settled.
   await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+  await this.installation!.nextMinute();
 });
 Then('the Area {string} lists {string} and not {string}', async function (this: AreaWorld, path: string, now: string, before: string) {
   const { actions } = await this.installation!.tool('gtd_list_actions', { source: 'vault', id: path, kind: 'area' });

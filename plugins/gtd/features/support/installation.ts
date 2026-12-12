@@ -21,8 +21,21 @@ export type InstallationOptions = {
  */
 export class Installation implements StandInVault {
   constructor(private options: InstallationOptions = {}) {
+    this.ownClock = !!options.clock;
+    // A scenario that gives GTD no clock gets one it can move on, so a TODO edit can settle between two minutes.
+    if (!options.clock) this.options = { ...options, clock: () => Date.now() + this.skew };
     this.host = this.start();
     this.ready = this.load(this.host.bb);
+  }
+  /** Whether the scenario gave GTD its clock, which the scenario then moves itself. */
+  readonly ownClock: boolean;
+  /** How far GTD's clock has been moved on, when the scenario gave it none. */
+  skew = 0;
+  /** GTD's minute job, run a minute after the last by GTD's clock: a TODO edit seen a minute before settles now. */
+  async nextMinute() {
+    if (this.ownClock) throw new Error('This scenario moves GTD\'s clock itself');
+    this.skew += 60_000;
+    await this.host.harness.behavior.runSchedule('production-action-delivery');
   }
   vaultId = 'vault';
   name = 'Synthetic';
