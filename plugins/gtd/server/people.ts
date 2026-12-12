@@ -85,7 +85,11 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
     name: 'gtd_save_person_avatar', description: 'Save only the explicitly chosen candidate or supplied PNG, JPEG, GIF or WebP image (base64, up to 1 MiB). Use the reviewed note version and two fresh UUIDs. If unconfirmed, inspect both Obsidian receipts before repeating.',
     parameters: avatarSave, async execute(input, context) {
       try { return { content: [toolText(await operations.savePhoto(input, context.signal))] }; }
-      catch { return { isError: true, content: [toolText(shuttingDown('the photo was not saved', 'Check the People note before trying again.'))] }; }
+      catch (error) {
+        // Refused while GTD stops, nothing was sent. Any other failure may follow a save Obsidian was asked to make.
+        return { isError: true, content: [toolText(refusedWhileStopping(error) ? shuttingDown('the photo was not saved', 'Check the People note before trying again.')
+          : `The photo save was not confirmed. Inspect both Obsidian receipts (operation ${input.operationId}, attachment ${input.attachmentOperationId}) before repeating.`)] };
+      }
     },
   });
   return { operations, rpc: {

@@ -703,6 +703,24 @@ test('the first photo lookup right after the import answers the note\'s version 
   assert.deepEqual(out.made().map(([method]) => method), ['savePersonAvatar', 'readPerson']);
 });
 
+test('a photo save that fails while GTD runs, after Obsidian was asked, is unconfirmed in the tool\'s words, never not saved', async t => {
+  const { d, out, id } = await people(t);
+  const ids = { operationId: '00000000-0000-4000-8000-000000000501', attachmentOperationId: '00000000-0000-4000-8000-000000000502' };
+  // Obsidian fails after it is asked, and the save's own line then fails too, so the failure escapes the save.
+  out.obsidian = call => call.method === 'savePersonAvatar' ? new Error('PRIVATE_SAVE_SENTINEL') : undefined;
+  const { log } = d.installation.host.bb;
+  const warn = log.warn;
+  log.warn = ((message: string) => {
+    if (message.startsWith('GTD avatar_save')) throw new Error('Log unavailable');
+    return warn.call(log, message);
+  }) as typeof log.warn;
+  t.after(() => { log.warn = warn; });
+  assert.deepEqual(await answer(d, d.tool('gtd_save_person_avatar', { source, id: id(avery), ...ids, expectedHash: sha(d.installation.notes.get(avery)!),
+    selection: { kind: 'image', base64: png } })), quiet({ isError: true, answer: 'The photo save was not confirmed. Inspect both Obsidian receipts ' +
+    '(operation 00000000-0000-4000-8000-000000000501, attachment 00000000-0000-4000-8000-000000000502) before repeating.' }));
+  assert.deepEqual(out.made().map(([method]) => method), ['savePersonAvatar']);
+});
+
 test('saving a photo: each accepted type, a candidate, and every refusal, through the panel and the tool', async t => {
   const { d, out, id } = await people(t);
   const A = { source, id: id(avery) };
