@@ -66,7 +66,7 @@ try {
     try { return (await fetch(base)).ok; } catch { return false; }
   });
   start('daemon', 'dist/bb-app.js', 'host-daemon', 'join', '--server-url', base);
-  await installObsidianStandIn({ cli, root, vault });
+  const standIn = await installObsidianStandIn({ cli, root, vault });
   await cli('plugin', 'install', gtd, '--yes', '--json');
   await cli('plugin', 'config', 'gtd', 'set', 'vaultId', 'one');
   // Start again with the vault selected, so the first start imports it.
@@ -148,6 +148,7 @@ try {
     await page.close();
     console.log(`Rendered ${width}px: project, landing-note and folder-only mentions from GTD's copy, resolved context, detail links`);
   }
+  await standIn.noLimits();
   console.log(`Evidence: ${evidence}`);
 } catch (error) {
   if (page && !page.isClosed()) await page.screenshot({ path: join(evidence, 'failure.png') });

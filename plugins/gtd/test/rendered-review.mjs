@@ -2705,6 +2705,7 @@ try {
     await page.screenshot({ path: join(artifacts, `${mode}-${width}.png`) });
     console.log(`${mode} ${width}: rendered and checked`); await page.close();
   }
+  await standIn?.noLimits();
   await writeFile(join(artifacts, 'result.json'), JSON.stringify({
     rendered: true, reviewedModes, widths: [1280, 390],
     runtimeReads: ['obsidian.status (empty vaults)', 'obsidian.writeProperties caller refusal before note access', 'gtd.projects (unconfigured)', 'bounded GTD read diagnostic'],

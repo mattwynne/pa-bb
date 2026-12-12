@@ -10,8 +10,8 @@ const gtd = fileURLToPath(new URL('../', import.meta.url));
 export async function installObsidianStandIn({ cli, root, vault, vaultId = 'one', name = 'Synthetic vault' }) {
   const fixture = join(root, 'obsidian-stand-in');
   const state = join(root, 'obsidian-stand-in.json');
-  // BB builds a plugin only from its own folder, so the stand-in takes the same two source files with it, unchanged.
-  for (const file of ['test/obsidian-stand-in-plugin.ts', 'features/support/obsidian-stand-in.ts']) {
+  // BB builds a plugin only from its own folder, so the stand-in takes the same source files with it, unchanged.
+  for (const file of ['test/obsidian-stand-in-plugin.ts', 'features/support/obsidian-stand-in.ts', 'features/support/obsidian-stand-in-notes.ts']) {
     await mkdir(join(fixture, file, '..'), { recursive: true });
     await copyFile(join(gtd, file), join(fixture, file));
   }
@@ -28,6 +28,11 @@ export default bb => serveStandIn(bb, ${JSON.stringify({ vault, state, vaultId, 
   return {
     /** What GTD asked of each person save: method, outcome, photo and bio hashes, whether a source and version came. */
     personWrites: async () => JSON.parse(await readFile(state, 'utf8').catch(() => '{"personWrites":[]}')).personWrites,
+    /** Fails if GTD met a form of note the stand-in does not model (Plan 070). */
+    noLimits: async () => {
+      const { limits = [] } = JSON.parse(await readFile(state, 'utf8').catch(() => '{}'));
+      if (limits.length) throw new Error(limits.join('\n'));
+    },
   };
 }
 
