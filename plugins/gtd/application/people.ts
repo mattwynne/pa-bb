@@ -225,7 +225,9 @@ async function eachLimited<T>(items: T[], run: (item: T) => Promise<void>) {
  * GTD's copy of each person's profile, from the People source. Showing a person reads only the copy. The copy follows
  * the source: a fill once, a refresh on a schedule, and one person at once when a command finds their note changed.
  */
-export function peopleProfiles(store: PeopleStore, commands: PeopleCommands, now = Date.now) {
+export function peopleProfiles(store: PeopleStore, commands: PeopleCommands, now = Date.now,
+  /** Whether the latest complete People listing marks the note at this path as one whose properties Obsidian cannot read. */
+  unreadable: (path: string) => boolean = () => false) {
   /** The People whose note GTD follows now: a person whose note has gone or been replaced has none. */
   const followed = () => store.transaction(() => store.everyone().filter(person =>
     store.problem(person.id) !== 'note_missing' && store.byPath(person.path)?.id === person.id));
@@ -235,6 +237,8 @@ export function peopleProfiles(store: PeopleStore, commands: PeopleCommands, now
    */
   const put = (id: string, path: string, profile: Profile & { version: string }, from?: string | null) => store.transaction(() => {
     if (!store.person(id)) return false;
+    // Obsidian reads a note whose properties it cannot read as one with none: a copy GTD has is kept (Plan 073).
+    if (unreadable(path) && store.profile(id, false)) return false;
     if (from !== undefined && (store.profile(id, false)?.version ?? null) !== from) return false;
     store.putProfile(id, { ...profile, notePath: path, copiedAt: now() });
     return true;
@@ -281,6 +285,8 @@ export function peopleProfiles(store: PeopleStore, commands: PeopleCommands, now
       if (!await follow(source, signal)) return { complete: false, copied: 0, unread: 0 };
       let copied = 0, unread = 0;
       await eachLimited(followed(), async person => {
+        // A copy is kept, and its note not read, while the listing just taken marks it unreadable.
+        if (person.version !== null && unreadable(person.path)) return;
         try {
           // A person with no copy, or whose note was renamed, is copied now; any other note only when its version changed.
           if (person.version !== null && person.copiedFrom === person.path) {

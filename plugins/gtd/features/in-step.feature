@@ -112,7 +112,7 @@ Feature: GTD shows whether it and Obsidian agree
       | Project note | an agent adds an action and a role to the Project         | project | note   | project note | actions, relationships, catalog status        | GTD leaves the note alone until they can be read, then takes it in again. |
       | Project note | an agent unsnoozes a conversation in the Project          | project | note   | project note | actions, conversations, catalog status        | GTD leaves the note alone until they can be read, then takes it in again. |
       | Area note    | an agent renames the Area and changes its Standard        | area    | note   | Area note    | actions, Standard, area lists, catalog status | GTD leaves the note alone until they can be read, then takes it in again. |
-      | People note  | nothing else changes                                      | person  | person | People note  | catalog status                                | GTD takes it in again once they can be read.                              |
+      | People note  | nothing else changes                                      | person  | person | People note  | catalog status                                | GTD leaves the note alone until they can be read, then takes it in again. |
 
   # A sync conflict keeps its own words wherever GTD gives a reason, in whichever order it and the broken properties came.
   Scenario Outline: A note Obsidian cannot read with a conflict copy beside it keeps the conflict, whichever came first
@@ -214,6 +214,28 @@ Feature: GTD shows whether it and Obsidian agree
     When Obsidian answers reads of whole notes again
     And GTD's scheduled checks have run
     Then the view holds "Whitewash the wall" for the sync conflict
+
+  Scenario: A People note Obsidian cannot read is not asked to declare its ID, and gets it at the first run after he corrects it
+    Given someone adds the People note "People/Sam New.md" with properties Obsidian cannot read
+    When GTD's scheduled checks have run
+    And 5 minutes pass with GTD's scheduled checks running
+    Then the view holds these notes:
+      | name    | reason                |
+      | Sam New | properties_unreadable |
+    And GTD has neither read "People/Sam New.md" to write to it nor written to it
+    When someone corrects the properties of "People/Sam New.md" by removing them
+    And GTD's minute runs once
+    Then "People/Sam New.md" declares the person's ID
+
+  Scenario: The person page keeps what GTD has of him while his People note cannot be read, and takes in the note once corrected
+    Given the People note says he works at "Example Works" and has the bio "Grows tomatoes."
+    And GTD has read the People note in the last profile check
+    When someone breaks the properties at the top of the People note in Obsidian
+    And 6 minutes pass by BB's clock with GTD's scheduled checks running
+    Then the person page shows "Example Works" and the bio "Grows tomatoes."
+    When someone corrects the properties at the top of the People note in Obsidian by removing them
+    And 6 minutes pass by BB's clock with GTD's scheduled checks running
+    Then the person page shows no organisation and the bio "Grows tomatoes."
 
   Scenario: An Area kept as a folder and a child Area are not reported gone
     Given GTD is installed over a vault that also has the Area folder "Areas/Garden" and the note "Areas/Home/Kitchen.md" with a Project filed in it

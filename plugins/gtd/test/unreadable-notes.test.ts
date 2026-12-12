@@ -8,17 +8,10 @@ import { holdWords } from '../domain/hold-words.ts';
 
 const words = 'Obsidian cannot read the properties at the top of {note}. Open the note in Obsidian and correct them; GTD leaves the note alone until they can be read, then takes it in again.';
 
-const peopleWords = 'Obsidian cannot read the properties at the top of the People note. Open the note in Obsidian and correct them; GTD takes it in again once they can be read.';
-
-test('the words name the note, in every place a hold can appear; only a People note gets its own', () => {
-  for (const part of ['note', 'todo', 'relationships', 'standard', 'conversations', 'person'] as const) {
-    for (const [owner, note] of [['project', 'the project note'], ['area', 'the Area note']] as const) {
+test('the words name the note, in every place a hold can appear, and are the same for a Project, Area or People note', () => {
+  for (const part of ['note', 'todo', 'relationships', 'standard', 'conversations', 'person'] as const)
+    for (const [owner, note] of [['project', 'the project note'], ['area', 'the Area note'], ['person', 'the People note']] as const)
       assert.equal(holdWords(owner, part, propertiesUnreadable), words.replace('{note}', note));
-      assert.notEqual(holdWords(owner, part, propertiesUnreadable), peopleWords);
-    }
-    // GTD keeps trying to write the person's ID to the note, so these words do not say it leaves the note alone.
-    assert.equal(holdWords('person', part, propertiesUnreadable), peopleWords);
-  }
 });
 
 test('a note the latest complete listing found unreadable shows properties_unreadable for whatever GTD recorded, and only then', () => {

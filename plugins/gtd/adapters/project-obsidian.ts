@@ -671,7 +671,9 @@ export type RoleMarks = { pending(limit: number): RoleProjectionItem[]; projecte
   /** The Person a People note path names, so a link to a renamed note still counts as theirs. */
   person(path: string): string | undefined;
   pendingPeople(limit: number): PersonProjectionItem[]; personProjected(id: string, path: string): void;
-  personFailed(id: string, reason: string): void };
+  personFailed(id: string, reason: string): void;
+  /** Whether the latest complete People listing marks this note as one whose properties Obsidian cannot read. */
+  unreadable?(path: string): boolean };
 /**
  * Project one page of marked Areas, then of marked Projects, and record each result. A failure keeps the mark.
  * An Area that moved marks the Projects filed in it, so their Area field follows in this pass.
@@ -735,7 +737,11 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
   }
   // Then each People note GTD has not yet seen declare its Person ID.
   const peopleItems = roleMarks?.pendingPeople(limit) ?? [];
-  for (const result of peopleItems.length ? await project.people(peopleItems, signal) : []) {
+  // Obsidian can only refuse to write a note whose properties it cannot read: that note is not asked, and is held as a
+  // refused one is (Plan 073).
+  const unread = peopleItems.filter(item => roleMarks!.unreadable?.(item.path)), asked = peopleItems.filter(item => !unread.includes(item));
+  for (const result of [...asked.length ? await project.people(asked, signal) : [],
+    ...unread.map(item => ({ id: item.personId, failure: 'unavailable' }))]) {
     if ('path' in result) {
       roleMarks!.personProjected(result.id, result.path);
       changed += result.changed;

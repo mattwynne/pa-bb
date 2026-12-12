@@ -159,49 +159,76 @@ for (const [failure, reason, fail, counts] of failures) {
   });
 }
 
-test('a People note Obsidian cannot read: each minute GTD reads it to write the ID, Obsidian refuses, and no write is sent', async () => {
+test('a People note Obsidian cannot read is not asked to declare its ID and keeps its copy; corrected, its ID is written and the next profile check takes the note in', async () => {
   const people = 'People/Alex Example.md';
-  const { installation, minute } = await installed({ [people]: '---\norganization: Example Works\n---\n# Alex\n\n## Bio\n\nGrows tomatoes.\n' });
-  const fx = await fixture(installation);
-  const person = async () => {
-    const read = await installation.tool('gtd_read_person', { source: fx.source, id: fx.person });
-    return { organization: read.person?.organization ?? read.organization ?? null, bio: read.person?.bio ?? read.bio ?? null };
-  };
-  assert.deepEqual(await person(), { organization: 'Example Works', bio: 'Grows tomatoes.' });
-  breaks(installation, people);
   // The version check every five minutes keeps BB's clock, so this test moves it with GTD's.
   const realNow = Date.now;
   let skew = 0;
   Date.now = () => realNow() + skew;
   try {
-    const runs = [];
-    for (let i = 0; i < 6; i++) {
+    const { installation, minute } = await installed({ [people]: '---\norganization: Example Works\n---\n# Alex\n\n## Bio\n\nGrows tomatoes.\n' });
+    const fx = await fixture(installation);
+    const person = async () => {
+      const read = await installation.tool('gtd_read_person', { source: fx.source, id: fx.person });
+      return { organization: read.organization ?? null, bio: read.bio ?? null };
+    };
+    const run = async () => {
       skew += 60_000;
-      const run = await minute();
-      runs.push({ asked: run.calls.filter(call => call.input?.path === people).map(shown), calls: run.calls.length,
-        writes: run.calls.filter(call => writeMethods.has(call.method)).map(shown), logs: run.logs });
-    }
-    const each = ['noteEvidence People/Alex Example.md checked'];
-    assert.deepEqual(runs.map(run => run.asked), [each, each, each, each,
-      // The five-minute version check: Obsidian refuses the version, so GTD reads the profile whole.
-      ['noteEvidence People/Alex Example.md', 'readPerson People/Alex Example.md', ...each], each]);
-    assert.deepEqual(runs.map(run => run.calls), [11, 11, 11, 11, 14, 11], JSON.stringify(runs.map(run => run.calls)));
-    assert.deepEqual(runs.flatMap(run => run.writes), []);
+      const { calls, logs } = await minute();
+      return { asked: calls.filter(call => call.input?.path === people).map(shown), calls: calls.length,
+        writes: calls.filter(call => writeMethods.has(call.method)).map(shown), logs: logs.filter(line => line.includes('projection') || line.includes('people_')) };
+    };
+    const versionRead = 'noteEvidence People/Alex Example.md';
+    // Up to a profile check, then four minutes on: the note breaks in the minute just before the next check.
+    for (let i = 0; i < 6 && !(await run()).asked.includes(versionRead); i++);
+    for (let i = 0; i < 4; i++) assert.deepEqual((await run()).asked, []);
+    assert.deepEqual(await person(), { organization: 'Example Works', bio: 'Grows tomatoes.' });
+    breaks(installation, people);
+    const runs = [];
+    for (let i = 0; i < 6; i++) runs.push(await run());
+    // Nothing is asked of the note: neither the ID write's read nor the profile check's reads.
+    assert.deepEqual(runs.map(one => one.asked), [[], [], [], [], [], []]);
+    // The first is the profile check, which also checks the Area's Standard.
+    assert.deepEqual(runs.map(one => one.calls), [11, 10, 10, 10, 10, 11], JSON.stringify(runs.map(one => one.calls)));
+    assert.deepEqual(runs.flatMap(one => one.writes), []);
+    // The person is held as before, in the same words and with the same log line each minute.
     const held = 'GTD projection outcome=held areas=0 folders=0 projects=0 roles=0 people=1 standards=0 conversations=0 vault_changes=0 failed=1 reasons=unavailable';
-    assert.deepEqual(runs.map(run => run.logs.filter(line => line.includes('projection') || line.includes('people_'))),
-      [[held], [held], [held], [held], ['GTD people_refresh copied=1 unread=0', held], [held]]);
+    assert.deepEqual(runs.map(one => one.logs), Array(6).fill([held]));
     assert.deepEqual((await view(installation)).holds, ['Alex Example: properties_unreadable']);
-    // The profile read from the note Obsidian cannot read has no properties: GTD's copy loses them.
-    assert.deepEqual(await person(), { organization: null, bio: null });
+    assert.deepEqual(await person(), { organization: 'Example Works', bio: 'Grows tomatoes.' });
     // He corrects it by removing the properties: the next minute reads the note and writes the person's ID.
     installation.notes.set(people, installation.notes.get(people)!.replace(/^---\n[\s\S]*?---\n/, ''));
-    skew += 60_000;
-    const corrected = await minute();
-    assert.deepEqual(corrected.calls.filter(call => call.input?.path === people).map(shown),
-      ['noteEvidence People/Alex Example.md checked', 'writeProperties People/Alex Example.md set=id']);
+    const corrected = await run();
+    assert.deepEqual(corrected.asked, ['noteEvidence People/Alex Example.md checked', 'writeProperties People/Alex Example.md set=id']);
     assert.match(installation.notes.get(people)!, new RegExp(`^---\\nid: "${fx.person}"\\n---\\n`));
-    console.log(JSON.stringify({ case: 'people', runs: runs.map(({ asked, calls }) => ({ asked, calls })) }));
+    assert.deepEqual((await view(installation)).holds, []);
+    // The next profile check takes in what the note now holds: no organisation, the same bio.
+    const checks = [];
+    for (let i = 0; i < 5; i++) checks.push((await run()).asked);
+    assert.deepEqual(checks.filter(asked => asked.length), [[versionRead, 'readPerson People/Alex Example.md']]);
+    assert.deepEqual(await person(), { organization: null, bio: 'Grows tomatoes.' });
   } finally { Date.now = realNow; }
+});
+
+test('a bio draft or photo lookup that reads a People note Obsidian cannot read keeps GTD\'s copy of the person', async () => {
+  const people = 'People/Alex Example.md';
+  const { installation, minute } = await installed({ [people]: '---\norganization: Example Works\n---\n# Alex\n\n## Bio\n\nGrows tomatoes.\n' });
+  const fx = await fixture(installation);
+  const person = async () => {
+    const read = await installation.tool('gtd_read_person', { source: fx.source, id: fx.person });
+    return { organization: read.organization ?? null, bio: read.bio ?? null };
+  };
+  breaks(installation, people);
+  // The People listing that marks it runs each minute.
+  await minute();
+  const calls: string[] = [];
+  for (const tool of ['gtd_draft_person_bio', 'gtd_lookup_person_avatar']) {
+    const answer = await installation.host.harness.behavior.callAgentTool(tool, { source: fx.source, id: fx.person }, { threadId: 'operator' });
+    calls.push(`${tool}: ${typeof answer === 'string' ? 'error' : 'answered'}`);
+  }
+  // Each reads the note, which Obsidian answers with no properties; GTD's copy is not replaced with that.
+  assert.deepEqual(calls, ['gtd_draft_person_bio: answered', 'gtd_lookup_person_avatar: answered']);
+  assert.deepEqual(await person(), { organization: 'Example Works', bio: 'Grows tomatoes.' });
 });
 
 /** Each change the Plan 071 outline waits with, made after the note's properties broke. */
@@ -246,7 +273,7 @@ for (const [change, path, make] of changes) {
   });
 }
 
-test('what follows the five-minute profile check of a People note Obsidian cannot read: GTD writes no note, and only the person\'s own rows change', async () => {
+test('while a People note Obsidian cannot read waits, GTD writes no note, keeps the person\'s copy and changes only the ID write\'s own record', async () => {
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
   const file = `avatar-${createHash('sha256').update(png).digest('hex')}.png`, people = 'People/Alex Example.md';
   const realNow = Date.now;
@@ -278,9 +305,9 @@ test('what follows the five-minute profile check of a People note Obsidian canno
     assert.deepEqual(written, []);
     assert.equal(JSON.stringify([...installation.notes].sort()) + JSON.stringify([...installation.attachments.keys()].sort()), vault);
     const after = tables();
-    assert.deepEqual(Object.keys(after).filter(name => after[name] !== before[name]).sort(), ['gtd_people', 'gtd_person_profiles']);
-    // The ID write's record, and the copy, which the profile read from the note emptied of its organisation and bio.
-    assert.deepEqual(await person(), { organization: null, bio: null, photo: `People/${file}` });
+    // The ID write's record. Before Plan 073 the profile check also emptied the copy of its organisation and bio.
+    assert.deepEqual(Object.keys(after).filter(name => after[name] !== before[name]).sort(), ['gtd_people']);
+    assert.deepEqual(await person(), { organization: 'Example Works', bio: 'Grows tomatoes.', photo: `People/${file}` });
     const relationships = await installation.tool('gtd_list_relationships', { kind: 'project', source: fx.source, id: fx.project });
     assert.deepEqual(relationships.relationships.map((row: any) => [row.name, row.role]), [['Alex Example', 'Painter']]);
   } finally { Date.now = realNow; }

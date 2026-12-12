@@ -445,6 +445,9 @@ When('an hour passes with GTD\'s scheduled checks running', async function (this
   moveBbClock(this, 60 * minute);
   await checks(this);
 });
+When(/^(\d+) minutes pass by BB's clock with GTD's scheduled checks running$/, async function (this: LostWorld, minutes: string) {
+  for (let i = 0; i < Number(minutes); i++) { this.now += minute; moveBbClock(this, minute); await checks(this); }
+});
 When('Obsidian stops answering reads of whole notes', function (this: InStepWorld) { this.installation!.versionsRefused = true; });
 When('Obsidian answers reads of whole notes again', function (this: InStepWorld) { this.installation!.versionsRefused = false; });
 Then('GTD logged once that the check for sync conflicts stopped because Obsidian did not answer', function (this: InStepWorld) {
@@ -452,4 +455,43 @@ Then('GTD logged once that the check for sync conflicts stopped because Obsidian
     .filter(message => message.startsWith('GTD unlisted_notes outcome=stopped'));
   assert.equal(lines.length, 1, JSON.stringify(lines));
   assert.match(lines[0]!, /^GTD unlisted_notes outcome=stopped reason=unavailable looked_at=\d+ refused=\d+$/);
+});
+Given('someone adds the People note {string} with properties Obsidian cannot read', function (this: InStepWorld, path: string) {
+  this.installation!.notes.set(path, `---\n${unreadable}---\n# Sam\n`);
+});
+Then('GTD has neither read {string} to write to it nor written to it', function (this: InStepWorld, path: string) {
+  assert.ok(!this.installation!.checkedReads.includes(path));
+  assert.ok(!this.installation!.propertyWrites.includes(path));
+});
+When('someone corrects the properties of {string} by removing them', function (this: InStepWorld, path: string) {
+  edit(this, path, note => note.replace(/^---\n[\s\S]*?---\n/, ''));
+});
+When(/^someone corrects the properties at the top of the People note in Obsidian by removing them$/, function (this: InStepWorld) {
+  edit(this, notes['People note'], note => note.replace(/^---\n[\s\S]*?---\n/, ''));
+});
+When('GTD\'s minute runs once', async function (this: InStepWorld) {
+  this.now += minute;
+  await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
+});
+Then('{string} declares the person\'s ID', async function (this: InStepWorld, path: string) {
+  const { people } = await this.installation!.rpcCall('listPeople', { offset: 0 }) as any;
+  const id = people.find((person: any) => person.name === path.slice(path.lastIndexOf('/') + 1, -3)).id;
+  assert.match(this.installation!.notes.get(path)!, new RegExp(`^---\\nid: "?${id}"?\\n---\\n`));
+});
+Given('the People note says he works at {string} and has the bio {string}', function (this: InStepWorld, organization: string, bio: string) {
+  edit(this, notes['People note'], note => note.replace(/^---\n/, `---\norganization: ${organization}\n`) + `\n## Bio\n\n${bio}\n`);
+});
+Given('GTD has read the People note in the last profile check', async function (this: LostWorld) {
+  for (let i = 0; i < 6; i++) { this.now += minute; moveBbClock(this, minute); await checks(this); }
+});
+const personRead = async (world: InStepWorld) => {
+  const fx = await fixture(world.installation!);
+  const read = await world.installation!.tool('gtd_read_person', { source: fx.source, id: fx.person });
+  return { organization: read.organization ?? null, bio: read.bio ?? null };
+};
+Then('the person page shows {string} and the bio {string}', async function (this: InStepWorld, organization: string, bio: string) {
+  assert.deepEqual(await personRead(this), { organization, bio });
+});
+Then('the person page shows no organisation and the bio {string}', async function (this: InStepWorld, bio: string) {
+  assert.deepEqual(await personRead(this), { organization: null, bio });
 });

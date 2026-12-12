@@ -75,9 +75,6 @@ export function holdWords(owner: HoldOwner, part: HoldPart, reason: string): str
     : part === 'note' ? `GTD keeps the ${owner === 'area' ? 'Area' : 'project'} and updates the note if it returns.` : 'GTD keeps the {what} and adds them to the note if the note returns.'}`
     : reason === 'binding' ? part === 'todo' ? '{Note}\'s ID or place in Obsidian does not match what GTD expects. GTD leaves the actions alone until they match again.'
       : `GTD is moving {note} first. ${later}`
-    // GTD still tries to give an unreadable People note the person's ID each minute, so it does not say it leaves the note alone.
-    : reason === 'properties_unreadable' && owner === 'person'
-      ? 'Obsidian cannot read the properties at the top of {note}. Open the note in Obsidian and correct them; GTD takes it in again once they can be read.'
     : words[reason] ?? `Obsidian does not show this yet. ${later}`;
   return sentence.replaceAll('{Note}', note[0]!.toUpperCase() + note.slice(1)).replaceAll('{note}', note).replaceAll('{what}', parts[part])
     .replaceAll('{a}', part === 'conversations' || part === 'todo' ? '' : 'a ');

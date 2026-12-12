@@ -81,6 +81,7 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
         projected: peopleCatalog.projected, failed: peopleCatalog.failed,
         person: (path: string) => peopleCatalog.store.byPath(path)?.id,
         pendingPeople: peopleCatalog.pendingPeople, personProjected: peopleCatalog.personProjected, personFailed: peopleCatalog.personFailed,
+        unreadable: (path: string) => unreadable.unreadable('person', path),
       } : undefined;
       // A People note renamed in Obsidian is followed by the ID it declares before anything is written.
       if (roles) await refreshPeople(scope, signal);

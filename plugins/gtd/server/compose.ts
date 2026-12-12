@@ -87,7 +87,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const wakeProjection = () => sync.wakeProjection();
   const people = peopleCommands(peopleCatalog.store, peoplePaths, () => 'person-' + randomUUID(), wakeProjection);
   // What GTD shows about each person is its copy of their profile; showing a person never reads Obsidian.
-  const profiles = peopleProfiles(peopleCatalog.store, people);
+  const profiles = peopleProfiles(peopleCatalog.store, people, Date.now, path => unreadable.unreadable('person', path));
   // Cycle: the TODO audit's scheduled look takes in a note's Area and defer date through the Project commands built below.
   let edits: NoteEdits | undefined;
   // The page's Done operation, archive included, for a note moved into Done in Obsidian: the Project surface sets it.
