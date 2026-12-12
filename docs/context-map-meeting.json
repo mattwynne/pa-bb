@@ -1,0 +1,24 @@
+{
+  "title": "Intended design: who holds each fact about a meeting",
+  "width": 880,
+  "height": 340,
+  "seed": 1,
+  "shapes": [
+    { "id": "correspondence", "x": 137, "y": 80, "rx": 113, "ry": 43, "label": "Correspondence", "lines": ["Source agreement"] },
+    { "id": "calendar", "x": 440, "y": 80, "rx": 98, "ry": 43, "label": "Calendar", "lines": ["Scheduled time"] },
+    { "id": "gtd", "x": 728, "y": 80, "rx": 102, "ry": 43, "label": "GTD", "lines": ["Preparation Action"] },
+    { "id": "decision", "x": 137, "y": 260, "rx": 113, "ry": 43, "label": "Decision record", "lines": ["Choice and trade-offs"] },
+    { "id": "activity", "x": 440, "y": 260, "rx": 113, "ry": 43, "label": "Activity record", "lines": ["Attempt and outcome"] }
+  ],
+  "links": [
+    { "from": "decision", "to": "correspondence", "style": "dashed", "arrow": "end" },
+    { "from": "gtd", "to": "calendar", "style": "dashed", "arrow": "end" },
+    { "from": "activity", "to": "calendar", "style": "dashed", "arrow": "end" }
+  ],
+  "notes": [
+    { "x": 207, "y": 172, "text": "Source link", "size": 20 },
+    { "x": 583, "y": 139, "text": "If Action timing explicitly", "size": 20 },
+    { "x": 583, "y": 162, "text": "follows the meeting", "size": 20 },
+    { "x": 549, "y": 193, "text": "Records write outcome", "size": 20 }
+  ]
+}

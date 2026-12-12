@@ -24,15 +24,38 @@ Inbox Zero and GTD are the PA bounded contexts shown here. Dashed outlines mark 
 
 ## Agreed GTD usage
 
-GTD supports assigning Actions to an Area or project and tagging them with ordinary Contexts. The agreed convention uses **Decision** as one of those Contexts, for example on an Action in the Finance Area. Record a clear payment obligation as an Action to pay and an undecided renewal as an Action to decide. These are conventions for using GTD's existing framework. The discussion leaves a separate product-wide decision model out of scope. [GTD Contexts and Actions](../plugins/gtd/README.md#actions)
+GTD supports assigning Actions to an Area or project and tagging them with ordinary Contexts. The agreed convention uses **Decision** as a Context for open Actions that need judgment, for example in the Finance Area. Record a clear payment obligation as an Action to pay and an undecided renewal as an Action to decide. A lasting Decision record serves a different purpose, described below. [GTD Contexts and Actions](../plugins/gtd/README.md#actions)
 
 ## Intended design
 
 Thick outlines mark the PA models in this design. Dashed arrows point toward the context or system supplying the information or operation.
 
-![Intended design. Email intake and a directly supplied PDF use one Filing rule. Filing saves to a storage account or Obsidian vault, where a future index looks up links and metadata. GTD Projects open Person profiles, which look up active and completed GTD Projects and draw on Obsidian People notes.](context-map-intended.svg)
+![Intended design. Email intake and a directly supplied PDF use one Filing rule. Filing saves to a filing destination outside its model, such as a storage provider or Obsidian vault. A future index looks up links and metadata. GTD Projects open Person profiles, which look up active and completed Projects and draw on Obsidian People notes.](context-map-intended.svg)
 
-- **Filing.** Author one rule for both email intake and a directly supplied PDF. The rule identifies which document to file, its destination, and its form. For example, file an electricity bill as an original PDF in a Utilities folder, whether it arrives by email or is supplied directly. A destination could be a folder in a connected storage account such as Google Drive, iCloud Drive, or OneDrive, or a folder in an Obsidian vault for a transcript saved as a note. These are proposed destination choices. PA would own the rule, the provider or vault would hold the filed item, and adapters would handle identity, saving, and confirmation.
-- **People and Relationships.** A separate bounded context would own Person identity and relationships to the owner, including ties through organisations or communities. Plugin placement is open. One stable Person could be represented by several contact cards or addresses, such as a personal email and a work email. New contacts from Fastmail or Apple Contacts and correspondence evidence found through MsgVault could inform identity. Obsidian People notes could hold relationship knowledge. Address books would continue to own their contact details.
-- **People and GTD lookups.** GTD would own involvement in specific Projects and Areas and use Person identity for those roles. From a GTD Project, open the Person profile by reference. From the Person profile, look up GTD's active and completed Projects for that Person. Each fact has one owner, and the other context reuses it by reference. [Product design heuristics](design-heuristics.md#the-central-idea)
-- **Finding reference material.** A future document index could search links and metadata across storage accounts. MsgVault offers a precedent for finding material across accounts, using archived copies of messages today. Searchable Obsidian reference notes are a baseline for looking up past actions and decisions. [MsgVault search](../plugins/msgvault/README.md) · [Obsidian note tools](../plugins/obsidian/README.md#tools)
+### Filing and Reference
+
+A Filing rule says which material to keep for Reference, where to keep it, and in what form. The same rule can save an electricity bill as an original PDF in a Utilities folder whether it arrives by email or is supplied directly. PA owns the rule. The filing destination is outside Filing's model. A provider such as Google Drive, iCloud Drive, or OneDrive holds the file, or an Obsidian vault holds a transcript saved as a note. Adapters handle identity, saving, and confirmation.
+
+Archiving the email after saving its attachment is a mailbox decision. Filing covers the save itself. Monitoring or responding to later Google Drive moves is outside this scope. A future document index could search links and metadata across storage accounts. MsgVault offers a precedent for finding material across accounts, using archived copies of messages today. Searchable Obsidian reference notes are a baseline for looking up past actions and decisions. [MsgVault search](../plugins/msgvault/README.md) · [Obsidian note tools](../plugins/obsidian/README.md#tools)
+
+### People, Communities, and GTD
+
+People and Relationships owns PA's stable Person identity across contact cards and addresses. It also owns Communities and the owner's personal and organisational connections, including former relationships. An Organisation is a kind of Community where that distinction helps, for example in business relationships. Each group has one identity. The same Person can have separate connections to the owner through several groups. Obsidian People notes could hold relationship knowledge. Plugin placement remains open. Address books own their contact details, and cross-provider address-book changes are deferred.
+
+A Community page could show the people known through it and look up related Areas and active or completed Projects in GTD. From a GTD Project, open the Person profile by reference. From the Person profile, look up their active and completed Projects in GTD. GTD owns each Area or Project link and the involvement it records. Archiving a relationship leaves related work and historical roles intact. Correct a mistaken Person match in People and Relationships, and make any resulting correction to a GTD link in GTD. An unresolved choice can become an Action in the relevant Project or Area. [Product design heuristics](design-heuristics.md#the-central-idea)
+
+### Correspondence, Calendar, and GTD
+
+![Intended meeting example. Correspondence supplies the source agreement, Calendar holds the scheduled time, and GTD holds the preparation Action. A Decision record can link to the source. An activity record describes the attempted calendar write and its outcome.](context-map-meeting.svg)
+
+Correspondence supplies source evidence from available channels, such as email or messaging. Calendar owns the scheduled time. If the conversation says Friday and Calendar still shows Tuesday, retain both facts. Keep a record of what changed and why, with a link to the source conversation.
+
+GTD owns the Action to prepare for the meeting. Timing explicitly set to “ready for the meeting” can follow the rescheduled event. A cancellation leaves the question of what to do with the work open.
+
+### Decisions, activity, and attention
+
+A lasting Decision record captures the circumstances and pressures at the time, the choice made, relevant alternatives, and the implications. It records what becomes easier, harder, or riskier. It is useful even when there is no operation to carry out. Whether Decision records need their own bounded context and where they live remain open.
+
+An activity record reports what PA attempted and the outcome, for example a calendar write that failed. A failed attempt alone does not create a GTD Action. Surface unresolved substantive choices through GTD where appropriate. A BB question or another attention channel can bring a choice to the owner's attention while the question or work has its own durable home.
+
+A private reminder and an update sent to an invitee can merit different permissions. Exact automation permissions, notification thresholds and channels, and the placement of standing permission and activity policies remain open.

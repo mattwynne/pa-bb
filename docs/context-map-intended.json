@@ -8,7 +8,7 @@
     { "id": "pdf", "x": 345, "y": 66, "rx": 98, "ry": 34, "label": "Direct PDF" },
     { "id": "filing", "x": 226, "y": 188, "rx": 92, "ry": 39, "label": "Filing", "lines": ["One filing rule"], "outline": "thick" },
     { "id": "index", "x": 115, "y": 356, "rx": 98, "ry": 39, "label": "Document index", "lines": ["Future"] },
-    { "id": "storage", "x": 389, "y": 356, "rx": 105, "ry": 42, "label": "Storage account", "lines": ["or Obsidian vault"] },
+    { "id": "storage", "x": 389, "y": 356, "rx": 115, "ry": 44, "label": "Filing destination", "lines": ["Drive or Obsidian vault"] },
     { "id": "gtd", "x": 705, "y": 66, "rx": 98, "ry": 33, "label": "GTD Projects", "outline": "thick" },
     { "id": "people", "x": 705, "y": 238, "rx": 151, "ry": 39, "label": "People and Relationships", "lines": ["Person profile"], "outline": "thick" },
     { "id": "notes", "x": 705, "y": 356, "rx": 118, "ry": 40, "label": "Obsidian", "lines": ["People notes"] }
@@ -25,8 +25,8 @@
   "notes": [
     { "x": 386, "y": 232, "text": "Saves file or", "size": 19 },
     { "x": 386, "y": 253, "text": "transcript note", "size": 19 },
-    { "x": 250, "y": 302, "text": "Reads links", "size": 19 },
-    { "x": 250, "y": 323, "text": "and metadata", "size": 18 },
+    { "x": 250, "y": 286, "text": "Reads links", "size": 19 },
+    { "x": 250, "y": 308, "text": "and metadata", "size": 18 },
     { "x": 624, "y": 139, "text": "Opens Person", "size": 19 },
     { "x": 624, "y": 161, "text": "profile", "size": 19 },
     { "x": 774, "y": 127, "text": "Looks up active", "size": 19 },
