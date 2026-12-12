@@ -52,6 +52,11 @@ test('every TODO hold says that GTD tries again, what the owner does, or that th
   // which another read of the note does not clear, and the legacy hold, which the TODO take-in no longer records.
   assert.deepEqual([...readAgainHolds].sort(), clears.filter(reason => reason !== 'inventory' && reason !== 'legacy_pending').sort());
 });
+test('a hold for a change Obsidian is still saving names the note, not a change from before GTD kept its own projects', () => {
+  // Today's code no longer records this TODO hold; an older build's stored hold still shows these words.
+  assert.equal(holdWords('project', 'todo', 'legacy_pending'), 'Obsidian is still saving a change to the project note. GTD tries again once it is saved.');
+  assert.equal(holdWords('area', 'todo', 'legacy_pending'), 'Obsidian is still saving a change to the Area note. GTD tries again once it is saved.');
+});
 test('a Project filed in an Area that Obsidian has neither as a note nor as a folder says so, and what clears it', () => {
   assert.equal(holdWords('project', 'note', 'area_unresolved'), 'An Area this project is filed in has no note or folder in Obsidian. ' +
     'GTD leaves the note\'s Areas as they are until that Area has a note or the project is filed elsewhere.');
