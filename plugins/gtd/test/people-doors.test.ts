@@ -453,7 +453,7 @@ test('drafting a bio: what leaves GTD, the research unavailable, the call aborte
   assert.doesNotMatch(JSON.stringify(d.installation.host.harness.inspection.logEntries), /PRIVATE_RESEARCH_SENTINEL|Avery|example\.test/);
 });
 
-test('saving a bio: saved, changed underneath, expired, refused, uncertain, and what leaves GTD', async t => {
+test('saving a bio: saved, changed underneath, expired, refused, busy, uncertain, and what leaves GTD', async t => {
   const { d, out, id } = await people(t);
   const A = { source, id: id(avery) };
   const sources = [{ title: 'Board', url: 'https://example.org/profile/avery' }];
@@ -519,6 +519,14 @@ test('saving a bio: saved, changed underneath, expired, refused, uncertain, and 
     out.obsidian = call => call.method === 'savePersonBio' ? reply : undefined;
     assert.deepEqual(await save(draftId, n), logged({ operationId: op(n), outcome: 'uncertain' }, 'warn GTD person_bio_save uncertain'));
   }
+  // Obsidian is busy: not saved, an answer like any other, sent once; GTD does not send it again, and the draft is used up (Plan 071).
+  draftId = await draft();
+  out.clear();
+  out.obsidian = call => call.method === 'savePersonBio' ? { operationId: call.input.operationId, outcome: 'not_saved', reason: 'busy' } : undefined;
+  assert.deepEqual(await save(draftId, 15), quiet({ operationId: op(15), outcome: 'not_saved', reason: 'busy' }));
+  assert.deepEqual(out.made().map(([method]) => method), ['savePersonBio']);
+  assert.deepEqual(await save(draftId, 16), quiet({ operationId: op(16), outcome: 'not_saved', reason: 'expired' }));
+  assert.deepEqual(out.made().map(([method]) => method), ['savePersonBio']);
   out.obsidian = undefined;
   // The vault setting changed since the draft: the note is no longer the vault's, so unavailable, without asking Obsidian.
   draftId = await draft();

@@ -219,6 +219,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
       else if (result.outcome === 'not_saved') setBioStatus(result.reason === 'changed'
         ? 'The People note changed. Draft a new bio to review the current note.'
         : result.reason === 'expired' ? 'This draft expired. Draft a new bio.'
+        : result.reason === 'busy' ? 'Obsidian is busy, so the bio was not saved. Draft it again in a moment.'
         : 'Could not save the bio. Check the People note in Obsidian, then try again.');
       else {
         setBioUnconfirmed(true);
@@ -287,6 +288,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
           : result.reason === 'invalid_section' ? 'Could not embed the photo. Check the formatting of the People note.'
           : result.reason === 'invalid_image' ? 'Choose a valid PNG, JPEG, WebP or GIF image up to 1 MiB.'
           : result.reason === 'attachment_conflict' ? 'The photo filename is occupied. Choose a different image or inspect the file in Obsidian.'
+          : result.reason === 'busy' ? 'Obsidian is busy, so the photo was not saved. Save it again in a moment.'
           : 'Could not save the photo. Try a different candidate or an image file.');
         if (result.reason === 'changed') { setResults(undefined); setChoice(undefined); setUpload(undefined); refresh(value => value + 1); }
       }

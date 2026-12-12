@@ -28,7 +28,7 @@ type PhotoSave = Ref & { expectedHash: string; operationId: string; attachmentOp
   selection: { kind: 'candidate'; candidateId: string } | { kind: 'image'; base64: string; source?: string } };
 
 /** Obsidian's receipt for a bio save. */
-type BioSaved = { operationId: string; outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain'; reason?: 'changed' | 'expired' | 'invalid_section' | 'unavailable' };
+type BioSaved = { operationId: string; outcome: 'saved_locally_pending_sync' | 'not_saved' | 'uncertain'; reason?: 'changed' | 'expired' | 'invalid_section' | 'busy' | 'unavailable' };
 /** What bio research answers: a draft with its sources, or too little public evidence. */
 type BioResearch = { outcome: 'draft'; text: string; sources: { title: string; url: string }[] } | { outcome: 'insufficient_evidence' };
 /** A bio save: the reviewed text of a draft this GTD made. */

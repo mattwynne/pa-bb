@@ -68,7 +68,7 @@ export const bioSave = personReference.extend({ draftId: uuid, text: bioText, op
 export const bioSaved = z.object({
   operationId: uuid,
   outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']),
-  reason: z.enum(['changed', 'expired', 'invalid_section', 'unavailable']).optional(),
+  reason: z.enum(['changed', 'expired', 'invalid_section', 'busy', 'unavailable']).optional(),
 }).strict();
 export const photoCandidate = z.object({
   id: uuid, provider: z.enum(['profile', 'gravatar', 'brave']), label: z.string().max(200),
