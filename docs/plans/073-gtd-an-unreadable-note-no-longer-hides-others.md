@@ -1,6 +1,6 @@
 # 073 — GTD: a note Obsidian cannot read no longer hides other notes' state
 
-**Status** · Built and checked; not yet live.
+**Status** · Live since 12 December 2026.
 
 Two things went wrong while Obsidian could not read the properties at the top of a note ([071](071-gtd-true-words-when-obsidian-cannot-read-a-note.md#found-and-left)):
 
@@ -104,6 +104,30 @@ Two things went wrong while Obsidian could not read the properties at the top of
 - **The full check spends more of the minute's 45-second budget** than before, one call per lost note, before the projection runs. That happens on a change and hourly.
 - **The stand-in does not return `references` for `readPerson`**. It is unchanged and was not compared here.
 
+## Live
+
+Went live in one reload through BB's local-path reload, at 13:47:01–13:47:03 UTC, keeping GTD's ID, settings, enabled state and data.
+
+**Before the reload:**
+
+- a backup of GTD's database (SQLite backup API; integrity ok);
+- checksums of the vault's Areas, Projects, People and Contexts folders (547 files);
+- the catalog's status and check: 156 Projects, no problems;
+- the out-of-step view: it agrees, nothing held, nothing waiting to be written, so no owner had unwritten Action changes;
+- no Inbox Zero review running or started that day;
+- 15 quiet minutes: no Action, Project, Area, person, journal, request or mutation row changed. Thread links' refresh times moved, and the projection rewrote the same Project fields.
+
+**After the reload,** over 20 minutes (four of the profile check's five-minute checks), reads only:
+
+- no Action, Project, Area, person, journal, request or mutation row changed;
+- no vault file changed, and none is newer than the reload;
+- the out-of-step view agrees, with nothing held and nothing waiting;
+- every job ran after the reload, and none is overdue. The hourly history job ran at 14:10. The catalog import runs only when one is requested and had not run before either;
+- GTD logged three information lines once each, and no warnings. The new stop warning has not appeared;
+- each every-minute job ran in every minute for 15 minutes before and 20 after, with none skipped or doubled. Each starts at its usual offset in the minute. In the first minute after the reload only, the conversation, thread-link and reactivation jobs started at :12.8, against :07.9–:11.4 before; every later minute is in the usual range;
+- a fresh agent session sees the same 48 GTD tools, with `gtd_draft_person_bio`'s description unchanged;
+- the running server bundle is the newest `server.cjs` under BB's plugin runtime folder, built at 13:47:02 UTC. It holds `GTD unlisted_notes outcome=stopped reason=` and `outcome=checked after=`, which only the new source has. The page bundle, `dist/app.js`, rebuilt at 13:47:02 UTC, holds the shared words "GTD leaves the note alone until they can be read, then takes it in again." and no longer the People-only sentence.
+
 ## Size
 
 Non-test GTD source is 18,481 lines, against 18,431 at the slice's base (+50), counted as in [058](058-gtd-note-area-and-defer-date-taken-in.md#size):
@@ -114,7 +138,7 @@ Non-test GTD source is 18,481 lines, against 18,431 at the slice's base (+50), c
 
 ## Proof
 
-Measured on disposable copies of the base (`5fb5660c`) and of each commit, in scratch jobs. The surfaces, the trial on copies of the owner's data and Inbox Zero's tests were rerun on the last commit (`89164f82`) after the review's fixes.
+Measured on disposable copies of the base (`5fb5660c`) and of each commit, in scratch jobs. The surfaces, the trial on copies of the owner's data and Inbox Zero's tests were rerun on `89164f82`, the last code commit, after the review's fixes. The one commit after it (`dcf2a87c`) adds a test only; GTD's non-test source is identical, so the proof is of the code that went live.
 
 **Tests fail first.** On base, with the final tests and scenarios from before the review (`3f8c24f5`), 11 node tests and 8 scenarios fail:
 
@@ -132,10 +156,11 @@ The review's fixes each came with a test:
 - The note that breaks between the listing and the profile check fails without the kept-copy rule.
 - The version that is always refused fails without the five-minute rule.
 - The stand-in's agreement steps fail with the earlier stand-in (2 cases, then 1).
+- A People note the listing marks unreadable, whose photo could not be opened, is not read by the profile check and keeps its copy. That person is read whole at each check, with no version read, so this is the one path not covered by the version rules. The test fails, with three reads, when the profile check's skip for a marked note is taken out.
 
 | | Base | Final |
 |---|---|---|
-| `npm test` | 538 pass | 561 pass |
+| `npm test` | 538 pass | 562 pass |
 | `npm run spec` | 495 + 72 scenarios | 502 + 72 scenarios |
 | `npm run test:ui` | 51 pass | 51 pass |
 | tsc | clean | clean |
