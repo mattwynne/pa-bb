@@ -1,5 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { Conversation, ConversationOutcome, ConversationStore, ConversationSync } from '../application/correspondence.ts';
+import { asRecorded, type UnreadableNotes } from '../application/unreadable-notes.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 type SyncRow = { project_id: string; revision: number; baseline: string; version: string | null; pending: number; failure: string | null };
@@ -7,7 +8,8 @@ type SyncRow = { project_id: string; revision: number; baseline: string; version
 const waiting = ['section_refused', 'conversations_edited', 'conversations_invalid', 'section_unreadable', 'note_missing'];
 
 /** Each Project's saved conversations, with requests and journal entries in the Project store's tables. */
-export function sqliteConversationStore(db: Db) {
+/** `notes` gives the reason `catalog status` shows for a Project's note, from what GTD recorded. */
+export function sqliteConversationStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> = asRecorded) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS gtd_project_conversations (
       project_id TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL, return_date TEXT,
@@ -75,7 +77,9 @@ export function sqliteConversationStore(db: Db) {
       (SELECT count(*) FROM gtd_project_conversations) AS conversations,
       (SELECT count(*) FROM gtd_project_conversation_sync WHERE pending = 1) AS awaitingObsidian`).get()!,
     /** Each list Obsidian's note does not show, by Project ID, and why. */
-    failures,
+    failures: () => db.prepare<[], { id: string; reason: string; path: string | null }>(`SELECT c.project_id AS id, c.failure AS reason,
+      coalesce(p.found, p.path) AS path FROM gtd_project_conversation_sync c LEFT JOIN gtd_projects p ON p.id = c.project_id
+      WHERE c.failure IS NOT NULL ORDER BY c.project_id`).all().map(row => ({ id: row.id, reason: notes.reason('project', row.path, row.reason) })),
     /** Changes whenever a list changes or a hold starts, ends or changes reason, so the panel refreshes. */
     revision: () => db.prepare<[], { value: number }>('SELECT coalesce(sum(revision), 0) AS value FROM gtd_project_conversation_sync').get()!.value +
       [...JSON.stringify(failures())].reduce((hash, char) => (hash * 31 + char.charCodeAt(0)) % 1e9, 0),

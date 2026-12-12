@@ -3,6 +3,7 @@ import type { AreaJournalEntry, AreaJournalValue, AreaOutcome, AreaStandard, Are
 import type { Area } from '../core/model.ts';
 import { pathKey } from '../core/path-key.ts';
 import { holdWords } from '../domain/hold-words.ts';
+import { asRecorded, byReason, type UnreadableNotes } from '../application/unreadable-notes.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 /** One Area as the import found it. `paths` are the earlier paths that refer to it. */
@@ -12,13 +13,15 @@ type Row = { id: string; generation: string; title: string; parent_id: string | 
 
 const state = (row: Row): AreaState => ({ id: row.id, title: row.title, parentId: row.parent_id, folder: row.folder === 1 });
 /** The listing shape. `notePath` is where Obsidian has the Area. */
-const listedArea = (row: Row): Area => ({ id: row.id, title: row.title, notePath: row.path,
-  ...(row.parent_id && { parentId: row.parent_id }), ...(row.failure && { obsidian: 'not_updated' as const,
-    obsidianReason: { code: row.failure, text: holdWords('area', 'note', row.failure) } }) });
+const listedArea = (row: Row, failure = row.failure): Area => ({ id: row.id, title: row.title, notePath: row.path,
+  ...(row.parent_id && { parentId: row.parent_id }), ...(failure && { obsidian: 'not_updated' as const,
+    obsidianReason: { code: failure, text: holdWords('area', 'note', failure) } }) });
 
 /** Why a landing note waits for the owner in Obsidian: nothing GTD does alone changes it. */
 const landingHolds = ['conflict', 'destination_occupied', 'duplicate_id', 'folder_missing'].map(reason => `'${reason}'`).join(', ');
-export function sqliteAreaStore(db: Db) {
+/** `notes` gives the reason each list and count shows for an Area's note, from what GTD recorded. */
+export function sqliteAreaStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> = asRecorded) {
+  const shown = (path: string, failure: string | null) => notes.reason('area', path, failure);
   db.exec(`
     CREATE TABLE IF NOT EXISTS gtd_area_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_areas (
@@ -118,7 +121,7 @@ export function sqliteAreaStore(db: Db) {
     generation: (id: string) => record(id)?.generation,
     owns: (generation: string) => !!db.prepare('SELECT 1 FROM gtd_areas WHERE generation = ?').get(generation),
     /** Every Area, as listed, with where Obsidian has it. */
-    listed: () => rows().map(listedArea),
+    listed: () => rows().map(row => listedArea(row, shown(row.path, row.failure))),
     /** The path Obsidian last had the Area at, for writing links to it. */
     pathOf: (id: string) => record(id)?.path,
     /** The Area a path refers to, if any. */
@@ -203,8 +206,8 @@ export function sqliteAreaStore(db: Db) {
     companionHeld(id: string, reason: string) { db.prepare('UPDATE gtd_areas SET companion_failure = ? WHERE id = ?').run(reason, id); },
     reproject(generation: string) { db.prepare('UPDATE gtd_areas SET pending = 1 WHERE generation = ?').run(generation); },
     failed(id: string, reason: string) { db.prepare('UPDATE gtd_areas SET failure = ? WHERE id = ?').run(reason, id); },
-    failures: () => db.prepare<[], { reason: string; count: number }>(
-      'SELECT failure AS reason, count(*) AS count FROM gtd_areas WHERE failure IS NOT NULL GROUP BY failure').all(),
+    failures: () => byReason(db.prepare<[], { path: string; failure: string }>('SELECT path, failure FROM gtd_areas WHERE failure IS NOT NULL').all()
+      .map(row => shown(row.path, row.failure)!)),
     /** Whether the first start has imported every Area's Standard. */
     standardsImported,
     /** Store every imported Standard and record the import, in one transaction, once. */
@@ -222,8 +225,9 @@ export function sqliteAreaStore(db: Db) {
     standardCounts: () => db.prepare<[], { standards: number; awaitingObsidian: number }>(
       "SELECT count(CASE WHEN text != '' THEN 1 END) AS standards, count(CASE WHEN pending = 1 THEN 1 END) AS awaitingObsidian FROM gtd_area_standards").get()!,
     /** Each Standard Obsidian's note does not show, by Area ID, and why. */
-    standardFailures: () => db.prepare<[], { id: string; reason: string }>(
-      'SELECT area_id AS id, failure AS reason FROM gtd_area_standards WHERE failure IS NOT NULL ORDER BY area_id').all(),
+    standardFailures: () => db.prepare<[], { id: string; reason: string; path: string }>(
+      'SELECT s.area_id AS id, s.failure AS reason, a.path FROM gtd_area_standards s JOIN gtd_areas a ON a.id = s.area_id WHERE s.failure IS NOT NULL ORDER BY s.area_id').all()
+      .map(row => ({ id: row.id, reason: shown(row.path, row.reason)! })),
   };
 }
 export type SqliteAreas = ReturnType<typeof sqliteAreaStore>;

@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { holdWords, type HoldOwner, type HoldPart } from '../domain/hold-words.ts';
 import { readAgainHolds } from '../application/todo-look.ts';
+import { propertiesUnreadable } from '../application/unreadable-notes.ts';
 
 const root = new URL('../', import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), 'utf8');
@@ -29,12 +30,13 @@ const placements: [HoldOwner, HoldPart][] = [['project', 'note'], ['project', 't
 test('every hold category GTD can record has its own words, in every place it can appear', () => {
   assert.deepEqual([...produced()].filter(reason => placements.some(([owner, part]) => holdWords(owner, part, reason) === fallback)), []);
 });
-test('every category with words is one GTD can record', () => {
+test('every category with words is one GTD can record, or shows in place of one', () => {
   const source = read('domain/hold-words.ts').split('export const jobWords')[0]!;
   const table = source.slice(source.indexOf('const words'), source.indexOf('export function holdWords'));
   const named = new Set([...table.matchAll(/\b([a-z_]+)(?:: (?:edited|invalid|refused\(|[`'"])| = words)/g), ...source.matchAll(/reason === '([a-z_]+)'/g)]
     .map(([, name]) => name!));
-  const all = produced();
+  // GTD shows this for a note Obsidian cannot read the properties of, whatever it recorded (Plan 071).
+  const all = produced().add(propertiesUnreadable);
   assert.deepEqual([...named].filter(name => !all.has(name)), []);
 });
 test('every TODO hold says that GTD tries again, what the owner does, or that the fault is GTD\'s', () => {

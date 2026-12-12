@@ -31,7 +31,8 @@ export function ownerInventory({ readInventory, rpc, snapshot, listed, notesTake
   /** Obsidian's listing of vault folders. */
   readInventory: (input: Parameters<typeof readVaultInventory>[1], signal: AbortSignal) => ReturnType<typeof readVaultInventory>;
   rpc: ObsidianCall; snapshot: OwnerNotes['snapshot'];
-  listed?: (kind: OwnerKind, copy: { source: string; folder: string; items: string[] }) => void;
+  /** Each complete listing, and the notes in it Obsidian cannot read the properties of. */
+  listed?: (kind: OwnerKind, copy: { source: string; folder: string; items: string[] }, unreadable: string[]) => void;
   /** Whether GTD takes in what is typed into Project notes (Plan 058), and so follows notes moved to folders of their own (Plan 060). */
   notesTakenIn: boolean }) {
   async function inventory(selected: Selected, signal: AbortSignal, kind: OwnerKind = 'project', fields = ['id']) {
@@ -121,7 +122,9 @@ export function ownerInventory({ readInventory, rpc, snapshot, listed, notesTake
       const audited = { key, checkedAt: startedAt, evidence };
       lastInventory.set(kind, audited);
       // Each complete listing of the owner notes is GTD's copy of that folder.
-      listed?.(kind, { source: selected.source, folder: evidence.folder, items: [...evidence.paths.values()].flat().map(note => note.path) });
+      const notes = [...evidence.paths.values()].flat();
+      listed?.(kind, { source: selected.source, folder: evidence.folder, items: notes.map(note => note.path) },
+        notes.filter(note => note.malformed).map(note => note.path));
       return audited;
     } catch {
       return undefined;

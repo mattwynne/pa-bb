@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Given, Then, When } from '@cucumber/cucumber';
 import type { GtdWorld } from '../support/world.ts';
 import type { Installation } from '../support/installation.ts';
+import { holdWords } from '../../domain/hold-words.ts';
 import { fixture, offlineInstallation, offlineNotes } from '../support/offline.ts';
 
 type InStepWorld = GtdWorld & { installation?: Installation; now: number; logged?: number; checkedAt?: number;
@@ -264,4 +265,99 @@ Then('the view names the folder listings and people checks as overdue', async fu
 });
 Then("the view's last check time has not moved", async function (this: InStepWorld) {
   assert.equal((await view(this)).checkedAt, this.checkedAt);
+});
+
+// A note whose properties Obsidian cannot read (Plan 071).
+const notes = { 'Project note': project, 'Area note': home, 'People note': 'People/Alex Example.md' } as const;
+type NoteName = keyof typeof notes;
+const unreadable = 'broken: [one\n';
+Given(/^someone breaks the properties at the top of the (Project|Area|People) note in Obsidian$/, function (this: InStepWorld, kind: string) {
+  // A list left open is not YAML, so Obsidian lists the note with no properties and reads none of it.
+  edit(this, notes[`${kind} note` as NoteName], note => note.startsWith('---\n') ? note.replace('---\n', '---\n' + unreadable) : `---\n${unreadable}---\n${note}`);
+});
+When(/^someone corrects the properties at the top of the (Project|Area|People) note in Obsidian$/, function (this: InStepWorld, kind: string) {
+  edit(this, notes[`${kind} note` as NoteName], note => note.replace(`---\n${unreadable}---\n`, '').replace(unreadable, ''));
+});
+Given(/^someone ticks "([^"]+)" in the (Project|Area) note in Obsidian$/, function (this: InStepWorld, text: string, kind: string) {
+  edit(this, notes[`${kind} note` as NoteName], note => note.replace(`- [ ] ${text}\n`, `- [x] ${text}\n`));
+});
+Given('nothing else changes', function () {});
+When('Obsidian cannot list its folders completely', function (this: InStepWorld) { this.installation!.incomplete = true; });
+Given('an agent renames the Project', async function (this: InStepWorld) {
+  const fx = await fixture(this.installation!);
+  const renamed = await this.installation!.tool('gtd_change_project', { source: fx.source, requestId: randomUUID(), id: fx.project, name: 'Paint the old fence' });
+  assert.equal(renamed.state, 'applied', JSON.stringify(renamed));
+});
+Given('an agent adds an action and a role to the Project', async function (this: InStepWorld) {
+  const fx = await fixture(this.installation!);
+  const added = await this.installation!.tool('gtd_add_action', { kind: 'project', source: fx.source, id: fx.project, text: 'Sand the gate' });
+  assert.equal(added.outcome, 'saved_in_gtd', JSON.stringify(added));
+  const role = await this.installation!.tool('gtd_update_relationships', { kind: 'project', source: fx.source, id: fx.project,
+    requestId: randomUUID(), changes: [{ person: fx.person, operation: 'set', role: 'Painter' }] });
+  assert.equal(role.outcome, 'applied', JSON.stringify(role));
+});
+Given('an agent unsnoozes a conversation in the Project', async function (this: InStepWorld) {
+  const fx = await fixture(this.installation!);
+  const unsnoozed = await this.installation!.tool('gtd_unsnooze_correspondence', { source: fx.source, id: fx.project,
+    conversationId: createHash('sha256').update('https://app.fastmail.com/mail/Inbox/T-receipt').digest('hex'), operationId: randomUUID() });
+  assert.equal(unsnoozed.state, 'unsnoozed', JSON.stringify(unsnoozed));
+});
+Given('an agent renames the Area and changes its Standard', async function (this: InStepWorld) {
+  const fx = await fixture(this.installation!);
+  const renamed = await this.installation!.tool('gtd_rename_area', { source: fx.source, id: fx.area, newFilename: 'House.md' });
+  assert.ok(['renamed', 'applied'].includes(renamed.outcome ?? renamed.state), JSON.stringify(renamed));
+  await standard(this, 'Keep it tidy, daily.');
+});
+Then(/^the view says of the (project|area|person):$/, async function (this: InStepWorld, owner: string, words: string) {
+  const fx = await fixture(this.installation!);
+  const id = { project: fx.project, area: fx.area, person: fx.person }[owner];
+  assert.deepEqual((await view(this)).holds.filter((hold: any) => hold.id === id).map((hold: any) => hold.words), [words]);
+});
+/**
+ * Every reason GTD gives for one Project, Area or person, by the place that gives it: each page and the agent tool that
+ * reads the same, the lists, and catalog status. The in-step view is checked on its own.
+ */
+async function reasons(world: InStepWorld, owner: 'project' | 'area' | 'person') {
+  const installation = world.installation!, fx = await fixture(installation);
+  const id = { project: fx.project, area: fx.area, person: fx.person }[owner];
+  const ref = { source: fx.source, id };
+  const kind = owner === 'person' ? undefined : owner;
+  const given = (...found: (string | undefined)[]) => found.filter((reason): reason is string => !!reason);
+  const listed = (rows: any[] | undefined) => (rows ?? []).filter(row => row.id === id).flatMap(row => {
+    if (!row.obsidianReason) return [];
+    // A list gives the code and the words the view gives for it.
+    assert.equal(row.obsidianReason.text, holdWords(owner as 'project' | 'area', 'note', row.obsidianReason.code));
+    return [row.obsidianReason.code];
+  });
+  const browse = await installation.rpcCall('browseInventory', { includeAreas: true }) as any;
+  const status = await installation.cli('catalog', 'status');
+  const section = { project: [status.notUpdated, status.conversations?.notUpdated], area: [status.areas?.notUpdated, status.areas?.standards?.notUpdated],
+    person: [] as unknown[] }[owner];
+  // People's counts are grouped with every Project's and Area's role table.
+  const statusRows = [...section, status.people?.notUpdated].flatMap(rows => (rows as { id?: string; reason: string }[] | undefined) ?? [])
+    .filter(row => row.id === undefined || row.id === id);
+  return {
+    actions: kind ? given((await installation.rpcCall('readNoteActions', { kind, ...ref }) as any).notUpdated?.reason) : [],
+    relationships: kind ? given((await installation.rpcCall('readRelationships', { kind, ...ref }) as any).notUpdated?.reason,
+      (await installation.tool('gtd_list_relationships', { kind, ...ref })).notUpdated?.reason) : [],
+    Standard: owner === 'area' ? given((await installation.rpcCall('readAreaStandard', ref) as any).notUpdated?.reason,
+      (await installation.tool('gtd_read_area_standard', ref)).notUpdated?.reason) : [],
+    conversations: owner === 'project' ? given((await installation.rpcCall('readCorrespondence', ref) as any).notUpdated?.reason,
+      (await installation.tool('gtd_list_correspondence', ref)).notUpdated) : [],
+    'project lists': owner === 'project' ? [...listed(browse.projects.projects), ...listed((await installation.tool('gtd_list_projects', {})).projects)] : [],
+    'area lists': owner === 'area' ? [...listed(browse.areas.areas), ...listed((await installation.tool('gtd_list_areas', {})).areas)] : [],
+    'catalog status': statusRows.map(row => row.reason),
+  };
+}
+Then(/^the reason GTD gives for the (project|area|person) is properties_unreadable in exactly these places: (.+)$/,
+  async function (this: InStepWorld, owner: 'project' | 'area' | 'person', places: string) {
+    const found = await reasons(this, owner);
+    assert.deepEqual(Object.entries(found).filter(([, given]) => given.length).map(([place]) => place).sort(), places.split(', ').sort(),
+      JSON.stringify(found));
+    assert.deepEqual([...new Set(Object.values(found).flat())], ['properties_unreadable'], JSON.stringify(found));
+  });
+Then(/^GTD has "([^"]+)" (still to do|done)$/, async function (this: InStepWorld, text: string, state: string) {
+  const fx = await fixture(this.installation!);
+  const { actions } = await this.installation!.rpcCall('readNoteActions', { kind: 'project', source: fx.source, id: fx.project }) as any;
+  assert.deepEqual(actions.filter((action: any) => action.text === text).map((action: any) => action.complete), [state === 'done']);
 });

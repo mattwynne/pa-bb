@@ -14,6 +14,7 @@ import type { ProjectConversations } from '../application/correspondence.ts';
 import type { inStep } from '../application/in-step.ts';
 import type { ProjectionEdits } from '../application/note-edits.ts';
 import { keepingPeople, type ListingCopies } from '../application/listings.ts';
+import type { UnreadableNotes } from '../application/unreadable-notes.ts';
 import { PROFILE_CHECK_MS, type PeopleProfiles } from '../application/people.ts';
 import type { Readiness } from './imports.ts';
 import type { Writes } from './writes.ts';
@@ -23,7 +24,7 @@ export type SyncSources = {
   log: BbPluginApi['log']; projectionSdk: BbPluginApi['sdk']; run: Checks['run']; writes: Writes; sources: SourceSelection; ready: Readiness;
   catalog: ReturnType<typeof sqliteProjectStore>; areaCatalog: ReturnType<typeof sqliteAreaStore>; peopleCatalog: ReturnType<typeof sqlitePeopleStore>;
   conversationCatalog: ReturnType<typeof sqliteConversationStore>; production: ReturnType<typeof projectActionOwnership>;
-  standards: AreaStandards; conversations: ProjectConversations; profiles: PeopleProfiles; listings: ListingCopies; inStepView: ReturnType<typeof inStep>;
+  standards: AreaStandards; conversations: ProjectConversations; profiles: PeopleProfiles; listings: ListingCopies; unreadable: UnreadableNotes; inStepView: ReturnType<typeof inStep>;
   /** Keeps the projection from overwriting an Area or defer date typed into a note that GTD has not taken in. */
   edits?: ProjectionEdits;
 };
@@ -38,7 +39,7 @@ const LANDING_CHECK_MS = 60 * 60_000;
 const UNLISTED_LIMIT = 32;
 
 export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, catalog, areaCatalog, peopleCatalog, conversationCatalog,
-  production, standards, conversations, profiles, listings, inStepView, edits }: SyncSources) {
+  production, standards, conversations, profiles, listings, unreadable, inStepView, edits }: SyncSources) {
   /** What the projection writes a Project's note with. Before the Area import, a Project's Area references are still paths. */
   const projector = (scope: NonNullable<ReturnType<typeof catalog.scope>>, areas?: typeof areaCatalog) =>
     obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
@@ -232,7 +233,7 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
       // The setting names the vault and its folder together; the catalog's scope keeps them apart.
       const selected = scopeFor(config);
       if (selected.vaultId !== scope.source || selected.root !== scope.root) return { covered: 0, result: 'other_scope' };
-      const source = keepingPeople(new ObsidianBackend(projectionSdk, selected), listings);
+      const source = keepingPeople(new ObsidianBackend(projectionSdk, selected), listings, paths => unreadable.listed('person', paths));
       const people = () => peopleCatalog.counts().people;
       if (!peopleCatalog.filled()) return { covered: people(), result: await profiles.follow(source, signal) ? 'complete' : 'incomplete' };
       const check = Date.now() - checked.profiles >= PROFILE_CHECK_MS;

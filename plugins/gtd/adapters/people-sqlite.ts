@@ -1,6 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { PeopleImport, PeopleJournalEntry, PeopleStore, PersonState, PhotoMime, ProfileCopy, RoleOutcome, RoleRow } from '../application/people.ts';
 import { pathKey } from '../core/path-key.ts';
+import { asRecorded, byReason, type UnreadableNotes } from '../application/unreadable-notes.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 type RoleRecord = { owner_id: string; person_id: string; role: string; position: number; cell: string | null; line: string | null };
@@ -13,7 +14,8 @@ const profileCopy = (row: ProfileRecord): ProfileCopy => ({ version: row.version
   photo: row.photo && row.photo_mime && row.photo_path ? { mime: row.photo_mime, base64: Buffer.from(row.photo).toString('base64'),
     path: row.photo_path, source: row.photo_source } : null });
 
-export function sqlitePeopleStore(db: Db) {
+/** `notes` gives the reason `catalog status` counts for a note, from what GTD recorded. */
+export function sqlitePeopleStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> = asRecorded) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS gtd_people_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_people (
@@ -185,9 +187,11 @@ export function sqlitePeopleStore(db: Db) {
         WHERE owner_id = ?`).run(baseline, revision, ownerId);
     },
     failed(ownerId: string, reason: string) { db.prepare('UPDATE gtd_role_tables SET failure = ? WHERE owner_id = ?').run(reason, ownerId); },
-    failures: () => db.prepare<[], { reason: string; count: number }>(`SELECT reason, count(*) AS count FROM (
-      SELECT failure AS reason FROM gtd_role_tables WHERE failure IS NOT NULL
-      UNION ALL SELECT failure FROM gtd_people WHERE failure IS NOT NULL) GROUP BY reason ORDER BY reason`).all(),
+    // A role table is in its Project's or Area's note.
+    failures: () => byReason(db.prepare<[], { owner: 'project' | 'area' | 'person'; path: string | null; reason: string }>(`
+      SELECT CASE WHEN p.id IS NOT NULL THEN 'project' ELSE 'area' END AS owner, coalesce(p.found, p.path, a.path) AS path, r.failure AS reason
+        FROM gtd_role_tables r LEFT JOIN gtd_projects p ON p.id = r.owner_id LEFT JOIN gtd_areas a ON a.id = r.owner_id WHERE r.failure IS NOT NULL
+      UNION ALL SELECT 'person', path, failure FROM gtd_people WHERE failure IS NOT NULL`).all().map(row => notes.reason(row.owner, row.path, row.reason))),
     /** People whose note does not yet declare their ID. A note GTD does not follow now, or that has gone, waits until it does. */
     pendingPeople: (limit: number) => db.prepare<[number], { id: string; path: string }>(`SELECT id, path FROM gtd_people
       WHERE declared = 0 AND (failure IS NULL OR failure NOT IN ('duplicate_note', 'note_missing')) ORDER BY failure IS NOT NULL, id LIMIT ?`).all(limit)

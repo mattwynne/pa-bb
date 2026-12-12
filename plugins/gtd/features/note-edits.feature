@@ -64,7 +64,7 @@ Feature: An Area or defer date typed into a Project note is taken in
       And GTD took nothing in from the note
       And the out-of-step view says of "Replace the dishwasher":
         """
-        The project note's ID or place in Obsidian does not match what GTD expects. GTD leaves the actions alone until they match again.
+        Obsidian cannot read the properties at the top of the project note. Open the note in Obsidian and correct them; GTD leaves the note alone until they can be read, then takes it in again.
         """
       When the owner changes the Area in "Replace the dishwasher"'s note to "[[Budget]]"
       And GTD has looked at the note

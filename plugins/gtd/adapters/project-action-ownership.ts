@@ -23,7 +23,7 @@ import type { SqliteAreas } from './area-sqlite.ts';
 export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Selection>,
   dispatch: <T>(run: () => Promise<T>) => Promise<T>,
   catalog?: SqliteProjects, areas?: SqliteAreas,
-  listed?: (kind: OwnerKind, copy: { source: string; folder: string; items: string[] }) => void, noteEdits?: NoteEditLook,
+  listed?: (kind: OwnerKind, copy: { source: string; folder: string; items: string[] }, unreadable: string[]) => void, noteEdits?: NoteEditLook,
   now: () => number = Date.now) {
   const db = bb.storage.database();
   const registry = productionActionRegistry(db);

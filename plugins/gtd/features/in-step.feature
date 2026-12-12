@@ -85,6 +85,57 @@ Feature: GTD shows whether it and Obsidian agree
     Then the view says GTD and Obsidian agree, with the time of the last check
     And the Project note lists the new action
 
+  # Obsidian lists a note whose properties it cannot read, and refuses to read it (Plan 070). GTD says so wherever it
+  # gives a reason for that note: the one line, and the same code everywhere else (Plan 071).
+  Scenario Outline: A note whose properties Obsidian cannot read is held in words that say so, wherever GTD gives a reason for it
+    Given someone breaks the properties at the top of the <note> in Obsidian
+    And <change>
+    When GTD's scheduled checks have run
+    Then the view lists these holds, each with plain words and a link to its page:
+      | owner   | part   | reason                |
+      | <owner> | <part> | properties_unreadable |
+    And the view says of the <owner>:
+      """
+      Obsidian cannot read the properties at the top of the <words>. Open the note in Obsidian and correct them; GTD leaves the note alone until they can be read, then takes it in again.
+      """
+    And the view lists nothing as gone
+    And the agent tool reads the same as the view
+    And the reason GTD gives for the <owner> is properties_unreadable in exactly these places: <places>
+    When someone corrects the properties at the top of the <note> in Obsidian
+    And GTD's scheduled checks have run
+    Then the view says GTD and Obsidian agree, with the time of the last check
+
+    Examples:
+      | note         | change                                                                      | owner   | part   | words        | places                                      |
+      | Project note | someone ticks "Buy paint" in the Project note in Obsidian                   | project | note   | project note | actions                                     |
+      | Project note | an agent renames the Project                                                | project | note   | project note | actions, project lists, catalog status      |
+      | Project note | an agent adds an action and a role to the Project                           | project | note   | project note | actions, relationships, catalog status      |
+      | Project note | an agent unsnoozes a conversation in the Project                            | project | note   | project note | actions, conversations, catalog status      |
+      | Area note    | an agent renames the Area and changes its Standard                          | area    | note   | Area note    | actions, Standard, area lists, catalog status |
+      | People note  | nothing else changes                                                        | person  | person | People note  | catalog status                              |
+
+  Scenario: A listing Obsidian could not finish does not change what GTD says of a note it cannot read
+    Given someone breaks the properties at the top of the Project note in Obsidian
+    And someone ticks "Buy paint" in the Project note in Obsidian
+    And someone breaks the properties at the top of the People note in Obsidian
+    And GTD's scheduled checks have run
+    When Obsidian cannot list its folders completely
+    And GTD's scheduled checks have run
+    Then the view lists these holds, each with plain words and a link to its page:
+      | owner   | part   | reason                |
+      | area    | todo   | inventory             |
+      | person  | person | properties_unreadable |
+      | project | note   | properties_unreadable |
+
+  Scenario: An action ticked in a note Obsidian cannot read is taken in once the note is corrected
+    Given someone breaks the properties at the top of the Project note in Obsidian
+    And someone ticks "Buy paint" in the Project note in Obsidian
+    When GTD's scheduled checks have run
+    Then GTD has "Buy paint" still to do
+    When someone corrects the properties at the top of the Project note in Obsidian
+    And GTD's scheduled checks have run
+    Then GTD has "Buy paint" done
+
   Scenario: An Area kept as a folder and a child Area are not reported gone
     Given GTD is installed over a vault that also has the Area folder "Areas/Garden" and the note "Areas/Home/Kitchen.md" with a Project filed in it
     And GTD's scheduled checks have run

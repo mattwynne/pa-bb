@@ -13,6 +13,7 @@ import { peopleCommands, peopleProfiles } from '../application/people.ts';
 import { pathKey } from '../core/path-key.ts';
 import { areaCommands, areaStandards } from '../application/areas.ts';
 import { listingCopies } from '../application/listings.ts';
+import { showingReason, unreadableNotes } from '../application/unreadable-notes.ts';
 import { sqliteListingStore } from '../adapters/listing-sqlite.ts';
 import { standardRules } from '../core/standard-section.ts';
 import { projectCommands, titleKey } from '../application/projects.ts';
@@ -68,12 +69,15 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
       'changed', 'invalid_section', 'not_saved', 'uncertain'].includes(code) ? code : 'unknown';
     bb.log.warn(`GTD ${stage} ${safe}`);
   };
+  // The notes Obsidian cannot read the properties of, from GTD's latest complete listings: every place that gives a
+  // reason for one of them gives that (Plan 071).
+  const unreadable = unreadableNotes();
   // GTD's own stores. Until its first start imports a dataset, GTD serves none of it and changes nothing in the vault.
-  const catalog = sqliteProjectStore(db);
+  const catalog = sqliteProjectStore(db, unreadable);
   // Each Project's Area and defer date as its note had them when GTD last wrote or took them in (Plan 058).
   const noteFieldStore = sqliteNoteFields(db);
-  const areaCatalog = sqliteAreaStore(db);
-  const peopleCatalog = sqlitePeopleStore(db);
+  const areaCatalog = sqliteAreaStore(db, unreadable);
+  const peopleCatalog = sqlitePeopleStore(db, unreadable);
   const localProject = (ref: z.infer<typeof reference>) => catalog.resolve(ref);
   /** The Area a reference names, by its ID or by a path it has had. */
   const localArea = (ref: z.infer<typeof reference>) => ref.source === catalog.scope()?.source ? areaCatalog.resolve(ref.id) : undefined;
@@ -89,7 +93,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   // The page's Done operation, archive included, for a note moved into Done in Obsidian: the Project surface sets it.
   const doneFromNote: { run?: NoteEditPorts['done'] } = {};
   const production = projectActionOwnership(bb, () => settings.get(), writes.withWrite, catalog, areaCatalog,
-    (kind, copy) => kind === 'project' && listings.copyNotes('projects', copy), {
+    (kind, copy, unread) => { unreadable.listed(kind, unread); if (kind === 'project') listings.copyNotes('projects', copy); }, {
       async look(owner, properties, signal) {
         // The Area references are read against GTD's copy of the Areas folder, and an Area note's own ID when needed.
         const copy = listings.areas();
@@ -114,7 +118,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     take: (id: string, actionId: string, requestId: string, kind: 'project' | 'area' = 'project') =>
       production.takeAction((kind === 'area' ? areaCatalog.generation(id) : catalog.generation(id))!, actionId, requestId, kind),
   };
-  const conversationCatalog = sqliteConversationStore(db);
+  const conversationCatalog = sqliteConversationStore(db, unreadable);
   // GTD's copies of the Contexts folder and of the notes under the Areas folder. Showing them never reads Obsidian.
   const listings = listingCopies(sqliteListingStore(db));
   const threadLinks = sqliteThreadLinkStore(db);
@@ -132,15 +136,16 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     today: () => pacificCalendar.format(reactivationClock()), now: reactivationClock, date: projectRules.date, newId: randomUUID, log: bb.log });
   // Each Area's Standard and each Project's saved email conversations are GTD's. Obsidian's notes show them once the
   // projection has written them.
-  const standards = areaStandards(areaCatalog.store, standardRules, wakeProjection);
-  const conversations = projectConversations(conversationCatalog.store, value => createHash('sha256').update(value).digest('hex'),
-    wakeProjection);
+  const standards = showingReason(areaStandards(areaCatalog.store, standardRules, wakeProjection),
+    (id, recorded) => unreadable.reason('area', areaCatalog.pathOf(id), recorded));
+  const conversations = showingReason(projectConversations(conversationCatalog.store, value => createHash('sha256').update(value).digest('hex'),
+    wakeProjection), (id, recorded) => unreadable.reason('project', catalog.notePath(id), recorded));
   // Whether GTD and Obsidian agree, from GTD's own records and copies.
   const recordPanel = { project: 'projects', area: 'areas', person: 'people' } as const;
   const inStepView = inStep({ store: sqliteInStepStore(db), jobs, clock: reactivationClock, imported: () => ready.imports() === 7,
     copies: () => ({ projects: listings.notes('projects'), people: listings.notes('people'), areas: listings.areas(),
       conflicts: listings.notes('conflicts') }),
-    undelivered: () => production.undelivered(),
+    undelivered: () => production.undelivered(), unreadable,
     href: (owner, id) => panelHref(recordDestination(recordPanel[owner], catalog.scope()?.source ?? '', id)) });
   // Two views of the SDK: the projection writes owned notes under the owner's lock with the plugin's own SDK; everything
   // else GTD registers goes through the ownership adapter's guarded SDK.
@@ -183,7 +188,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const view: BbPluginApi = Object.create(guarded, { agents: { value: Object.create(guarded.agents, {
     registerTool: { value: (tool: AgentTool) => tools.set(tool.name, tool) } }) } });
   const sync = obsidianSync({ log: bb.log, projectionSdk, run: jobs.run, writes, sources, ready, catalog, areaCatalog, peopleCatalog,
-    conversationCatalog, production, standards, conversations, profiles, listings, inStepView, edits: edits.projection });
+    conversationCatalog, production, standards, conversations, profiles, listings, unreadable, inStepView, edits: edits.projection });
   const imports = oneTimeImports({ log: bb.log, db, projectionSdk, settings, writes, sources, ready, sync, peopleFolder, catalog, areaCatalog,
     peopleCatalog, conversationCatalog, production, profiles, standards, conversations, threadRecord });
   const schedule = jobSchedule(view, jobs, { writes, imports, ready, sync, production, threadRecord });

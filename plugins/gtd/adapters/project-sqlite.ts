@@ -5,6 +5,7 @@ import type { JournalEntry, ProjectOutcome, ProjectState, ProjectStore } from '.
 import type { Area, AreaBackend, Project, ProjectBackend } from '../core/model.ts';
 import { pathKey } from '../core/path-key.ts';
 import { holdWords } from '../domain/hold-words.ts';
+import { asRecorded, byReason, type UnreadableNotes } from '../application/unreadable-notes.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
 export type CatalogScope = { source: string; root: string; projectsFolder: string; areasFolder: string; areas?: Area[];
@@ -27,7 +28,8 @@ export function listedProject(project: ProjectState, failure?: string | null, no
     ...(failure && { obsidian: 'not_updated' as const, obsidianReason: { code: failure, text: holdWords('project', 'note', failure) } }) };
 }
 
-export function sqliteProjectStore(db: Db) {
+/** `notes` gives the reason each list and count shows for a Project's note, from what GTD recorded. */
+export function sqliteProjectStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> = asRecorded) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS gtd_project_catalog (
       slot INTEGER PRIMARY KEY CHECK(slot = 1), scope TEXT NOT NULL, imported_at INTEGER NOT NULL
@@ -92,6 +94,7 @@ export function sqliteProjectStore(db: Db) {
     return row && JSON.parse(row.scope);
   };
   const record = (id: string) => rowById.get(id);
+  const shown = (row: Row) => notes.reason('project', row.found ?? row.path, row.failure);
   const resolve = ({ source, id }: { source: string; id: string }) => {
     if (source !== scope()?.source) return;
     // A stable ID, then a path a Project held, then a current path no earlier reference claims.
@@ -146,7 +149,7 @@ export function sqliteProjectStore(db: Db) {
     async readProjects(signal) {
       signal.throwIfAborted();
       return { source: source(selectedScope(), 'Projects'), complete: true, warnings: [],
-        projects: allRows.all().map(row => listedProject(state(row), row.failure, row.path)) };
+        projects: allRows.all().map(row => listedProject(state(row), shown(row), row.path)) };
     },
   };
   const areaBackend: AreaBackend = {
@@ -237,8 +240,11 @@ export function sqliteProjectStore(db: Db) {
       db.prepare('UPDATE gtd_projects SET failure = ?, found = ? WHERE id = ?').run(reason, found ?? null, id);
     },
     failure: (id: string) => record(id)?.failure ?? null,
-    failures: () => db.prepare<[], { reason: string; count: number }>(
-      'SELECT failure AS reason, count(*) AS count FROM gtd_projects WHERE failure IS NOT NULL GROUP BY failure').all(),
+    /** Why the Project's note does not show it, as the lists show it. */
+    shownFailure: (id: string) => { const row = record(id); return row ? shown(row) : null; },
+    /** Where the Project's note is: where the projector last found it, or where GTD put it. */
+    notePath: (id: string) => { const row = record(id); return row?.found ?? row?.path ?? null; },
+    failures: () => byReason(db.prepare<[], Row>('SELECT * FROM gtd_projects WHERE failure IS NOT NULL').all().map(row => shown(row)!)),
     /** Initial Markdown for a Project's first note, used once by the projection. */
     setBody(id: string, body: string) { db.prepare('UPDATE gtd_projects SET body = ? WHERE id = ?').run(body, id); },
     aliases: (id: string) => db.prepare<[string], { path: string }>('SELECT path FROM gtd_project_aliases WHERE project_id = ?')

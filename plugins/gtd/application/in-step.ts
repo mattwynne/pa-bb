@@ -2,6 +2,7 @@ import { droppedWords, holdWords, jobWords, type HoldOwner, type HoldPart } from
 import { droppedMs } from './note-edits.ts';
 import type { Checks, Job } from './checks.ts';
 import type { AreaTarget, ListingCopy } from './listings.ts';
+import { propertiesUnreadable, type UnreadableNotes } from './unreadable-notes.ts';
 
 export type Hold = { owner: HoldOwner; id: string; name: string; part: HoldPart; reason: string };
 /** GTD's records of what Obsidian does not show. */
@@ -30,6 +31,8 @@ export type InStepSources = {
   imported: () => boolean;
   /** The page of a Project, Area or person. */
   href: (owner: HoldOwner, id: string) => string;
+  /** GTD's copy of the notes Obsidian cannot read the properties of, and the reason it shows for one. */
+  unreadable: Pick<UnreadableNotes, 'reason'>;
   clock: () => number;
 };
 
@@ -54,6 +57,9 @@ export function inStep(sources: InStepSources) {
     for (const key of keys) if (!firstSeen.has(key)) firstSeen.set(key, now);
     return { count: keys.length, waiting: keys.filter(key => now - firstSeen.get(key)! > waitingMs).length };
   }
+  /** Whether GTD shows properties_unreadable for an entity, from everything it recorded for it. */
+  const unreadable = (owner: HoldOwner, path: string | undefined, recorded: string[]) =>
+    sources.unreadable.reason(owner, path, recorded.join(',')) === propertiesUnreadable;
   function compare(holds: Hold[]) {
     const copies = sources.copies(), entities = sources.store.entities();
     // An Area kept as a folder is followed by its folder path, which GTD stores with a trailing slash.
@@ -70,7 +76,7 @@ export function inStep(sources: InStepSources) {
       listed[folders[entity.owner]] && !listed[folders[entity.owner]]!.includes(entity.path.replace(/\/$/, '')));
     const conflicted = new Set(copies.conflicts?.items);
     return {
-      copies, gone: unlisted.filter(entity => !conflicted.has(entity.path)),
+      copies, entities, gone: unlisted.filter(entity => !conflicted.has(entity.path)),
       conflicts: unlisted.filter(entity => conflicted.has(entity.path)),
       unfollowed: (['projects', 'areas', 'people'] as const).flatMap(folder => (notes[folder] ?? []).filter(path => !followed.has(`${folder}:${path}`))
         .map(path => ({ folder, path, name: path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/, '') }))),
@@ -87,21 +93,36 @@ export function inStep(sources: InStepSources) {
     },
     /** One entity's hold on one part of its page, in the shape the page's status line takes. */
     hold(id: string, part: HoldPart) {
-      const found = sources.store.holds(id).find(hold => hold.part === part);
-      return found && { id, reason: found.reason };
+      return sources.store.transaction(() => {
+        const recorded = sources.store.holds(id), found = recorded.find(hold => hold.part === part);
+        if (!found) return undefined;
+        const entity = sources.store.entities().find(one => one.owner === found.owner && one.id === id);
+        return { id, reason: unreadable(found.owner, entity?.path, recorded.map(hold => hold.reason)) ? propertiesUnreadable : found.reason };
+      });
     },
     read() {
-      const { holds: recorded, waiting, compared: { copies, gone, conflicts, unfollowed }, replaced } = sources.store.transaction(() => {
+      const { holds: recorded, waiting, compared: { copies, entities, gone: listedGone, conflicts, unfollowed }, replaced } = sources.store.transaction(() => {
         const holds = sources.store.holds();
         return { holds, waiting: pending(), compared: compare(holds), replaced: sources.store.dropped(sources.clock() - droppedMs) };
       });
       // A note held by a sync conflict is held on its note, once, whatever else GTD recorded for it.
       const part = (owner: HoldOwner): HoldPart => owner === 'person' ? 'person' : 'note';
       const order = (hold: Hold) => [hold.owner, hold.name, hold.part].join('\0');
-      const holds = !conflicts.length ? recorded : [...recorded.filter(hold => !conflicts.some(entity => entity.owner === hold.owner &&
+      const conflicted = !conflicts.length ? recorded : [...recorded.filter(hold => !conflicts.some(entity => entity.owner === hold.owner &&
         entity.id === hold.id && hold.part === part(hold.owner))),
-        ...conflicts.map(({ owner, id, name }) => ({ owner, id, name, part: part(owner), reason: 'conflict' }))]
+        ...conflicts.map(({ owner, id, name }) => ({ owner, id, name, part: part(owner), reason: 'conflict' }))];
+      // A note Obsidian cannot read the properties of is held on its note, once, whatever else GTD recorded for it,
+      // even that the note has gone; unless a sync conflict holds it.
+      const key = (entry: { owner: HoldOwner; id: string }) => `${entry.owner}:${entry.id}`;
+      const recordedFor = new Map<string, string[]>();
+      for (const [entry, reason] of [...conflicted.map(hold => [hold, hold.reason] as const), ...listedGone.map(entity => [entity, 'note_missing'] as const)])
+        recordedFor.set(key(entry), [...recordedFor.get(key(entry)) ?? [], reason]);
+      const held = entities.filter(entity => recordedFor.has(key(entity)) && unreadable(entity.owner, entity.path, recordedFor.get(key(entity))!));
+      const unreadableIds = new Set(held.map(key));
+      const holds = !conflicts.length && !held.length ? recorded : [...conflicted.filter(hold => !unreadableIds.has(key(hold))),
+        ...held.map(({ owner, id, name }) => ({ owner, id, name, part: part(owner), reason: propertiesUnreadable }))]
         .sort((a, b) => order(a) < order(b) ? -1 : order(a) > order(b) ? 1 : 0);
+      const gone = listedGone.filter(entity => !unreadableIds.has(key(entity)));
       const status = sources.jobs.status(sources.imported());
       // A gone note's sections, and whatever waits on them, are gone with it.
       const goneIds = new Set(gone.map(entity => `${entity.owner}:${entity.id}`));

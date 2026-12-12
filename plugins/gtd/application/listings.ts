@@ -76,13 +76,19 @@ export function listingCopies(store: ListingStore) {
 }
 export type ListingCopies = ReturnType<typeof listingCopies>;
 
-type PeopleListing = { source: string; complete: boolean; notes: { path: string }[] };
-/** The People source, with each complete listing it gives kept as GTD's copy of the People folder. */
+type PeopleListing = { source: string; complete: boolean; notes: { path: string; malformed?: boolean }[] };
+/**
+ * The People source, with each complete listing it gives kept as GTD's copy of the People folder, and the notes in it
+ * Obsidian cannot read the properties of.
+ */
 export function keepingPeople<T extends { peopleFolder: string; readPeople(signal: AbortSignal): Promise<PeopleListing> }>(
-  source: T, copies: Pick<ReturnType<typeof listingCopies>, 'copyNotes'>): T {
+  source: T, copies: Pick<ReturnType<typeof listingCopies>, 'copyNotes'>, unreadable: (paths: string[]) => void = () => {}): T {
   return Object.create(source, { readPeople: { value: async (signal: AbortSignal) => {
     const listing = await source.readPeople(signal);
-    if (listing.complete) copies.copyNotes('people', { source: listing.source, folder: source.peopleFolder, items: listing.notes.map(note => note.path) });
+    if (listing.complete) {
+      copies.copyNotes('people', { source: listing.source, folder: source.peopleFolder, items: listing.notes.map(note => note.path) });
+      unreadable(listing.notes.filter(note => note.malformed).map(note => note.path));
+    }
     return listing;
   } } }) as T;
 }

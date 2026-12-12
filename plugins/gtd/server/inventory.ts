@@ -119,7 +119,7 @@ export function inventorySurface(guarded: BbPluginApi, gtd: Gtd) {
   const findDetail = async (panel: PanelPath, ref: z.infer<typeof reference>, signal: AbortSignal) => {
     if (panel === 'projects' && catalog.scope()) {
       const record = localProject(ref);
-      return record && listedProject(record.project, catalog.failure(record.project.id), record.path);
+      return record && listedProject(record.project, catalog.shownFailure(record.project.id), record.path);
     }
     // An Area is found by its ID or by a path it has had.
     if (panel === 'areas' && ready.areas()) {
