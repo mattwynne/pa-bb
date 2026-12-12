@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import Database from 'better-sqlite3';
+import { sqliteNoteFields } from '../adapters/note-field-sqlite.ts';
 import { areaMeaning, canonical, dayAfter, decide, decideName, decideStatus, deferMeaning, freeTitle, noteEdits, noteName, shown, type AreaNames, type Baseline,
   type NoteField } from '../application/note-edits.ts';
 import type { ProjectState } from '../application/projects.ts';
@@ -18,12 +20,19 @@ test('a note field is an edit only when its text and its meaning both differ fro
   // The note's edit and GTD's change: the one that reached GTD later wins.
   assert.equal(look('area', '[[Budget]]', '["b"]', kitchen, { changed: 6 }).kind, 'gtd');
   assert.deepEqual(look('area', '[[Kitchne]]', 'unmatched', kitchen), { kind: 'hold', reason: 'area_unmatched' });
-  // The text GTD replaced in its last write, back in the note, may be an old copy: held, never taken in.
+  // The text GTD replaced in its last write, back in the note, is an edit like any other (Plan 075).
   const replaced = { ...kitchen, replaced: canonical('area', 'Areas/Yard.md') };
-  assert.deepEqual(look('area', 'Areas/Yard.md', '["y"]', replaced), { kind: 'hold', reason: 'area_replaced' });
-  assert.deepEqual(look('defer', '2027-03-01', '2027-03-01', baseline('2027-04-01', canonical('defer', '2027-04-01'), { replaced: canonical('defer', '2027-03-01') }),
-    { status: 'deferred' }), { kind: 'hold', reason: 'defer_replaced' });
+  assert.deepEqual(look('area', 'Areas/Yard.md', '["y"]', replaced), { kind: 'file', areaIds: ['y'] });
+  const april = baseline('2027-04-01', canonical('defer', '2027-04-01'), { replaced: canonical('defer', '2027-03-01') });
+  assert.deepEqual(look('defer', '2027-03-01', '2027-03-01', april, { status: 'deferred' }), { kind: 'defer', date: '2027-03-01' });
+  // A replaced date that has since passed wakes a Deferred Project now, as any passed date does.
+  assert.deepEqual(look('defer', '2027-03-01', '2027-03-01', april, { status: 'deferred', today: '2027-03-15' }), { kind: 'wake' });
   assert.deepEqual(look('area', '[[Budget]]', '["b"]', replaced), { kind: 'file', areaIds: ['b'] });
+  // GTD's change that reached it later still wins, and a note still showing GTD's last confirmed write is no edit.
+  assert.equal(look('area', 'Areas/Yard.md', '["y"]', replaced, { changed: 6 }).kind, 'gtd');
+  assert.equal(look('area', 'Areas/Kitchen.md', '["k"]', replaced, { changed: 6, gtd: '["g"]' }).kind, 'same');
+  // A replaced value GTD cannot use is held for that reason, as any other.
+  assert.deepEqual(look('area', 'Areas/Yard.md', 'unmatched', replaced), { kind: 'hold', reason: 'area_unmatched' });
   assert.equal(look('area', '[[Kitchne]]', 'unmatched', { ...kitchen, hold: 'area_unmatched', held: canonical('area', '[[Kitchne]]') }).kind, 'standing');
   assert.equal(look('area', 'Areas/Kitchen.md', '["k"]', { ...kitchen, hold: 'area_unmatched', held: '["x"]' }).kind, 'clear');
 });
@@ -117,11 +126,16 @@ test('a take-in GTD refuses is held with words, once, and the note is left as ty
 });
 
 test('each field hold says what clears it, and a note held for several reasons says each', () => {
-  for (const reason of ['area_unmatched', 'area_refused', 'area_replaced', 'defer_replaced', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer'])
+  for (const reason of ['area_unmatched', 'area_refused', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer'])
     assert.match(holdWords('project', 'note', reason), / until .+ (?:in Obsidian|in GTD)\.$/, reason);
-  // An edit GTD replaced says what was typed, or that it was removed, and what keeps it.
-  for (const field of ['area', 'defer_date']) for (const typed of ['Budget', ''])
-    assert.match(droppedWords(field, typed), typed ? /, Budget, .* in GTD\.$/ : /^GTD wrote its .* in GTD\.$/, `${field}:${typed}`);
+  // A value GTD replaced, back in the note, is no longer held, so it has no words of its own (Plan 075).
+  for (const reason of ['area_replaced', 'defer_replaced']) assert.equal(holdWords('project', 'note', reason), 'Obsidian does not show this yet. GTD tries again shortly.');
+  // An edit GTD replaced says what was typed, or that it was removed, and that putting it back in the note keeps it, as GTD does.
+  assert.deepEqual([droppedWords('area', 'Budget'), droppedWords('area', ''), droppedWords('defer_date', '2027-05-01'), droppedWords('defer_date', '')], [
+    'GTD replaced the Areas in the project note, Budget, because its own change came later. To keep them, put them back in the note or file the project under them in GTD.',
+    'GTD wrote its Areas back into the project note after they were removed there, because its own change came later. To keep the project with no Area, remove its Areas again in the note or in GTD.',
+    'GTD replaced the defer date in the project note, 2027-05-01, because its own change came later. To keep it, put that date back in the note or defer the project to it in GTD.',
+    'GTD wrote its defer date back into the project note after it was removed there, because its own change came later. To keep the project with no date, remove the date again in the note or change its status in GTD.']);
   assert.equal(holdWords('project', 'note', 'save_refused,area_unmatched'),
     `${holdWords('project', 'note', 'save_refused')} ${holdWords('project', 'note', 'area_unmatched')}`);
 });
@@ -245,4 +259,81 @@ test('a move GTD replaced says which folder it moved the note out of and what ke
   for (const reason of ['note_differs_status', 'status_folder_renamed'])
     assert.match(holdWords('project', 'note', reason), /until .*the project's status is changed in GTD\.$/);
   assert.match(holdWords('project', 'note', 'status_replaced'), /^The project note is back in the Done folder after the project was reopened.* until the project is marked Done in GTD, if that is what is meant, or the note is moved out of the Done folder\.$/);
+});
+
+test('a value GTD replaced, taken back in, is counted in one log line per field with no name or value, and its record kept until then', async () => {
+  const yard = canonical('area', 'Areas/Yard.md'), march = canonical('defer', '2027-03-01');
+  const rows = new Map<string, Baseline>([['p1:area', baseline('["k"]', canonical('area', 'Areas/Kitchen.md'), { replaced: yard })],
+    ['p1:defer', baseline('2027-04-01', canonical('defer', '2027-04-01'), { replaced: march })], ['p1:name', baseline('t', '"t"')]]);
+  const info: string[] = [], filed: string[][] = [], deferred: string[] = [];
+  let project: ProjectState = { id: 'p1', title: 't', status: 'deferred', areaIds: ['k'], deferUntil: '2027-04-01' };
+  const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`)!, put: (id, field, row) => { rows.set(`${id}:${field}`, row); },
+    changed: () => 0, gave: () => false, holds: () => [], dropped: () => {}, undrop: () => {} }, project: () => project, transaction: run => run(),
+    defer: ({ date }) => { deferred.push(date); project = { ...project, deferUntil: date }; return { state: 'applied', project }; },
+    wake: () => ({ state: 'invalid' }), setStatus: () => ({ state: 'invalid' }), done: async () => ({ state: 'invalid' }),
+    file: ({ areaIds }) => { filed.push(areaIds); project = { ...project, areaIds }; return { state: 'applied', project }; },
+    reproject: () => {}, generation: () => undefined, rename: () => ({ state: 'invalid' }), taken: () => false, areaPath: id => ({ k: 'Areas/Kitchen.md', y: 'Areas/Yard.md' })[id],
+    today: () => '2026-12-11', now: () => 0, date: () => true, newId: () => 'n', log: { info: line => { info.push(line); }, warn() {} } });
+  const names: AreaNames = { lookup: ref => String(ref), live: () => true, areaAt: path => ({ 'Areas/Kitchen.md': 'k', 'Areas/Yard.md': 'y' })[path],
+    declared: async () => undefined, former: () => [], isArea: () => true };
+  const owner = { projectId: 'p1', generation: 'g', path: 'p.md' };
+  // The record of what GTD replaced is kept through a look that finds the note unedited.
+  await edits.look(owner, { id: 'p1', area: 'Areas/Kitchen.md', 'defer-until': '2027-04-01' }, names);
+  edits.passed();
+  assert.deepEqual([rows.get('p1:area')!.replaced, rows.get('p1:defer')!.replaced, info], [yard, march, []]);
+  await edits.look(owner, { id: 'p1', area: 'Areas/Yard.md', 'defer-until': '2027-03-01' }, names);
+  edits.passed();
+  assert.deepEqual([filed, deferred], [[['y']], ['2027-03-01']]);
+  // Taken in once: the record is forgotten, and the next pass logs nothing more.
+  assert.deepEqual([rows.get('p1:area')!.replaced, rows.get('p1:defer')!.replaced], [null, null]);
+  assert.deepEqual(info, ['GTD note_fields stage=take_in taken_in=2 held=0 gtd_won=0 stale=0',
+    'GTD note_fields stage=take_in outcome=taken_in_replaced field=area count=1', 'GTD note_fields stage=take_in outcome=taken_in_replaced field=defer count=1']);
+  await edits.look(owner, { id: 'p1', area: 'Areas/Yard.md', 'defer-until': '2027-03-01' }, names);
+  edits.passed();
+  assert.equal(info.length, 3);
+});
+
+test('GTD\'s write of an Area or a date changed to another date records the text it replaced; a date added or removed records none', () => {
+  const rows = new Map<string, Baseline>();
+  let project: ProjectState = { id: 'p1', title: 't', status: 'active', areaIds: ['g'], deferUntil: null };
+  const edits = noteEdits({ fields: { sequence: () => 1, get: (id, field) => rows.get(`${id}:${field}`) ?? baseline('', null), put: (id, field, row) => { rows.set(`${id}:${field}`, row); },
+    changed: () => 0, gave: () => false, holds: () => [], dropped: () => {}, undrop: () => {} }, project: () => project, transaction: run => run(),
+    defer: () => ({ state: 'invalid' }), wake: () => ({ state: 'invalid' }), setStatus: () => ({ state: 'invalid' }), done: async () => ({ state: 'invalid' }),
+    file: () => ({ state: 'invalid' }), reproject: () => {}, generation: () => undefined, rename: () => ({ state: 'invalid' }), taken: () => false, areaPath: () => undefined,
+    today: () => '2026-12-11', now: () => 0, date: () => true, newId: () => 'n', log: { info() {}, warn() {} } });
+  edits.projection.written(project, { area: 'Areas/Garden.md' }, 3, { area: 'Areas/Workshop.md' });
+  assert.equal(rows.get('p1:area')!.replaced, canonical('area', 'Areas/Workshop.md'));
+  project = { ...project, status: 'deferred', deferUntil: '2027-01-22' };
+  edits.projection.written(project, { defer: '2027-01-22' }, 4, { 'defer-until': '2027-01-15' });
+  assert.equal(rows.get('p1:defer')!.replaced, canonical('defer', '2027-01-15'));
+  edits.projection.written(project, { defer: '2027-01-22' }, 5, {});
+  assert.equal(rows.get('p1:defer')!.replaced, null);
+  edits.projection.written({ ...project, status: 'active', deferUntil: null }, { defer: undefined }, 6, { 'defer-until': '2027-01-22' });
+  assert.equal(rows.get('p1:defer')!.replaced, null);
+});
+
+test('at start, a hold an earlier build kept for an Area or date GTD replaced clears; every other hold is kept exactly as stored', () => {
+  const db = new Database(':memory:');
+  db.exec(`CREATE TABLE gtd_project_journal (sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL, project_id TEXT NOT NULL, command TEXT NOT NULL,
+      before_value TEXT, after_value TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
+    CREATE TABLE gtd_project_fields (project_id TEXT NOT NULL, field TEXT NOT NULL, note TEXT, value TEXT NOT NULL, seen INTEGER NOT NULL, hold TEXT,
+      held TEXT, replaced TEXT, PRIMARY KEY (project_id, field)) STRICT;
+    CREATE TABLE gtd_projects (id TEXT PRIMARY KEY, title TEXT, status TEXT, area_ids TEXT, defer_until TEXT) STRICT`);
+  const insert = db.prepare('INSERT INTO gtd_project_fields VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  const kept = [['p1', 'area', 'area_unmatched'], ['p2', 'area', 'area_refused'], ['p3', 'defer', 'defer_unreadable'], ['p4', 'defer', 'defer_passed'],
+    ['p5', 'defer', 'defer_status'], ['p6', 'area', 'note_differs_area'], ['p7', 'defer', 'note_differs_defer'], ['p8', 'name', 'note_differs_name'],
+    ['p9', 'name', 'name_unusable'], ['p10', 'status', 'note_differs_status'], ['p11', 'status', 'status_folder_renamed'],
+    ['p12', 'status', 'status_replaced'], ['p13', 'area', null]];
+  for (const [id, field, hold] of kept) insert.run(id, field, '"n"', 'v', 7, hold, hold && '"h"', field === 'status' ? '"done"' : '"r"');
+  insert.run('p14', 'area', '["Areas/Garden.md"]', '["g"]', 7, 'area_replaced', '["Areas/Workshop.md"]', '["Areas/Workshop.md"]');
+  insert.run('p15', 'defer', '"2027-01-22"', '2027-01-22', 7, 'defer_replaced', '"2027-01-15"', '"2027-01-15"');
+  const all = () => db.prepare('SELECT * FROM gtd_project_fields ORDER BY project_id, field').all() as Record<string, unknown>[];
+  const before = all();
+  sqliteNoteFields(db as never);
+  const after = all();
+  // Only the two retired holds change: their hold and held text go, and the rest of the record stays.
+  assert.deepEqual(after.filter(row => !['p14', 'p15'].includes(row.project_id as string)), before.filter(row => !['p14', 'p15'].includes(row.project_id as string)));
+  assert.deepEqual(after.filter(row => ['p14', 'p15'].includes(row.project_id as string)), before.filter(row => ['p14', 'p15'].includes(row.project_id as string))
+    .map(row => ({ ...row, hold: null, held: null })));
+  db.close();
 });

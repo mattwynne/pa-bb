@@ -13,7 +13,8 @@ export type BaselineField = NoteField | 'name' | 'status';
  * A field as GTD last wrote it to the note or took it in: the note's text for it (`null` before GTD first looked) and
  * what it meant. `seen` is the last GTD change GTD knew of when it last found the note unedited. A hold names why an
  * edit was not taken in, and `held` the note's text it is about. `replaced` is the note's text GTD replaced when it last
- * wrote the field, until an edit is taken in.
+ * wrote the field, until an edit is taken in: for the status, a Done folder GTD moved the note out of; for an Area or
+ * defer date, only counted in the log when it comes back and is taken in (Plan 075).
  */
 export type Baseline = { note: string | null; value: string; seen: number; hold: string | null; held: string | null; replaced: string | null };
 export interface NoteFieldStore {
@@ -117,8 +118,7 @@ export function decide({ field, text, meaning, baseline, gtd, changed, status, t
   // Both changed it: the change that reached GTD later wins.
   if (changed > baseline.seen) return { kind: 'gtd' };
   if (baseline.hold && baseline.held === text) return { kind: 'standing' };
-  // The text GTD replaced may be an old copy of the note come back: GTD changes nothing until one side says which.
-  if (baseline.replaced !== null && text === baseline.replaced) return field === 'area' ? hold('area_replaced') : hold('defer_replaced');
+  // The text GTD last replaced, back in the note, is an edit like any other (Plan 075).
   if (baseline.note === null && baseline.held === null) return field === 'area' ? hold('note_differs_area') : hold('note_differs_defer');
   if (field === 'area') return meaning !== 'unmatched' ? { kind: 'file', areaIds: JSON.parse(meaning) as string[] } : hold('area_unmatched');
   if (meaning === 'unreadable') return hold('defer_unreadable');
@@ -231,6 +231,8 @@ export type NoteOwner = { projectId: string; generation: string; path: string };
 export function noteEdits(ports: NoteEditPorts) {
   const { fields } = ports;
   const counts = { taken_in: 0, held: 0, gtd_won: 0, stale: 0 };
+  // Take-ins of the text GTD's last write of the field replaced: how an old copy of a note come back shows afterwards.
+  const takenBack: Record<NoteField, number> = { area: 0, defer: 0 };
   // The listed text each Project was last looked at for, so a difference that stands is not read every minute.
   const examined = new Map<string, string>();
   const confirmed = (baseline: Baseline) => baseline.value.startsWith('[') ? JSON.parse(baseline.value) as string[] : [];
@@ -286,6 +288,7 @@ export function noteEdits(ports: NoteEditPorts) {
               held(refused(field).reason);
               break;
             }
+            if (text === baseline.replaced) takenBack[field]++;
             settled(null);
             counts.taken_in++;
           }
@@ -413,6 +416,10 @@ export function noteEdits(ports: NoteEditPorts) {
       if (Object.values(counts).some(Boolean))
         ports.log.info(`GTD note_fields stage=take_in ${Object.entries(counts).map(([key, value]) => `${key}=${value}`).join(' ')}`);
       for (const key of Object.keys(counts) as (keyof typeof counts)[]) counts[key] = 0;
+      for (const field of noteFields) if (takenBack[field]) {
+        ports.log.info(`GTD note_fields stage=take_in outcome=taken_in_replaced field=${field} count=${takenBack[field]}`);
+        takenBack[field] = 0;
+      }
     },
     /** The projector's side: which fields it may write, and the baseline once it has. */
     projection: {
@@ -439,8 +446,9 @@ export function noteEdits(ports: NoteEditPorts) {
         return { allowed, dropped };
       },
       /**
-       * Record what GTD wrote, and the note's text it replaced (`before`, for a note that was there). A date GTD added or
-       * removed moved the note to another status folder, where an old copy cannot land, so only a date it changed counts.
+       * Record what GTD wrote, and the note's text it replaced (`before`, for a note that was there), for the log's count
+       * of replaced text taken back in. A date GTD added or removed moved the note to another status folder, so only a
+       * date it changed counts.
        */
       written(project: ProjectState, written: Partial<Record<NoteField, unknown>>, mark: number, before?: Record<string, unknown>,
         dropped: NoteField[] = []) {

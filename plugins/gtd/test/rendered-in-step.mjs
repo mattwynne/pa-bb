@@ -49,13 +49,11 @@ export function inStepView(state, now = Date.now()) {
     return { ...view, agree: false, attention: holds.length, holds };
   }
   // An Area, defer date, name or folder given to a Project note that GTD could not take in (Plans 058, 059): one of each, and one note held
-  // for a projection failure and a field at once.
+  // for a projection failure and a field at once. A value GTD replaced, back in the note, is no longer held (Plan 075).
   if (state === 'note-edits') {
     const holds = [
       hold('project', 'project-dishwasher', 'Replace the dishwasher', 'note', 'area_unmatched'),
       hold('project', 'project-reunion', 'Plan the reunion', 'note', 'area_refused'),
-      hold('project', 'project-porch', 'Fix the porch light', 'note', 'area_replaced'),
-      hold('project', 'project-taxes', 'File the taxes', 'note', 'defer_replaced'),
       hold('project', 'project-camp', 'Book summer camp', 'note', 'defer_unreadable'),
       hold('project', 'project-fence', 'Fix the fence', 'note', 'defer_passed'),
       hold('project', 'project-ukulele', 'Learn the ukulele', 'note', 'defer_status'),
@@ -158,9 +156,9 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
 
   state.value = 'note-edits';
   await refresh.click();
-  await nav.getByRole('heading', { name: 'Not shown in Obsidian (15)' }).waitFor();
-  await named('15 to check');
-  for (const reason of ['area_unmatched', 'area_refused', 'area_replaced', 'defer_replaced', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer',
+  await nav.getByRole('heading', { name: 'Not shown in Obsidian (13)' }).waitFor();
+  await named('13 to check');
+  for (const reason of ['area_unmatched', 'area_refused', 'defer_unreadable', 'defer_passed', 'defer_status', 'note_differs_area', 'note_differs_defer',
     'note_differs_name', 'name_unusable', 'note_differs_status', 'status_folder_renamed', 'status_replaced', 'save_refused,area_unmatched']) await nav.getByText(holdWords('project', 'note', reason), { exact: true }).waitFor();
   assert.equal(await nav.locator('code').count(), 0, 'No category code is shown');
   await fits();

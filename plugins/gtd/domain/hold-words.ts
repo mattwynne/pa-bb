@@ -43,8 +43,6 @@ const words: Record<string, string> = {
   move_refused: refused('move'), create_refused: refused('create'), save_refused: refused('save'),
   // An Area or defer date typed into a project note that GTD did not take in (Plan 058).
   area_unmatched: 'The project note names an Area GTD does not have. GTD keeps the project filed where it is and leaves the note\'s Areas as they are until the Area is corrected in Obsidian or the project is filed in GTD.',
-  area_replaced: 'The Areas in the project note are back to what they were before GTD last filed the project, which may be an old copy of the note. GTD keeps the project filed where it is and leaves the note\'s Areas as they are until the project is filed the same way in GTD, if that is what is meant, or the Areas are changed in Obsidian.',
-  defer_replaced: 'The defer date in the project note is back to the date GTD replaced when it last changed it, which may be an old copy of the note. GTD keeps its own and leaves the note\'s date as it is until the project is deferred to that date in GTD, if that is what is meant, or the date is changed in Obsidian.',
   area_refused: 'GTD cannot file the project under the Areas the project note names; a project can be filed under eight at most. GTD keeps the project filed where it is and leaves the note\'s Areas as they are until they are changed in Obsidian or the project is filed in GTD.',
   defer_unreadable: 'GTD cannot read the defer date in the project note as a date. GTD keeps its own and leaves the note\'s date as it is until the date is corrected in Obsidian or the project is deferred in GTD.',
   defer_passed: 'The defer date in the project note has already passed, so GTD leaves the project Active. GTD leaves the note\'s date as it is until the date is changed in Obsidian or the project is deferred in GTD.',
@@ -103,15 +101,15 @@ export const resultWords: Record<string, string> = {
  */
 const dropped: Record<string, { label: string; words: (typed: string) => string }> = {
   area: { label: 'Areas', words: typed => typed
-    ? `GTD replaced the Areas in the project note, ${typed}, because its own change came later. To keep them, file the project under them in GTD.`
-    : 'GTD wrote its Areas back into the project note after they were removed there, because its own change came later. To keep the project with no Area, remove its Areas in GTD.' },
+    ? `GTD replaced the Areas in the project note, ${typed}, because its own change came later. To keep them, put them back in the note or file the project under them in GTD.`
+    : 'GTD wrote its Areas back into the project note after they were removed there, because its own change came later. To keep the project with no Area, remove its Areas again in the note or in GTD.' },
   name: { label: 'Name', words: typed =>
     `GTD renamed the project note from ${typed} back to the project's name, because its own rename came later. To keep that name, rename the project to it in GTD.` },
   status: { label: 'Status', words: typed =>
     `GTD moved the project note out of the ${typed} folder, because its own change to the project's status came later. To make the project ${typed}, change its status in GTD.` },
   defer_date: { label: 'Defer date', words: typed => typed
-    ? `GTD replaced the defer date in the project note, ${typed}, because its own change came later. To keep it, defer the project to that date in GTD.`
-    : 'GTD wrote its defer date back into the project note after it was removed there, because its own change came later. To keep the project with no date, change its status in GTD.' },
+    ? `GTD replaced the defer date in the project note, ${typed}, because its own change came later. To keep it, put that date back in the note or defer the project to it in GTD.`
+    : 'GTD wrote its defer date back into the project note after it was removed there, because its own change came later. To keep the project with no date, remove the date again in the note or change its status in GTD.' },
 };
 export const droppedWords = (field: string, typed: string) => dropped[field]?.words(typed)
   ?? 'GTD replaced what was typed in the project note, because its own change came later.';
