@@ -306,8 +306,8 @@ export function peopleProfiles(store: PeopleStore, commands: PeopleCommands, now
           }
           const profile = await source.readProfile(person.path, signal);
           // Obsidian reads a note whose properties it cannot read as one with none, and refuses its version: a copy GTD has
-          // is kept until the version can be read (Plan 073).
-          if (refused && store.profile(person.id, false)) { unread++; return; }
+          // is kept until the version can be read, and the note is checked again at the next version check, as before (Plan 073).
+          if (refused && store.profile(person.id, false)) return;
           if (profile.version === person.version && person.copiedFrom === person.path && !(person.photoUnavailable && profile.photo)) return;
           if (put(person.id, person.path, profile, person.version)) copied++;
         } catch { signal.throwIfAborted(); unread++; }

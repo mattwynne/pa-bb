@@ -288,6 +288,31 @@ test('a People note that breaks between the listing and the profile check keeps 
   } finally { Date.now = realNow; }
 });
 
+test('a People note whose version Obsidian always refuses, and no listing marks, is checked every five minutes, as before', async () => {
+  const people = 'People/Alex Example.md';
+  const realNow = Date.now;
+  let skew = 0, refusing = false;
+  Date.now = () => realNow() + skew;
+  try {
+    const asked: string[] = [];
+    const { minute } = await installed({ [people]: '---\norganization: Example Works\n---\n# Alex\n\n## Bio\n\nGrows tomatoes.\n' }, call => {
+      if (call.input?.path === people) asked.push(shown(call));
+      if (refusing && call.method === 'noteEvidence' && call.input?.path === people && !call.input.requireUnconflicted)
+        throw new experimental_PluginRpcCallError({ code: 'handler_error', message: secret });
+    });
+    const versionRead = 'noteEvidence People/Alex Example.md';
+    const run = async () => { asked.length = 0; skew += 60_000; const { logs } = await minute(); return { asked: [...asked], logs }; };
+    for (let i = 0; i < 6 && !(await run()).asked.includes(versionRead); i++);
+    refusing = true;
+    const runs = [];
+    for (let i = 0; i < 10; i++) runs.push(await run());
+    // Two checks in ten minutes, each a refused version read and a whole read; nothing logged as unread.
+    assert.deepEqual(runs.filter(one => one.asked.length).map(one => one.asked),
+      [[versionRead, 'readPerson People/Alex Example.md'], [versionRead, 'readPerson People/Alex Example.md']]);
+    assert.deepEqual(runs.flatMap(one => one.logs).filter(line => line.includes('unread=1')), []);
+  } finally { Date.now = realNow; }
+});
+
 test('a bio draft or photo lookup that reads a People note Obsidian cannot read keeps GTD\'s copy of the person', async () => {
   const people = 'People/Alex Example.md';
   const { installation, minute } = await installed({ [people]: '---\norganization: Example Works\n---\n# Alex\n\n## Bio\n\nGrows tomatoes.\n' });
