@@ -30,20 +30,24 @@ async function arrives(host: ThreadHost, method: string, from: number) {
 const turns = async (n = 50) => { for (let i = 0; i < n; i++) await new Promise(resolve => setImmediate(resolve)); };
 /** GTD's limits, and the minute's own 45 seconds, run out by the test. */
 function clocks(t: TestContext) {
-  const minutes: AbortController[] = [];
+  const minutes: AbortController[] = [], requests: AbortController[] = [];
   const limits = limitClock(t, [read, archive, start, helper]);
   const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, 'timeout', (ms: number) => {
-    if (ms !== 45_000 || !new Error().stack?.includes('schedule.ts')) return timeout.call(AbortSignal, ms);
-    const minute = new AbortController();
-    minutes.push(minute);
-    return minute.signal;
+    const stack = new Error().stack ?? '';
+    const own = ms === 45_000 && stack.includes('schedule.ts') ? minutes : ms === 30_000 && stack.includes('action-project-name.ts') && !stack.includes('withinLimit') ? requests : undefined;
+    if (!own) return timeout.call(AbortSignal, ms);
+    const controller = new AbortController();
+    own.push(controller);
+    return controller.signal;
   });
   return {
     /** The limit of the latest call made with this figure runs out. */
     run: (ms: number) => limits.run(ms, limits.set().filter(figure => figure === ms).length - 1),
     set: limits.set,
     endMinute: () => minutes.at(-1)!.abort(new DOMException('The operation timed out.', 'TimeoutError')),
+    /** The naming request's own 30 seconds, which start before the start's own limit, run out. */
+    endRequest: () => requests.at(-1)!.abort(new DOMException('The operation timed out.', 'TimeoutError')),
     minutes: () => minutes.filter(minute => minute.signal.aborted).length,
   };
 }
@@ -102,9 +106,15 @@ test('BB does not answer the thread list in the minute\'s work: one line at 15 s
   assert.deepEqual([(await job(d, 'thread_links')).result, (await job(d, 'thread_links')).overdue], ['complete', false]);
 });
 
-test('the minute\'s check of a thread BB no longer lists, at its limit, ends the refresh: the thread is neither forgotten nor kept as checked, and nothing more is asked', async t => {
-  const { d } = await linked(t);
+test('the minute\'s check of a thread BB no longer lists, at its limit, ends the refresh: the thread is neither forgotten nor kept as checked, nothing more is asked, and the copies BB did answer are kept', async t => {
+  const { d, fence } = await linked(t);
   const clock = clocks(t);
+  d.threads.add({ id: 'thr_three', title: 'Three', project: fence });
+  await d.importLinks();
+  d.threads.threads.get('thr_three')!.title = 'Three again';
+  const checked = () => d.installation.host.bb.storage.database()
+    .prepare("SELECT refreshed_at FROM gtd_thread_links WHERE thread_id IN ('thr_quotes', 'thr_paint') ORDER BY thread_id").all();
+  const before = checked();
   d.threads.threads.get('thr_quotes')!.deleted = true;
   d.threads.threads.get('thr_paint')!.deleted = true;
   const release = d.threads.stall('threads.get');
@@ -119,6 +129,8 @@ test('the minute\'s check of a thread BB no longer lists, at its limit, ends the
   // One check made; the other thread is not asked about; both links are kept.
   assert.equal(d.threads.every.filter(call => call.startsWith('threads.get ')).length, 1);
   assert.equal(links(d, 'thr_quotes').length + links(d, 'thr_paint').length, 2);
+  assert.deepEqual(checked(), before);
+  assert.equal((d.recorded('thr_three')[0] as { title: string }).title, 'Three again');
   release();
   await pass(d);
   assert.deepEqual([links(d, 'thr_quotes'), links(d, 'thr_paint')], [[], []]);
@@ -405,6 +417,19 @@ test('a late link copy that lands after a later one leaves the thread counted, a
   stalled();
 });
 
+test('a found start takes BB\'s copy, as before, when BB refused the copy of a later change at once', async t => {
+  const { d, fence } = await linked(t);
+  d.threads.loseReply = true;
+  await d.rpc('newThread', { ...fence, requestId: randomUUID() });
+  d.threads.loseReply = false;
+  const started = [...d.threads.threads.values()].at(-1)!;
+  d.threads.failLink = true;
+  assert.equal(await d.rpc('associate', { threadId: started.id, project: null }), null);
+  d.threads.failLink = false;
+  await pass(d);
+  assert.deepEqual(links(d, started.id), [{ kind: 'project', id: fence.id, archived: 0 }]);
+});
+
 test('the suggestion read and decision answer at their limits', async t => {
   const { d, fence } = await linked(t);
   const clock = clocks(t);
@@ -448,6 +473,17 @@ test('the Project name for an Action answers at each limit, and a naming helper 
   assert.equal(late.archived, true);
   assert.deepEqual(d.threads.every.map(call => call.split(' ')[0]), ['threads.archive', 'threads.stop']);
   assert.deepEqual(d.logs(), ['info GTD helper_late_start helper=action_project_name thread_id=unknown archive=done stop=done']);
+  // The request's own 30 seconds run out before the start's limit: answered at once, and the late thread is still tidied.
+  release = d.threads.stall('threads.spawn');
+  result = name();
+  await reaches(d.threads, 'threads.spawn');
+  clock.endRequest();
+  assert.deepEqual(await result, { state: 'name_unavailable' });
+  assert.deepEqual(warnings(d), ['warn GTD action_project_name cancelled']);
+  release();
+  await turns();
+  assert.equal([...d.threads.threads.values()].at(-1)!.archived, true);
+  assert.deepEqual(d.logs(), ['info GTD helper_late_start helper=action_project_name thread_id=unknown archive=done stop=done']);
   // A late start that fails is quiet.
   release = d.threads.stall('threads.spawn');
   result = name();
@@ -488,6 +524,18 @@ test('the bio research answers unavailable at its start\'s limit, and a research
   await reaches(d.threads, 'threads.spawn');
   clock.run(start);
   assert.equal((await draft).outcome, 'unavailable');
+  d.logs();
+  release();
+  await turns();
+  assert.equal([...d.threads.threads.values()].at(-1)!.archived, true);
+  assert.deepEqual(d.logs(), ['info GTD helper_late_start helper=person_bio_research thread_id=unknown archive=done stop=done']);
+  // He leaves the page while BB has the start: GTD stops waiting at once, and the late thread is still tidied.
+  release = d.threads.stall('threads.spawn');
+  const leaving = new AbortController();
+  draft = d.rpc('draftPersonBio', { source, id: personId }, leaving.signal);
+  await reaches(d.threads, 'threads.spawn');
+  leaving.abort();
+  assert.equal(await answered(draft), true);
   d.logs();
   release();
   await turns();

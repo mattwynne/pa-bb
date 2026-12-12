@@ -261,7 +261,8 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
         return eligible();
       });
     } catch (error) {
-      // A call at its limit has written its own line.
+      // A read at its limit here has written its own line. One inside the association's check is answered as the association's
+      // own failure, with its line and this one, as any other failure there is.
       if (!lifetime.signal.aborted && !(error instanceof TimeLimitReached)) diagnose('auto_link', failureCategory('auto_link', error, signal, deadline), threadId);
     }
     // Once a metadata write is attempted, suppression survives an uncertain reply.

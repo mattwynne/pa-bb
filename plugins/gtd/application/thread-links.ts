@@ -1,4 +1,4 @@
-import { GtdError } from '../domain/errors.ts';
+import { GtdError, TimeLimitReached } from '../domain/errors.ts';
 
 type Ref = { source: string; id: string };
 type Target = Ref & { kind: LinkKind };
@@ -276,12 +276,13 @@ export function threadLinkRecord(ports: ThreadRecordPorts) {
   let lastPass: { finishedAt: number; refreshed: number; changed: number; gone: number; startsFound: number } | undefined;
   /**
    * Record the thread GTD started for a request, as BB holds its links, under the thread's lock. Only once per request, and only
-   * while GTD records no link for the thread and BB's copy of it is not in doubt, so a change made since is never undone.
+   * while GTD records no link for the thread and no copy GTD stopped waiting for may still land on it, so a change made since
+   * is never undone by BB's older copy (Plan 074).
    */
   const recordStart = (requestId: string, threadId: string, links: ThreadLink[], copy: ThreadCopy) => ports.lock(threadId, async () => {
     const recorded = record.transaction(() => {
       if (!starts.found(requestId, threadId)) return false;
-      if (!record.links([threadId]).length && !record.copyFailures().includes(threadId))
+      if (!record.links([threadId]).length && !bb.landing(threadId))
         for (const link of links) record.add(threadId, link, copy, ports.clock());
       return true;
     });
@@ -322,11 +323,23 @@ export function threadLinkRecord(ports: ThreadRecordPorts) {
       const ids = record.stalest(refreshPage);
       const found = ids.length ? await bb.threads(ids, signal) : new Map<string, ThreadCopy>();
       const missing = ids.filter(id => !found.has(id));
-      const gone = new Set<string>();
-      for (const id of missing) if (await bb.deleted(id, signal)) gone.add(id);
+      const gone = new Set<string>(), unchecked = new Set<string>();
+      let reached: TimeLimitReached | undefined;
+      for (const id of missing) {
+        // A check at its limit says nothing about the thread: GTD asks BB nothing more this pass, and leaves it and the threads
+        // not yet checked as they were. The copies BB did answer are kept (Plan 074).
+        if (reached) { unchecked.add(id); continue; }
+        try { if (await bb.deleted(id, signal)) gone.add(id); }
+        catch (error) {
+          if (!(error instanceof TimeLimitReached)) throw error;
+          reached = error;
+          unchecked.add(id);
+        }
+      }
       const at = ports.clock(), touched: string[] = [];
       record.transaction(() => {
         for (const id of ids) {
+          if (unchecked.has(id)) continue;
           const copy = found.get(id);
           if (gone.has(id)) { if (record.remove(id)) touched.push(id); continue; }
           // A thread BB does not list but has not deleted keeps its copy, and waits its turn again.
@@ -334,6 +347,10 @@ export function threadLinkRecord(ports: ThreadRecordPorts) {
           if (kept && record.refresh(id, kept, at) === 'changed') touched.push(id);
         }
       });
+      if (reached) {
+        if (touched.length) ports.changed(touched);
+        throw reached;
+      }
       let startsFound = 0;
       for (const start of starts.pending(at - day)) {
         signal.throwIfAborted();
