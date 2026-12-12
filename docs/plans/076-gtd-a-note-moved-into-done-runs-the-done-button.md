@@ -14,7 +14,7 @@
 - **There is no page to answer,** so the outcome is logged and recorded as before: `GTD note_fields stage=projection outcome=threads_archived archived=N` (or `unconfirmed=1`) and `… outcome=taken_in field=status to=done`, with the journal's `obsidian:` request ID.
 - **The seven-day words for a move GTD replaced** now offer moving the note again, which is a later change and is taken in, for Done as for every other status: "… To make the project Done, change its status in GTD or move the note to the Done folder again." The page and `gtd_read_in_step` get them from the same function.
 
-The agent's `gtd_change_project` is unchanged: it still leaves the calling thread, and any thread whose archive would stop it or another running turn, open.
+The agent's `gtd_change_project` is unchanged: it still leaves the calling thread, and any thread whose archive would stop it or another running turn, open. (Since [plan 077](077-gtd-an-agents-done-archives-running-threads-and-gtd-says-why.md), 12 December 2026, it leaves only the calling thread and any linked thread whose archive would reach it.)
 
 ## The cases
 
@@ -31,6 +31,8 @@ Done three ways over the same linked threads, in the stand-in BB (`test/done-thr
 | The calling thread | — | left | — | — |
 | Project already Done | still-open threads archived | the same | nothing | nothing (a move into Done needs a Project not Done) |
 | BB does not answer the archive | unconfirmed at 20 s, nothing more asked | the same | the same, and within the minute's 45 s | the same, now asking first for whichever thread comes first, running or not |
+
+**12 December 2026, [plan 077](077-gtd-an-agents-done-archives-running-threads-and-gtd-says-why.md#the-cases):** the Tool column now matches the Page column in every row except the calling thread's: running, queued, starting and stopping threads, and a thread with a child mid-turn, are archived, with no second read.
 
 The note's folder:
 
@@ -145,6 +147,6 @@ One independent read-only review (Claude Code, Opus) of the diff, the code it to
 
 ## Found and left
 
-- **The agent's tool still leaves other threads' running turns open,** not only its own thread and what its archive would reach. That is more than protecting the calling agent. Asked on 2026-12-12, the owner answered "I think all of the threads for the projects should get archived", and asked that GTD record why a Project was marked Done and tell him; both are the next slice's work.
+- **The agent's tool still leaves other threads' running turns open,** not only its own thread and what its archive would reach. That is more than protecting the calling agent. Asked on 2026-12-12, the owner answered "I think all of the threads for the projects should get archived", and asked that GTD record why a Project was marked Done and tell him; both are the next slice's work. **12 December 2026:** done by [plan 077](077-gtd-an-agents-done-archives-running-threads-and-gtd-says-why.md).
 - **A look that finds two notes with the Project's ID does not forget the first look.** Done alone at one look, a duplicate at the next, the newer copy deleted: the look after that marks Done without a fresh minute alone in Done. This predates the plan; before, only a deliberate drag could reach it, and now a reopened Project can too. Changing it would change when a move into Done counts, which this plan does not.
 - Plan 075's list of what protects him from an old copy still says a note back in Done after a reopen is held; this plan replaces that line.
