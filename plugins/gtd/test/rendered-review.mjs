@@ -2,6 +2,7 @@ import { checkFlowStartup, renderedFlow, writeFlowNotes } from './rendered-flow.
 import { importedCopy, installObsidianStandIn } from './obsidian-stand-in.mjs';
 import { inStepView, renderedInStep } from './rendered-in-step.mjs';
 import { bioSaved } from '../person-contract.ts';
+import * as bioPeople from '../domain/people.ts';
 // Actual disposable BB host + built GTD app; all account/thread writes are synthetic.
 // Set BB_REVIEW_APP_ROOT to the installed bb-app package, BB_REVIEW_CHROME to Chrome.
 import { chromium } from 'playwright';
@@ -1093,48 +1094,99 @@ try {
       await page.screenshot({ path: join(artifacts, `person-bio-review-${width}.png`) });
       const path = join(vault, avery.id);
       assert.equal(await readFile(path, 'utf8'), stored);
+      // What the bio form shows after a save: his text, whether Save bio is offered, Close or Cancel, the status as a screen
+      // reader reads it, and the focus. A build that keeps his text (Plan 072) is checked; an earlier build's is recorded.
+      const keeps = Object.hasOwn(bioPeople, 'bioRetryable');
+      const bioWords = /^(Bio saved|The People note changed|This draft expired|Obsidian is busy|Could not|Save unconfirmed)/;
+      const shown = async (state) => {
+        const open = await editor.count() > 0;
+        const status = profile.getByRole('status').filter({ hasText: bioWords });
+        const result = { state, width, open, text: open ? await editor.inputValue() : null, readOnly: open ? await editor.evaluate(el => el.readOnly) : null,
+          save: await saveBio.count() > 0, close: await profile.getByRole('button', { name: 'Close' }).count() > 0,
+          status: await status.count() ? (await status.first().ariaSnapshot()).split('\n')[0].replace(/^- /, '') : null,
+          focus: await page.evaluate(() => { const el = document.activeElement; return el?.getAttribute('aria-label') ?? el?.textContent?.trim().slice(0, 40) ?? el?.tagName; }) };
+        console.log(`person bio ${state} ${width}: ${JSON.stringify(result)}`);
+        await page.screenshot({ path: join(artifacts, `person-bio-${state}-${width}.png`) });
+        return result;
+      };
+      const settledBio = () => profile.getByRole('status').filter({ hasText: bioWords }).first().waitFor();
       const edited = stored + '\nVerified synthetic edit.\n';
       await writeFile(path, edited);
       const drafted = await editor.inputValue();
       await saveBio.press('Enter');
       // Nothing is saved after the note changed: GTD sends the version it drafted from, Obsidian refuses, the note keeps the edit, and the page says so.
-      const settled = profile.getByText(/The People note changed\. Draft a new bio|Bio saved in Obsidian\./);
-      await settled.waitFor();
+      await settledBio();
       assert.deepEqual(await lastSave(), { method: 'savePersonBio', outcome: 'not_saved', note: true, version: sha(stored), bioSha: sha(drafted) },
         'Nothing is saved: GTD sent the draft at the old version');
       assert.equal(await readFile(path, 'utf8'), edited, 'Nothing is saved: the note keeps the edit');
-      assert.match(await settled.textContent(), /The People note changed/, 'Nothing is saved: the page says so');
+      const changed = await shown('changed');
+      assert.match(changed.status, /The People note changed/, 'Nothing is saved: the page says so');
+      if (keeps) {
+        assert.deepEqual({ ...changed, status: undefined, focus: undefined }, { state: 'changed', width, open: true, text: drafted, readOnly: true, save: false, close: true,
+          status: undefined, focus: undefined });
+        assert.equal(changed.status, 'status: The People note changed. Draft a new bio to review the current note. Your text is still here to copy.');
+        assert.equal(await editor.evaluate(el => el === document.activeElement), true);
+        await profile.getByRole('button', { name: 'Close' }).press('Enter');
+        await profile.getByRole('button', { name: 'Draft bio' }).waitFor();
+        assert.equal(await draftBio.evaluate(el => el === document.activeElement), true);
+      }
+      // Obsidian busy: nothing is saved, his text stays, and saving again saves exactly that text (Plan 071, 072). The busy
+      // answer comes from the page's route, not from GTD; that GTD keeps the draft is proven by the node tests and scenarios.
       await draftBio.press('Enter');
       await editor.waitFor({ timeout: 90000 });
       const editedBio = 'Avery Chen is a director of the North Shore Arts Council.';
       await editor.fill(editedBio);
+      await page.route('**/api/v1/plugins/gtd/rpc/savePersonBio', route => route.fulfill({ json: { ok: true,
+        result: { operationId: route.request().postDataJSON().operationId, outcome: 'not_saved', reason: 'busy' } } }));
       await saveBio.press('Enter');
+      await settledBio();
+      const busy = await shown('busy');
+      await page.unroute('**/api/v1/plugins/gtd/rpc/savePersonBio');
+      assert.equal(await readFile(path, 'utf8'), edited, 'Nothing is saved while Obsidian is busy');
+      if (keeps) {
+        assert.deepEqual(busy, { state: 'busy', width, open: true, text: editedBio, readOnly: false, save: true, close: false,
+          status: 'status: Obsidian is busy, so the bio was not saved. Save it again in a moment.', focus: 'Save bio' });
+        await saveBio.press('Enter');
+      } else {
+        if (bioSaved.shape.reason.unwrap().options.includes('busy')) assert.match(busy.status, /Obsidian is busy, so the bio was not saved\. Draft it again in a moment\./);
+        await draftBio.press('Enter');
+        await editor.waitFor({ timeout: 90000 });
+        await editor.fill(editedBio);
+        await saveBio.press('Enter');
+      }
       await profile.getByText('Bio saved in Obsidian.').waitFor();
       await profile.getByText(editedBio, { exact: true }).waitFor();
       assert.equal(await profile.getByLabel('Public organization or context').inputValue(), 'North Shore Arts Council');
       assert.deepEqual(await lastSave(), { method: 'savePersonBio', outcome: 'saved_locally_pending_sync', note: true, version: sha(edited),
         bioSha: sha(editedBio) });
-      await page.screenshot({ path: join(artifacts, `person-bio-saved-${width}.png`) });
-      // Obsidian busy: the save is not made, the page says so, and the saved bio stays (Plan 071). The busy words are checked
-      // where the build's own contract has busy; a build without it shows what it says.
+      await shown('saved');
+      // An unconfirmed save: his text stays to copy, no save is offered, and after Close Draft bio waits for a reload. The
+      // answer comes from the page's route, not from GTD.
       const savedNote = await readFile(path, 'utf8');
-      await page.route('**/api/v1/plugins/gtd/rpc/savePersonBio', route => route.fulfill({ json: { ok: true,
-        result: { operationId: route.request().postDataJSON().operationId, outcome: 'not_saved', reason: 'busy' } } }));
       await draftBio.press('Enter');
       await editor.waitFor({ timeout: 90000 });
       await editor.fill('Avery Chen chairs the North Shore Arts Council.');
+      let receipt;
+      await page.route('**/api/v1/plugins/gtd/rpc/savePersonBio', route => { receipt = route.request().postDataJSON().operationId;
+        return route.fulfill({ json: { ok: true, result: { operationId: receipt, outcome: 'uncertain' } } }); });
       await saveBio.press('Enter');
-      const busy = profile.getByRole('status').filter({ hasText: /^Obsidian is busy, so the bio was not saved\.|^Could not save the bio\./ });
-      await busy.waitFor();
-      const said = await busy.textContent();
-      if (bioSaved.shape.reason.unwrap().options.includes('busy'))
-        assert.equal(said, 'Obsidian is busy, so the bio was not saved. Draft it again in a moment.');
-      await profile.getByText(editedBio, { exact: true }).waitFor();
-      assert.equal(await readFile(path, 'utf8'), savedNote, 'Nothing is saved while Obsidian is busy');
-      assert.equal(await profile.evaluate(el => el.scrollWidth > el.clientWidth), false);
-      console.log(`person bio busy ${width}: status as read: ${JSON.stringify((await busy.ariaSnapshot()).split('\n')[0])}`);
-      await page.screenshot({ path: join(artifacts, `person-bio-busy-${width}.png`) });
+      await settledBio();
+      const unconfirmed = await shown('unconfirmed');
       await page.unroute('**/api/v1/plugins/gtd/rpc/savePersonBio');
+      assert.equal(await readFile(path, 'utf8'), savedNote, 'Nothing is saved by the page\'s answer');
+      if (keeps) {
+        assert.deepEqual({ ...unconfirmed, focus: undefined }, { state: 'unconfirmed', width, open: true, text: 'Avery Chen chairs the North Shore Arts Council.', readOnly: true,
+          save: false, close: true, status: `status: Save unconfirmed. Check Obsidian receipt ${receipt}. Your text is still here to copy.`, focus: undefined });
+        assert.equal(await editor.evaluate(el => el === document.activeElement), true);
+        await profile.getByRole('button', { name: 'Close' }).press('Enter');
+        const receiptLine = profile.getByText(`Save unconfirmed. Check Obsidian receipt ${receipt}.`, { exact: true });
+        await receiptLine.waitFor();
+        assert.equal(await draftBio.isDisabled(), true);
+        // Draft bio is held, so Close leaves focus on the receipt rather than losing it.
+        await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'status', null, { timeout: 5000 });
+        assert.equal(await receiptLine.evaluate(el => el === document.activeElement), true);
+      }
+      assert.equal(await profile.evaluate(el => el.scrollWidth > el.clientWidth), false);
       // With Obsidian unreachable, the directory, pills and person page show GTD's copy unchanged.
       await cli('plugin', 'disable', 'obsidian', '--json');
       await page.reload();
