@@ -298,12 +298,12 @@ test('reading a person: by ID or note path, with and without a profile, and ever
     // A caller who has gone gets no line.
     assert.deepEqual(await answer(d, d.rpc('readPerson', ref, aborted())), quiet({ thrown: 'Could not open this person.' }));
   }
-  // The portrait: the photo or none; a person GTD does not have is refused.
+  // The portrait: the photo or none. A person GTD does not have, or another source, has none, as before the import.
   assert.deepEqual(await answer(d, d.rpc('readPersonPortrait', A)), quiet({ mime: 'image/png', base64: png }));
   assert.deepEqual(await answer(d, d.rpc('readPersonPortrait', { source, id: avery })), quiet({ mime: 'image/png', base64: png }));
   assert.deepEqual(await answer(d, d.rpc('readPersonPortrait', J)), quiet(null));
-  assert.deepEqual(await answer(d, d.rpc('readPersonPortrait', { source: 'other', id: id(avery) })), quiet({ thrown: 'GTD invalid source.' }));
-  assert.deepEqual(await answer(d, d.rpc('readPersonPortrait', { source, id: 'person-nobody' })), quiet({ thrown: 'GTD invalid source.' }));
+  assert.deepEqual(await answer(d, d.rpc('readPersonPortrait', { source: 'other', id: id(avery) })), quiet(null));
+  assert.deepEqual(await answer(d, d.rpc('readPersonPortrait', { source, id: 'person-nobody' })), quiet(null));
   // Showing a person never reads Obsidian.
   assert.deepEqual(out.made(), []);
 });

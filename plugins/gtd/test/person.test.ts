@@ -80,8 +80,10 @@ test('People directory and reverse relationships share the configured vault, Per
       { link: 'People/Avery Chen', id: personId(person.id), name: 'Avery Chen', href: panelHref(recordDestination('people', 'vault', personId(person.id))) },
       { link: 'People/Jo Example', id: personId(jo), name: 'Jo Example', href: panelHref(recordDestination('people', 'vault', personId(jo))) },
     ] });
-  for (const method of ['readPerson', 'readPersonPortrait', 'listPersonRelationships'])
+  for (const method of ['readPerson', 'listPersonRelationships'])
     await assert.rejects(call(method, { ...person, id: nested }));
+  // A portrait is a decoration: a note that is not a person's has none.
+  assert.equal(await call('readPersonPortrait', { ...person, id: nested }), null);
   // A person is found by ID or by their note path, and the page links by ID.
   assert.equal((await call('readPerson', { ...person, id: personId(person.id) }) as { href: string }).href,
     panelHref(recordDestination('people', 'vault', personId(person.id))));

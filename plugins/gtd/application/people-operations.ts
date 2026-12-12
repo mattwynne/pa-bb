@@ -162,10 +162,10 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       throw new Error('Could not open this person.');
     }
   };
-  /** A person's photo for a pill or a row, or none. Before the profiles are copied, none. */
+  /** A person's photo for a pill or a row, or none: before the profiles are copied, and for a person GTD does not have. */
   const portrait = (ref: Ref) => {
-    if (!ready.profiles()) return null;
-    const photo = person(ref, true).profile?.photo;
+    const found = ready.profiles() && ref.source === ports.scope()?.source ? findPerson(ref.id) : undefined;
+    const photo = found && profiles.view(found.id, true)?.profile?.photo;
     return photo ? { mime: photo.mime, base64: photo.base64 } : null;
   };
   /** Every Person GTD has, from their copies, including a person whose note has gone; 50 at a time. */
