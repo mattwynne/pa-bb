@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { afterEach } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../../server.ts';
 import { answer, type PersonWrite, type StandInVault } from './obsidian-stand-in.ts';
@@ -7,6 +8,11 @@ import { StandInLimit } from './obsidian-stand-in-notes.ts';
 type Call = { pluginId: string; method: string; input: any };
 /** Every form of note any installation's stand-in was asked about and does not model, until a scenario's end takes them. */
 export const standInLimitsMet: string[] = [];
+// Under node's test runner, such a form fails the test that met it, as it fails a scenario (Plan 071).
+if (process.env.NODE_TEST_CONTEXT) afterEach(() => {
+  const limits = standInLimitsMet.splice(0);
+  if (limits.length) throw new Error(limits.join('\n'));
+});
 export type InstallationOptions = {
   /** Answers a plugin RPC before the synthetic vault does. Return `undefined` to let the vault answer. */
   rpc?: (call: Call) => unknown;
