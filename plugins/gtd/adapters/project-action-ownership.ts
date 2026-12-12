@@ -49,7 +49,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     noteFields: noteEdits && ((row, properties, signal) =>
       noteEdits.look({ projectId: row.projectId, generation: row.generation, source: row.source, root: row.root, path: row.path },
         properties, signal)) });
-  const { observe, recordHold, syncOrHold } = delivery;
+  const { syncOrHold } = delivery;
   // What the minute's look remembers of each note. The minute and a projection's rebind both ask it whether a changed
   // TODO section has settled.
   const look = todoLook();
@@ -62,8 +62,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     registry: { activePath: registry.activePath, activeBindings: registry.activeBindings, put }, access: { selection, refreshAccess }, snapshot,
     listing: { inventory, identity, inspect }, activate, initializeLocalActions });
   const guardedSdk = guardedWrites({ sdk: () => bb.sdk, dispatch,
-    registry: { hasActive: registry.hasActive, activeBindings: registry.activeBindings, activePath: registry.activePath, generation: registry.generation },
-    serial, pending, checkedSnapshot, observe, recordHold });
+    registry: { hasActive: registry.hasActive, activeBindings: registry.activeBindings } });
   const audit = todoAudit({ registry: { put, generation: registry.generation, path: registry.path, page: registry.page }, serial,
     access: { selection, refreshAccess, requireGrant }, listing: { audit: listingAudit, identity },
     delivery: { syncOrHold, identityHeldSince: delivery.identityHeldSince, forgetIdentityHeld: delivery.forgetIdentityHeld },

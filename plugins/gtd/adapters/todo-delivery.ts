@@ -236,7 +236,7 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
       return false;
     }
   }
-  return { observe, recordHold, syncOrHold,
+  return { syncOrHold,
     /** The minute's delivery begins: no owner is yet left for the next look. */
     forgetLeftForLater() { later.clear(); },
     leftForLater: (generation: string) => later.has(generation),
