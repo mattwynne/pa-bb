@@ -250,6 +250,44 @@ test('a People note Obsidian cannot read is not asked to declare its ID and keep
   } finally { Date.now = realNow; }
 });
 
+test('a People note that breaks between the listing and the profile check keeps its copy, and the corrected note is taken in', async () => {
+  const people = 'People/Alex Example.md';
+  const realNow = Date.now;
+  let skew = 0, armed = false;
+  Date.now = () => realNow() + skew;
+  try {
+    let installation: Awaited<ReturnType<typeof installed>>['installation'] | undefined;
+    const asked: string[] = [];
+    const setup = await installed({ [people]: '---\norganization: Example Works\n---\n# Alex\n\n## Bio\n\nGrows tomatoes.\n' }, call => {
+      if (call.input?.path === people) asked.push(shown(call));
+      // The note breaks after the minute's People listing, just as the profile check asks for its version.
+      if (armed && call.method === 'noteEvidence' && call.input?.path === people && !call.input.requireUnconflicted) { armed = false; breaks(installation!, people); }
+    });
+    installation = setup.installation;
+    const fx = await fixture(installation);
+    const person = async () => {
+      const read = await installation!.tool('gtd_read_person', { source: fx.source, id: fx.person });
+      return { organization: read.organization ?? null, bio: read.bio ?? null };
+    };
+    const versionRead = 'noteEvidence People/Alex Example.md';
+    const run = async () => { asked.length = 0; skew += 60_000; await setup.minute(); return [...asked]; };
+    for (let i = 0; i < 6 && !(await run()).includes(versionRead); i++);
+    for (let i = 0; i < 4; i++) await run();
+    armed = true;
+    // The profile check: its version read is refused, and the whole read finds no properties; the copy is kept.
+    assert.deepEqual(await run(), [versionRead, 'readPerson People/Alex Example.md']);
+    assert.deepEqual(await person(), { organization: 'Example Works', bio: 'Grows tomatoes.' });
+    // From the next listing on, the note is marked and not asked.
+    for (let i = 0; i < 5; i++) assert.deepEqual(await run(), []);
+    assert.deepEqual(await person(), { organization: 'Example Works', bio: 'Grows tomatoes.' });
+    installation.notes.set(people, installation.notes.get(people)!.replace(/^---\n[\s\S]*?---\n/, ''));
+    const checks = [];
+    for (let i = 0; i < 6; i++) checks.push(await run());
+    assert.ok(checks.some(one => one.includes('readPerson People/Alex Example.md')), JSON.stringify(checks));
+    assert.deepEqual(await person(), { organization: null, bio: 'Grows tomatoes.' });
+  } finally { Date.now = realNow; }
+});
+
 test('a bio draft or photo lookup that reads a People note Obsidian cannot read keeps GTD\'s copy of the person', async () => {
   const people = 'People/Alex Example.md';
   const { installation, minute } = await installed({ [people]: '---\norganization: Example Works\n---\n# Alex\n\n## Bio\n\nGrows tomatoes.\n' });

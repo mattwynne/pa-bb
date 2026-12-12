@@ -21,10 +21,13 @@ export function photoMime(bytes: Buffer): PhotoMime | undefined {
 }
 /** A profile copy, the note it was copied from and that note's version. A renamed note is copied again for its name. */
 export type ProfileCopy = Profile & { version: string; notePath: string; copiedAt: number };
+/** The source refused to give a note's version, as Obsidian does for a note whose properties it cannot read. */
+export class VersionRefused extends Error {}
 /** Where GTD's People come from: the People folder today, a CRM plugin later. */
 export interface PeopleSource {
   readPeople(signal: AbortSignal): Promise<{ complete: boolean; notes: PersonEntry[] }>;
-  /** The version of the note at this path now, without reading its photo; `null` when there is no note. */
+  /** The version of the note at this path now, without reading its photo; `null` when there is no note. Throws
+   * `VersionRefused` when the source refuses it. */
   noteVersion(path: string, signal: AbortSignal): Promise<string | null>;
   /** The profile the note at this path has now, with that note's version. */
   readProfile(path: string, signal: AbortSignal): Promise<Profile & { version: string }>;
@@ -288,18 +291,23 @@ export function peopleProfiles(store: PeopleStore, commands: PeopleCommands, now
         // A copy is kept, and its note not read, while the listing just taken marks it unreadable.
         if (person.version !== null && unreadable(person.path)) return;
         try {
+          let refused = false;
           // A person with no copy, or whose note was renamed, is copied now; any other note only when its version changed.
           if (person.version !== null && person.copiedFrom === person.path) {
             if (!checkVersions) return;
             // A photo that could not be opened may open now; the note's text does not say.
             if (!person.photoUnavailable) {
               // A note whose version cannot be checked on its own is read whole.
-              const version = await source.noteVersion(person.path, signal).catch(() => { signal.throwIfAborted(); return undefined; });
+              const version = await source.noteVersion(person.path, signal)
+                .catch(error => { signal.throwIfAborted(); refused = error instanceof VersionRefused; return undefined; });
               if (version === person.version) return;
               if (version === null) { unread++; return; }
             }
           }
           const profile = await source.readProfile(person.path, signal);
+          // Obsidian reads a note whose properties it cannot read as one with none, and refuses its version: a copy GTD has
+          // is kept until the version can be read (Plan 073).
+          if (refused && store.profile(person.id, false)) { unread++; return; }
           if (profile.version === person.version && person.copiedFrom === person.path && !(person.photoUnavailable && profile.photo)) return;
           if (put(person.id, person.path, profile, person.version)) copied++;
         } catch { signal.throwIfAborted(); unread++; }

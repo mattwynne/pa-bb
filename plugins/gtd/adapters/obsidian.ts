@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { noteSection, noteSaveReceipt } from '../contract.ts';
 import { areaSnapshotSchema, GtdError, snapshotSchema } from '../core/model.ts';
 import type { Area, AreaBackend, Project, ProjectBackend, ProjectStatus, Warning } from '../core/model.ts';
-import type { PeopleSource, Profile } from '../application/people.ts';
+import { VersionRefused, type PeopleSource, type Profile } from '../application/people.ts';
 import type { ListingSource } from '../application/listings.ts';
 import type { AreaNames } from '../application/note-edits.ts';
 import { pathKey } from '../core/path-key.ts';
@@ -297,8 +297,8 @@ export class ObsidianBackend implements ProjectBackend, AreaBackend, PeopleSourc
   }
 
   async noteVersion(path: string, signal: AbortSignal) {
-    const note = noteVersionReply
-      .parse(await vaultRpc(this.sdk, 'noteEvidence', { vaultId: this.config.vaultId, path, reportMissing: true }, signal));
+    const note = noteVersionReply.parse(await vaultRpc(this.sdk, 'noteEvidence', { vaultId: this.config.vaultId, path, reportMissing: true }, signal)
+      .catch(error => { throw rpcDeclined(error) ? new VersionRefused() : error; }));
     return note?.hash ?? null;
   }
 

@@ -737,8 +737,8 @@ export async function projectionPass(marks: Pick<SqliteProjects, 'pending' | 'pr
   }
   // Then each People note GTD has not yet seen declare its Person ID.
   const peopleItems = roleMarks?.pendingPeople(limit) ?? [];
-  // Obsidian can only refuse to write a note whose properties it cannot read: that note is not asked, and is held as a
-  // refused one is (Plan 073).
+  // Obsidian refuses the checked read that comes before the write to a note whose properties it cannot read: that note is
+  // not asked, and is held as a refused one is (Plan 073).
   const unread = peopleItems.filter(item => roleMarks!.unreadable?.(item.path)), asked = peopleItems.filter(item => !unread.includes(item));
   for (const result of [...asked.length ? await project.people(asked, signal) : [],
     ...unread.map(item => ({ id: item.personId, failure: 'unavailable' }))]) {
