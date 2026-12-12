@@ -12,7 +12,7 @@ import type { OwnerBinding } from './owner-binding.ts';
 import { Hold, reason } from './owner-holds.ts';
 import { isDeclaredAreaId, stableProjectId, type Inventory, type OwnerInventory, type Review } from './owner-inventory.ts';
 import type { NoteSnapshot, OwnerNotes } from './owner-notes.ts';
-import { ownerKind, projectIdKey, type Binding, type productionActionRegistry, type Registry } from './project-action-registry.ts';
+import { ownerKind, projectIdKey, type productionActionRegistry, type Registry } from './project-action-registry.ts';
 import type { CatalogScope, ImportedProject, MoveHistory, SqliteProjects } from './project-sqlite.ts';
 import { observeTodo } from './todo-section.ts';
 import { scopeOf, type VaultAccess } from './vault-access.ts';
@@ -24,11 +24,10 @@ import { scopeOf, type VaultAccess } from './vault-access.ts';
 
 type Registered = ReturnType<typeof productionActionRegistry>;
 
-export function ownerImports({ catalog, areas, registry, access, snapshot, listing, legacyEvidence, activate, initializeLocalActions }: {
+export function ownerImports({ catalog, areas, registry, access, snapshot, listing, activate, initializeLocalActions }: {
   catalog?: SqliteProjects; areas?: SqliteAreas; registry: Pick<Registered, 'activePath' | 'activeBindings' | 'put'>;
   access: Pick<VaultAccess, 'selection' | 'refreshAccess'>; snapshot: OwnerNotes['snapshot'];
   listing: Pick<OwnerInventory, 'inventory' | 'identity' | 'inspect'>;
-  legacyEvidence: (binding: Binding) => { held: boolean };
   activate: OwnerBinding['activate']; initializeLocalActions: OwnerActions['initializeLocalActions'] }) {
   const { put } = registry;
   const { selection, refreshAccess } = access;
@@ -99,10 +98,6 @@ export function ownerImports({ catalog, areas, registry, access, snapshot, listi
         if (parent) await add(posix.basename(ref.replace(/\/$/u, ''), '.md'), ref, parent.area.id, undefined, []);
         else if (!within(ref)) problems.push({ title: posix.basename(ref, '.md'), reason: 'area_outside_areas' });
       }
-      // An Area a conversion's open undo window touches waits for it to close.
-      for (const { area, path } of candidates)
-        if (legacyEvidence({ ...scopeOf(selected), path, kind: 'area', areaId: area.id, fingerprint: '' }).held)
-          problems.push({ title: area.title, reason: 'pending_change' });
       // Every Area whose Actions GTD holds must be found, so none of them is left behind.
       for (const row of registry.activeBindings(selected.source))
         if (row.kind === 'area' && !found.has(pathKey(row.path)))

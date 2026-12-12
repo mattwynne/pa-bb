@@ -1,5 +1,5 @@
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
-import { productionActionRegistry, type Binding, type OwnerKind } from './project-action-registry.ts';
+import { productionActionRegistry, type OwnerKind } from './project-action-registry.ts';
 import { guardedWrites } from './guarded-writes.ts';
 import { ownerActions } from './owner-actions.ts';
 import { ownerBinding } from './owner-binding.ts';
@@ -14,15 +14,12 @@ import { readVaultInventory, vaultRpc } from './obsidian.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import type { SqliteAreas } from './area-sqlite.ts';
 
-type LegacyEvidence = { held: boolean };
-
 /**
  * GTD's ownership of the Actions in Project and Area notes, put together from its parts. This is the one place that
  * holds the owner lock: each owner's work, and the 'audit' of a batch, runs one at a time through `serial`. Each part
  * is given only what it uses; none reaches back here. Its memory lives in the parts and goes with a reload.
  */
 export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Selection>,
-  legacyEvidence: (binding: Binding) => LegacyEvidence,
   dispatch: <T>(run: () => Promise<T>) => Promise<T>,
   catalog?: SqliteProjects, areas?: SqliteAreas,
   listed?: (kind: OwnerKind, copy: { source: string; folder: string; items: string[] }) => void, noteEdits?: NoteEditLook,
@@ -44,7 +41,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     vaultAccess({ select, rpc, grants: { scopeAccess: registry.scopeAccess, recordScopeAccess: registry.recordScopeAccess }, warn: message => bb.log.warn(message) });
   const { snapshot, checkedSnapshot, checkedIdentity, verifyNext, readReceipt } = ownerNotes({ rpc, access: { scope, directory } });
   const { inventory, identity, inspect, audit: listingAudit, forgetListing } =
-    ownerInventory({ readInventory: (input, signal) => readVaultInventory(bb.sdk, input, signal), rpc, snapshot, legacyEvidence, listed, notesTakenIn: !!noteEdits });
+    ownerInventory({ readInventory: (input, signal) => readVaultInventory(bb.sdk, input, signal), rpc, snapshot, listed, notesTakenIn: !!noteEdits });
   const delivery = todoDelivery({ db, registry: { put, generation: registry.generation }, rpc, warn: message => bb.log.warn(message),
     notes: { snapshot, checkedSnapshot, checkedIdentity, verifyNext, readReceipt }, access: { scope, directory, assertAccess },
     owners: { actions, owner, current, ownsProject, requests: { pending, settle, recordSave } },
@@ -58,7 +55,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     owners: { actions, owner, current, requests: { pending } }, delivery: { syncOrHold, forgetIdentityHeld: delivery.forgetIdentityHeld }, forgetListing });
   const { importAreas, importCatalog } = ownerImports({ catalog, areas,
     registry: { activePath: registry.activePath, activeBindings: registry.activeBindings, put }, access: { selection, refreshAccess }, snapshot,
-    listing: { inventory, identity, inspect }, legacyEvidence, activate, initializeLocalActions });
+    listing: { inventory, identity, inspect }, activate, initializeLocalActions });
   const guardedSdk = guardedWrites({ sdk: () => bb.sdk, dispatch,
     registry: { hasActive: registry.hasActive, activeBindings: registry.activeBindings, activePath: registry.activePath, generation: registry.generation },
     serial, pending, checkedSnapshot, observe, recordHold });

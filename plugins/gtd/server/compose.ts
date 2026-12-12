@@ -54,8 +54,7 @@ export type Dependencies = {
   askActionThreadTitle?: typeof askGtdHelper };
 type AgentTool = Parameters<BbPluginApi['agents']['registerTool']>[0];
 /** What GTD reads from the actions module, which is built after the parts that read it and called only once they run. */
-export type Late = { readActions(target: ActionTarget, signal: AbortSignal): Promise<{ text: string; hash: string; ids?: string[] }>;
-  ownershipEvidence(target: { source: string; path: string }): { held: boolean } };
+export type Late = { readActions(target: ActionTarget, signal: AbortSignal): Promise<{ text: string; hash: string; ids?: string[] }> };
 
 /** Builds GTD's stores, commands, adapters and schedule, in the order every module and the root rely on. */
 export async function compose(bb: BbPluginApi, dependencies: Dependencies | undefined, reactivationClock: () => number, late: Late) {
@@ -85,13 +84,11 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const people = peopleCommands(peopleCatalog.store, peoplePaths, () => 'person-' + randomUUID(), wakeProjection);
   // What GTD shows about each person is its copy of their profile; showing a person never reads Obsidian.
   const profiles = peopleProfiles(peopleCatalog.store, people);
-  // Cycle: the import waits while a conversion's undo window touches a note (late.ownershipEvidence), and the actions
-  // module is built after this adapter.
   // Cycle: the TODO audit's scheduled look takes in a note's Area and defer date through the Project commands built below.
   let edits: NoteEdits | undefined;
   // The page's Done operation, archive included, for a note moved into Done in Obsidian: the Project surface sets it.
   const doneFromNote: { run?: NoteEditPorts['done'] } = {};
-  const production = projectActionOwnership(bb, () => settings.get(), late.ownershipEvidence, writes.withWrite, catalog, areaCatalog,
+  const production = projectActionOwnership(bb, () => settings.get(), writes.withWrite, catalog, areaCatalog,
     (kind, copy) => kind === 'project' && listings.copyNotes('projects', copy), {
       async look(owner, properties, signal) {
         // The Area references are read against GTD's copy of the Areas folder, and an Area note's own ID when needed.

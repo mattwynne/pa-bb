@@ -23,16 +23,14 @@ const inventoryLimit = 2000;
 const inventoryMaxAge = 5 * 60_000;
 const guardEvidence = z.object({ fingerprint: noteEvidence.shape.hash, pending: z.boolean() });
 const areaGuardEvidence = guardEvidence.extend({ areaIdentityExclusions: z.literal(true) });
-type LegacyEvidence = { held: boolean };
 /** A note found fit to become an owner's: its binding, its TODO section and the Actions in it. */
 export type Review = { binding: Binding; note: NoteSnapshot; values: ActionValues[];
   identityRevision: string };
 
-export function ownerInventory({ readInventory, rpc, snapshot, legacyEvidence, listed, notesTakenIn }: {
+export function ownerInventory({ readInventory, rpc, snapshot, listed, notesTakenIn }: {
   /** Obsidian's listing of vault folders. */
   readInventory: (input: Parameters<typeof readVaultInventory>[1], signal: AbortSignal) => ReturnType<typeof readVaultInventory>;
   rpc: ObsidianCall; snapshot: OwnerNotes['snapshot'];
-  legacyEvidence: (binding: Binding) => LegacyEvidence;
   listed?: (kind: OwnerKind, copy: { source: string; folder: string; items: string[] }) => void;
   /** Whether GTD takes in what is typed into Project notes (Plan 058), and so follows notes moved to folders of their own (Plan 060). */
   notesTakenIn: boolean }) {
@@ -101,8 +99,6 @@ export function ownerInventory({ readInventory, rpc, snapshot, legacyEvidence, l
     const binding: Binding = evidence.kind === 'area'
       ? { ...target, kind: 'area', areaId: id, fingerprint: first.fingerprint }
       : { ...target, projectId: id, fingerprint: first.fingerprint };
-    const legacy = legacyEvidence(binding);
-    if (legacy.held) throw new Hold('legacy_pending');
     const note = await snapshot(binding, signal);
     if (note.properties.id !== id) throw new Hold('binding');
     const values = observeTodo(note.section, note.sectionNewline).map(row => row.value);

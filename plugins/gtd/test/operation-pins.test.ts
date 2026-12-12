@@ -1,6 +1,5 @@
 // Answers of the Action operations that are hard to reach through a front door: a thread start whose in-progress write
-// fails, a conversion GTD had already made, the undo cap, an undo whose restore saves nothing, and the import's
-// ownership evidence.
+// fails, a conversion GTD had already made, the undo cap, and an undo whose restore saves nothing.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GtdStopping } from '../domain/errors.ts';
@@ -82,22 +81,4 @@ test('a restore refused because GTD is stopping leaves its token unspent; only t
   // Refused before it ran, so the window is as it was; a restart starts with none.
   stopping = false;
   assert.deepEqual(await operations.restoreConverted({ undoToken }, signal), { state: 'restored' });
-});
-
-test('ownership evidence: an open undo touching the note, its folder or a note inside it holds the import until it closes', async () => {
-  // An undo window is kept against the ID of the list's owner. IDs spelled as paths show how a note's path is matched.
-  const owners = ['Projects/Café.md', 'projects/cafe\u0301', 'Projects', 'Projects/Café/Notes.md', 'Projects/Cafés.md', 'Areas'];
-  const held = [];
-  for (const owner of owners) {
-    const { operations } = actions({ owner: () => owner } as Partial<ActionPorts<ActionChangeInput>>);
-    await operations.convertToProject({ ...target, line: 1, version: 'v1', name: 'Paint' }, signal);
-    held.push(operations.ownershipEvidence({ source: 'vault', path: 'Projects/Café.md' }).held);
-    assert.equal(operations.ownershipEvidence({ source: 'other', path: 'Projects/Café.md' }).held, false);
-  }
-  assert.deepEqual(held, [true, true, true, true, false, false]);
-  const { operations, at } = actions();
-  await operations.convertToProject({ ...target, line: 1, version: 'v1', name: 'Paint' }, signal);
-  assert.deepEqual(operations.ownershipEvidence({ source: 'vault', path: 'project-fence.md' }), { held: true });
-  at(1_000 + 60_000);
-  assert.deepEqual(operations.ownershipEvidence({ source: 'vault', path: 'project-fence.md' }), { held: false });
 });

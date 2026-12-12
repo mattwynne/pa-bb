@@ -58,7 +58,7 @@ export function actionSurface(guarded: BbPluginApi, gtd: Gtd, { prefixCatalogEmo
       return { outcome: 'not_saved', reason: 'unavailable' };
     }
   }
-  return { readActions: actions.read, ownershipEvidence: actions.ownershipEvidence, actionPorts, actions: { ...actions, threads }, rpc: {
+  return { readActions: actions.read, actionPorts, actions: { ...actions, threads }, rpc: {
       async listActions(input, context) {
         const result = await noteRead(input.kind, () => actions.readNote(input, context.experimental_signal));
         return result.actions.map(({ text, status }) => ({ text, status }));

@@ -28,7 +28,7 @@ const agentTools = [
 export async function plugin(bb: BbPluginApi, dependencies?: Dependencies, reactivationClock = Date.now) {
   // Cycle: flow and the one-time import read the actions module, built after them; both call it only once running.
   const gtd = await compose(bb, dependencies, reactivationClock, {
-    readActions: (target, signal) => actions.readActions(target, signal), ownershipEvidence: target => actions.ownershipEvidence(target) });
+    readActions: (target, signal) => actions.readActions(target, signal) });
   const { guarded, view } = gtd;
   // Built in the order their schedules, events and shutdown steps register.
   const people = personSurface(view, gtd);
