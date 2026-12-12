@@ -1,6 +1,6 @@
 # 074 — GTD: every call to BB itself has a time limit of its own
 
-**Status** · Built and reviewed; not yet live.
+**Status** · Live since 12 December 2026.
 
 Plans [066](066-gtd-stopping-answers-and-time-limits.md#found-and-left) and [067](067-gtd-wrong-answers-and-dead-branches.md) gave time limits to GTD's calls to other plugins. GTD's calls to BB itself still had none. These calls list, read, start, stop and archive threads, read and write a thread's plugin metadata, and read a thread's events. If BB stopped answering, during a restart, on a busy server or after a fault, the page or the agent waited until it gave up. The minute's work waited for its 45 seconds, and GTD could not stop for a reload while it waited. When BB answers, nothing changes.
 
@@ -95,7 +95,7 @@ Non-test GTD source is 18,625 lines, against 18,481 at the slice's base (+144), 
 
 ## Proof
 
-Measured in scratch jobs on the base (`575c8a6b`) and the last code commit (`0d7bd386`), after the review's fixes.
+Measured in scratch jobs on the base (`575c8a6b`) and the last code commit (`0d7bd386`), after the review's fixes. The commits were then rebased onto two Inbox Zero and Fastmail commits on `main`, which touch no GTD file (the last code commit became `9ae272ac`). On the rebased head, the GTD suite, scenarios and UI tests passed again with the same counts, and Inbox Zero's tests, now 8 scenarios, 50 steps and 74 tests, all passed.
 
 **Tests fail first.** The slice's first two commits are tests only: pins of what the base build did when BB did not answer, and a recording of every call GTD makes to a prompt stand-in BB. The 20 scenarios as first written, run against the base build's source, all fail. The three added after the review fail against the code before their fixes. Each guard, taken out in turn, makes its scenario fail: the copy in doubt (three ways), the found start's guard, the caller leaving Done's archive, a timed-out deleted-check taken as an answer, the refresh thrown away or marking unchecked threads checked, the archive's and the start's limits, the late helper's tidy, and the tidy after GTD stopped.
 
@@ -141,3 +141,25 @@ One independent read-only review (Claude Code, Opus), with two re-reads of the f
 - **Notes, recorded under Found and left:** a promptly refused copy is taken back as before (pinned by a test); a late copy's count; the lines from a limit inside the automatic link check (comment corrected); no time-limit line when the caller left first; a person leaving while a helper starts; naming's own start limit; the doubt lost at a reload.
 
 ## Live
+
+Went live in one reload through BB's local-path reload, at 16:41:44–16:41:46 UTC, keeping GTD's ID, settings, enabled state and data. Only GTD restarted.
+
+**Before the reload:**
+
+- a backup of GTD's database (SQLite backup API; integrity ok);
+- checksums of the vault's Areas, Projects, People and Contexts folders (548 files);
+- the catalog's status and check: 156 Projects, no problems;
+- the out-of-step view: it agrees, nothing held, nothing waiting to be written, so no owner had unwritten Action changes;
+- no Inbox Zero review running or started that day;
+- GTD quiet: no Action, Project, Area, person, journal, request or mutation row changed from 16:27:31, when the recorder started, to the reload.
+
+**After the reload,** over 20 minutes, reads only:
+
+- no Action, Project, Area, person, journal, request or mutation row changed;
+- no vault file changed, and none is newer than the reload;
+- the out-of-step view agrees, with nothing held and nothing waiting;
+- every job ran after the reload, and none is overdue;
+- GTD logged the same three start-up lines as at the previous reload, once each, and no warnings;
+- the minute's work started at :06.9–:07.0 in every minute, 15 before and 21 after, with none skipped or late. The thread-link job started 8.1–12.7 s into each minute, as before, and took 11–28 ms against 12–98 ms before. The reload's own start-up pass ran once at 16:41:46.7;
+- a fresh agent session sees the same 48 GTD tools before and after, with `gtd_draft_person_bio`'s description unchanged;
+- the running server bundle is the newest `server.cjs` under BB's plugin runtime folder, written by the reload at 16:41:45 UTC. It holds `helper_late_start`, which only the new source has. The checkout's own `dist/server.js` was not rebuilt.
