@@ -1,6 +1,6 @@
 # 067 — GTD: the wrong answers and dead branches the plans recorded
 
-**Status** · Built 2026-12-12; going live.
+**Status** · Live since 2026-12-11 (Vancouver time).
 
 Plans 048, 051, 052, 053, 065 and 066 recorded GTD answers that were wrong and branches they said nothing could reach. This slice corrects six answers and removes four dead branches and two RPC methods nothing calls. One branch said to be dead is reachable and stays. Tool names, inputs and descriptions are byte-identical. Every other surface differs only by the removals below.
 
@@ -82,6 +82,26 @@ An independent read-only review found no correctness fault. It confirmed the res
 - **Fixed in this plan:** this plan said a conversion needs the import to have finished. That holds only for the Project import; the Area import can still be running.
 - **Recorded, not changed:** the `legacy_pending` words for a hold an older build stored. See [Found and left](#found-and-left).
 - **No change needed:** the restore test no longer names `pending`, `needs_attention` or `unchanged`. A GTD-owned list returns these only to a replay recorded before the upgrade, and the one line that answers `unavailable` is still tested.
+
+## Go-live
+
+Live on 2026-12-11 (Vancouver time), with one reload.
+
+Before it:
+- No Inbox Zero review was in progress, and GTD had been quiet for over 15 minutes.
+- Saved: a consistent backup of GTD's database, checksums of the vault's Areas, Projects, People and Contexts folders, `catalog status`, `catalog check` (156 Projects, no problems) and the in-step view (in step, no holds, no owner with unwritten Action changes).
+
+Two harmless reads showed the new build running: a portrait read for an unknown source answered no photo, and `listProjects` was an unknown method.
+
+Over the next 48 minutes, with reads only:
+
+- No Project, Area or Action changed, and GTD's journal did not move. No vault file changed (660 entries, the same checksums), as expected with no unwritten changes. No BB thread's archived state changed.
+- Every job ran and none is overdue, including the hourly history job. The import runs only when needed and ran neither before nor after.
+- The in-step view and `catalog check` agree with before.
+- The log shows the same three start-up lines as earlier starts, once each, and nothing else: no warning, nothing repeating.
+- A fresh agent session was offered the same 48 GTD tools, in the same order.
+- The minute's work, 15 runs before and 21 after: listings median 50 and 51 ms, projection 110 and 101 ms, TODO audit 1,307 and 1,314 ms.
+- Each minute's start, 15 minutes before and 20 after: no minute skipped. The reactivation check in the first minute after the reload started 4.5 s after its usual second. The new instance also ran an extra listings pass at start-up, and that minute's own run was on time.
 
 ## Size
 
