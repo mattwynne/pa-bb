@@ -74,7 +74,7 @@ Read [project and area practice](references/project-and-area-practice.md) when t
 3. On that request, if the project is not already Done, call `gtd_change_project` with its `source`, exact `id` and `status: done`. GTD saves the change at once. Obsidian then catches up: GTD moves the landing note and its matching support folder to the Done folder.
 4. Verify the result in the Done inventory and confirm it is absent from Active if it was previously there. The project keeps its ID. Report any refused change with its reason.
 
-In BB, **Mark as done** moves the project and archives its linked BB threads. The agent's `gtd_change_project` move updates thread references and leaves their archive state as it was. If the user also asks to archive the linked threads, the Done project's **Archive linked threads** action provides that workflow.
+In BB, **Mark as done** moves the project and archives its linked BB threads. The agent's `gtd_change_project` with `status: done` also archives the project's linked BB threads, except the calling thread and any thread whose archive would stop it or another running turn; its answer counts the threads archived and those left running. If the user also asks to archive the linked threads, the Done project's **Archive linked threads** action provides that workflow.
 
 ## Change one project's Area or status
 
