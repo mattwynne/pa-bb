@@ -1,6 +1,6 @@
 # 075 — GTD: an Area or defer date GTD replaced, back in the note, is taken in
 
-**Status** · Built and reviewed; going live.
+**Status** · Live since 12 December 2026.
 
 Plan 058, decision 7, held a Project note's Areas or defer date when they were exactly the text GTD's last write of that field replaced, in case the note was an old copy come back (`area_replaced`, `defer_replaced`). The plan said the owner might later prefer that it flows. He does: "I think we should just use the note." The rule he kept is the one already agreed: the later change wins.
 
@@ -100,6 +100,8 @@ Every-minute run times (ms), all 22:
 - **Base:** the note-edits state shows 15 notices, the two removed ones among them. The replaced-edits state shows the old words.
 - **Final** (`dcc8efd1`, before the review changed the date sentence): the note-edits state shows the other 13 notices, each once. The replaced-edits state shows the four corrected sentences.
 
+- **Final again** (`713196c9`, after the review), the same checks: the replaced-edits state shows the longer date sentence whole at both widths, nothing cut off, and the tab's accessible names are those of the first final run.
+
 The view's checks, the Obsidian tab's accessible name ("13 to check") and the result all passed. The Project page shows neither the notices nor the words, so it was not reviewed.
 
 ## Size
@@ -126,7 +128,29 @@ The same reviewer re-read the fix and found it right and complete.
 ## Found and left
 
 - The seven-day list still lists an edit GTD replaced only when GTD's change came later. A replaced value taken back in is not listed; only the log counts it.
+- At 390 px a typed date in the seven-day words can break at its hyphen ("2027-05-" / "01"). Base does the same.
 
 ## Live
 
-To come.
+Went live in one reload through BB's local-path reload, at 18:23:19–18:23:21 UTC, keeping GTD's ID, settings, enabled state and data. Only GTD was reloaded; the shared checkout's fast-forward changed paths under `plugins/gtd` and `docs` only.
+
+**Before the reload:**
+
+- a backup of GTD's database (SQLite backup API; integrity ok);
+- checksums of the vault's Areas, Projects, People and Contexts folders;
+- the catalog's status and check: 156 Projects, no problems;
+- the out-of-step view: it agrees, nothing held, nothing waiting to be written, so no owner had unwritten Action changes;
+- no Inbox Zero review running or started that day;
+- GTD quiet: no Action, Project, Area, person, journal, request or mutation row changed from 18:07:36, when the recorder started, to the reload.
+
+**After the reload,** over 20 minutes and a full TODO audit rotation (11 minutes), reads only:
+
+- no Action, Project, Area, person, journal, request or mutation row changed;
+- no vault file changed, and none is newer than the reload;
+- no field is held and none has replaced text recorded, so the clearing at start had nothing to clear, as expected;
+- the out-of-step view agrees, with nothing held and nothing waiting;
+- every job ran after the reload, and none is overdue;
+- GTD logged the usual three start-up lines once each, no warnings, and no `note_fields` line;
+- the minute's work started at :07 (within 3 s) in every minute, 17 before (18:07–18:23) and 20 after (18:24–18:43), with none skipped, except two after the reload: 18:30:17 (10 s late) and 18:31:20 (13 s late). Neither GTD's log nor the host journal shows a cause; no note was taken in, so the changed code did not run in those minutes. The reload's own start-up pass ran once at 18:23:20;
+- a fresh agent session sees the same 48 GTD tools before and after, with `gtd_read_in_step`'s description unchanged;
+- the running server bundle is the newest `server.cjs` under BB's plugin runtime folder, written by the reload at 18:23:20 UTC. It holds `taken_in_replaced` and the new date sentence, which only the new source has, and not the removed notices' words.
