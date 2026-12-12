@@ -85,10 +85,11 @@ const line = (text: string) => text.replace(/correlation_id=(\S+)/, (_, value) =
   .replace(/elapsed_ms=\d+/, 'elapsed_ms=N');
 /** Calls a door and returns its answer with the log lines it wrote. */
 /**
- * The log lines written since the last call, without the projection's. The projection runs on its own turns, woken by
- * whichever call comes next, so where its line lands depends on timing; no test here is about it.
+ * The log lines written since the last call, without a projection that completed with nothing failed. The projection
+ * runs on its own turns, woken by whichever call comes next, so where that line lands depends on timing; no test here is
+ * about it. A projection held or failed is still a line the test sees.
  */
-const mailLogs = (d: Doors) => d.logs().filter(text => !text.includes('GTD projection'));
+const mailLogs = (d: Doors) => d.logs().filter(text => !/^info GTD projection outcome=complete .* failed=0$/.test(text));
 const answer = async (d: Doors, call: Promise<any>) => ({ answer: await call, logs: mailLogs(d).map(line) });
 const quiet = (value: unknown) => ({ answer: value, logs: [] });
 
@@ -802,8 +803,8 @@ test('an add repeated with a stale version, a snooze whose date passes while its
   assert.deepEqual(await d.tool('gtd_unsnooze_correspondence', { ...P, conversationId: id(booking), operationId: randomUUID() }), { state: 'unsnoozed' });
   mail.release();
   const refreshed = await answer(d, refresh);
-  // The unsnooze's own projection line may land meanwhile.
-  assert.deepEqual([refreshed.answer.returned, refreshed.answer.correspondence.snoozed, refreshed.logs.filter(text => !text.includes('GTD projection'))],
+  // The unsnooze's own projection line may land meanwhile; answer() sets it aside.
+  assert.deepEqual([refreshed.answer.returned, refreshed.answer.correspondence.snoozed, refreshed.logs],
     [[], { links: [fenceLists.snoozed.links[0]] }, []]);
   assert.equal(refreshed.answer.correspondence.active.links.at(-1).title, 'Booking');
 });
