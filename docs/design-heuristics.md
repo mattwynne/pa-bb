@@ -4,6 +4,22 @@ These heuristics guide product decisions across PA for BB. They were distilled f
 
 Each heuristic gives a rule, a short explanation, a question to ask when applying it, and the owner's own words.
 
+## The central idea
+
+**Every fact has exactly one owner; every other place it appears is a view of that owner.**
+
+The owner is either the external service the fact came from, or the plugin that created it. Calendar events, mail and Drive files are owned by their services; a local copy PA keeps is a cache. GTD's projects and actions are owned by the GTD plugin; the notes in Obsidian are a view of them, and edits made there are requests to GTD. See [Keep your information where it belongs](vision.md#keep-your-information-where-it-belongs) in the vision, and the [GTD design heuristics](../plugins/gtd/docs/design-heuristics.md) for the worked example.
+
+Because each fact has one home, everything else links to it rather than copying it: a person mentioned in a note links to their person record. Keep the whole record at its owner. Limits such as truncation or paging belong on views, never on the record, and an implementation limit must not silently become a product rule.
+
+Ask: *Who owns this fact? Is this place the owner, a view, or an accidental copy? If something is truncated, was that a product choice?*
+
+> "I think it's fine if we're maintaining our own local model of the world."
+>
+> "Always use a link to a person record."
+>
+> "Why is there a limit?"
+
 ## Product heuristics
 
 ### 1. One intent, one command
@@ -52,19 +68,7 @@ Ask: *When the system is waiting or refusing, where can the person see that, and
 >
 > "The error I want to have is when you create the workstuff folder, not when you move the note."
 
-### 5. One canonical home; link to it; limits belong on views
-
-**Keep the whole record; give each fact one home that others link to.**
-
-Link to a record rather than copying it: a person mentioned in a note links to their person record. Limits such as truncation or paging belong on views, never on the stored record, and an implementation limit must not silently become a product rule.
-
-Ask: *Is this a copy or a link? If something is truncated, was that a product choice?*
-
-> "Why is there a limit?"
->
-> "Always use a link to a person record."
-
-### 6. Size the design to real data and the real setup
+### 5. Size the design to real data and the real setup
 
 **Check what actually exists before designing for an edge case.**
 

@@ -24,7 +24,9 @@ These are outcomes, not promises to automate every part of your life. PA should 
 
 ## Keep your information where it belongs
 
-Your calendar can stay in your calendar service. Your documents can stay in Drive. Your notes can remain Markdown files in an Obsidian vault. PA brings them into a conversation when they are useful; it should not require a new master copy of your life in a proprietary PA database.
+Your calendar can stay in your calendar service. Your documents can stay in Drive. Your notes can remain Markdown files in an Obsidian vault. PA brings them into a conversation when they are useful.
+
+A plugin may keep its own model of the world, as GTD does for projects and actions. Every fact still has one owner: the service it came from, or the plugin that created it. Every other place it appears is a view of that owner. What a plugin owns, it shows in places you can read and edit without PA, such as notes in your vault.
 
 Connect only what you need. A calendar alone should be enough for useful help with your schedule. Email, documents and notes can add context without becoming mandatory. Missing access or a failed connection should produce an honest, partial answer—not a confident claim that PA has checked everything.
 
