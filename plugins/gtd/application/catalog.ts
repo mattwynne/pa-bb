@@ -77,15 +77,3 @@ export function catalogOperations<Scope, Areas, Note extends Projected>(ports: C
   };
 }
 
-/** What checking owner identities needs: write admission and the ownership adapter's sync. */
-export type OwnershipSyncPorts<Result> = {
-  writes: { withWrite<T>(run: () => Promise<T>): Promise<T>; lifetime: AbortSignal };
-  sync(path: string | undefined, source: string | undefined, offset: number, signal: AbortSignal, kind: 'project' | 'area'): Promise<Result>;
-};
-
-/** Check owner identities and reconcile pending TODO delivery for one owner or a page of them, within 90 s, as one write. */
-export const ownershipSync = <Result>({ writes, sync }: OwnershipSyncPorts<Result>) =>
-  (selection: { path?: string; source?: string; offset?: number; kind: 'project' | 'area' }, caller?: AbortSignal) => {
-    const signal = AbortSignal.any([caller ?? writes.lifetime, writes.lifetime, AbortSignal.timeout(90_000)]);
-    return writes.withWrite(() => sync(selection.path, selection.source, selection.offset ?? 0, signal, selection.kind));
-  };

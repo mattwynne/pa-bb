@@ -153,7 +153,6 @@ export const cliClassification: Record<string, CliEntry> = {
   'catalog-status': { group: 'shows', argv: () => ['catalog', 'status'] },
   'catalog-check': diagnostic('compares every note with what GTD would write'),
   'ownership-status': { group: 'shows', argv: () => ['ownership', 'status'] },
-  'ownership-sync': diagnostic('checks owner identities in the vault and reconciles pending TODO delivery'),
   'sources': diagnostic('lists the vaults the Obsidian plugin connects'),
   'actions-list': { inherits: 'tool:gtd_list_actions', argv: fx => ['actions', 'list', ...target(fx), '--json'] },
   'actions-add': { inherits: 'tool:gtd_add_action', argv: fx => ['actions', 'add', ...target(fx), '--text', 'Sweep the porch', '--json'] },

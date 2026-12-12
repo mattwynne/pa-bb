@@ -63,11 +63,10 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     listing: { inventory, identity, inspect }, activate, initializeLocalActions });
   const guardedSdk = guardedWrites({ sdk: () => bb.sdk, dispatch,
     registry: { hasActive: registry.hasActive, activeBindings: registry.activeBindings } });
-  const audit = todoAudit({ registry: { put, generation: registry.generation, path: registry.path, page: registry.page }, serial,
+  const audit = todoAudit({ registry: { put, generation: registry.generation }, serial,
     access: { selection, refreshAccess, requireGrant }, listing: { audit: listingAudit, identity },
     delivery: { syncOrHold, identityHeldSince: delivery.identityHeldSince, forgetIdentityHeld: delivery.forgetIdentityHeld },
-    binding: { statusRow, status }, ownsProject, reproject: row => (row.kind === 'area' ? areas : catalog)?.reproject(row.generation) });
-  const { sync } = audit;
+    binding: { statusRow }, ownsProject, reproject: row => (row.kind === 'area' ? areas : catalog)?.reproject(row.generation) });
   const { syncScheduledPage } = todoMinute({ registry: { generation: registry.generation, page: registry.page }, serial, rpc, snapshot,
     access: { selection, refreshAccess }, listing: { audit: listingAudit }, audit: { syncRows: audit.syncRows },
     delivery: { forgetLeftForLater: delivery.forgetLeftForLater, leftForLater: delivery.leftForLater },
@@ -75,6 +74,6 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
     log: { info: message => bb.log.info(message), warn: message => bb.log.warn(message) }, now });
   return { status, guardedSdk, undelivered,
     importCatalog, importAreas, holdOwner, rebind, follow, attach, takeAction, localRow, localActions, changeLocal, initializeLocalActions,
-    sync, syncScheduledPage,
+    syncScheduledPage,
   };
 }

@@ -24,12 +24,6 @@
    "stderr": "",
    "logs": []
   },
-  "ownership sync": {
-   "exitCode": 0,
-   "stdout": "{\"state\":\"legacy\"}",
-   "stderr": "",
-   "logs": []
-  },
   "contexts": {
    "exitCode": 1,
    "stdout": "",
@@ -438,64 +432,10 @@
    "stderr": "unknown option '--json'\n\nUsage:\n  bb gtd ownership status [--project <value>] [--area <value>] [--source <value>] [--offset <0-1000000>]\n",
    "logs": []
   },
-  "ownership sync": {
-   "exitCode": 0,
-   "stdout": "{\"state\":\"multiple\",\"owners\":[{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Areas/Work.md\",\"kind\":\"area\",\"areaId\":\"area-<id1>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id3>\",\"baselineHash\":\"<id4>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Areas/Home.md\",\"kind\":\"area\",\"areaId\":\"area-<id5>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id6>\",\"baselineHash\":\"<id7>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Done/Clean the gutters.md\",\"projectId\":\"project-<id8>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id9>\",\"baselineHash\":\"<id10>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Someday/Learn the cello.md\",\"projectId\":\"project-<id11>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id12>\",\"baselineHash\":\"<id13>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/🎨 Sand the deck.md\",\"projectId\":\"project-<id14>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id15>\",\"baselineHash\":\"<id16>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Fix the gate.md\",\"projectId\":\"project-<id17>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id18>\",\"baselineHash\":\"<id19>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Paint the fence.md\",\"projectId\":\"project-<id20>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id21>\",\"baselineHash\":\"<id22>\",\"observation\":1,\"pending\":null}],\"nextOffset\":null}",
-   "stderr": "",
-   "logs": []
-  },
-  "ownership sync --project": {
-   "exitCode": 0,
-   "stdout": "{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Fix the gate.md\",\"projectId\":\"project-<id17>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id18>\",\"baselineHash\":\"<id19>\",\"observation\":1,\"pending\":null}",
-   "stderr": "",
-   "logs": []
-  },
-  "ownership sync --area": {
-   "exitCode": 0,
-   "stdout": "{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Areas/Home.md\",\"kind\":\"area\",\"areaId\":\"area-<id5>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id6>\",\"baselineHash\":\"<id7>\",\"observation\":1,\"pending\":null}",
-   "stderr": "",
-   "logs": []
-  },
-  "ownership sync unknown path": {
-   "exitCode": 2,
-   "stdout": "{\"state\":\"held\",\"path\":\"Projects/Nope.md\",\"reason\":\"binding\"}",
-   "stderr": "",
-   "logs": []
-  },
-  "ownership sync unknown source": {
-   "exitCode": 2,
-   "stdout": "{\"state\":\"held\",\"path\":\"Areas/Home.md\",\"reason\":\"binding\"}",
-   "stderr": "",
-   "logs": []
-  },
-  "ownership sync --offset": {
-   "exitCode": 0,
-   "stdout": "{\"state\":\"multiple\",\"owners\":[{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Someday/Learn the cello.md\",\"projectId\":\"project-<id11>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id12>\",\"baselineHash\":\"<id13>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/🎨 Sand the deck.md\",\"projectId\":\"project-<id14>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id15>\",\"baselineHash\":\"<id16>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Fix the gate.md\",\"projectId\":\"project-<id17>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id18>\",\"baselineHash\":\"<id19>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Paint the fence.md\",\"projectId\":\"project-<id20>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id21>\",\"baselineHash\":\"<id22>\",\"observation\":1,\"pending\":null}],\"nextOffset\":null}",
-   "stderr": "",
-   "logs": []
-  },
-  "ownership sync --project --area": {
+  "ownership sync is not a command": {
    "exitCode": 1,
    "stdout": "",
-   "stderr": "Use --source with one --project or --area path, or page with --offset.\n",
-   "logs": []
-  },
-  "ownership sync --source alone": {
-   "exitCode": 1,
-   "stdout": "",
-   "stderr": "Use --source with one --project or --area path, or page with --offset.\n",
-   "logs": []
-  },
-  "ownership sync --area --offset": {
-   "exitCode": 1,
-   "stdout": "",
-   "stderr": "Use --source with one --project or --area path, or page with --offset.\n",
-   "logs": []
-  },
-  "ownership sync aborted": {
-   "exitCode": 2,
-   "stdout": "{\"state\":\"held\",\"reason\":\"unavailable\",\"owners\":[]}",
-   "stderr": "",
+   "stderr": "unknown command 'ownership sync'\n\nCommands:\n  bb gtd catalog status          Show whether GTD serves Projects from its own catalog and what Obsidian has not yet caught up on\n  bb gtd catalog check           List Projects whose notes differ from what GTD would project, before or after the import. Reads only.\n  bb gtd ownership status        Read durable TODO ownership and delivery status\n  bb gtd actions list            List checkbox actions from a GTD note’s TODO section\n  bb gtd actions add             Add an unchecked action\n  bb gtd actions edit            Edit action text, contexts or state\n  bb gtd actions delete          Delete a checkbox action\n  bb gtd contexts                List GTD contexts in Obsidian\n  bb gtd actions browse          Browse open actions across GTD projects and Areas\n  bb gtd prefix-project-emoji    Prefix one confirmed project title with a model-selected emoji\n  bb gtd prefix-active-projects  Prefix up to five unprefixed titles from the active GTD inventory\n  bb gtd area-targets            Browse exact Area note targets, including nested notes\n  bb gtd areas                   List areas of focus from the Areas folder\n  bb gtd sources                 List connected Obsidian vault IDs for GTD setup (read-only)\n  bb gtd projects                List projects, grouped by status; defaults to all statuses\n",
    "logs": []
   }
  },
@@ -848,18 +788,6 @@
    "stderr": "",
    "logs": []
   },
-  "ownership sync, first page": {
-   "exitCode": 0,
-   "stdout": "{\"state\":\"multiple\",\"owners\":[{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Areas/Work.md\",\"kind\":\"area\",\"areaId\":\"area-<id1>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id3>\",\"baselineHash\":\"<id4>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Areas/Home.md\",\"kind\":\"area\",\"areaId\":\"area-<id5>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id6>\",\"baselineHash\":\"<id7>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Plant the bulbs.md\",\"projectId\":\"project-<id8>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id9>\",\"baselineHash\":\"<id10>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 17.md\",\"projectId\":\"project-<id11>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id12>\",\"baselineHash\":\"<id13>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 16.md\",\"projectId\":\"project-<id14>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id15>\",\"baselineHash\":\"<id16>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 15.md\",\"projectId\":\"project-<id17>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id18>\",\"baselineHash\":\"<id19>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 14.md\",\"projectId\":\"project-<id20>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id21>\",\"baselineHash\":\"<id22>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 13.md\",\"projectId\":\"project-<id23>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id24>\",\"baselineHash\":\"<id25>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 12.md\",\"projectId\":\"project-<id26>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id27>\",\"baselineHash\":\"<id28>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 11.md\",\"projectId\":\"project-<id29>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id30>\",\"baselineHash\":\"<id31>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 10.md\",\"projectId\":\"project-<id32>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id33>\",\"baselineHash\":\"<id34>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 09.md\",\"projectId\":\"project-<id35>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id36>\",\"baselineHash\":\"<id37>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 08.md\",\"projectId\":\"project-<id38>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id39>\",\"baselineHash\":\"<id40>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 07.md\",\"projectId\":\"project-<id41>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id42>\",\"baselineHash\":\"<id43>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 06.md\",\"projectId\":\"project-<id44>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id45>\",\"baselineHash\":\"<id46>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 05.md\",\"projectId\":\"project-<id47>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id48>\",\"baselineHash\":\"<id49>\",\"observation\":1,\"pending\":null}],\"nextOffset\":16}",
-   "stderr": "",
-   "logs": []
-  },
-  "ownership sync, next page": {
-   "exitCode": 0,
-   "stdout": "{\"state\":\"multiple\",\"owners\":[{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 04.md\",\"projectId\":\"project-<id50>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id51>\",\"baselineHash\":\"<id52>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 03.md\",\"projectId\":\"project-<id53>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id54>\",\"baselineHash\":\"<id55>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 02.md\",\"projectId\":\"project-<id56>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id57>\",\"baselineHash\":\"<id58>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Errand 01.md\",\"projectId\":\"project-<id59>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id60>\",\"baselineHash\":\"<id61>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Done/Clean the gutters.md\",\"projectId\":\"project-<id62>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id63>\",\"baselineHash\":\"<id64>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Someday/Learn the cello.md\",\"projectId\":\"project-<id65>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id66>\",\"baselineHash\":\"<id67>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/🎨 Sand the deck.md\",\"projectId\":\"project-<id68>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id69>\",\"baselineHash\":\"<id70>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Fix the gate.md\",\"projectId\":\"project-<id71>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id72>\",\"baselineHash\":\"<id73>\",\"observation\":1,\"pending\":null},{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Paint the fence.md\",\"projectId\":\"project-<id74>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id75>\",\"baselineHash\":\"<id76>\",\"observation\":1,\"pending\":null}],\"nextOffset\":null}",
-   "stderr": "",
-   "logs": []
-  },
   "catalog check, a note missing": {
    "exitCode": 0,
    "stdout": "{\"state\":\"checked\",\"projects\":23,\"problems\":[{\"title\":\"Errand 01\",\"reason\":\"note_missing\"}],\"information\":[{\"title\":\"Plant the bulbs\",\"reason\":\"area_unresolved\"}]}",
@@ -939,12 +867,6 @@
    "logs": []
   },
   "ownership status": {
-   "exitCode": 0,
-   "stdout": "{\"state\":\"legacy\"}",
-   "stderr": "",
-   "logs": []
-  },
-  "ownership sync": {
    "exitCode": 0,
    "stdout": "{\"state\":\"legacy\"}",
    "stderr": "",
@@ -1096,30 +1018,9 @@
    "stderr": "",
    "logs": []
   },
-  "ownership sync": {
-   "exitCode": 2,
-   "stdout": "{\"state\":\"held\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Fix the gate.md\",\"projectId\":\"project-<id1>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id3>\",\"baselineHash\":\"<id4>\",\"observation\":1,\"reason\":\"unavailable\",\"pending\":null}",
-   "stderr": "",
-   "logs": [
-    "warn GTD ownership stage=sync outcome=held reason=unavailable"
-   ]
-  },
-  "ownership sync, all": {
-   "exitCode": 2,
-   "stdout": "{\"state\":\"multiple\",\"owners\":[{\"state\":\"held\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Areas/Work.md\",\"kind\":\"area\",\"areaId\":\"area-<id5>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id6>\",\"baselineHash\":\"<id7>\",\"observation\":1,\"reason\":\"unavailable\",\"pending\":null},{\"state\":\"held\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Areas/Home.md\",\"kind\":\"area\",\"areaId\":\"area-<id8>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id9>\",\"baselineHash\":\"<id10>\",\"observation\":1,\"reason\":\"unavailable\",\"pending\":null},{\"state\":\"held\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Done/Clean the gutters.md\",\"projectId\":\"project-<id11>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id12>\",\"baselineHash\":\"<id13>\",\"observation\":1,\"reason\":\"unavailable\",\"pending\":null},{\"state\":\"held\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Someday/Learn the cello.md\",\"projectId\":\"project-<id14>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id15>\",\"baselineHash\":\"<id16>\",\"observation\":1,\"reason\":\"unavailable\",\"pending\":null},{\"state\":\"held\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/🎨 Sand the deck.md\",\"projectId\":\"project-<id17>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id18>\",\"baselineHash\":\"<id19>\",\"observation\":1,\"reason\":\"unavailable\",\"pending\":null},{\"state\":\"held\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Fix the gate.md\",\"projectId\":\"project-<id1>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id3>\",\"baselineHash\":\"<id4>\",\"observation\":1,\"reason\":\"unavailable\",\"pending\":null},{\"state\":\"held\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Paint the fence.md\",\"projectId\":\"project-<id20>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id21>\",\"baselineHash\":\"<id22>\",\"observation\":1,\"reason\":\"unavailable\",\"pending\":null}],\"nextOffset\":null}",
-   "stderr": "",
-   "logs": [
-    "warn GTD ownership stage=sync outcome=held reason=unavailable",
-    "warn GTD ownership stage=sync outcome=held reason=unavailable",
-    "warn GTD ownership stage=sync outcome=held reason=unavailable",
-    "warn GTD ownership stage=sync outcome=held reason=unavailable",
-    "warn GTD ownership stage=sync outcome=held reason=unavailable",
-    "warn GTD ownership stage=sync outcome=held reason=unavailable"
-   ]
-  },
   "projects": {
    "exitCode": 0,
-   "stdout": "\"GTD\" — \"Projects\"\n5 projects; 5 match this filter.\n\nActive (3)\n- \"🎨 Sand the deck\" [\"project-<id17>\"]\n- \"Fix the gate\" [\"project-<id1>\"]\n- \"Paint the fence\" [\"project-<id20>\"]\n\nSomeday (1)\n- \"Learn the cello\" [\"project-<id14>\"]\n\nDone (1)\n- \"Clean the gutters\" [\"project-<id11>\"]\n\nPer-project local observations, not an atomic source snapshot. Sync timestamps do not verify cloud or device delivery.\n",
+   "stdout": "\"GTD\" — \"Projects\"\n5 projects; 5 match this filter.\n\nActive (3)\n- \"🎨 Sand the deck\" [\"project-<id5>\"]\n- \"Fix the gate\" [\"project-<id1>\"]\n- \"Paint the fence\" [\"project-<id6>\"]\n\nSomeday (1)\n- \"Learn the cello\" [\"project-<id7>\"]\n\nDone (1)\n- \"Clean the gutters\" [\"project-<id8>\"]\n\nPer-project local observations, not an atomic source snapshot. Sync timestamps do not verify cloud or device delivery.\n",
    "stderr": "",
    "logs": []
   },
@@ -1142,7 +1043,7 @@
    "logs": []
   },
   "inventoryRevision": {
-   "answer": "<id23>:2935",
+   "answer": "<id9>:2935",
    "logs": []
   }
  },
@@ -1327,18 +1228,6 @@
    "exitCode": 0,
    "stdout": "{\"state\":\"owned\",\"source\":\"vault\",\"root\":\"\",\"projectsFolder\":\"Projects\",\"areasFolder\":\"Areas\",\"path\":\"Projects/Fix the gate.md\",\"projectId\":\"project-<id1>\",\"fingerprint\":\"<id2>\",\"generation\":\"<id3>\",\"baselineHash\":\"<id4>\",\"observation\":1,\"pending\":null}",
    "stderr": "",
-   "logs": []
-  },
-  "ownership sync": {
-   "exitCode": 1,
-   "stdout": "",
-   "stderr": "GTD is shutting down, so no owner was checked or delivered. Run it again once GTD is running.\n",
-   "logs": []
-  },
-  "ownership sync, all": {
-   "exitCode": 1,
-   "stdout": "",
-   "stderr": "GTD is shutting down, so no owner was checked or delivered. Run it again once GTD is running.\n",
    "logs": []
   },
   "actions list": {

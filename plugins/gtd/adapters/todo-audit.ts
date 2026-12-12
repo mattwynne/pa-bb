@@ -1,9 +1,8 @@
 import { pathKey } from '../core/path-key.ts';
 import type { OwnerBinding } from './owner-binding.ts';
-import { ownershipBatchLimit } from './owner-binding.ts';
 import { Hold } from './owner-holds.ts';
 import type { OwnerInventory } from './owner-inventory.ts';
-import { bindingId, ownerKind, type OwnerKind, type productionActionRegistry, type Registry } from './project-action-registry.ts';
+import { bindingId, ownerKind, type productionActionRegistry, type Registry } from './project-action-registry.ts';
 import type { MinuteReads } from '../application/minute-batch.ts';
 import type { SettledCheck } from '../application/todo-look.ts';
 import type { TodoDelivery } from './todo-delivery.ts';
@@ -11,21 +10,20 @@ import { digest } from '../core/digest.ts';
 import { scopeOf, type VaultAccess } from './vault-access.ts';
 
 /**
- * The TODO audit of a batch of owners. A fresh or recent listing of their folders checks each owner's identity, then
- * each owner's delivery runs under its lock. The note of a Project or Area GTD keeps that has gone is sent back to the
- * projection. `sync` runs the audit for one owner or a page of owners on request, under the same
- * 'audit' lock the scheduled minute takes.
+ * The TODO audit of a batch of owners, which the scheduled minute runs under its 'audit' lock. A recent listing of
+ * their folders checks each owner's identity (a fresh one for Areas), then each owner's delivery runs under its lock.
+ * The note of a Project or Area GTD keeps that has gone is sent back to the projection.
  */
 
 type Registered = ReturnType<typeof productionActionRegistry>;
 
 export function todoAudit({ registry, serial, access, listing, delivery, binding, ownsProject, reproject }: {
-  registry: Pick<Registered, 'put' | 'generation' | 'path' | 'page'>;
+  registry: Pick<Registered, 'put' | 'generation'>;
   serial: <T>(generation: string, run: () => Promise<T>) => Promise<T>;
   access: Pick<VaultAccess, 'selection' | 'refreshAccess' | 'requireGrant'>;
   listing: Pick<OwnerInventory, 'audit' | 'identity'>;
   delivery: Pick<TodoDelivery, 'syncOrHold' | 'identityHeldSince' | 'forgetIdentityHeld'>;
-  binding: Pick<OwnerBinding, 'statusRow' | 'status'>;
+  binding: Pick<OwnerBinding, 'statusRow'>;
   ownsProject: (row: Registry) => boolean;
   /** Send an owner whose note has gone back to the projection, which restores a Project note and records an Area's. */
   reproject: (row: Registry) => void }) {
@@ -33,8 +31,8 @@ export function todoAudit({ registry, serial, access, listing, delivery, binding
   const { selection, refreshAccess, requireGrant } = access;
   const { audit, identity } = listing;
   const { syncOrHold, identityHeldSince, forgetIdentityHeld } = delivery;
-  const { statusRow, status } = binding;
-  async function syncRows(rows: Registry[], signal: AbortSignal, fresh: boolean, expected?: Map<string, string>,
+  const { statusRow } = binding;
+  async function syncRows(rows: Registry[], signal: AbortSignal, expected?: Map<string, string>,
     minute?: Pick<MinuteReads, 'read'>, settled?: SettledCheck) {
     const selected = await selection().catch(() => undefined);
     const selectedScope = selected && digest(selected);
@@ -43,7 +41,7 @@ export function todoAudit({ registry, serial, access, listing, delivery, binding
     const access = selected && selectedRows.length ? await refreshAccess(selected, true) : undefined;
     const kinds = [...new Set(selectedRows.filter(row => row.fingerprint === access).map(ownerKind))];
     const audits = new Map(selected && access ? await Promise.all(kinds.map(async kind =>
-      [kind, await audit(selected, access, signal, fresh || kind === 'area', kind)] as const)) : []);
+      [kind, await audit(selected, access, signal, kind === 'area', kind)] as const)) : []);
     const results: ReturnType<typeof statusRow>[] = [];
     for (let i = 0; i < rows.length; i += 4) {
       if (signal.aborted) break;
@@ -83,17 +81,6 @@ export function todoAudit({ registry, serial, access, listing, delivery, binding
     }
     return results;
   }
-  async function sync(path: string | undefined, source: string | undefined, offset: number, signal: AbortSignal, kind: OwnerKind = 'project') {
-    const rows = path ? registry.path(path, source).filter(row => ownerKind(row) === kind)
-      : registry.page(ownershipBatchLimit + 1, offset, true);
-    if (path && rows.length !== 1) return { state: 'held' as const, path, reason: 'binding' as const };
-    const results = await serial('audit', () => syncRows(rows.slice(0, ownershipBatchLimit), signal, true));
-    if (signal.aborted) return { state: 'held' as const, reason: 'unavailable' as const, owners: results };
-    if (!rows.length && offset === 0) return status();
-    if (rows.length === 1 && offset === 0) return results[0];
-    return { state: 'multiple' as const, owners: results,
-      nextOffset: rows.length > ownershipBatchLimit ? offset + ownershipBatchLimit : null };
-  }
-  return { syncRows, sync };
+  return { syncRows };
 }
 export type TodoAudit = ReturnType<typeof todoAudit>;

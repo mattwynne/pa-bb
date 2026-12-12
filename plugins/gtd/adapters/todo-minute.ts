@@ -218,7 +218,7 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
       let inspected: Awaited<ReturnType<typeof syncRows>> = [];
       try {
         delivery.forgetLeftForLater();
-        inspected = rows.length ? await syncRows(rows, signal, false, writing, seen, settled) : [];
+        inspected = rows.length ? await syncRows(rows, signal, writing, seen, settled) : [];
       } finally {
         for (const [generation, found] of fast) {
           // A picked note whose section changed again has started to settle again.

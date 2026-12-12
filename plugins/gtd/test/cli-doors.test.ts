@@ -82,7 +82,6 @@ test('before a vault is chosen', async t => {
   await a.cli('catalog status', ['catalog', 'status']);
   await a.cli('catalog check', ['catalog', 'check']);
   await a.cli('ownership status', ['ownership', 'status']);
-  await a.cli('ownership sync', ['ownership', 'sync']);
   await a.cli('contexts', ['contexts']);
   await a.cli('actions browse', ['actions', 'browse']);
   await a.cli('actions list', ['actions', 'list', '--kind', 'project', '--source', source, '--id', 'Projects/Fix the gate.md']);
@@ -108,7 +107,6 @@ test('before the import', async t => {
   await a.cli('catalog check', ['catalog', 'check']);
   await a.cli('ownership status', ['ownership', 'status']);
   await a.cli('ownership status --project', ['ownership', 'status', '--project', 'Projects/Fix the gate.md']);
-  await a.cli('ownership sync', ['ownership', 'sync']);
   await a.cli('contexts', ['contexts']);
   await a.cli('actions browse', ['actions', 'browse']);
   await a.cli('actions browse --json', ['actions', 'browse', '--json']);
@@ -166,16 +164,8 @@ test('the catalog, ownership and request reads after the import', async t => {
   await a.cli('ownership status --source alone', ['ownership', 'status', '--source', source]);
   await a.cli('ownership status --project --offset', ['ownership', 'status', '--project', 'Projects/Fix the gate.md', '--offset', '1']);
   await a.cli('ownership status --json', ['ownership', 'status', '--project', 'Projects/Fix the gate.md', '--area', 'Areas/Home.md', '--json']);
-  await a.cli('ownership sync', ['ownership', 'sync']);
-  await a.cli('ownership sync --project', ['ownership', 'sync', '--project', 'Projects/Fix the gate.md']);
-  await a.cli('ownership sync --area', ['ownership', 'sync', '--area', 'Areas/Home.md']);
-  await a.cli('ownership sync unknown path', ['ownership', 'sync', '--project', 'Projects/Nope.md']);
-  await a.cli('ownership sync unknown source', ['ownership', 'sync', '--area', 'Areas/Home.md', '--source', 'other']);
-  await a.cli('ownership sync --offset', ['ownership', 'sync', '--offset', '3']);
-  await a.cli('ownership sync --project --area', ['ownership', 'sync', '--project', 'Projects/Fix the gate.md', '--area', 'Areas/Home.md']);
-  await a.cli('ownership sync --source alone', ['ownership', 'sync', '--source', source]);
-  await a.cli('ownership sync --area --offset', ['ownership', 'sync', '--area', 'Areas/Home.md', '--offset', '1']);
-  await a.cli('ownership sync aborted', ['ownership', 'sync', '--project', 'Projects/Fix the gate.md'], { signal: AbortSignal.abort() });
+  // The command is gone: the minute takes in each note's TODO section once it has settled (plan 069).
+  await a.cli('ownership sync is not a command', ['ownership', 'sync', '--project', 'Projects/Fix the gate.md']);
   a.check('imported: catalog and ownership');
 });
 
@@ -191,8 +181,6 @@ test('a held owner, a page of owners and catalog check findings', async t => {
   await a.cli('catalog check, information', ['catalog', 'check']);
   await a.cli('ownership status, first page', ['ownership', 'status']);
   await a.cli('ownership status, next page', ['ownership', 'status', '--offset', '16']);
-  await a.cli('ownership sync, first page', ['ownership', 'sync']);
-  await a.cli('ownership sync, next page', ['ownership', 'sync', '--offset', '16']);
   // A Project note deleted, then one whose title another note takes: problems for the check. Problems are listed in
   // the order of the Projects' generated IDs, so each is pinned alone.
   const note = d.installation.notes.get('Projects/Errand 01.md')!;
@@ -432,8 +420,6 @@ test('with Obsidian refusing every call', async t => {
   await a.cli('catalog status', ['catalog', 'status']);
   await a.cli('catalog check', ['catalog', 'check']);
   await a.cli('ownership status', ['ownership', 'status', '--project', 'Projects/Fix the gate.md']);
-  await a.cli('ownership sync', ['ownership', 'sync', '--project', 'Projects/Fix the gate.md']);
-  await a.cli('ownership sync, all', ['ownership', 'sync']);
   await a.cli('projects', ['projects']);
   await a.cli('area-targets', ['area-targets']);
   await a.cli('contexts', ['contexts']);
@@ -463,8 +449,6 @@ test('every command after shutdown begins', async t => {
   await a.cli('catalog status', ['catalog', 'status']);
   await a.cli('catalog check', ['catalog', 'check']);
   await a.cli('ownership status', ['ownership', 'status', '--project', 'Projects/Fix the gate.md']);
-  await a.cli('ownership sync', ['ownership', 'sync', '--project', 'Projects/Fix the gate.md']);
-  await a.cli('ownership sync, all', ['ownership', 'sync']);
   await a.cli('actions list', ['actions', 'list', ...target]);
   await a.cli('actions add', ['actions', 'add', ...target, '--text', 'Oil it']);
   await a.cli('actions edit', ['actions', 'edit', ...target, '--line', '1', '--version', version, '--text', 'Oil it']);

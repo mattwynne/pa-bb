@@ -42,7 +42,7 @@ export function formatAreas(page: AreaPage): string {
   return out.join('\n') + '\n';
 }
 export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPrefix, prefixActive, browseAreaTargets, notRenamed }: ProjectSurface,
-  { actionPorts }: ActionSurface, { actionBrowseCommands, catalogOps, syncOwners }: InventorySurface) {
+  { actionPorts }: ActionSurface, { actionBrowseCommands, catalogOps }: InventorySurface) {
   const { diagnose, production } = gtd;
   const ownershipSelection = {
     project: { type: 'string', description: 'Exact Project note path' },
@@ -64,18 +64,6 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
           throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
         const result = production.status(path, source, offset, area ? 'area' : 'project');
         return { exitCode: result.state === 'held' ? 2 : 0, stdout: JSON.stringify(result) };
-      } }),
-    'ownership sync': cliCommand({ summary: 'Check owner identities and reconcile pending TODO delivery',
-      options: ownershipSelection, async run({ options: { project, area, source, offset } }, context) {
-        const path = project ?? area;
-        if (project && area || !path && source || path && offset)
-          throw new PluginCliError('Use --source with one --project or --area path, or page with --offset.', { code: 'invalid_input' });
-        const result = await syncOwners({ path, source, offset, kind: area ? 'area' : 'project' }, context.signal).catch(error => {
-          if (!refusedWhileStopping(error)) throw error;
-          throw new PluginCliError(shuttingDown('no owner was checked or delivered', 'Run it again once GTD is running.'), { code: 'cancelled' });
-        });
-        return { exitCode: result.state === 'held' || result.state === 'multiple' && result.owners.some(row => row.state === 'held') ? 2 : 0,
-          stdout: JSON.stringify(result) };
       } }),
     ...actionCommands(actionPorts),
     ...actionBrowseCommands,

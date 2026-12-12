@@ -26,7 +26,7 @@ Areas use immediate Markdown notes and folders. The filename without `.md`, or t
 
 GTD saves each Area in SQLite with a stable `area-<uuid>` ID, its title and, for a nested note, its parent. Area Actions share the Project Action store. On the first start after the Project import, GTD imports every Area in one transaction and writes nothing to the vault. Each note path, including the `.md` form of a folder-only Area, remains an alias, so old links still open the Area. If any Area's TODO section cannot be read exactly, the whole Area import waits and retries. The panel and `bb gtd catalog check` name the category.
 
-Obsidian is a one-way view of Areas, as it is of Projects. GTD never creates an Area note; one that has gone keeps its Actions and reports `note_missing`. A folder-only Area has no note, so Obsidian does not show its Actions. `bb gtd ownership status --area <path>` and `bb gtd ownership sync --area <path>` report and reconcile an Area's TODO delivery.
+Obsidian is a one-way view of Areas, as it is of Projects. GTD never creates an Area note; one that has gone keeps its Actions and reports `note_missing`. A folder-only Area has no note, so Obsidian does not show its Actions. `bb gtd ownership status --area <path>` reports an Area's TODO delivery; GTD reconciles it each minute.
 
 ## Move one project or change its Areas
 
