@@ -396,7 +396,7 @@ test('a note the look cannot follow is read once at a later look 45 seconds on, 
   assert.deepEqual(look.queuedOwners(), ['a']);
   // The read finds another section: a new first sighting, read once more at the next look.
   let found = look.take(['a']).get('a')!;
-  assert.deepEqual(found, { version: 'v1', section: 's1', unfollowed: true });
+  assert.deepEqual(found, { version: 'v1', section: 's1' });
   assert.equal(look.readFound(a, 'v2', 's2', t0 + 61_000, found), false);
   look.nextLook();
   look.notFollowed('a', t0 + 120_000);
@@ -424,6 +424,20 @@ test('a note the look cannot follow whose read Obsidian does not answer is left 
   look.afterRead('a', found, { reached: true, hold: 'unavailable' });
   for (let i = 0; i < 5; i++) { look.nextLook(); look.notFollowed('a', t0 + 180_000 + i * 60_000, true); }
   assert.deepEqual(look.waitingOwners(), []);
+});
+
+test('a settling note Obsidian does not answer for is read once settled, and waits for the next minute while the read is not answered', () => {
+  const look = todoLook(), a = owner('a');
+  look.nextLook();
+  look.readFound(a, 'v1', 's1', t0);
+  look.nextLook();
+  look.notFollowed('a', t0 + 60_000);
+  const found = look.take(['a']).get('a')!;
+  look.afterRead('a', found, { reached: true, hold: 'unavailable' });
+  assert.deepEqual(look.queuedOwners(), ['a']);
+  // Obsidian answers at the next look: the same section is taken in.
+  look.nextLook();
+  assert.equal(look.readFound(a, 'v1', 's1', t0 + 120_000, look.take(['a']).get('a')), true);
 });
 
 test('a settled note Obsidian declines to show stops waiting, so a read it does not answer is not tried every minute', () => {
