@@ -62,6 +62,8 @@ Neither GTD nor Obsidian has a write that replaces a whole note: GTD writes sect
 - **An owner's edit inside the conversation sections in the same window.** GTD holds the list as `conversations_edited` and overwrites nothing until the note and GTD agree. GTD's own [`correspondence.feature`](../../plugins/gtd/features/correspondence.feature) covers that hold. From Inbox Zero's side it is the same seam, because the review depends on GTD's answer, not on the note.
 - **The three legacy-mode rehearsals:** correspondence, durable GTD commands, and the archive waiting for the GTD chain. They stay skipped, because GTD imports its catalog only with direct mirror access. Without the skip, all three fail during setup, with GTD's import waiting. They cannot run without a product change. They are candidates for removal, which needs the owner to decide whether the mode without direct mirror access is still supported. One assertion that only those runs would execute still names the review's operation ID as the legacy commit; it was left as it was.
 
+- **2026-12-12 (Vancouver time): GTD's stand-in Obsidian is now checked against the real Obsidian plugin.** Every GTD proof since this plan has run against GTD's stand-in for the Obsidian plugin, which nothing checked. [070](070-gtd-stand-in-obsidian-checked.md) adds that check to GTD's suite, and records what remains unchecked.
+
 ## Counts
 
 Inbox Zero, before and after: 6 scenarios with 47 steps, and 152 node tests passed with 6 skipped. The sync rehearsal went from 5 passed, 4 failed and 3 skipped to 9 passed, 0 failed and 3 skipped. It passed the same way in five repeated runs. The iCloud plugin's suite passed with the fixture change.

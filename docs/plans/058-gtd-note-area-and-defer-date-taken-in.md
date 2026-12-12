@@ -9,6 +9,7 @@ Not in this slice: renamed notes, notes moved between status folders, new Projec
 ## Decisions
 
 1. **The note's Area files the Project.** A second Area files it under both, deleting the Area leaves it under none, and a child Area is named like any other. A note's Area is matched by link or exact name only, as GTD already reads Area links. A nested note that is not an Area is not one, and a note edit never creates a child Area.
+   - *2026-12-12 (Vancouver time):* this holds for the form Obsidian's Properties panel writes, a quoted link or a list. A bare unquoted `[[link]]` typed into the note's source is refused by the Obsidian plugin: GTD takes nothing in from that note and holds it until it is corrected. See [070](070-gtd-stand-in-obsidian-checked.md#what-the-owner-could-meet).
 2. **An Area GTD cannot match is never guessed.** The Project stays where it is, the note is not rewritten, and the out-of-step view says so (`area_unmatched`). So does a note that names more Areas than a Project can be filed under, eight (`area_refused`); a date GTD's Defer refuses is held as one it cannot read.
 3. **The note's defer date is the wake date,** through the same operations as GTD's Defer and status change:
    - A future date on an Active Project defers it, and its note moves to the Deferred folder.
