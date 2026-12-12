@@ -1,6 +1,6 @@
 # 072 — GTD: a bio that was not saved keeps the text he edited
 
-**Status** · Built and checked; live pending.
+**Status** · Delivered 2026-12-12; live after one reload.
 
 On a person's page the owner can have GTD draft a bio from public sources. He reads the draft in a form, edits it, and saves it into the People note. Before this slice, when the save did not happen, his edited text was gone:
 
@@ -147,13 +147,15 @@ Inbox Zero's tests pass unchanged (6 scenarios, 72 tests) at both builds.
 **Rendered in BB** (`person-avatar`, 1280 and 390). The review answers the save call itself, so busy, changed and unconfirmed are shown without GTD. That GTD keeps or forgets the draft is proven by the node tests and the scenarios. Checks and accessibility text are compared, not pixels.
 
 - **Base** (`a984401a`, passed): after every answer the form closes and his text is gone. Busy says "Draft it again in a moment". After unconfirmed, focus falls into BB's own chrome.
-- **Final, first run** (`b4f60ad3`, stopped): the changed state was right, but the script's own check of the status line omitted the snapshot's "- " prefix.
-- **Final, second run** (`7e9a3722`, after the review's fixes; stopped): it was checking focus before Close had moved it on the next frame.
+- **Final, first run** (`b4f60ad3`, stopped on the script's own check): the page showed the changed state correctly. The script expected the status line as `status: …`, but the accessibility snapshot's line begins `- status: …`.
+- **Final, second run** (`7e9a3722`, the rerun the review's fixes required; stopped on the script's own check): the script checked focus as soon as Draft bio was back. Close moves focus on the next frame, so the check now waits for it, up to 5 seconds.
 - **Final, third run** (`5bd777cd`, both widths, passed):
   - changed: his text read-only, Close, focus on the text, then on Draft bio after Close;
   - busy: his text kept, Save bio offered and focused, and saving again saves exactly his text;
   - saved: as before;
   - unconfirmed: his text read-only, Close, then the receipt with Draft bio held and focus on the receipt.
+
+**Test setup.** The scratch jobs' `PATH` finds an older `bb` CLI than the one BB runs: 0.49.0 against the host's 0.50.1. Inside a job, `bb plugin types --check` therefore reports a false SDK pin mismatch: "pin is 0.6.157, host is 0.6.132". `sudo /usr/local/sbin/pa-scratch run -- bash -c 'which bb; bb --version'` shows it. Run with the host's `bb`, the check passes. This is a provisioning matter, not GTD's.
 
 **Review.** One independent read-only review. It found nothing that writes twice, writes after a not-saved answer, or carries his text to a store, a log or an agent answer, and no tool call that cannot end. It raised four problems, all fixed, and the same reviewer re-read the fixes and found nothing:
 
@@ -163,6 +165,30 @@ Inbox Zero's tests pass unchanged (6 scenarios, 72 tests) at both builds.
 - a save GTD could not send for a draft already gone said to save again.
 
 Its notes are under [Found and left](#found-and-left).
+
+## Live
+
+Went live in one reload through BB's local-path reload, at 11:51:39–11:51:41 UTC, keeping GTD's ID, settings, enabled state and data. The proof above ran on `5bd777cd`. The live code is the same: after it come only this plan's commits.
+
+**Before the reload:**
+
+- a backup of GTD's database (SQLite backup API; integrity ok);
+- checksums of the vault's Areas, Projects, People and Contexts folders (547 files);
+- the catalog's status and check: 156 Projects, no problems;
+- the out-of-step view: it agrees, nothing held, nothing waiting to be written, so no owner had unwritten Action changes;
+- no Inbox Zero plan running or approved since the morning;
+- 15 quiet minutes: no journal, request or row count changed.
+
+**After the reload,** over one full rotation (22 minutes), reads only:
+
+- no Action, Project, Area, person, journal, request or mutation row changed;
+- no vault file changed, and none is newer than the reload;
+- the out-of-step view agrees, with nothing held and nothing waiting;
+- every job ran after the reload, and none is overdue. The catalog import runs only when one is requested and had not run before either;
+- GTD logged its three information lines once each, and no warnings;
+- each every-minute job ran in every minute for 15 minutes before and 20 after, with none skipped. Each starts at its usual offset in the minute, as before. In the first minute after the reload only, the conversation, thread-link and reactivation jobs started about 4 seconds later than their usual offset (at :12.4 rather than :07.5–:08.5); every later minute is on time;
+- a fresh agent session sees the same 48 GTD tools, and `gtd_draft_person_bio`'s description ends with the new sentence;
+- the running server bundle is the newest `server.cjs` under BB's plugin runtime folder, built at 11:51:40 UTC, and holds `bioRetryable` and `keepDraft`, which only the new source has. The page bundle, `dist/app.js`, rebuilt at 11:51:39 UTC, holds "Your text is still here to copy".
 
 ## Size
 
