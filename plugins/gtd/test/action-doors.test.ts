@@ -88,9 +88,10 @@ test('the Action reads answer the list, its version and the words each door uses
 test('the panel read says when Obsidian does not show the list; the tool does not', async t => {
   const { d, fence } = await catalog(t);
   const P = { kind: 'project', source, id: fence };
-  // Someone renames the TODO heading in Obsidian; the audit holds the list.
+  // Someone renames the TODO heading in Obsidian; once that has settled, a minute on, the audit holds the list.
   d.installation.notes.set('Projects/Fence.md', d.installation.notes.get('Projects/Fence.md')!.replace('## TODO\n', '## Tasks\n'));
   await d.installation.host.harness.behavior.runSchedule('production-action-delivery');
+  await d.installation.nextMinute();
   d.logs();
   const read = await answer(d, d.rpc('readNoteActions', P));
   assert.deepEqual(plain(read), { answer: { version: 'version', actions: fenceRows, notUpdated: { id: fence, reason: 'heading_missing' } }, logs: [] });

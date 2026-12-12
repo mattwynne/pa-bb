@@ -1,5 +1,6 @@
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { productionActionRegistry, type OwnerKind } from './project-action-registry.ts';
+import { todoLook } from '../application/todo-look.ts';
 import { guardedWrites } from './guarded-writes.ts';
 import { ownerActions } from './owner-actions.ts';
 import { ownerBinding } from './owner-binding.ts';
@@ -49,6 +50,8 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
       noteEdits.look({ projectId: row.projectId, generation: row.generation, source: row.source, root: row.root, path: row.path },
         properties, signal)) });
   const { observe, recordHold, syncOrHold } = delivery;
+  // What the minute's look remembers of each note, which the minute asks whether a changed TODO section has settled.
+  const look = todoLook();
   const { statusRow, status, activate, holdOwner, rebind, follow, attach } = ownerBinding({ db,
     registry: { put, generation: registry.generation, path: registry.path, page: registry.page }, info: message => bb.log.info(message),
     serial, access: { selection, refreshAccess, assertAccess }, snapshot,
@@ -67,7 +70,7 @@ export function projectActionOwnership(bb: BbPluginApi, select: () => Promise<Se
   const { syncScheduledPage } = todoMinute({ registry: { generation: registry.generation, page: registry.page }, serial, rpc, snapshot,
     access: { selection, refreshAccess }, listing: { audit: listingAudit }, audit: { syncRows: audit.syncRows },
     delivery: { forgetLeftForLater: delivery.forgetLeftForLater, leftForLater: delivery.leftForLater },
-    owners: { undelivered, ownsProject, current }, catalog, noteEdits,
+    owners: { undelivered, ownsProject, current }, catalog, noteEdits, look,
     log: { info: message => bb.log.info(message), warn: message => bb.log.warn(message) }, now });
   return { status, guardedSdk, undelivered,
     importCatalog, importAreas, holdOwner, rebind, follow, attach, takeAction, localRow, localActions, changeLocal, initializeLocalActions,

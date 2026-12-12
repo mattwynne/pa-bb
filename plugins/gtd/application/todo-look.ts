@@ -24,6 +24,11 @@ export const readAgainHolds: ReadonlySet<string> = new Set(['observation', 'unav
 
 /** An owner as the look needs it: whether it is held, and the version of its note GTD last read or wrote. */
 export type LookOwner = { generation: string; held: boolean; record: string };
+/**
+ * Whether a read may take in the TODO section it found, which differs from the one GTD last read or wrote (Plan 068):
+ * asked by each read in the minute's batch and by a projection's rebind, with the note's version and section digest.
+ */
+export type SettledCheck = (owner: { generation: string; held: boolean }, version: string, section: string) => boolean;
 type Settling = { version: string; section: string; look: number; at: number };
 export type Queued = { version: string; section: string };
 /** What the look knew of a note before it read the note's TODO section. */
@@ -79,7 +84,7 @@ export function todoLook() {
     stopWaiting,
     /** A settled note no longer in the selected vault, or no longer GTD's to read, leaves the queue. */
     unqueue(generation: string) { queued.delete(generation); },
-    /** A note that has gone, or that Obsidian declines to show: it stops waiting, and its version, if any, is looked at. */
+    /** A note that has gone, or whose TODO section Obsidian declines to show: it stops waiting, and its version, if any, is looked at. */
     notShown(generation: string, version?: string) {
       if (version !== undefined) examined.set(generation, version);
       stopWaiting(generation);
@@ -135,6 +140,40 @@ export function todoLook() {
       }
       startSettling(owner.generation, version, section, now);
       return false;
+    },
+    /**
+     * A read found this TODO section, which differs from the one GTD last read or wrote: a read in the minute's batch or
+     * a projection's rebind (Plan 068). `picked` is the version and section a settled note was picked from the queue
+     * with. The read may take the section in when it is the one that settled or is queued, one first seen at an earlier
+     * look at least `settleTime` before, or the one a held note held on. Otherwise it takes nothing in: the section starts
+     * to settle, or goes on settling, and the look follows it from the next look.
+     */
+    readFound(owner: { generation: string; held: boolean }, version: string, section: string, now: number, picked?: Queued) {
+      const { generation } = owner;
+      if (picked ? picked.section === section : owner.held && held.get(generation) === section) return true;
+      const first = settling.get(generation);
+      if (!picked && queued.get(generation)?.section === section) return queued.delete(generation);
+      if (first?.section === section && first.look !== look && now - first.at >= settleTime) return settling.delete(generation);
+      // The look follows it: a version it had looked at is no longer one with nothing to do.
+      examined.delete(generation);
+      if (first?.section === section) settling.set(generation, { ...first, version });
+      else {
+        queued.delete(generation);
+        startSettling(generation, version, section, now);
+      }
+      return false;
+    },
+    /**
+     * The look could not compare an owner note's version: Obsidian declined to show it or did not answer (Plan 068). A
+     * changed TODO section first seen at an earlier look, at least `settleTime` before, is queued to be read once, as a
+     * settled note is: the read takes it in if it finds the same section, and otherwise it starts to settle again. So a
+     * note the look cannot follow still settles from one look to the next. A note not settling is left as it is.
+     */
+    notFollowed(generation: string, now: number) {
+      const first = settling.get(generation);
+      if (!first || first.look === look || now - first.at < settleTime) return;
+      settling.delete(generation);
+      queued.set(generation, { version: first.version, section: first.section });
     },
     /** The settled notes the minute's batch picked to read, taken off the queue: picked once, read or held. */
     take(generations: string[]) {

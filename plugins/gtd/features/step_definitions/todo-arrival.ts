@@ -132,6 +132,14 @@ Given('the rotation has just read the note GTD checks last', async function (thi
   }
   assert.fail('The rotation did not read the note GTD checks last');
 });
+/** The rotation's next page holds the note: it has just read it, and the looks for the rest of its pages have run. */
+Given('the rotation reads the note of {string} at the next look', async function (this: ArrivalWorld, name: string) {
+  const path = pathOf(this, name);
+  for (let i = 0; i < 2 * rotation(this) && !lookedAt(this.calls, path); i++) await look(this);
+  assert.ok(lookedAt(this.calls, path), `The rotation did not read ${name}`);
+  for (let i = 1; i < Math.ceil(owners(this) / 16); i++) await look(this);
+  await remember(this, path);
+});
 Given('Obsidian cannot say whether its folders changed', function (this: ArrivalWorld) { this.installation!.folderCounter = 'unanswered'; });
 Given("Obsidian's folder counter does not move", async function (this: ArrivalWorld) {
   this.installation!.folderCounter = 'frozen';
@@ -233,6 +241,12 @@ When('he will add a second {string} line under TODO in the note of {string} just
       setNote(this, path, text => text + `- [ ] ${title}\n`);
     };
   });
+When('the owner finishes the line {string} as {string} in the note of {string}', function (this: ArrivalWorld, part: string, whole: string, name: string) {
+  setNote(this, pathOf(this, name), text => text.replace(`] ${part}\n`, `] ${whole}\n`));
+});
+When('the owner changes the Area in the note of {string} to {string}', function (this: ArrivalWorld, name: string, area: string) {
+  setNote(this, pathOf(this, name), text => text.replace(/^---\n/, `---\narea: "${area}"\n`));
+});
 When('GTD takes its next look', async function (this: ArrivalWorld) { await looks(this, 1); });
 When('GTD takes {int} more looks', async function (this: ArrivalWorld, count: number) { for (let i = 0; i < count; i++) await look(this); });
 When('GTD takes another look seconds later', async function (this: ArrivalWorld) { await look(this, 5_000); });
@@ -256,6 +270,24 @@ When('an agent adds a conversation to {string}, and GTD writes it to the note', 
   assert.notEqual(this.installation!.notes.get(path), before, 'GTD wrote the conversation to the note');
 });
 
+Then('the Project of {string} is filed under {string}', function (this: ArrivalWorld, name: string, area: string) {
+  const { area_ids } = db(this).prepare('SELECT area_ids FROM gtd_projects WHERE path = ?').get(pathOf(this, name)) as { area_ids: string };
+  const titles = (JSON.parse(area_ids) as string[]).map(id => (db(this).prepare('SELECT title FROM gtd_areas WHERE id = ?').get(id) as { title: string }).title);
+  assert.deepEqual(titles, [area]);
+});
+/** The IDs of the note's actions now, against those the rotation's last read found. */
+const idsSince = async (world: ArrivalWorld, name: string) => {
+  const path = pathOf(world, name), before = new Set(world.actionIds.get(path)!.values());
+  const now = new Set((await read(world, path)).actions.map(action => action.id));
+  return { deleted: [...before].filter(id => !now.has(id)), made: [...now].filter(id => !before.has(id)) };
+};
+Then('no action of {string} was deleted or made', async function (this: ArrivalWorld, name: string) {
+  assert.deepEqual(await idsSince(this, name), { deleted: [], made: [] });
+});
+Then('no action of {string} was deleted, and one was made', async function (this: ArrivalWorld, name: string) {
+  const { deleted, made } = await idsSince(this, name);
+  assert.deepEqual([deleted.length, made.length], [0, 1]);
+});
 Then('{string} is done in {string}', async function (this: ArrivalWorld, title: string, name: string) {
   assert.equal((await read(this, pathOf(this, name))).actions.find(action => action.text === title)?.status, 'done');
 });

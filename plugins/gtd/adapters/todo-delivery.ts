@@ -1,6 +1,7 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { actionEffectOutcome, checkedSaveOutcome, hasActionProjection, type ActionEffect } from '../application/action-delivery.ts';
 import type { MinuteReads } from '../application/minute-batch.ts';
+import type { SettledCheck } from '../application/todo-look.ts';
 import { sectionSaveResult } from '../contract.ts';
 import { actionItemSource } from '../core/actions.ts';
 import { digest } from '../core/digest.ts';
@@ -8,7 +9,7 @@ import { noteOperationId } from '../core/operation-id.ts';
 import type { OwnerActions, Request } from './owner-actions.ts';
 import { Hold, Later, reason } from './owner-holds.ts';
 import type { Inventory } from './owner-inventory.ts';
-import { sectionDigest, type NoteSnapshot, type OwnerNotes } from './owner-notes.ts';
+import { sectionAsRead, sectionDigest, type NoteSnapshot, type OwnerNotes } from './owner-notes.ts';
 import { ownerKind, sameIdentity, type Attempt, type HoldReason, type productionActionRegistry, type Registry } from './project-action-registry.ts';
 import { normalizedTodo, observeTodo, renderTodo, todoNewline } from './todo-section.ts';
 import type { ObsidianCall, VaultAccess } from './vault-access.ts';
@@ -154,7 +155,7 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
   /** When GTD's look first found each owner held for its identity, by this process's clock. */
   const identityHeldAt = new Map<string, number>();
   async function syncDelivery(row: Registry, signal: AbortSignal, areaReceipt?: ReceiptCheck | Hold, expected?: string,
-    minute?: Pick<MinuteReads, 'read'>) {
+    minute?: Pick<MinuteReads, 'read'>, settled?: SettledCheck) {
     if (row.identityHeld) throw new Hold('binding');
     if (row.attempt) {
       if (areaReceipt instanceof Hold) throw areaReceipt;
@@ -172,6 +173,10 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
     // The record takes in only a Project's; the kind is checked again here for the Project's ID.
     const fields = takeIn && row.kind !== 'area' ? noteFields?.(row, observed.properties, signal) : undefined;
     if (fields) await fields.catch(() => warn('GTD note_fields stage=take_in outcome=failed'));
+    // A TODO section that differs from GTD's record is taken in, and GTD's list written, only once it has settled
+    // (Plans 061 and 068). Until then the owner is left for later: nothing taken in, written or held.
+    if (settled && !sectionAsRead(row, observed) &&
+        !settled({ generation: row.generation, held: !!row.hold }, observed.hash, sectionDigest(observed))) throw new Later(row.generation);
     row = await observe(row, observed, signal);
     const request = pending(row.generation);
     const values = current(row);
@@ -213,18 +218,19 @@ export function todoDelivery({ db, registry, rpc, warn, notes, access, owners, n
   }
   async function syncOrHold(row: Registry, signal: AbortSignal,
     checkInventory?: (row: Registry) => { incomplete: boolean; evidence?: Inventory }, expected?: string,
-    minute?: Pick<MinuteReads, 'read'>) {
+    minute?: Pick<MinuteReads, 'read'>, settled?: SettledCheck) {
     try {
       const areaReceipt = row.kind === 'area' && row.attempt
         ? await recoverAreaReceipt(row, row.attempt, signal).catch(error => new Hold(reason(error))) : undefined;
       const audit = checkInventory?.(registry.generation(row.generation)!);
-      await syncDelivery(registry.generation(row.generation)!, signal, areaReceipt, expected, minute);
+      await syncDelivery(registry.generation(row.generation)!, signal, areaReceipt, expected, minute, settled);
       const next = registry.generation(row.generation)!;
       if (audit?.incomplete) recordHold(next, 'inventory');
       else if (next.hold && next.hold !== 'inventory') put({ ...next, hold: undefined });
       return true;
     } catch (error) {
-      if (error instanceof Later) later.add(error.generation);
+      // Only the minute's own deliveries are left for its next look; a rebind's settles through the look.
+      if (error instanceof Later) { if (minute) later.add(error.generation); }
       else recordHold(registry.generation(row.generation)!, reason(error));
       return false;
     }

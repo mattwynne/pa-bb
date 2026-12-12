@@ -109,6 +109,99 @@ Feature: An action ticked or typed in a note reaches GTD at the second minute's 
       Then GTD did not read "Errand 7" again
       And the actions of "Errand 7" are "Buy paint" and "Call Alex"
 
+  Rule: The rotation takes in a changed TODO section only once it has settled
+
+    Scenario: An action line cut and pasted lower, with the rotation's read between the cut and the paste, is the same Action afterwards
+      Given "Buy paint" in the note of "Errand 7" has the context "Errands", and GTD has taken that in
+      And the rotation reads the note of "Errand 7" at the next look
+      When the owner cuts the line "Buy paint" from the note of "Errand 7"
+      And GTD takes its next look
+      Then the actions of "Errand 7" are "Buy paint [[Contexts/Errands]]" and "Call Alex"
+      When the owner pastes the line "Buy paint" below "Call Alex" in the note of "Errand 7"
+      And GTD takes its next 2 looks
+      Then the actions of "Errand 7" are "Call Alex" and "Buy paint [[Contexts/Errands]]"
+      And "Buy paint" in "Errand 7" is the action that was "Buy paint", with the context "Errands"
+      And no action of "Errand 7" was deleted or made
+
+    Scenario: A line half typed when the rotation reads the note is not an action until the typing has stopped
+      Given the rotation reads the note of "Errand 7" at the next look
+      When the owner adds "Sand the bo" under TODO in the note of "Errand 7"
+      And GTD takes its next look
+      Then the actions of "Errand 7" are "Buy paint" and "Call Alex"
+      When the owner finishes the line "Sand the bo" as "Sand the boards" in the note of "Errand 7"
+      And GTD takes its next 2 looks
+      Then the actions of "Errand 7" are "Buy paint", "Call Alex" and "Sand the boards"
+      And no action of "Errand 7" was deleted, and one was made
+
+    Scenario: A tick in a note the rotation reads at the next look is Done at the second look, as any tick is
+      Given the rotation reads the note of "Errand 7" at the next look
+      When the owner ticks "Buy paint" in the note of "Errand 7"
+      And GTD takes its next look
+      Then "Buy paint" is not yet done in "Errand 7"
+      When GTD takes its next look
+      Then "Buy paint" is done in "Errand 7"
+      And GTD logged that it took in 1 note at once, with counts only
+
+    Scenario: An Area typed into a Project note whose TODO section is half made is taken in at the next look, and the TODO edit once it settles
+      Given the rotation reads the note of "Errand 7" at the next look
+      When the owner adds "Sand the bo" under TODO in the note of "Errand 7"
+      And the owner changes the Area in the note of "Errand 7" to "[[Garden]]"
+      And GTD takes its next look
+      Then the Project of "Errand 7" is filed under "Garden"
+      And the actions of "Errand 7" are "Buy paint" and "Call Alex"
+      When the owner finishes the line "Sand the bo" as "Sand the boards" in the note of "Errand 7"
+      And GTD takes its next 2 looks
+      Then the actions of "Errand 7" are "Buy paint", "Call Alex" and "Sand the boards"
+
+    Scenario: A note the owner keeps editing across a whole rotation is taken in once he stops, with his last words
+      Given the rotation reads the note of "Errand 7" at the next look
+      When the owner types "Sand the boards and prime them" under TODO in the note of "Errand 7", a few letters before each of 6 looks
+      Then the actions of "Errand 7" are "Buy paint" and "Call Alex"
+      When GTD takes its next look
+      Then the actions of "Errand 7" are "Buy paint", "Call Alex" and "Sand the boards and prime them"
+      And no action of "Errand 7" was deleted, and one was made
+
+    Scenario: A reload between the rotation's read and the next look loses nothing
+      Given the rotation reads the note of "Errand 7" at the next look
+      When the owner ticks "Buy paint" in the note of "Errand 7"
+      And GTD takes its next look
+      And the GTD plugin restarts
+      And GTD takes its next look
+      Then "Buy paint" is not yet done in "Errand 7"
+      When GTD takes its next look
+      Then "Buy paint" is done in "Errand 7"
+
+    Scenario: A change made in GTD to a note the rotation finds part-way through an edit waits, and both are kept in one pass
+      Given the rotation reads the note of "Errand 7" at the next look
+      When the owner ticks "Buy paint" in the note of "Errand 7"
+      And "Wash the brushes" is added to "Errand 7" in GTD
+      And GTD takes its next look
+      Then the TODO section of "Errand 7" does not list "Wash the brushes"
+      And "Buy paint" is not yet done in "Errand 7"
+      When GTD takes its next look
+      Then the TODO section of "Errand 7" lists "Wash the brushes", "Buy paint" and "Call Alex"
+      And the TODO section of "Errand 7" shows "Buy paint" ticked
+      And "Buy paint" is done in "Errand 7"
+
+    Scenario: A note whose version Obsidian declines to show is taken in at the look after the rotation finds the edit
+      Given Obsidian declines to show the version of the note of "Errand 7"
+      And the rotation reads the note of "Errand 7" at the next look
+      When the owner ticks "Buy paint" in the note of "Errand 7"
+      And GTD takes its next look
+      Then "Buy paint" is not yet done in "Errand 7"
+      When GTD takes its next look
+      Then "Buy paint" is done in "Errand 7"
+
+    Scenario: With Obsidian giving no versions, a held note and a note that has not changed are read only when the rotation reaches them
+      Given the rotation has just read the note of "Errand 7"
+      When the owner adds a second "Call Alex" line under TODO in the note of "Errand 7"
+      And GTD takes its next 2 looks
+      Then the actions of "Errand 7" are held
+      Given Obsidian answers neither its folder counter nor a note's version
+      When GTD takes its next 8 looks
+      Then GTD looked at the TODO section of "Errand 7" in 2 of those looks
+      And GTD looked at the TODO section of "Errand 8" in 2 of those looks
+
   Rule: Nothing is read again for nothing
 
     Scenario: A quiet minute asks Obsidian once whether anything changed, and checks no note
@@ -156,7 +249,7 @@ Feature: An action ticked or typed in a note reaches GTD at the second minute's 
       Given the rotation has just read the note of "Errand 7"
       When the owner ticks "Buy paint" in the note of "Errand 7"
       And he will add a second "Call Alex" line under TODO in the note of "Errand 7" just before GTD reads it to take the tick in
-      And GTD takes its next 2 looks
+      And GTD takes its next 3 looks
       Then the actions of "Errand 7" are held
       Given the rotation has just read the note of "Errand 7"
       When the owner writes under another heading in the note of "Errand 7"
@@ -191,11 +284,13 @@ Feature: An action ticked or typed in a note reaches GTD at the second minute's 
       When GTD has taken one rotation of looks
       Then "Buy paint" is done in "Errand 7"
 
-    Scenario: With neither the folder counter nor note versions available, the rotation still takes the edit in
+    Scenario: With neither the folder counter nor note versions available, the rotation's sighting is taken in at the next look
       Given Obsidian answers neither its folder counter nor a note's version
       And the rotation has just read the note of "Errand 7"
       When the owner ticks "Buy paint" in the note of "Errand 7"
-      And GTD has taken one rotation of looks
+      And the rotation has just read the note of "Errand 7"
+      Then "Buy paint" is not yet done in "Errand 7"
+      When GTD takes its next look
       Then "Buy paint" is done in "Errand 7"
       And GTD logged once that the folder counter is unavailable
       And GTD logged once that it could not check the notes

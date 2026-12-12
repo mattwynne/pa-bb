@@ -69,15 +69,15 @@ Feature: An edit to a TODO section in Obsidian is the owner's
     And "Buy the paint" is the action that was "Buy paint"
     And nothing is held for the Project
 
-  Scenario: A note that changes between GTD's two reads is held, says GTD tries again, and clears on the next pass
+  Scenario: A note that changes between GTD's two reads is held, says GTD tries again, and clears once the change has settled
     Given the note will change once more while GTD reads it
     When someone rewrites "Buy paint" as "Buy primer" and "Sand the boards" as "Scrape the boards" in the note
-    And GTD's TODO audit runs
+    And GTD's TODO audit runs twice, a minute apart
     Then the Project's actions are held, with these words on the page and in the Obsidian view:
       """
       The project note changed while GTD was updating it. GTD tries again shortly.
       """
-    When GTD's TODO audit runs
+    When GTD's TODO audit runs twice, a minute apart
     Then GTD's actions are "Buy primer", "Call Alex", "Scrape the boards" and "Paint the fence and the gate", as the note lists them
     And nothing is held for the Project
 

@@ -1,4 +1,4 @@
-// The minute's decisions, tested directly: no Obsidian, no database, no clock (Plans 058 to 062).
+// The minute's decisions, tested directly: no Obsidian, no database, no clock (Plans 058 to 062, and 068).
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { changeCheck, counterPatience, sweepLimit } from '../application/change-check.ts';
@@ -296,6 +296,156 @@ test('a hold that reading will not clear is remembered and left to the rotation,
     look.afterRead('a', found, { version: 'v2', reached: true, hold });
     assert.deepEqual(look.queuedOwners(), [], hold);
   }
+});
+
+// Every read takes in a changed TODO section only once it has settled (Plan 068).
+
+test('a read that finds a changed TODO section takes nothing in, and the look settles it from the next look', () => {
+  const look = todoLook(), a = owner('a');
+  look.nextLook();
+  assert.equal(look.readFound(a, 'v1', 's1', t0), false);
+  assert.equal(look.settlingCount(), 1);
+  assert.deepEqual(look.waitingOwners(), ['a']);
+  look.nextLook();
+  assert.equal(look.versionFound(a, 'v1', t0 + 60_000), undefined);
+  assert.deepEqual(look.queuedOwners(), ['a']);
+});
+
+test('a read takes in a settling section only from an earlier look, at least 45 seconds on; until then it keeps the first sighting', () => {
+  const look = todoLook(), a = owner('a');
+  look.nextLook();
+  look.sectionFound(a, look.versionFound(a, 'v1', t0)!, 'v1', 's1', false, t0);
+  // The rotation, later in the same look, and with his typing elsewhere: not yet, and the wait does not start again.
+  assert.equal(look.readFound(a, 'v2', 's1', t0 + 5_000), false);
+  look.nextLook();
+  assert.equal(look.readFound(a, 'v2', 's1', t0 + 44_999), false);
+  look.nextLook();
+  assert.equal(look.readFound(a, 'v2', 's1', t0 + 45_000), true);
+  assert.deepEqual(look.waitingOwners(), []);
+  // The look settles a sighting the rotation kept, from its first time.
+  const other = todoLook();
+  other.nextLook();
+  other.sectionFound(a, other.versionFound(a, 'v1', t0)!, 'v1', 's1', false, t0);
+  other.readFound(a, 'v2', 's1', t0 + 30_000);
+  other.nextLook();
+  assert.equal(other.versionFound(a, 'v2', t0 + 50_000), undefined);
+  assert.deepEqual(other.queuedOwners(), ['a']);
+});
+
+test('a read of a queued note takes in its section and takes it off the queue; another section settles anew', () => {
+  const settled = () => {
+    const look = todoLook();
+    look.nextLook();
+    look.sectionFound(owner('a'), look.versionFound(owner('a'), 'v1', t0)!, 'v1', 's1', false, t0);
+    look.nextLook();
+    look.versionFound(owner('a'), 'v1', t0 + 60_000);
+    assert.deepEqual(look.queuedOwners(), ['a']);
+    return look;
+  };
+  const same = settled();
+  assert.equal(same.readFound(owner('a'), 'v1', 's1', t0 + 61_000), true);
+  assert.deepEqual(same.waitingOwners(), []);
+  const changed = settled();
+  assert.equal(changed.readFound(owner('a'), 'v2', 's2', t0 + 61_000), false);
+  assert.deepEqual(changed.queuedOwners(), []);
+  assert.equal(changed.settlingCount(), 1);
+});
+
+test('a picked note is taken in only with the section it settled with; another settles again', () => {
+  const { look, found } = picked();
+  assert.equal(look.readFound(owner('a'), 'v2', 's1', t0 + 61_000, found), true);
+  assert.equal(look.readFound(owner('a'), 'v3', 's2', t0 + 61_000, found), false);
+  assert.equal(look.settlingCount(), 1);
+  look.nextLook();
+  assert.equal(look.versionFound(owner('a'), 'v3', t0 + 121_000), undefined);
+  assert.deepEqual(look.queuedOwners(), ['a']);
+});
+
+test('a held note is taken in on the section it held on, and settles on any other', () => {
+  const { look, found } = picked();
+  const held = owner('a', 'v0', true);
+  look.afterRead('a', found, { version: 'v2', section: 's2', reached: true, hold: 'duplicate_action' });
+  assert.equal(look.readFound(held, 'v3', 's2', t0 + 700_000), true);
+  assert.deepEqual(look.waitingOwners(), []);
+  assert.equal(look.readFound(held, 'v4', 's3', t0 + 700_000), false);
+  assert.deepEqual(look.waitingOwners(), ['a']);
+});
+
+test('a read that leaves a note forgets that the look had looked at its version, so the next look follows it', () => {
+  const look = todoLook(), a = owner('a');
+  look.nextLook();
+  look.notShown('a', 'v1');
+  assert.equal(look.versionFound(a, 'v1', t0), undefined);
+  assert.equal(look.readFound(a, 'v1', 's1', t0), false);
+  look.nextLook();
+  assert.equal(look.versionFound(a, 'v1', t0 + 60_000), undefined);
+  assert.deepEqual(look.queuedOwners(), ['a']);
+});
+
+test('a note the look cannot follow is read once at a later look 45 seconds on, and again only while its section keeps changing', () => {
+  const look = todoLook(), a = owner('a');
+  look.nextLook();
+  look.readFound(a, 'v1', 's1', t0);
+  // Not at the same look, nor too soon.
+  look.notFollowed('a', t0 + 60_000);
+  look.nextLook();
+  look.notFollowed('a', t0 + 30_000);
+  assert.deepEqual(look.queuedOwners(), []);
+  look.nextLook();
+  look.notFollowed('a', t0 + 60_000);
+  assert.deepEqual(look.queuedOwners(), ['a']);
+  // The read finds another section: a new first sighting, read once more at the next look.
+  let found = look.take(['a']).get('a')!;
+  assert.deepEqual(found, { version: 'v1', section: 's1' });
+  assert.equal(look.readFound(a, 'v2', 's2', t0 + 61_000, found), false);
+  look.nextLook();
+  look.notFollowed('a', t0 + 120_000);
+  found = look.take(['a']).get('a')!;
+  assert.equal(look.readFound(a, 'v2', 's2', t0 + 121_000, found), true);
+  // Taken in: nothing waits, and the look reads nothing more.
+  for (let i = 0; i < 5; i++) { look.nextLook(); look.notFollowed('a', t0 + 180_000 + i * 60_000); }
+  assert.deepEqual(look.waitingOwners(), []);
+});
+
+test('a note that is not changing is never read by this: a held note on its section, and a note at GTD\'s record', () => {
+  const { look, found } = picked();
+  const held = owner('a', 'v0', true);
+  look.afterRead('a', found, { version: 'v2', section: 's2', reached: true, hold: 'duplicate_action' });
+  // A note at GTD's record: nothing ever settled.
+  const b = owner('b');
+  for (let i = 0; i < 5; i++) {
+    look.nextLook();
+    const now = t0 + 120_000 + i * 60_000;
+    assert.equal(look.versionFound(b, 'v0', now), undefined);
+    look.notFollowed('b', now);
+    // Each rotation's read of the held note, and each look that cannot follow it.
+    assert.equal(look.readFound(held, 'v2', 's2', now), true);
+    look.notFollowed('a', now);
+    assert.deepEqual(look.waitingOwners(), []);
+  }
+});
+
+test('a sighting is forgotten once GTD finds the note as it last read it, so the same cut made again later settles again', () => {
+  const look = todoLook(), a = owner('a');
+  look.nextLook();
+  assert.equal(look.readFound(a, 'v1', 's1', t0), false);
+  // He pasted the line back: the note is as GTD last read it.
+  look.nextLook();
+  assert.equal(look.versionFound(a, 'v0', t0 + 60_000), undefined);
+  assert.deepEqual(look.waitingOwners(), []);
+  // He cuts it again ten minutes later, and the rotation reads it.
+  look.nextLook();
+  assert.equal(look.readFound(a, 'v1', 's1', t0 + 600_000), false);
+  look.notFollowed('a', t0 + 600_000);
+  assert.deepEqual(look.queuedOwners(), []);
+});
+
+test('a fresh look takes in no changed section at a read, and reads nothing it cannot follow', () => {
+  const look = todoLook();
+  look.nextLook();
+  look.notFollowed('a', t0);
+  assert.deepEqual(look.waitingOwners(), []);
+  assert.equal(look.readFound(owner('a', 'v0', true), 'v1', 's1', t0), false);
 });
 
 test('GTD may write to a note at its record, with a save pending, or at a version matched to that same record', () => {

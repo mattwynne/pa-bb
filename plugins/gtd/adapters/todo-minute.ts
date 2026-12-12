@@ -3,12 +3,12 @@ import { z } from 'zod';
 import { changeCheck, counterTime, sweepLimit, sweepTime } from '../application/change-check.ts';
 import { frontLimit, minuteBatch, minuteReads, rotationPage, rotationResumes } from '../application/minute-batch.ts';
 import { ownWrites } from '../application/own-writes.ts';
-import { todoLook, type LookOwner } from '../application/todo-look.ts';
+import type { LookOwner, SettledCheck, TodoLook } from '../application/todo-look.ts';
 import { digest } from '../core/digest.ts';
 import { noteEvidence, rpcDeclined, type projectPlace } from './obsidian.ts';
 import type { OwnerActions } from './owner-actions.ts';
 import type { OwnerInventory } from './owner-inventory.ts';
-import { sectionDigest, type NoteSnapshot, type OwnerNotes } from './owner-notes.ts';
+import { sectionAsRead, sectionDigest, type OwnerNotes } from './owner-notes.ts';
 import { ownerKind, type productionActionRegistry, type Registry } from './project-action-registry.ts';
 import type { SqliteProjects } from './project-sqlite.ts';
 import type { TodoAudit } from './todo-audit.ts';
@@ -36,7 +36,7 @@ const folderCounter = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
 type Registered = ReturnType<typeof productionActionRegistry>;
 type Log = { info(message: string): void; warn(message: string): void };
 
-export function todoMinute({ registry, serial, rpc, snapshot, access, listing, audit, delivery, owners, catalog, noteEdits, log, now }: {
+export function todoMinute({ registry, serial, rpc, snapshot, access, listing, audit, delivery, owners, catalog, noteEdits, look, log, now }: {
   registry: Pick<Registered, 'generation' | 'page'>;
   serial: <T>(generation: string, run: () => Promise<T>) => Promise<T>;
   rpc: ObsidianCall; snapshot: OwnerNotes['snapshot'];
@@ -47,6 +47,8 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
   owners: Pick<OwnerActions, 'undelivered' | 'ownsProject' | 'current'>;
   catalog?: Pick<SqliteProjects, 'generation' | 'imported'>;
   noteEdits?: Pick<NoteEditLook, 'urgent' | 'passed'>;
+  /** What the look remembers of each note, made by the composition root, which a projection's rebind also asks. */
+  look: TodoLook;
   log: Log; now: () => number }) {
   const { selection, refreshAccess } = access;
   const { syncRows } = audit;
@@ -75,7 +77,6 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
    * note once.
    */
   const check = changeCheck();
-  const look = todoLook();
   const gtdWrites = ownWrites();
   async function readCounter(selected: Selected, signal: AbortSignal) {
     const folders = [...new Set([selected.projectsFolder, selected.areasFolder].map(folder => posix.join(selected.root, folder)))];
@@ -92,7 +93,9 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
   async function compare(row: Registry, signal: AbortSignal) {
     const { generation } = row;
     const evidence = await rpc('noteEvidence', { vaultId: row.source, path: row.path, reportMissing: true }, signal)
-      .catch(error => { if (rpcDeclined(error)) return null; throw error; });
+      .catch(error => { if (rpcDeclined(error)) return undefined; throw error; });
+    // A note Obsidian declines to show is left to the rotation; an edit the rotation found in it still settles.
+    if (evidence === undefined) return look.notFollowed(generation, now());
     if (evidence === null) return look.notShown(generation);
     const { hash } = noteEvidence.parse(evidence);
     const prior = look.versionFound(lookOwner(row), hash, now());
@@ -100,13 +103,10 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
     // A note in a sync conflict waits for the rotation, which holds it with words.
     const note = await snapshot(row, signal).catch(error => { if (rpcDeclined(error)) return undefined; throw error; });
     if (!note) return look.notShown(generation, hash);
-    look.sectionFound(lookOwner(row), prior, note.hash, sectionDigest(note), asRead(row, note), now());
+    look.sectionFound(lookOwner(row), prior, note.hash, sectionDigest(note), sectionAsRead(row, note), now());
   }
   /** An owner as the look needs it: whether it is held, and the version of its note GTD last read or wrote. */
   const lookOwner = (row: Registry): LookOwner => ({ generation: row.generation, held: !!row.hold, record: row.baseline.hash });
-  /** Whether a note's TODO section is the one GTD last read or wrote. */
-  const asRead = (row: Registry, note: NoteSnapshot) => note.section === row.baseline.text &&
-    note.sectionNewline === row.baseline.newline && note.sectionMissing === row.baseline.missing;
   /**
    * Whether GTD may write its own Action change to an owner's note at this look (Plan 062): the note's version when its
    * TODO section is the one GTD last read or wrote; null when the note has gone or Obsidian declines to show it; undefined
@@ -123,7 +123,7 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
     if (look.writableVersion({ ...lookOwner(row), saving: !!row.attempt }, hash)) return hash;
     const note = await snapshot(row, signal).catch(error => { if (rpcDeclined(error)) return undefined; throw error; });
     if (!note) return null;
-    if (look.writableSection(lookOwner(row), note.hash, sectionDigest(note), asRead(row, note), now())) return note.hash;
+    if (look.writableSection(lookOwner(row), note.hash, sectionDigest(note), sectionAsRead(row, note), now())) return note.hash;
   }
   const triedKey = (row: Registry) => digest([current(row), row.baseline.hash, row.hold ?? null]);
   /** The owners whose Action changes GTD may write at this look, oldest first. Reads GTD only. */
@@ -147,8 +147,12 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
     let swept = 0;
     const compared = new Set<string>();
     const time = AbortSignal.any([signal, AbortSignal.timeout(sweepTime)]);
-    const compareOne = (row: Registry) => compare(row, time).then(() => { compared.add(row.generation); return 'compared'; },
-      () => time.aborted ? 'stopped' : 'failed');
+    const compareOne = (row: Registry) => compare(row, time).then(() => { compared.add(row.generation); return 'compared'; }, () => {
+      if (time.aborted) return 'stopped';
+      // Obsidian did not answer: an edit settling in the note is read once it has settled, without a comparison.
+      look.notFollowed(row.generation, now());
+      return 'failed';
+    });
     // Notes settling or waiting to be read are looked at again first each minute, whether or not the counter moved.
     const again = look.waitingOwners().map(generation => {
       const row = registry.generation(generation);
@@ -208,12 +212,17 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
       // Once picked, a version is not picked again, whether the read takes it in or holds it. A note this minute
       // never reached waits for the next.
       const fast = look.take(urgent.map(({ generation }) => generation));
+      // Every read in the batch takes in a changed TODO section only once it has settled; a picked note, only the
+      // section it settled with (Plan 068).
+      const settled: SettledCheck = (owner, version, section) => look.readFound(owner, version, section, now(), fast.get(owner.generation));
       let inspected: Awaited<ReturnType<typeof syncRows>> = [];
       try {
         delivery.forgetLeftForLater();
-        inspected = rows.length ? await syncRows(rows, signal, false, writing, seen) : [];
+        inspected = rows.length ? await syncRows(rows, signal, false, writing, seen, settled) : [];
       } finally {
         for (const [generation, found] of fast) {
+          // A picked note whose section changed again has started to settle again.
+          if (delivery.leftForLater(generation)) continue;
           const read = seen.lastRead(generation);
           const hold = registry.generation(generation)?.hold;
           look.afterRead(generation, found, { version: read?.version, section: read?.section, hold,
@@ -230,7 +239,7 @@ export function todoMinute({ registry, serial, rpc, snapshot, access, listing, a
         const written = [...writing.keys()].filter(generation => !left.has(generation)).length;
         if (written) log.info(`GTD todo_changes stage=write outcome=written notes=${written} waiting=${left.size}`);
       }
-      const read = inspected.filter(row => fast.has(row.generation));
+      const read = inspected.filter(row => fast.has(row.generation) && !delivery.leftForLater(row.generation));
       if (read.length) log.info(`GTD todo_changes stage=look outcome=taken_in notes=${read.filter(row => row.state === 'owned').length} ` +
         `held=${read.filter(row => row.state !== 'owned').length} swept=${changed.swept} settling=${look.settlingCount()}`);
       observationOffset = rotationResumes(batch, { offset: observationOffset, pageLength: page.length, inspected: inspected.length,

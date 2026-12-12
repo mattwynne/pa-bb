@@ -20,6 +20,9 @@ export const noteSnapshot = noteEvidence.extend({ section: z.string().max(16000)
 export type NoteSnapshot = z.infer<typeof noteSnapshot>;
 /** A note's TODO section as the minute's look and its deliveries compare it: one digest of its text, newline and absence. */
 export const sectionDigest = (note: NoteSnapshot) => digest([note.section, note.sectionNewline, note.sectionMissing]);
+/** Whether a note's TODO section is the one GTD last read or wrote. */
+export const sectionAsRead = (row: Pick<Registry, 'baseline'>, note: NoteSnapshot) => note.section === row.baseline.text &&
+  note.sectionNewline === row.baseline.newline && note.sectionMissing === row.baseline.missing;
 const receiptEvidence = z.strictObject({ outcome: noteEvidence.shape.receipt.unwrap(), hash, previousHash: hash.nullable() });
 
 export function ownerNotes({ rpc, access }: { rpc: ObsidianCall; access: Pick<VaultAccess, 'scope' | 'directory'> }) {
