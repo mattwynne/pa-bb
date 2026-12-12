@@ -558,21 +558,6 @@ test('folder counts use exact names, system roles and read rights while preservi
   } finally { await f.close(); }
 });
 
-test('related mail search returns exact metadata in other conversations without archiving', async () => {
-  const f = await fixture();
-  try {
-    const result = await f.call('inboxZeroRelated', { accountId, emailId, query: 'school concert' });
-    assert.deepEqual(result, {
-      incomplete: false, matches: [{
-        original: { id: 'Mother', receivedAt: '2026-12-01T12:00:00Z', subject: 'Synthetic bulletin',
-          url: 'https://app.fastmail.com/mail/Archive/Tother.Mother?u=10203040' },
-        mailboxIds: ['inbox', 'work'],
-      }],
-    });
-    assert.equal(f.writes, 0);
-  } finally { await f.close(); }
-});
-
 test('archive is caller-independent and an exact acknowledgement confirms the system Archive fallback', async () => {
   const f = await fixture({ onlyInbox: true });
   try {

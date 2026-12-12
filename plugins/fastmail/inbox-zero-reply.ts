@@ -19,7 +19,8 @@ export const inboxZeroReplyContract = {
     output: z.strictObject({ drafts: z.array(candidate).max(10), sent: z.array(candidate).max(10),
       responses: z.array(candidate).max(10), incomplete: z.boolean() }) },
   inboxZeroOwnMessages: { input: exact.extend({ emailIds: z.array(id).min(1).max(20) }),
-    output: z.strictObject({ own: z.array(id).max(20) }) },
+    output: z.strictObject({ own: z.array(id).max(20),
+      others: z.array(z.strictObject({ id, sender: z.strictObject({ email: address, name: z.string().max(120).optional() }).nullable() })).max(20) }) },
 };
 type Anchor = z.infer<typeof exact>;
 const addresses = z.array(z.object({ email: address })).max(64).nullable();
@@ -124,7 +125,8 @@ export async function inboxZeroReply(token: string | undefined, fetcher: typeof 
 /**
  * Read-only. Of the given messages, return those the owner wrote in the anchor's conversation:
  * a draft only in the Drafts role mailbox, or a sent copy only in the Sent role mailbox, from one
- * verified sending identity. Received mail, missing messages and anything else are not returned.
+ * verified sending identity. Received mail, missing messages and anything else are not returned as own.
+ * For each other message that still exists, return its single sender, if any, for the owner-facing notice.
  */
 export async function inboxZeroOwnMessages(token: string | undefined, fetcher: typeof fetch, signal: AbortSignal,
   { emailIds, ...anchor }: z.infer<typeof inboxZeroReplyContract.inboxZeroOwnMessages.input>) {
@@ -133,7 +135,8 @@ export async function inboxZeroOwnMessages(token: string | undefined, fetcher: t
   await client.open(true);
   if (client.accountId !== anchor.accountId) return invalid('account_mismatch');
   const ids = [...new Set([anchor.emailId, ...emailIds])];
-  const result = z.object({ list: z.array(message.pick({ id: true, threadId: true, mailboxIds: true, keywords: true, from: true }))
+  const named = z.array(z.object({ email: address, name: z.string().nullable().optional() })).max(64).nullable();
+  const result = z.object({ list: z.array(message.pick({ id: true, threadId: true, mailboxIds: true, keywords: true }).extend({ from: named }))
     .max(ids.length), notFound: z.array(id).max(ids.length) })
     .parse(await client.call('Email/get', { ids, properties: ['id', 'threadId', 'mailboxIds', 'keywords', 'from'] }, 'inbox_zero_own_messages'));
   const rows = new Map(result.list.map(row => [row.id, row]));
@@ -152,5 +155,12 @@ export async function inboxZeroOwnMessages(token: string | undefined, fetcher: t
     if (roles.size !== 1 || ![...roles][0] || (draft ? !roles.has('drafts') : !roles.has('sent'))) return false;
     return identities.has(addressOf(row.from) ?? '');
   });
-  return { own };
+  const others = emailIds.flatMap(emailId => {
+    const row = rows.get(emailId);
+    if (!row || own.includes(emailId)) return [];
+    const from = row.from?.length === 1 ? row.from[0] : undefined;
+    const name = from?.name?.replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim().slice(0, 120);
+    return [{ id: emailId, sender: from ? { email: from.email.toLowerCase(), ...(name ? { name } : {}) } : null }];
+  });
+  return { own, others };
 }

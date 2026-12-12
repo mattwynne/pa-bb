@@ -335,7 +335,6 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       (_mail, token, signal) => inboxZeroOwnMessages(token, jmapFetch ?? fetch, signal, input)),
   }, { experimental_discoverable: false });
   bb.rpc.register(inboxZeroMailContract, {
-    inboxZeroRelated: (input, context) => inboxZeroAccess(context, 'inbox_zero_related', mail => mail.related(input)),
     inboxZeroArrivalCounts: (input, context) => inboxZeroAccess(context, 'inbox_zero_arrivals', mail => mail.arrivalCounts(input)),
     inboxZeroCompletionPoll: (input, context) => inboxZeroAccess(context, 'completion_poll', (mail, _, signal, values) => {
       const { imapUsername: username, imapAppPassword: password } = values;

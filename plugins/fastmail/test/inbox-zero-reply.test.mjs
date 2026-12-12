@@ -81,7 +81,7 @@ test('own messages admit only the owner’s drafts and sent copies in the review
     Mdraft: rows.Mdraft,
     Mforward: { ...make('Mforward', drafts, null, 'reader@example.org', 'family@example.org', { '$draft': true }) },
     Msent: { ...make('Msent', sent, original, 'reader@example.org', respondent) },
-    Mresponse: rows.Mresponse,
+    Mresponse: { ...rows.Mresponse, from: [{ email: respondent, name: 'Synthetic\u0007 Teacher' }] },
     MspoofedInbox: make('MspoofedInbox', inbox, original, 'reader@example.org', 'reader@example.org'),
     MforeignDraft: make('MforeignDraft', drafts, original, 'another@example.org', respondent, { '$draft': true }),
     MundraftedDraftBox: make('MundraftedDraftBox', drafts, original, 'reader@example.org', respondent),
@@ -102,8 +102,11 @@ test('own messages admit only the owner’s drafts and sent copies in the review
       notFound: input.ids.filter(id => !mail[id]) }, tag]] });
   };
   const emailIds = [...Object.keys(mail).filter(id => id !== original), 'Mdeleted'];
-  const { own } = await inboxZeroOwnMessages(auth, provider, AbortSignal.timeout(3000), { accountId, emailId: original, emailIds });
-  assert.deepEqual(own, ['Mdraft', 'Mforward', 'Msent']);
+  const result = await inboxZeroOwnMessages(auth, provider, AbortSignal.timeout(3000), { accountId, emailId: original, emailIds });
+  assert.deepEqual(result.own, ['Mdraft', 'Mforward', 'Msent']);
+  assert.deepEqual(result.others.find(row => row.id === 'Mresponse'), { id: 'Mresponse', sender: { email: respondent, name: 'Synthetic Teacher' } });
+  assert.equal(result.others.some(row => row.id === 'Mdeleted' || result.own.includes(row.id)), false);
+  assert.equal(result.others.length, emailIds.length - 1 - result.own.length);
   assert.ok(methods.every(method => method.endsWith('/get')));
   await assert.rejects(inboxZeroOwnMessages(auth, provider, AbortSignal.timeout(3000), { accountId: 'u99999999', emailId: original, emailIds }));
 });
