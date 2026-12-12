@@ -334,6 +334,11 @@ export const cases: Case[] = [
         { call: 'savePersonBio', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: 'f'.repeat(64), operationId: c.op('bio-stale'), bio: 'Keeps bees.' }) },
         { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: 'f'.repeat(64),
           operationId: c.op('avatar-stale'), attachmentOperationId: c.op('attachment-stale'), base64: png.toString('base64') }) }] })),
+  // A People note whose properties Obsidian cannot read, with a sync conflict's copy beside it: the photo save (Plan 073).
+  { id: 'person-unreadable-conflict-copy', files: { [person]: '---\nbroken: [one\nname: Alex Example\n---\n',
+    [`${person}.icloud-conflict1`]: '---\nname: Alex Example\n---\n' }, steps: [
+    { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person),
+      operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: png.toString('base64') }) }] },
   { id: 'person-save-avatar-not-an-image', files: { [person]: '---\nname: Alex Example\n---\n' }, steps: [
     { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person),
       operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: Buffer.from('not an image at all').toString('base64') }) }] },

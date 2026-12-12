@@ -251,8 +251,8 @@ async function answerOrRefuse(vault: StandInVault, method: string, input: any): 
       if (!image) return { ...ids, outcome: 'not_saved', reason: 'invalid_image' };
       const file = `avatar-${sha(bytes)}.${image.ext}`;
       const attachmentPath = path.replace(/[^/]*$/, file);
-      // The Obsidian plugin checks the properties before the note's version.
-      if (unreadable && !conflicted) return { ...ids, outcome: 'not_saved', reason: 'invalid_section', attachmentPath };
+      // The Obsidian plugin checks the properties before the note's version and its sync conflict.
+      if (unreadable) return { ...ids, outcome: 'not_saved', reason: 'invalid_section', attachmentPath };
       if (changed) return { ...ids, outcome: 'not_saved', reason: 'changed' };
       vault.writes.push(method);
       vault.attachments.set(attachmentPath, bytes);
