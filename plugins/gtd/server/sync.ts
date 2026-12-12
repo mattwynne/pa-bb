@@ -211,8 +211,9 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
       if (unlistedLookedAt) return;
     }
     // Obsidian refuses a note it cannot read with the words it gives when it cannot read any note (Plan 073): a refused note
-    // is left out only when a listing of its folder, taken now, marks its properties unreadable. Anything else Obsidian
-    // could not say stops the check: the copy stays as it was, and the next minute looks again.
+    // is left out only when the latest complete listings mark its properties unreadable and a listing of its folder, taken
+    // now, still does. Anything else Obsidian could not say stops the check at once, as before: the copy stays as it was,
+    // and the next minute looks again.
     const stopped = (reason: string) => {
       if (reason !== unlistedStopped) log.warn(`GTD unlisted_notes outcome=stopped reason=${reason} looked_at=${paths.length} refused=${refused.length}`);
       unlistedStopped = reason;
@@ -221,15 +222,15 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
       try { await vault.note(path, signal); } catch (error) {
         signal.throwIfAborted();
         if (error instanceof ProjectionHold && error.reason === 'conflict') conflicted.push(path);
-        else if (rpcDeclined(error)) refused.push(path);
-        else return stopped(error instanceof z.ZodError ? 'invalid_answer' : 'unavailable');
+        else if (rpcDeclined(error) && marked.includes(path)) refused.push(path);
+        else return stopped(error instanceof z.ZodError ? 'invalid_answer' : rpcDeclined(error) ? 'refused' : 'unavailable');
       }
     }
     if (refused.length) {
       const listed = await vault.inventory([...new Set(refused.map(path => posix.dirname(path)))], signal)
         .then(({ notes }) => new Set(notes.filter(note => note.malformed).map(note => note.path)), () => { signal.throwIfAborted(); return undefined; });
       if (!listed) return stopped('unavailable');
-      if (refused.some(path => !listed.has(path))) return stopped('refused');
+      if (refused.some(path => !listed.has(path))) return stopped('unconfirmed');
     }
     if (unlistedStopped) log.info(`GTD unlisted_notes outcome=checked after=${unlistedStopped}`);
     unlistedStopped = '';

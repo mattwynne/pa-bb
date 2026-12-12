@@ -111,12 +111,21 @@ const failures: [string, string, (call: Call, minute: Call[]) => unknown, string
     'looked_at=2 refused=1'],
   ['an answer that fails GTD\'s check', 'invalid_answer', call => call.input?.path === after && call.method === 'noteEvidence' ? { hash: secret } : undefined,
     'looked_at=2 refused=1'],
-  ['a refusal its folder\'s listing does not confirm', 'refused', call => {
+  // Obsidian gives a note it cannot read the words it gives for a paused source or a note too large to read: a refused note
+  // no listing marks unreadable stops the check at once.
+  ['a refusal of a note no listing marks unreadable', 'refused', call => {
     if (call.input?.path === after && call.method === 'noteEvidence')
       throw new experimental_PluginRpcCallError({ code: 'handler_error', message: secret });
-  }, 'looked_at=2 refused=2'],
+  }, 'looked_at=2 refused=1'],
+  // The conflict check runs first in the minute, so the first single-folder listing of the Projects folder is its own.
+  ['a listing of its folder that no longer marks the note unreadable', 'unconfirmed', (call, minute) => {
+    if (call.method === 'vaultInventory' && call.input.folders.join() === 'Projects' &&
+        minute.filter(one => one.method === 'vaultInventory' && one.input.folders.join() === 'Projects').length === 1)
+      // It first fails in the minute before the conflict is seen, as the next case does.
+      return { notes: [], folders: ['Projects'], incomplete: false, source: { vaultId: call.input.vaultId, name: 'Vault', cloudConnected: false,
+        enabled: true, phase: 'idle', lastSuccess: null, failure: null } };
+  }, 'looked_at=1 refused=1'],
   ['the confirming listing not answered', 'unavailable', (call, minute) => {
-    // The conflict check runs first in the minute, so the first single-folder listing of the Projects folder is its own.
     if (call.method === 'vaultInventory' && call.input.folders.join() === 'Projects' &&
         minute.filter(one => one.method === 'vaultInventory' && one.input.folders.join() === 'Projects').length === 1) throw new Error(secret);
     // It fails first in the minute before the conflict is seen, and the warning is not repeated when it is.
@@ -158,6 +167,37 @@ for (const [failure, reason, fail, counts] of failures) {
     assert.ok(!JSON.stringify(installation.host.harness.inspection.logEntries).includes('PRIVATE-SENTINEL'));
   });
 }
+
+/**
+ * With no note Obsidian cannot read, a paused source or a note too large to read is refused with the same words: the check
+ * stops at the first refused read, as before Plan 073, and lists no folder.
+ */
+test('with nothing unreadable, a refusal of every lost note stops the conflict check at the first read each minute, as before', async () => {
+  let failing = false;
+  const calls: Call[] = [];
+  const { installation, minute } = await installed({ [before]: project(), [after]: project() }, call => {
+    calls.push(call);
+    if (failing && call.method === 'noteEvidence' && [before, after].includes(call.input?.path) && call.input.requireUnconflicted &&
+        !call.input.requiredSection) throw new experimental_PluginRpcCallError({ code: 'handler_error', message: secret });
+  });
+  await minute();
+  for (const path of [before, after]) { installation.notes.delete(path); installation.conflictedNotes.add(path); }
+  failing = true;
+  const runs = [];
+  for (let i = 0; i < 4; i++) {
+    calls.length = 0;
+    const { logs } = await minute();
+    runs.push({ asked: calls.filter(call => call.method === 'noteEvidence' && call.input.requireUnconflicted && !call.input.requiredSection).map(shown),
+      listed: calls.filter(call => call.method === 'vaultInventory' && call.input.folders.join() === 'Projects').length,
+      logs: logs.filter(line => line.includes('unlisted_notes')) });
+  }
+  // The first minute records the two notes missing; each later minute asks about the first of them alone. The Projects folder
+  // is listed once a minute by the minute's other work, before and after: the check adds no listing.
+  assert.deepEqual(runs.map(run => run.asked), [[], ...runs.slice(1).map(() => [`noteEvidence ${before} checked`])]);
+  assert.deepEqual(runs.map(run => run.listed), [1, 1, 1, 1]);
+  assert.deepEqual(runs.flatMap(run => run.logs), ['GTD unlisted_notes outcome=stopped reason=refused looked_at=2 refused=0']);
+  assert.deepEqual(savedConflicts(installation), []);
+});
 
 test('a People note Obsidian cannot read is not asked to declare its ID and keeps its copy; corrected, its ID is written and the next profile check takes the note in', async () => {
   const people = 'People/Alex Example.md';
