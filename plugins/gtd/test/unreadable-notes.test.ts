@@ -68,14 +68,17 @@ test('the copy\'s revision moves when, and only when, a complete listing changes
   assert.equal(at(), start + 3, 'one note for another');
   notes.listed('project', []);
   assert.equal(at(), start + 4, 'corrected');
-  notes.conflicts([]);
+  notes.conflicts([], []);
   assert.equal(at(), start + 4, 'a first conflict check finding none');
-  notes.conflicts(['Projects/Active/A.md']);
+  notes.conflicts([], ['Projects/Active/A.md']);
   assert.equal(at(), start + 5, 'a sync conflict found');
-  notes.conflicts(['Projects/Active/A.md']);
+  notes.conflicts(['Projects/Active/A.md'], ['Projects/Active/A.md']);
   assert.equal(at(), start + 5, 'the same conflict again');
-  notes.conflicts([]);
+  notes.conflicts(['Projects/Active/A.md'], []);
   assert.equal(at(), start + 6, 'the conflict gone');
+  const restarted = unreadableNotes();
+  restarted.conflicts(['Projects/Active/A.md'], []);
+  assert.equal(restarted.revision(), 1, 'after a restart, a conflict GTD saved before it is found gone');
 });
 
 test('counts by reason are in reason order, as catalog status gave them', () => {

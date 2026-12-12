@@ -202,9 +202,11 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
       }
     }
     unlistedLookedAt = key; unlistedCheckedAt = Date.now();
-    unreadable.conflicts(conflicted);
-    if (listings.copyNotes('conflicts', { source: scope.source, folder: '', items: conflicted }))
+    const before = listings.notes('conflicts')?.items ?? [];
+    if (listings.copyNotes('conflicts', { source: scope.source, folder: '', items: conflicted })) {
+      unreadable.conflicts(before, conflicted);
       log.info(`GTD unlisted_notes looked_at=${paths.length} conflicted=${conflicted.length}`);
+    }
   }
   /** One listing of the Contexts and Areas folders into GTD's copies. An incomplete listing changes nothing. */
   const refreshListings = (signal: AbortSignal) => run('listings', async () => {

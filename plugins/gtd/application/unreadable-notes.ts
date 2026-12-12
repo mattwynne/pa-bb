@@ -12,7 +12,7 @@ export const propertiesUnreadable = 'properties_unreadable';
  */
 export function unreadableNotes(besideConflict: (path: string) => boolean = () => false) {
   const copies = new Map<HoldOwner, ReadonlySet<string>>();
-  let changes = 0, conflicted: ReadonlySet<string> = new Set();
+  let changes = 0;
   const differs = (next: ReadonlySet<string>, before: ReadonlySet<string>) => next.size !== before.size || [...next].some(path => !before.has(path));
   // An Area kept as a folder is followed by its folder path, which GTD stores with a trailing slash; it has no note.
   const unreadable = (owner: HoldOwner, path: string | null | undefined) => !!path && !!copies.get(owner)?.has(path);
@@ -24,11 +24,9 @@ export function unreadableNotes(besideConflict: (path: string) => boolean = () =
       copies.set(owner, next);
     },
     unreadable,
-    /** The notes a sync conflict holds, as GTD last found them: one found or gone changes the reason shown, as the copy does. */
-    conflicts(paths: Iterable<string>) {
-      const next = new Set(paths);
-      if (differs(next, conflicted)) changes++;
-      conflicted = next;
+    /** GTD's saved copy of the notes a sync conflict holds, before and after a check: one found or gone changes the reason shown. */
+    conflicts(before: Iterable<string>, after: Iterable<string>) {
+      if (differs(new Set(after), new Set(before))) changes++;
     },
     /** Changes whenever the copy or the conflicts beside its notes do, so a page showing reasons refreshes (Plan 071). */
     revision: () => changes,
