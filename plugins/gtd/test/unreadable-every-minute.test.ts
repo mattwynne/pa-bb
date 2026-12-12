@@ -1,0 +1,218 @@
+// What GTD asks Obsidian, minute by minute, about a note whose properties Obsidian cannot read (Plan 073): a lost note
+// among the notes missing from the listings, a People note, and a Project or Area note with a change waiting.
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { fixture, offlineInstallation, offlineNotes } from '../features/support/offline.ts';
+
+type Call = { pluginId: string; method: string; input: any };
+/** Every call that writes to the vault, as GTD's write admission counts them. */
+const writeMethods = new Set(['applyNoteChange', 'writeNoteSection', 'createNote', 'writeProperties', 'movePath', 'savePersonAvatar',
+  'savePersonBio', 'replayLocalMutation', 'createFolder']);
+/** A call as `method path`, with `checked` for a read that refuses a sync conflict and the section or properties it names. */
+const shown = ({ method, input }: Call) => [method, input?.path ?? (input?.folders && `[${input.folders.join(',')}]`),
+  input?.requireUnconflicted && 'checked', input?.requiredSection && `§${input.requiredSection}`, input?.set && `set=${Object.keys(input.set)}`]
+  .filter(Boolean).join(' ');
+const unreadable = 'broken: [one\n';
+
+/** GTD over the offline vault and these extra notes, with its own clock, recording every call to Obsidian. */
+async function installed(extra: Record<string, string> = {}) {
+  const clock = { now: Date.now() }, calls: Call[] = [];
+  const notes = offlineNotes();
+  for (const [path, text] of Object.entries(extra)) notes.set(path, text);
+  const installation = await offlineInstallation(notes, { clock: () => clock.now,
+    rpc: async call => { if (call.pluginId === 'obsidian') calls.push(call); return undefined; } });
+  const logs = () => (installation.host.harness.inspection.logEntries as { message: string }[]).map(entry => entry.message);
+  /** One minute's run, a minute after the last by GTD's clock, with its calls and its log lines. */
+  const minute = async () => {
+    calls.length = 0;
+    const logged = logs().length;
+    clock.now += 60_000;
+    await installation.host.harness.behavior.runSchedule('production-action-delivery');
+    return { calls: [...calls], logs: logs().slice(logged) };
+  };
+  await minute(); await minute();
+  return { installation, minute };
+}
+const breaks = (installation: Awaited<ReturnType<typeof installed>>['installation'], path: string) => {
+  const text = installation.notes.get(path)!;
+  installation.notes.set(path, text.startsWith('---\n') ? text.replace('---\n', '---\n' + unreadable) : `---\n${unreadable}---\n${text}`);
+};
+const view = async (installation: Awaited<ReturnType<typeof installed>>['installation']) => {
+  const read = await installation.rpcCall('readInStep', {}) as any;
+  return { holds: read.holds.map((hold: any) => `${hold.name}: ${hold.reason}`).sort(), gone: read.gone.map((entity: any) => entity.name).sort() };
+};
+const savedConflicts = (installation: Awaited<ReturnType<typeof installed>>['installation']) => (installation.host.bb.storage.database()
+  .prepare(`SELECT path FROM gtd_folder_note_copies WHERE kind = 'conflicts' ORDER BY path`).all() as { path: string }[]).map(row => row.path);
+
+const P1 = 'Projects/Paint the fence.md', before = 'Projects/Fix the gate.md', after = 'Projects/Tidy the shed.md';
+const project = () => `---\nid: project-${randomUUID()}\n---\n\n## TODO\n\n- [ ] Start\n`;
+
+/**
+ * The Project "Paint the fence" is renamed in GTD after its note's properties broke, so GTD records its note missing and
+ * it joins the notes missing from the listings. Beside it, another lost note holds an unresolved sync conflict, listed
+ * before it, after it, or not at all.
+ */
+for (const [name, conflicted] of [['after it', after], ['before it', before], ['none', undefined]] as const) {
+  test(`a lost note Obsidian cannot read, with a sync conflict on another lost note ${name}: what each minute asks and shows`, async () => {
+    const { installation, minute } = await installed({ [before]: project(), [after]: project() });
+    const { projects } = await installation.host.harness.behavior.callRpc('browseInventory', { includeAreas: true }) as any;
+    const id = projects.projects.find((row: any) => row.title === 'Paint the fence').id;
+    breaks(installation, P1);
+    const renamed = await installation.tool('gtd_change_project', { source: 'vault', requestId: randomUUID(), id, name: 'Paint the old fence' });
+    assert.equal(renamed.state, 'applied');
+    if (conflicted) { installation.notes.delete(conflicted); installation.conflictedNotes.add(conflicted); }
+    const lost = new Set([P1, before, after]);
+    const runs = [];
+    for (let i = 0; i < 5; i++) {
+      const run = await minute();
+      // The conflict check's reads: a checked read of the whole note, as nothing else makes of a lost note.
+      runs.push({ asked: run.calls.filter(call => lost.has(call.input?.path) && call.method === 'noteEvidence' && call.input.requireUnconflicted &&
+          !call.input.requiredSection).map(shown),
+        calls: run.calls.length, unlisted: run.logs.filter(line => line.includes('unlisted_notes')) });
+    }
+    // The first minute records the note missing; from the next the check asks about it, refused each time, and stops there.
+    const refused = 'noteEvidence Projects/Paint the fence.md checked';
+    const expected = {
+      'after it': { asked: [[], [refused], [refused], [refused], [refused]], calls: [13, 13, 13, 13],
+        view: { holds: ['Paint the old fence: properties_unreadable'], gone: ['Tidy the shed'] }, saved: [] },
+      'before it': { asked: [[], ...Array(4).fill([`noteEvidence ${before} checked`, refused])], calls: [14, 14, 14, 14],
+        view: { holds: ['Paint the old fence: properties_unreadable'], gone: ['Fix the gate'] }, saved: [] },
+      none: { asked: [[], [refused], [refused], [refused], [refused]], calls: [13, 13, 13, 13],
+        view: { holds: ['Paint the old fence: properties_unreadable'], gone: [] }, saved: [] },
+    }[name];
+    assert.deepEqual(runs.map(run => run.asked), expected.asked);
+    // Every call of each minute after the first, which also reads the notes the change rotated in.
+    assert.deepEqual(runs.slice(1).map(run => run.calls), expected.calls, JSON.stringify(runs.map(run => run.calls)));
+    assert.deepEqual(await view(installation), expected.view);
+    assert.deepEqual(savedConflicts(installation), expected.saved);
+    console.log(JSON.stringify({ case: name, runs }));
+  });
+}
+
+test('a People note Obsidian cannot read: each minute GTD reads it to write the ID, Obsidian refuses, and no write is sent', async () => {
+  const people = 'People/Alex Example.md';
+  const { installation, minute } = await installed({ [people]: '---\norganization: Example Works\n---\n# Alex\n\n## Bio\n\nGrows tomatoes.\n' });
+  const fx = await fixture(installation);
+  const person = async () => {
+    const read = await installation.tool('gtd_read_person', { source: fx.source, id: fx.person });
+    return { organization: read.person?.organization ?? read.organization ?? null, bio: read.person?.bio ?? read.bio ?? null };
+  };
+  assert.deepEqual(await person(), { organization: 'Example Works', bio: 'Grows tomatoes.' });
+  breaks(installation, people);
+  // The version check every five minutes keeps BB's clock, so this test moves it with GTD's.
+  const realNow = Date.now;
+  let skew = 0;
+  Date.now = () => realNow() + skew;
+  try {
+    const runs = [];
+    for (let i = 0; i < 6; i++) {
+      skew += 60_000;
+      const run = await minute();
+      runs.push({ asked: run.calls.filter(call => call.input?.path === people).map(shown), calls: run.calls.length,
+        writes: run.calls.filter(call => writeMethods.has(call.method)).map(shown), logs: run.logs });
+    }
+    const each = ['noteEvidence People/Alex Example.md checked'];
+    assert.deepEqual(runs.map(run => run.asked), [each, each, each, each,
+      // The five-minute version check: Obsidian refuses the version, so GTD reads the profile whole.
+      ['noteEvidence People/Alex Example.md', 'readPerson People/Alex Example.md', ...each], each]);
+    assert.deepEqual(runs.map(run => run.calls), [11, 11, 11, 11, 14, 11], JSON.stringify(runs.map(run => run.calls)));
+    assert.deepEqual(runs.flatMap(run => run.writes), []);
+    const held = 'GTD projection outcome=held areas=0 folders=0 projects=0 roles=0 people=1 standards=0 conversations=0 vault_changes=0 failed=1 reasons=unavailable';
+    assert.deepEqual(runs.map(run => run.logs.filter(line => line.includes('projection') || line.includes('people_'))),
+      [[held], [held], [held], [held], ['GTD people_refresh copied=1 unread=0', held], [held]]);
+    assert.deepEqual((await view(installation)).holds, ['Alex Example: properties_unreadable']);
+    // The profile read from the note Obsidian cannot read has no properties: GTD's copy loses them.
+    assert.deepEqual(await person(), { organization: null, bio: null });
+    // He corrects it by removing the properties: the next minute reads the note and writes the person's ID.
+    installation.notes.set(people, installation.notes.get(people)!.replace(/^---\n[\s\S]*?---\n/, ''));
+    skew += 60_000;
+    const corrected = await minute();
+    assert.deepEqual(corrected.calls.filter(call => call.input?.path === people).map(shown),
+      ['noteEvidence People/Alex Example.md checked', 'writeProperties People/Alex Example.md set=id']);
+    assert.match(installation.notes.get(people)!, new RegExp(`^---\\nid: "${fx.person}"\\n---\\n`));
+    console.log(JSON.stringify({ case: 'people', runs: runs.map(({ asked, calls }) => ({ asked, calls })) }));
+  } finally { Date.now = realNow; }
+});
+
+/** Each change the Plan 071 outline waits with, made after the note's properties broke. */
+const changes: [string, string, (installation: any, fx: any) => Promise<void>][] = [
+  ['an action ticked in the note', 'Projects/Paint the fence.md', async installation => {
+    installation.notes.set(P1, installation.notes.get(P1).replace('- [ ] Buy paint\n', '- [x] Buy paint\n'));
+  }],
+  ['the Project renamed', P1, async (installation, fx) => {
+    assert.equal((await installation.tool('gtd_change_project', { source: fx.source, requestId: randomUUID(), id: fx.project, name: 'Paint the old fence' })).state, 'applied');
+  }],
+  ['an action and a role added', P1, async (installation, fx) => {
+    assert.equal((await installation.tool('gtd_add_action', { kind: 'project', source: fx.source, id: fx.project, text: 'Sand the gate' })).outcome, 'saved_in_gtd');
+    assert.equal((await installation.tool('gtd_update_relationships', { kind: 'project', source: fx.source, id: fx.project, requestId: randomUUID(),
+      changes: [{ person: fx.person, operation: 'set', role: 'Painter' }] })).outcome, 'applied');
+  }],
+  ['a conversation unsnoozed', P1, async (installation, fx) => {
+    assert.equal((await installation.tool('gtd_unsnooze_correspondence', { source: fx.source, id: fx.project, operationId: randomUUID(),
+      conversationId: createHash('sha256').update('https://app.fastmail.com/mail/Inbox/T-receipt').digest('hex') })).state, 'unsnoozed');
+  }],
+  ['the Area renamed and its Standard changed', 'Areas/Home.md', async (installation, fx) => {
+    const renamed = await installation.tool('gtd_rename_area', { source: fx.source, id: fx.area, newFilename: 'House.md' });
+    assert.ok(['renamed', 'applied'].includes(renamed.outcome ?? renamed.state), JSON.stringify(renamed));
+    const saved = await installation.tool('gtd_save_area_standard', { source: fx.source, id: fx.area, text: 'Keep it tidy, daily.',
+      expectedHash: fx.standard, operationId: randomUUID() });
+    assert.equal(saved.outcome, 'saved_in_gtd');
+  }],
+];
+for (const [change, path, make] of changes) {
+  test(`a Project or Area note Obsidian cannot read gets no write call while ${change} waits`, async () => {
+    const { installation, minute } = await installed();
+    const fx = await fixture(installation);
+    breaks(installation, path);
+    await make(installation, fx);
+    const runs = [];
+    for (let i = 0; i < 4; i++) {
+      const run = await minute();
+      runs.push({ writes: run.calls.filter(call => writeMethods.has(call.method)).map(shown),
+        asked: run.calls.filter(call => call.input?.path === path || call.input?.destination === path).map(shown), calls: run.calls.length });
+    }
+    assert.deepEqual(runs.flatMap(run => run.writes), []);
+    console.log(JSON.stringify({ case: change, runs: runs.map(({ asked, calls }) => ({ asked, calls })) }));
+  });
+}
+
+test('what follows the five-minute profile check of a People note Obsidian cannot read: GTD writes no note, and only the person\'s own rows change', async () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const file = `avatar-${createHash('sha256').update(png).digest('hex')}.png`, people = 'People/Alex Example.md';
+  const realNow = Date.now;
+  let skew = 0;
+  Date.now = () => realNow() + skew;
+  try {
+    const { installation, minute } = await installed({ [people]: `---\norganization: Example Works\n---\n# Alex\n\n## Bio\n\nGrows tomatoes.\n\n` +
+      `## Photo\n<!-- GTD person avatar -->\n![Avatar](<./${file}>)\n` });
+    installation.attachments.set(`People/${file}`, png);
+    const fx = await fixture(installation);
+    // Alex has a role in the Project as well as in the Area.
+    assert.equal((await installation.tool('gtd_update_relationships', { kind: 'project', source: fx.source, id: fx.project, requestId: randomUUID(),
+      changes: [{ person: fx.person, operation: 'set', role: 'Painter' }] })).outcome, 'applied');
+    const run = async () => { skew += 60_000; return (await minute()).calls.filter(call => writeMethods.has(call.method)).map(shown); };
+    for (let i = 0; i < 6; i++) await run();
+    const person = async () => {
+      const read = await installation.tool('gtd_read_person', { source: fx.source, id: fx.person });
+      return { organization: read.organization ?? null, bio: read.bio ?? null, photo: read.avatar?.path ?? null };
+    };
+    assert.deepEqual(await person(), { organization: 'Example Works', bio: 'Grows tomatoes.', photo: `People/${file}` });
+    const db = installation.host.bb.storage.database();
+    const tables = () => Object.fromEntries((db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'gtd_job_runs'`).all() as { name: string }[])
+      .map(({ name }) => [name, JSON.stringify(db.prepare(`SELECT * FROM "${name}"`).all())]));
+    const before = tables();
+    breaks(installation, people);
+    const vault = JSON.stringify([...installation.notes].sort()) + JSON.stringify([...installation.attachments.keys()].sort());
+    const written = [];
+    for (let i = 0; i < 12; i++) written.push(...await run());
+    assert.deepEqual(written, []);
+    assert.equal(JSON.stringify([...installation.notes].sort()) + JSON.stringify([...installation.attachments.keys()].sort()), vault);
+    const after = tables();
+    assert.deepEqual(Object.keys(after).filter(name => after[name] !== before[name]).sort(), ['gtd_people', 'gtd_person_profiles']);
+    // The ID write's record, and the copy, which the profile read from the note emptied of its organisation and bio.
+    assert.deepEqual(await person(), { organization: null, bio: null, photo: `People/${file}` });
+    const relationships = await installation.tool('gtd_list_relationships', { kind: 'project', source: fx.source, id: fx.project });
+    assert.deepEqual(relationships.relationships.map((row: any) => [row.name, row.role]), [['Alex Example', 'Painter']]);
+  } finally { Date.now = realNow; }
+});
