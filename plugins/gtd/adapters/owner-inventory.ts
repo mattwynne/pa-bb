@@ -121,10 +121,11 @@ export function ownerInventory({ readInventory, rpc, snapshot, listed, notesTake
       auditSignal.throwIfAborted();
       const audited = { key, checkedAt: startedAt, evidence };
       lastInventory.set(kind, audited);
-      // Each complete listing of the owner notes is GTD's copy of that folder.
+      // Each complete listing of the owner notes is GTD's copy of that folder. The notes Obsidian cannot read come from the
+      // whole listing: a note in a folder of its own without a readable ID is not among the owner notes (Plan 071).
       const notes = [...evidence.paths.values()].flat();
       listed?.(kind, { source: selected.source, folder: evidence.folder, items: notes.map(note => note.path) },
-        notes.filter(note => note.malformed).map(note => note.path));
+        evidence.notes.filter(note => note.malformed).map(note => note.path));
       return audited;
     } catch {
       return undefined;

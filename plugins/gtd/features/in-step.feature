@@ -96,7 +96,7 @@ Feature: GTD shows whether it and Obsidian agree
       | <owner> | <part> | properties_unreadable |
     And the view says of the <owner>:
       """
-      Obsidian cannot read the properties at the top of the <words>. Open the note in Obsidian and correct them; GTD leaves the note alone until they can be read, then takes it in again.
+      Obsidian cannot read the properties at the top of the <words>. Open the note in Obsidian and correct them; <until>
       """
     And the view lists nothing as gone
     And the agent tool reads the same as the view
@@ -106,13 +106,28 @@ Feature: GTD shows whether it and Obsidian agree
     Then the view says GTD and Obsidian agree, with the time of the last check
 
     Examples:
-      | note         | change                                                                      | owner   | part   | words        | places                                      |
-      | Project note | someone ticks "Buy paint" in the Project note in Obsidian                   | project | note   | project note | actions                                     |
-      | Project note | an agent renames the Project                                                | project | note   | project note | actions, project lists, catalog status      |
-      | Project note | an agent adds an action and a role to the Project                           | project | note   | project note | actions, relationships, catalog status      |
-      | Project note | an agent unsnoozes a conversation in the Project                            | project | note   | project note | actions, conversations, catalog status      |
-      | Area note    | an agent renames the Area and changes its Standard                          | area    | note   | Area note    | actions, Standard, area lists, catalog status |
-      | People note  | nothing else changes                                                        | person  | person | People note  | catalog status                              |
+      | note         | change                                                    | owner   | part   | words        | places                                        | until                                                                     |
+      | Project note | someone ticks "Buy paint" in the Project note in Obsidian | project | note   | project note | actions                                       | GTD leaves the note alone until they can be read, then takes it in again. |
+      | Project note | an agent renames the Project                              | project | note   | project note | actions, project lists, catalog status        | GTD leaves the note alone until they can be read, then takes it in again. |
+      | Project note | an agent adds an action and a role to the Project         | project | note   | project note | actions, relationships, catalog status        | GTD leaves the note alone until they can be read, then takes it in again. |
+      | Project note | an agent unsnoozes a conversation in the Project          | project | note   | project note | actions, conversations, catalog status        | GTD leaves the note alone until they can be read, then takes it in again. |
+      | Area note    | an agent renames the Area and changes its Standard        | area    | note   | Area note    | actions, Standard, area lists, catalog status | GTD leaves the note alone until they can be read, then takes it in again. |
+      | People note  | nothing else changes                                      | person  | person | People note  | catalog status                                | GTD takes it in again once they can be read.                              |
+
+  # A sync conflict keeps its own words wherever GTD gives a reason, in whichever order it and the broken properties came.
+  Scenario Outline: A note Obsidian cannot read with a conflict copy beside it keeps the conflict, whichever came first
+    Given <first>
+    And an agent renames the Project
+    And GTD's scheduled checks have run
+    When <second>
+    And GTD's scheduled checks have run
+    Then the view holds the project for the sync conflict
+    And no place gives properties_unreadable for the project
+
+    Examples:
+      | first                                                                         | second                                                                        |
+      | someone breaks the properties at the top of the Project note in Obsidian       | the Project note has an unresolved sync conflict, with the conflict copy beside it |
+      | the Project note has an unresolved sync conflict, with the conflict copy beside it | someone breaks the properties at the top of the Project note in Obsidian       |
 
   Scenario: A listing Obsidian could not finish does not change what GTD says of a note it cannot read
     Given someone breaks the properties at the top of the Project note in Obsidian

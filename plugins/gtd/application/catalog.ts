@@ -17,6 +17,8 @@ export type CatalogPorts<Scope, Areas, Note extends Projected> = {
   peopleCatalog: { counts(): object; pendingCount(): number; failures(): Failures; profileCounts(): object; revision(): number };
   conversationCatalog: { counts(): object; failures(): Failures; revision(): number };
   listings: { counts(): unknown };
+  /** GTD's copy of the notes Obsidian cannot read, which changes the reasons shown with nothing recorded (Plan 071). */
+  unreadable: { revision(): number };
   /** GTD's record of its thread links, in counts, once imported. */
   threadLinks: { status(): unknown };
   /** Why projecting each Project would change its note, read from Obsidian; with the Areas once GTD has imported them. */
@@ -71,8 +73,11 @@ export function catalogOperations<Scope, Areas, Note extends Projected>(ports: C
     revision() {
       if (!catalog.scope()) return null;
       const [epoch, value] = catalog.revision().split(':');
-      return `${epoch}:${Number(value) + areaCatalog.revision() + (ready.areas() ? 1 : 0) + peopleCatalog.revision() + (ready.people() ? 1 : 0) + (ready.profiles() ? 1 : 0) +
-        conversationCatalog.revision() + (ready.conversations() ? 1 : 0)}`;
+      const recorded = Number(value) + areaCatalog.revision() + (ready.areas() ? 1 : 0) + peopleCatalog.revision() + (ready.people() ? 1 : 0) +
+        (ready.profiles() ? 1 : 0) + conversationCatalog.revision() + (ready.conversations() ? 1 : 0);
+      // The copy of notes Obsidian cannot read changes the reasons shown with nothing recorded. It takes the last three
+      // digits, apart from the sum, so a change to one never cancels a change to the other (Plan 071).
+      return `${epoch}:${recorded * 1000 + ports.unreadable.revision() % 1000}`;
     },
   };
 }

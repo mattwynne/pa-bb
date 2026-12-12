@@ -361,3 +361,14 @@ Then(/^GTD has "([^"]+)" (still to do|done)$/, async function (this: InStepWorld
   const { actions } = await this.installation!.rpcCall('readNoteActions', { kind: 'project', source: fx.source, id: fx.project }) as any;
   assert.deepEqual(actions.filter((action: any) => action.text === text).map((action: any) => action.complete), [state === 'done']);
 });
+Then('the view holds the project for the sync conflict', async function (this: InStepWorld) {
+  const fx = await fixture(this.installation!);
+  const view = await this.installation!.rpcCall('readInStep', {}) as { holds: { owner: string; id: string; reason: string }[] };
+  const held = view.holds.filter(hold => hold.owner === 'project' && hold.id === fx.project).map(hold => hold.reason);
+  assert.ok(held.includes('conflict'), JSON.stringify(held));
+  assert.ok(!held.includes('properties_unreadable'), JSON.stringify(held));
+});
+Then('no place gives properties_unreadable for the project', async function (this: InStepWorld) {
+  const found = await reasons(this, 'project');
+  assert.ok(!Object.values(found).flat().includes('properties_unreadable'), JSON.stringify(found));
+});

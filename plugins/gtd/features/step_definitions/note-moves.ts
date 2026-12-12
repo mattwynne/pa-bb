@@ -10,7 +10,7 @@ import { looked } from './note-edits.ts';
 
 /** The world note-edits.ts and note-names.ts keep, and BB's threads as these steps see them. */
 type MoveWorld = GtdWorld & { installation?: Installation; now: number; current: string; projectIds: Map<string, string>;
-  writesAt: number; loggedAt: number; leftText?: string; bbThreads: ThreadHost; threadIds: Map<string, string> };
+  writesAt: number; loggedAt: number; leftText?: string; bbThreads: ThreadHost; threadIds: Map<string, string>; projectsBefore?: number };
 const folderOf: Record<string, string> = { Active: 'Projects/Active', Deferred: 'Projects/Deferred', Someday: 'Projects/Someday', Done: 'Projects/Done' };
 const db = (world: MoveWorld) => world.installation!.host.bb.storage.database();
 const project = (world: MoveWorld, name: string) => {
@@ -253,3 +253,17 @@ Then('the out-of-step view lists the status {string} as replaced today for {stri
       at: at <= this.now && at >= this.now - 120_000, words })),
       [{ field: 'status', typed, at: true, words }]);
   });
+
+// A note Obsidian cannot read the properties of that no Project has (Plan 071).
+When('the owner adds a note {string} whose properties Obsidian cannot read', function (this: MoveWorld, path: string) {
+  this.projectsBefore = (db(this).prepare('SELECT count(*) AS n FROM gtd_projects').get() as { n: number }).n;
+  this.installation!.notes.set(path, '---\nbroken: [one\n---\n# Stray idea\n');
+  mark(this);
+});
+Then('nothing in the out-of-step view says a note\'s properties cannot be read', async function (this: MoveWorld) {
+  const view = await this.installation!.rpcCall('readInStep', {}) as { holds: { reason: string }[] };
+  assert.deepEqual(view.holds.filter(hold => hold.reason === 'properties_unreadable'), []);
+});
+Then('GTD keeps the same Projects as before', function (this: MoveWorld) {
+  assert.equal((db(this).prepare('SELECT count(*) AS n FROM gtd_projects').get() as { n: number }).n, this.projectsBefore);
+});

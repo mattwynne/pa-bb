@@ -70,8 +70,8 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     bb.log.warn(`GTD ${stage} ${safe}`);
   };
   // The notes Obsidian cannot read the properties of, from GTD's latest complete listings: every place that gives a
-  // reason for one of them gives that (Plan 071).
-  const unreadable = unreadableNotes();
+  // reason for one of them gives that, unless a sync conflict holds it (Plan 071).
+  const unreadable = unreadableNotes(path => !!listings.notes('conflicts')?.items.includes(path));
   // GTD's own stores. Until its first start imports a dataset, GTD serves none of it and changes nothing in the vault.
   const catalog = sqliteProjectStore(db, unreadable);
   // Each Project's Area and defer date as its note had them when GTD last wrote or took them in (Plan 058).
@@ -239,6 +239,6 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     projectList.stop();
     areas.stop();
   });
-  return { jobs, linked, linkedList, threadLinks, threadStarts, threadLock, threadBb, threadRecord, changedLinks, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock, doneFromNote };
+  return { jobs, linked, linkedList, threadLinks, threadStarts, threadLock, threadBb, threadRecord, changedLinks, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock, doneFromNote, unreadable };
 }
 export type Gtd = Awaited<ReturnType<typeof compose>>;

@@ -815,35 +815,35 @@
  },
  "inventoryRevision": {
   "imported": {
-   "answer": "<id1>:2935",
+   "answer": "<id1>:2935000",
    "logs": []
   },
   "again": {
-   "answer": "<id1>:2935",
+   "answer": "<id1>:2935000",
    "logs": []
   },
   "a Project renamed": {
-   "answer": "<id1>:2936",
+   "answer": "<id1>:2936000",
    "logs": []
   },
   "a Project filed": {
-   "answer": "<id1>:2937",
+   "answer": "<id1>:2937000",
    "logs": []
   },
   "an Area renamed": {
-   "answer": "<id1>:2938",
+   "answer": "<id1>:2938000",
    "logs": []
   },
   "a role added": {
-   "answer": "<id1>:2939",
+   "answer": "<id1>:2939000",
    "logs": []
   },
   "a conversation added": {
-   "answer": "<id1>:2940",
+   "answer": "<id1>:2940000",
    "logs": []
   },
   "an Action added": {
-   "answer": "<id1>:2942",
+   "answer": "<id1>:2942000",
    "logs": []
   },
   "catalog status afterwards": {
@@ -1043,7 +1043,7 @@
    "logs": []
   },
   "inventoryRevision": {
-   "answer": "<id9>:2935",
+   "answer": "<id9>:2935000",
    "logs": []
   }
  },
@@ -1305,7 +1305,7 @@
    "logs": []
   },
   "inventoryRevision": {
-   "answer": "<id12>:2935",
+   "answer": "<id12>:2935000",
    "logs": []
   }
  }

@@ -8,10 +8,17 @@ import { holdWords } from '../domain/hold-words.ts';
 
 const words = 'Obsidian cannot read the properties at the top of {note}. Open the note in Obsidian and correct them; GTD leaves the note alone until they can be read, then takes it in again.';
 
-test('the words name the note, in every place a hold can appear', () => {
-  for (const [owner, note] of [['project', 'the project note'], ['area', 'the Area note'], ['person', 'the People note']] as const)
-    for (const part of ['note', 'todo', 'relationships', 'standard', 'conversations', 'person'] as const)
+const peopleWords = 'Obsidian cannot read the properties at the top of the People note. Open the note in Obsidian and correct them; GTD takes it in again once they can be read.';
+
+test('the words name the note, in every place a hold can appear; only a People note gets its own', () => {
+  for (const part of ['note', 'todo', 'relationships', 'standard', 'conversations', 'person'] as const) {
+    for (const [owner, note] of [['project', 'the project note'], ['area', 'the Area note']] as const) {
       assert.equal(holdWords(owner, part, propertiesUnreadable), words.replace('{note}', note));
+      assert.notEqual(holdWords(owner, part, propertiesUnreadable), peopleWords);
+    }
+    // GTD keeps trying to write the person's ID to the note, so these words do not say it leaves the note alone.
+    assert.equal(holdWords('person', part, propertiesUnreadable), peopleWords);
+  }
 });
 
 test('a note the latest complete listing found unreadable shows properties_unreadable for whatever GTD recorded, and only then', () => {
@@ -33,6 +40,34 @@ test('a note the latest complete listing found unreadable shows properties_unrea
   // The next complete listing replaces the copy: a corrected note shows what was recorded again.
   notes.listed('project', []);
   assert.equal(notes.reason('project', 'Projects/Active/A.md', 'binding'), 'binding');
+});
+
+test('a note with a conflict copy beside it keeps what was recorded, as the out-of-step view keeps the conflict', () => {
+  const beside = new Set(['Projects/Active/A.md']);
+  const notes = unreadableNotes(path => beside.has(path));
+  notes.listed('project', ['Projects/Active/A.md', 'Projects/Active/B.md']);
+  assert.equal(notes.reason('project', 'Projects/Active/A.md', 'note_missing'), 'note_missing');
+  assert.equal(notes.reason('project', 'Projects/Active/B.md', 'note_missing'), propertiesUnreadable);
+  beside.clear();
+  assert.equal(notes.reason('project', 'Projects/Active/A.md', 'note_missing'), propertiesUnreadable, 'once the copy has gone');
+});
+
+test('the copy\'s revision moves when, and only when, a complete listing changes it, so an open page refreshes', () => {
+  const notes = unreadableNotes();
+  const at = () => notes.revision();
+  const start = at();
+  notes.listed('project', []);
+  assert.equal(at(), start, 'a first listing with nothing unreadable changes nothing shown');
+  notes.listed('project', ['Projects/Active/A.md']);
+  assert.equal(at(), start + 1);
+  notes.listed('project', ['Projects/Active/A.md']);
+  assert.equal(at(), start + 1, 'the same listing again');
+  notes.listed('area', ['Areas/Home.md']);
+  assert.equal(at(), start + 2, 'another folder');
+  notes.listed('project', ['Projects/Active/B.md']);
+  assert.equal(at(), start + 3, 'one note for another');
+  notes.listed('project', []);
+  assert.equal(at(), start + 4, 'corrected');
 });
 
 test('counts by reason are in reason order, as catalog status gave them', () => {

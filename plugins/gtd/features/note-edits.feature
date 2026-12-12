@@ -119,6 +119,21 @@ Feature: An Area or defer date typed into a Project note is taken in
       Then "Replace the dishwasher" is filed under "Kitchen"
       And the out-of-step view shows nothing for "Replace the dishwasher"
 
+    # While the properties cannot be read, the note shows one hold; the hold GTD recorded is untouched and shows again
+    # once they can be read (Plan 071).
+    Scenario: The hold for a misspelt Area waits behind a note Obsidian cannot read, and shows again once the note is corrected
+      Given the owner changed the Area in "Replace the dishwasher"'s note to "[[Kitchne]]" and GTD has looked at it
+      When the owner types the Area into "Replace the dishwasher"'s note source as a bare link, [[Kitchne]], without quotes
+      And GTD has looked at the note
+      Then the out-of-step view says of "Replace the dishwasher":
+        """
+        Obsidian cannot read the properties at the top of the project note. Open the note in Obsidian and correct them; GTD leaves the note alone until they can be read, then takes it in again.
+        """
+      When the owner changes the Area in "Replace the dishwasher"'s note to "[[Kitchne]]"
+      And GTD has looked at the note
+      Then "Replace the dishwasher" is filed under "Kitchen"
+      And the out-of-step view says of "Replace the dishwasher" that the note names an Area GTD does not have
+
     Scenario Outline: A name that does not match an Area exactly is not matched
       Given the Area "Kitchen" keeps the note "Recipes" in its folder
       When the owner changes the Area in "Replace the dishwasher"'s note to "<typed>"

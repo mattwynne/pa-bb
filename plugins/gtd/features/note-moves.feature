@@ -243,6 +243,23 @@ Feature: A Project note moved to another status folder in Obsidian changes the P
       And the out-of-step view shows nothing for "Paint the fence"
       And the catalog check reports nothing for "Paint the fence"
 
+    # A note whose properties cannot be read has no readable ID: GTD matches it to its Project only by the path GTD
+    # recorded for that Project, from the whole listing (Plan 071).
+    Scenario: A note in "Work stuff" whose properties Obsidian cannot read is held in words that say so
+      Given the owner moved the note "Paint the fence" into "Projects/Work stuff" and GTD has looked at it
+      When the owner types the Area into "Paint the fence"'s note source as a bare link, [[Home]], without quotes
+      And GTD has looked at the note twice, a minute apart, which it holds
+      Then the out-of-step view says of "Paint the fence":
+        """
+        Obsidian cannot read the properties at the top of the project note. Open the note in Obsidian and correct them; GTD leaves the note alone until they can be read, then takes it in again.
+        """
+
+    Scenario: A note in "Work stuff" that Obsidian cannot read and that is no Project's gets no words and becomes nothing
+      When the owner adds a note "Projects/Work stuff/Stray idea.md" whose properties Obsidian cannot read
+      And GTD has looked at the note twice, a minute apart
+      Then nothing in the out-of-step view says a note's properties cannot be read
+      And GTD keeps the same Projects as before
+
     Scenario: Its folder of supplementary notes follows it into "Work stuff"
       Given "Paint the fence" has a folder of supplementary notes
       When the owner moves the note "Paint the fence" into "Projects/Work stuff" in Obsidian
