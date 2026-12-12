@@ -53,6 +53,24 @@ Feature: An Area or defer date typed into a Project note is taken in
         | "[[Kitchen]]"                |
         | the list of "Areas/Kitchen.md" |
 
+  Rule: A note whose properties Obsidian cannot read is held, not guessed at
+
+    # Obsidian's Properties panel quotes a link. Typed bare in the note's source, YAML reads it as a list inside a list,
+    # and the Obsidian plugin refuses the note (Plan 070).
+    Scenario: An Area typed as a bare link in the note's source holds the note until it is corrected
+      When the owner types the Area into "Replace the dishwasher"'s note source as a bare link, [[Budget]], without quotes
+      And GTD has looked at the note
+      Then "Replace the dishwasher" is filed under "Kitchen"
+      And GTD took nothing in from the note
+      And the out-of-step view says of "Replace the dishwasher":
+        """
+        The project note's ID or place in Obsidian does not match what GTD expects. GTD leaves the actions alone until they match again.
+        """
+      When the owner changes the Area in "Replace the dishwasher"'s note to "[[Budget]]"
+      And GTD has looked at the note
+      Then "Replace the dishwasher" is filed under "Budget"
+      And the out-of-step view shows nothing for "Replace the dishwasher"
+
   Rule: An Area GTD cannot match is never guessed
 
     Scenario: A misspelt Area leaves the Project where it was, and the view says what clears it

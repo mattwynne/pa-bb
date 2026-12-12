@@ -119,6 +119,8 @@ Given(/^the owner changed the Area in "([^"]+)"'s note to (.+) and GTD has looke
   changeArea.call(this, name, value);
   await looked(this);
 });
+When(/^the owner types the Area into "([^"]+)"'s note source as a bare link, (\[\[[^\]]+\]\]), without quotes$/,
+  function (this: NoteWorld, name: string, link: string) { edit(this, project(this, name), 'area', link); });
 When('the owner deletes the Area from {string}\'s note', function (this: NoteWorld, name: string) {
   edit(this, project(this, name), 'area', undefined);
 });

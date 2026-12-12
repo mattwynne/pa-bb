@@ -70,6 +70,21 @@ Feature: GTD shows whether it and Obsidian agree
     And GTD's scheduled checks have run
     Then the view says GTD and Obsidian agree, with the time of the last check
 
+  # iCloud's other shape: the note stays where it is, with a conflict copy beside it (Plan 070).
+  Scenario: A note with a sync conflict copy beside it is not written onto, is held for the conflict, and is taken in again once the copy is gone
+    Given the Project note has an unresolved sync conflict, with the conflict copy beside it
+    When an agent adds an action to the Project
+    And GTD's scheduled checks have run
+    Then GTD has not written to the Project note
+    And the view lists these holds, each with plain words and a link to its page:
+      | owner   | part | reason   |
+      | project | todo | conflict |
+    And the view lists nothing as gone
+    When the conflict copy is removed in Obsidian, leaving the note as it was
+    And GTD's scheduled checks have run
+    Then the view says GTD and Obsidian agree, with the time of the last check
+    And the Project note lists the new action
+
   Scenario: An Area kept as a folder and a child Area are not reported gone
     Given GTD is installed over a vault that also has the Area folder "Areas/Garden" and the note "Areas/Home/Kitchen.md" with a Project filed in it
     And GTD's scheduled checks have run

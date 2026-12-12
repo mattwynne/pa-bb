@@ -10,6 +10,8 @@ type InStepWorld = GtdWorld & { installation?: Installation; now: number; logged
   moved?: [string, string][];
   /** How many checked reads Obsidian had refused for a sync conflict. */
   asked?: number;
+  /** The Project note's text when a conflict copy appeared beside it. */
+  kept?: string;
   /** A stored job run, as it was before GTD started. */
   stored?: Record<string, unknown> };
 const view = (world: InStepWorld) => world.installation!.rpcCall('readInStep', {}) as Promise<any>;
@@ -144,6 +146,25 @@ Given('Obsidian holds the Project note and the People note in an unresolved sync
     installation.conflictedNotes.add(path);
     return [path, text] as [string, string];
   });
+});
+Given('the Project note has an unresolved sync conflict, with the conflict copy beside it', function (this: InStepWorld) {
+  // The note stays at its path: Obsidian lists it and answers an unchecked read, and refuses a checked read and a write.
+  this.installation!.conflictedNotes.add(project);
+  this.kept = this.installation!.notes.get(project)!;
+});
+When('an agent adds an action to the Project', async function (this: InStepWorld) {
+  const fx = await fixture(this.installation!);
+  const added = await this.installation!.tool('gtd_add_action', { kind: 'project', source: fx.source, id: fx.project, text: 'Sand the gate' });
+  assert.equal(added.outcome, 'saved_in_gtd', JSON.stringify(added));
+});
+Then('GTD has not written to the Project note', function (this: InStepWorld) {
+  assert.equal(this.installation!.notes.get(project), this.kept);
+});
+When('the conflict copy is removed in Obsidian, leaving the note as it was', function (this: InStepWorld) {
+  this.installation!.conflictedNotes.delete(project);
+});
+Then('the Project note lists the new action', function (this: InStepWorld) {
+  assert.match(this.installation!.notes.get(project)!, /^- \[ \] Sand the gate$/m);
 });
 When('the sync conflicts are resolved in Obsidian, leaving both notes as they were', function (this: InStepWorld) {
   for (const [path, text] of this.moved!) { this.installation!.conflictedNotes.delete(path); this.installation!.notes.set(path, text); }
