@@ -5,6 +5,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
 import { fixture, offlineInstallation, offlineNotes } from '../features/support/offline.ts';
+import { FakePeopleSource } from '../features/support/people-source.ts';
+import { memoryPeopleStore } from '../adapters/people-memory.ts';
+import { peopleCommands, peopleProfiles } from '../application/people.ts';
+import { isPersonNotePath } from '../core/relationships.ts';
+import { pathKey } from '../core/path-key.ts';
 
 type Call = { pluginId: string; method: string; input: any };
 /** Every call that writes to the vault, as GTD's write admission counts them. */
@@ -414,4 +419,33 @@ test('while a People note Obsidian cannot read waits, GTD writes no note, keeps 
     const relationships = await installation.tool('gtd_list_relationships', { kind: 'project', source: fx.source, id: fx.project });
     assert.deepEqual(relationships.relationships.map((row: any) => [row.name, row.role]), [['Alex Example', 'Painter']]);
   } finally { Date.now = realNow; }
+});
+
+/**
+ * The profile check's own reads of a People note the listing marks unreadable, for a person whose photo could not be
+ * opened: that person is read whole at each version check, with no version read, unless the note is marked (Plan 073).
+ */
+test('a People note the listing marks unreadable is not read by the profile check, for a person whose photo could not be opened too, and its copy is kept', async () => {
+  const path = 'People/Alex Example.md';
+  const run = async (marked: boolean) => {
+    const { store } = memoryPeopleStore();
+    const people = peopleCommands(store, { isPerson: (note: string) => isPersonNotePath(note, 'People'), key: pathKey }, () => 'person-' + randomUUID());
+    const marks = new Set<string>();
+    const profiles = peopleProfiles(store, people, Date.now, note => marks.has(note));
+    const source = new FakePeopleSource();
+    source.notes.set(path, { organization: 'Example Works', bio: 'Grows tomatoes.', photo: 'unavailable' });
+    await profiles.refresh(source, AbortSignal.timeout(5000), true);
+    const id = store.everyone()[0]!.id;
+    // The note's properties break: Obsidian reads it as one with none, and its listing marks it when `marked`.
+    source.notes.set(path, { photo: 'unavailable' });
+    if (marked) marks.add(path);
+    const reads = source.profileReads.length, versions = source.versionChecks;
+    for (let i = 0; i < 3; i++) await profiles.refresh(source, AbortSignal.timeout(5000), true);
+    const copy = store.profile(id, false)!;
+    return { reads: source.profileReads.length - reads, versions: source.versionChecks - versions, organization: copy.organization, bio: copy.bio };
+  };
+  // Marked: nothing is read, and the copy is kept.
+  assert.deepEqual(await run(true), { reads: 0, versions: 0, organization: 'Example Works', bio: 'Grows tomatoes.' });
+  // Unmarked, as recorded in Plan 073: read whole with no version read, and the copy is emptied.
+  assert.deepEqual(await run(false), { reads: 3, versions: 0, organization: null, bio: null });
 });
