@@ -321,14 +321,19 @@ export const cases: Case[] = [
       { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person),
         operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: bytes.toString('base64') }) }, personRead()] })),
   // A People note whose properties Obsidian cannot read (Plan 073): the version read is refused, the profile read gives no
-  // properties but the photo the note embeds, and neither save writes anything, the photo's attachment included.
+  // properties but the photo the note embeds, and neither save writes anything, the photo's attachment included, whether or
+  // not the save names the note's version.
   ...([['unreadable', `---\nbroken: [one\nname: Alex Example\norganization: Example Works\n---\n\n## Bio\n\nGrows tomatoes.\n`],
     ['unreadable-with-photo', `---\nbroken: [one\nname: Alex Example\n---\n\n## Bio\n\nGrows tomatoes.\n\n## Photo\n<!-- GTD person avatar -->\n![Avatar](<./avatar-${sha(png)}.png>)\n`]] as const)
     .map(([name, text]) => ({ id: `person-${name}`, files: { [person]: text, ...name.endsWith('photo') && { [`People/avatar-${sha(png)}.png`]: png } },
       steps: [evidence(person), checked(person), personRead(),
         { call: 'savePersonBio', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person), operationId: c.op('bio'), bio: 'Keeps bees.' }) },
         { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person),
-          operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: png.toString('base64'), source: 'https://example.com/alex' }) }] })),
+          operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: png.toString('base64'), source: 'https://example.com/alex' }) },
+        // With a version the note no longer has: Obsidian checks the properties first.
+        { call: 'savePersonBio', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: 'f'.repeat(64), operationId: c.op('bio-stale'), bio: 'Keeps bees.' }) },
+        { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: 'f'.repeat(64),
+          operationId: c.op('avatar-stale'), attachmentOperationId: c.op('attachment-stale'), base64: png.toString('base64') }) }] })),
   { id: 'person-save-avatar-not-an-image', files: { [person]: '---\nname: Alex Example\n---\n' }, steps: [
     { call: 'savePersonAvatar', input: async (c: Context) => ({ vaultId, root: '', path: person, expectedHash: await c.hash(person),
       operationId: c.op('avatar'), attachmentOperationId: c.op('attachment'), base64: Buffer.from('not an image at all').toString('base64') }) }] },

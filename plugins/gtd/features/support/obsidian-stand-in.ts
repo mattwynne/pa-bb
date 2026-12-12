@@ -249,10 +249,11 @@ async function answerOrRefuse(vault: StandInVault, method: string, input: any): 
       vault.personWrites.push({ method, path: input.path, expectedHash: input.expectedHash, photoSha: sha(bytes), sourceSha: input.source ? sha(input.source) : null,
         outcome: changed || !image || unreadable ? 'not_saved' : 'saved_locally_pending_sync' });
       if (!image) return { ...ids, outcome: 'not_saved', reason: 'invalid_image' };
-      if (changed) return { ...ids, outcome: 'not_saved', reason: 'changed' };
       const file = `avatar-${sha(bytes)}.${image.ext}`;
       const attachmentPath = path.replace(/[^/]*$/, file);
-      if (unreadable) return { ...ids, outcome: 'not_saved', reason: 'invalid_section', attachmentPath };
+      // The Obsidian plugin checks the properties before the note's version.
+      if (unreadable && !conflicted) return { ...ids, outcome: 'not_saved', reason: 'invalid_section', attachmentPath };
+      if (changed) return { ...ids, outcome: 'not_saved', reason: 'changed' };
       vault.writes.push(method);
       vault.attachments.set(attachmentPath, bytes);
       vault.notes.set(path, avatarEdit(note, file, input.source));
