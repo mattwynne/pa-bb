@@ -70,6 +70,8 @@ export const bioSaved = z.object({
   outcome: z.enum(['saved_locally_pending_sync', 'not_saved', 'uncertain']),
   reason: z.enum(['changed', 'expired', 'invalid_section', 'busy', 'unavailable']).optional(),
 }).strict();
+/** The bio review form: the text to review, its sources, and, once a save was not saved, its answer. */
+export const bioReviewForm = bioReview.extend({ notSaved: bioSaved.optional() }).strict();
 export const photoCandidate = z.object({
   id: uuid, provider: z.enum(['profile', 'gravatar', 'brave']), label: z.string().max(200),
   thumbnail: z.union([z.object({ url: pageUrl }), z.object({ mime: imageMime, base64: imageBase64 })]),

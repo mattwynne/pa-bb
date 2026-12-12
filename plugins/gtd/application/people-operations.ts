@@ -1,5 +1,5 @@
 import { GtdError, GtdStopping, safeError, TimeLimitReached } from '../domain/errors.ts';
-import { bioAffiliation } from '../domain/people.ts';
+import { bioAffiliation, bioRetryable } from '../domain/people.ts';
 import { photoMime, type PeopleCommands, type PeopleProfiles, type PersonEntry, type PhotoMime, type Profile, type RoleChange } from './people.ts';
 
 type Ref = { source: string; id: string };
@@ -268,8 +268,17 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
         : { ...ids, outcome: 'not_saved' as const, reason: 'unavailable' as const };
     }
   });
-  /** Drafts this GTD made, by ID, for the note version they were researched from; each is valid for 15 minutes and saved once. */
+  /**
+   * Drafts this GTD made, by ID, for the note version they were researched from; each is valid for 15 minutes. A save takes
+   * its draft out while it is sent; an answer that the same draft may save again puts it back for another 15 minutes.
+   */
   const bioDrafts = new Map<string, { source: string; id: string; version: string; expires: number }>();
+  /** Keep a draft as the newest, for 15 minutes from now; GTD keeps at most 64. */
+  const keepDraft = (draftId: string, draft: Ref & { version: string }) => {
+    bioDrafts.delete(draftId);
+    if (bioDrafts.size >= 64) bioDrafts.delete(bioDrafts.keys().next().value!);
+    bioDrafts.set(draftId, { source: draft.source, id: draft.id, version: draft.version, expires: ports.now() + 15 * 60_000 });
+  };
   /**
    * Research a bio from the note's public details. Only public links leave GTD, and a draft citing any other page is refused.
    * Once GTD is shutting down nothing is asked, and the answer says so.
@@ -286,8 +295,7 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
       if (result.outcome === 'insufficient_evidence') return result;
       if (!result.sources.every(source => ports.citable(source.url))) throw new Error('invalid sources');
       const draftId = ports.newId();
-      if (bioDrafts.size >= 64) bioDrafts.delete(bioDrafts.keys().next().value!);
-      bioDrafts.set(draftId, { ...ref, version: profile.version, expires: ports.now() + 15 * 60_000 });
+      keepDraft(draftId, { ...ref, version: profile.version });
       return { ...result, draftId };
     } catch (error) {
       if (ports.writes.closing() || ports.writes.lifetime.aborted) return { outcome: 'shutting_down' as const };
@@ -300,28 +308,45 @@ export function peopleOperations<C extends PersonConfig>(ports: PeoplePorts<C>) 
     const draft = await drafting(ref, signal);
     return draft.outcome === 'shutting_down' ? { outcome: 'unavailable' as const } : draft;
   };
-  /** Save a reviewed draft into the note it was researched from, then copy the note. Uncertain once Obsidian was asked and did not confirm. */
+  /**
+   * Save a reviewed draft into the note it was researched from, then copy the note. Uncertain once Obsidian was asked and did
+   * not confirm. Every save sends the version the draft was researched from, so a save after one that reached the note is
+   * refused as changed. A draft whose save was not saved, where saving it again may work, is kept for another 15 minutes.
+   */
   const saveBio = (input: BioSave, signal: AbortSignal) => ports.writes.withWrite(async () => {
     const { operationId } = input;
-    const draft = bioDrafts.get(input.draftId);
     const notSaved = (reason: 'expired' | 'changed' | 'unavailable') => ({ operationId, outcome: 'not_saved' as const, reason });
-    let dispatched = false;
+    /** The draft, while it is valid for this person. */
+    const valid = () => {
+      const draft = bioDrafts.get(input.draftId);
+      return draft && draft.expires > ports.now() && draft.source === input.source && draft.id === input.id ? draft : undefined;
+    };
+    let taken: ReturnType<typeof valid>, dispatched = false;
+    const answer = <T extends { outcome: string; reason?: string }>(result: T) => {
+      if (taken && bioRetryable(result)) keepDraft(input.draftId, taken);
+      return result;
+    };
     try {
       const config = await ports.settings();
       const located = target(input, config);
-      if (!draft || draft.expires <= ports.now() || draft.source !== input.source || draft.id !== input.id) return notSaved('expired');
+      // Taken out while this save is out, so a second save of the same draft at the same time is expired.
+      taken = valid();
+      if (!taken) return notSaved('expired');
       bioDrafts.delete(input.draftId);
       // The note resolved with today's settings, for the draft's source and reference, is the one it was drafted from.
       if (signal.aborted) return notSaved('changed');
       dispatched = true;
-      const result = await ports.notes.saveBio({ ...located, expectedHash: draft.version, operationId, bio: input.text }, signal);
+      const result = await ports.notes.saveBio({ ...located, expectedHash: taken.version, operationId, bio: input.text }, signal);
       if (result.operationId !== operationId) throw new Error('receipt');
       if (result.outcome === 'saved_locally_pending_sync') await recopy(input, located.path, config, { bio: input.text });
       else if (result.reason === 'changed') await recopy(input, located.path, config);
-      return result;
+      return answer(result);
     } catch (error) {
       if (!(error instanceof TimeLimitReached)) ports.warn(`GTD person_bio_save ${dispatched ? 'uncertain' : 'unavailable'}`);
-      return dispatched ? { operationId, outcome: 'uncertain' as const } : notSaved('unavailable');
+      if (dispatched) return { operationId, outcome: 'uncertain' as const };
+      // Not sent: a draft still valid may be saved again.
+      taken ??= valid();
+      return answer(notSaved('unavailable'));
     }
   });
   /**

@@ -1,43 +1,72 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { PluginPendingInteractionProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
-import { bioReview, bioText } from './person-contract.ts';
+import { bioRetryable } from './domain/people.ts';
+import { bioReviewForm, bioText, type bioSaved } from './person-contract.ts';
 
-type Draft = z.infer<typeof bioReview>;
+type Draft = Pick<z.infer<typeof bioReviewForm>, 'text' | 'sources'>;
+type Saved = z.infer<typeof bioSaved>;
 
-export function BioForm({ draft, onSave, onCancel }: {
-  draft: Draft; onSave: (text: string) => Promise<void>; onCancel: () => void;
+const kept = ' Your text is still here to copy.';
+/** What a bio save answered, in the owner's words; a save not saved keeps his text, to save again or to copy. */
+export function bioSaveWords(saved: Saved) {
+  if (saved.outcome === 'saved_locally_pending_sync') return 'Bio saved in Obsidian.';
+  if (saved.outcome === 'uncertain') return `Save unconfirmed. Check Obsidian receipt ${saved.operationId}.` + kept;
+  switch (saved.reason) {
+    case 'changed': return 'The People note changed. Draft a new bio to review the current note.' + kept;
+    case 'expired': return 'This draft expired. Draft a new bio.' + kept;
+    case 'busy': return 'Obsidian is busy, so the bio was not saved. Save it again in a moment.';
+    case 'invalid_section': return 'Could not fit the bio into the People note. Take any heading or code block out of the bio, then save again. ' +
+      'If the note\'s own formatting is wrong, correct it in Obsidian and draft a new bio.';
+    default: return 'Could not save the bio. Check the People note in Obsidian, then save again.';
+  }
+}
+
+/**
+ * The bio review: his text, the sources, and what the last save answered. Where saving again may work, Save bio is
+ * offered again with his text as he left it; otherwise the text is read-only, to copy, and the form only closes.
+ */
+export function BioForm({ draft, notSaved, onSave, onCancel }: {
+  draft: Draft; notSaved?: Saved; onSave: (text: string) => Promise<void>; onCancel: () => void;
 }) {
   const [text, setText] = useState(draft.text);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(false);
+  const [answered, setAnswered] = useState(0);
   const editor = useRef<HTMLTextAreaElement>(null);
+  const save = useRef<HTMLButtonElement>(null);
+  const sending = useRef(false);
+  const locked = !!notSaved && !bioRetryable(notSaved);
   useEffect(() => { editor.current?.focus(); }, []);
+  // After a save not saved: Save bio again where it is offered, otherwise his text, to copy.
+  useEffect(() => { if (answered) (locked ? editor : save).current?.focus(); }, [answered]);
   const approved = bioText.safeParse(text).data;
 
   return <form className="gtd-person-form gtd-bio-form" onSubmit={async event => {
     event.preventDefault();
-    if (!approved || saving) return;
+    if (!approved || locked || sending.current) return;
+    sending.current = true;
     setSaving(true); setError(false);
     try { await onSave(approved); }
     catch { setError(true); }
-    finally { setSaving(false); }
+    finally { sending.current = false; setSaving(false); setAnswered(value => value + 1); }
   }}>
-    <label>Bio draft<textarea ref={editor} value={text} maxLength={600} rows={4} disabled={saving}
+    <label>Bio draft<textarea ref={editor} value={text} maxLength={600} rows={4} disabled={saving} readOnly={locked}
       onChange={event => setText(event.target.value)} /></label>
     <div>Sources<ul>{draft.sources.map((source, index) => <li key={index}>
       <a href={source.url} target="_blank" rel="noreferrer">{source.title} · {new URL(source.url).hostname}</a>
     </li>)}</ul></div>
     <div className="gtd-bio-actions">
-      <button type="submit" disabled={saving || !approved}>{saving ? 'Saving…' : 'Save bio'}</button>
-      <button type="button" disabled={saving} onClick={onCancel}>Cancel</button>
+      {!locked && <button type="submit" ref={save} disabled={saving || !approved}>{saving ? 'Saving…' : 'Save bio'}</button>}
+      <button type="button" disabled={saving} onClick={onCancel}>{locked ? 'Close' : 'Cancel'}</button>
     </div>
+    <p role="status">{!saving && notSaved ? bioSaveWords(notSaved) : ''}</p>
     {error && <p role="alert">Could not confirm submission. Check the People note before trying again.</p>}
   </form>;
 }
 
 export function BioInteraction({ interaction, submit, cancel }: PluginPendingInteractionProps) {
-  const draft = bioReview.safeParse(interaction.payload).data;
-  if (!draft) return <div><p role="alert">Could not open the bio draft.</p><button type="button" onClick={() => void cancel()}>Close</button></div>;
-  return <BioForm key={interaction.id} draft={draft} onSave={submit} onCancel={() => void cancel()} />;
+  const form = bioReviewForm.safeParse(interaction.payload).data;
+  if (!form) return <div><p role="alert">Could not open the bio draft.</p><button type="button" onClick={() => void cancel()}>Close</button></div>;
+  return <BioForm key={interaction.id} draft={form} notSaved={form.notSaved} onSave={submit} onCancel={() => void cancel()} />;
 }

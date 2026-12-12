@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { fireEvent, cleanup, within } from '@testing-library/react';
+import { act, fireEvent, cleanup, within } from '@testing-library/react';
 import { loadPluginApp, renderSlot } from '@get-bb/plugin-sdk/testing/app';
 import { areasIndex, panelHref, readRoute, recordDestination, type Destination } from '../app-routes.ts';
 const app = await loadPluginApp(() => import('../app.tsx'));
@@ -659,4 +659,113 @@ test('a long Archived list shows its newest 40 first and reveals older ones 40 a
   expect(document.activeElement?.textContent).toBe('Old 10');
   expect(lookups).toBe(0);
   slot.lifecycle.unmount();
+});
+
+// ---- The bio form on the person page, and the tool's review form, after a save that was not saved (Plan 072) ----
+const bioPerson = { source: 'one', id: 'person-1' };
+const bioDraftId = '11111111-1111-4111-8111-111111111111';
+const bioSources = [{ title: 'Board', url: 'https://example.org/a' }];
+/** His edits, with a space at the end he typed: the form keeps them as typed and saves them trimmed. */
+const typed = 'My edited synthetic bio. ';
+type BioReply = (input: { operationId: string; text: string; draftId: string }) => unknown;
+/** The person page with a draft open and his text typed in; `replies` answer each save in turn. */
+async function bioPage(replies: BioReply[]) {
+  const saves: { operationId: string; text: string; draftId: string }[] = [];
+  const pending: (() => void)[] = [];
+  const panel = app.navPanels.find(p => p.path === 'people')!;
+  const slot = renderSlot(panel, { subPath: recordDestination('people', bioPerson.source, bioPerson.id).subPath ?? '' }, { rpc: {
+    readPerson: async () => ({ name: 'Avery Example', initials: 'AE', version: 'a'.repeat(64), avatar: null, href: '/x', bio: 'Old bio.' }),
+    readPersonPortrait: async () => null,
+    listPersonRelationships: async () => ({ relationships: [] }),
+    draftPersonBio: async () => ({ outcome: 'draft', draftId: bioDraftId, text: 'A synthetic draft.', sources: bioSources }),
+    savePersonBio: async (input: any) => { saves.push(input); return replies[saves.length - 1]!(input); },
+  } as any });
+  fireEvent.click(await slot.findByRole('button', { name: 'Draft bio' }));
+  const editor = await slot.findByRole('textbox', { name: 'Bio draft' }) as HTMLTextAreaElement;
+  fireEvent.change(editor, { target: { value: typed } });
+  return { slot, saves, editor, pending };
+}
+const settle = () => act(async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setTimeout(resolve, 5)); });
+const bioAnswer = (outcome: string, reason?: string): BioReply => input => ({ operationId: input.operationId, outcome, ...(reason && { reason }) });
+/** What the open form shows: his text, whether Save bio is offered, what Close or Cancel reads, the status words and the focus. */
+function bioShown(slot: ReturnType<typeof renderSlot>) {
+  const editor = slot.queryByRole('textbox', { name: 'Bio draft' }) as HTMLTextAreaElement | null;
+  const save = slot.queryByRole('button', { name: 'Save bio' });
+  return { text: editor?.value ?? null, readOnly: editor?.readOnly ?? null, save: !!save,
+    dismiss: slot.queryByRole('button', { name: 'Close' }) ? 'Close' : slot.queryByRole('button', { name: 'Cancel' }) ? 'Cancel' : null,
+    status: slot.queryAllByRole('status').map(s => s.textContent).filter(Boolean),
+    focus: document.activeElement === editor ? 'text' : document.activeElement === save ? 'save' : document.activeElement?.textContent ?? 'none' };
+}
+
+for (const [reason, words] of [
+  ['busy', 'Obsidian is busy, so the bio was not saved. Save it again in a moment.'],
+  ['unavailable', 'Could not save the bio. Check the People note in Obsidian, then save again.'],
+  [undefined, 'Could not save the bio. Check the People note in Obsidian, then save again.'],
+  ['invalid_section', 'Could not fit the bio into the People note. Take any heading or code block out of the bio, then save again. If the note\'s own formatting is wrong, correct it in Obsidian and draft a new bio.'],
+] as const) test(`a bio save not saved (${reason ?? 'no reason'}) keeps his text as typed, says to save again, and saving again sends the same draft and text`, async () => {
+  const { slot, saves } = await bioPage([bioAnswer('not_saved', reason), bioAnswer('saved_locally_pending_sync')]);
+  fireEvent.click(slot.getByRole('button', { name: 'Save bio' }));
+  await settle();
+  expect(bioShown(slot)).toEqual({ text: typed, readOnly: false, save: true, dismiss: 'Cancel', status: [words], focus: 'save' });
+  fireEvent.click(slot.getByRole('button', { name: 'Save bio' }));
+  await settle();
+  expect(saves.map(({ draftId, text }) => [draftId, text])).toEqual([[bioDraftId, typed.trim()], [bioDraftId, typed.trim()]]);
+  expect(saves[0]!.operationId).not.toBe(saves[1]!.operationId);
+  expect(slot.queryByRole('textbox', { name: 'Bio draft' })).toBeNull();
+  expect(slot.getByRole('status').textContent).toBe('Bio saved in Obsidian.');
+});
+
+for (const [reason, words] of [
+  ['changed', 'The People note changed. Draft a new bio to review the current note. Your text is still here to copy.'],
+  ['expired', 'This draft expired. Draft a new bio. Your text is still here to copy.'],
+] as const) test(`a bio save answered ${reason} keeps his text read-only to copy, offers no save, and Close returns to Draft bio`, async () => {
+  const { slot, saves } = await bioPage([bioAnswer('not_saved', reason)]);
+  fireEvent.click(slot.getByRole('button', { name: 'Save bio' }));
+  await settle();
+  expect(bioShown(slot)).toEqual({ text: typed, readOnly: true, save: false, dismiss: 'Close', status: [words], focus: 'text' });
+  // A submit from the keyboard in the read-only box sends nothing.
+  fireEvent.submit(slot.getByRole('textbox', { name: 'Bio draft' }).closest('form')!);
+  await settle();
+  expect(saves).toHaveLength(1);
+  fireEvent.click(slot.getByRole('button', { name: 'Close' }));
+  await settle();
+  expect(slot.queryByRole('textbox', { name: 'Bio draft' })).toBeNull();
+  expect(document.activeElement).toBe(slot.getByRole('button', { name: 'Draft bio' }));
+  expect(slot.queryAllByRole('status').map(s => s.textContent)).toEqual([]);
+});
+
+for (const [name, reply] of [['uncertain', bioAnswer('uncertain')], ['a thrown call', (() => { throw new Error('synthetic'); }) as BioReply]] as const)
+  test(`an unconfirmed bio save (${name}) keeps his text read-only, offers no save, and holds Draft bio after Close`, async () => {
+    const { slot, saves } = await bioPage([reply]);
+    fireEvent.click(slot.getByRole('button', { name: 'Save bio' }));
+    await settle();
+    const receipt = `Save unconfirmed. Check Obsidian receipt ${saves[0]!.operationId}.`;
+    expect(bioShown(slot)).toEqual({ text: typed, readOnly: true, save: false, dismiss: 'Close', status: [receipt + ' Your text is still here to copy.'], focus: 'text' });
+    fireEvent.click(slot.getByRole('button', { name: 'Close' }));
+    await settle();
+    expect((slot.getByRole('button', { name: 'Draft bio' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(slot.getByRole('status').textContent).toBe(receipt);
+  });
+
+test('a saved bio closes the form and says so, as before', async () => {
+  const { slot, saves } = await bioPage([bioAnswer('saved_locally_pending_sync')]);
+  fireEvent.click(slot.getByRole('button', { name: 'Save bio' }));
+  await settle();
+  expect(saves.map(save => save.text)).toEqual([typed.trim()]);
+  expect(slot.queryByRole('textbox', { name: 'Bio draft' })).toBeNull();
+  expect(slot.getByRole('status').textContent).toBe('Bio saved in Obsidian.');
+});
+
+test('Save bio pressed twice quickly while the first save is out sends one save', async () => {
+  let answer!: () => void;
+  const { slot, saves } = await bioPage([input => new Promise(resolve => { answer = () => resolve(bioAnswer('not_saved', 'busy')(input)); })]);
+  const form = slot.getByRole('textbox', { name: 'Bio draft' }).closest('form')!;
+  fireEvent.submit(form);
+  fireEvent.submit(form);
+  fireEvent.click(slot.getByRole('button', { name: /Sav/ }));
+  await settle();
+  expect(saves).toHaveLength(1);
+  answer();
+  await settle();
+  expect(bioShown(slot).save).toBe(true);
 });

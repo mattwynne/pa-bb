@@ -519,15 +519,18 @@ test('saving a bio: saved, changed underneath, expired, refused, busy, uncertain
     out.obsidian = call => call.method === 'savePersonBio' ? reply : undefined;
     assert.deepEqual(await save(draftId, n), logged({ operationId: op(n), outcome: 'uncertain' }, 'warn GTD person_bio_save uncertain'));
   }
-  // Obsidian is busy: not saved, an answer like any other, sent once; GTD does not send it again, and the draft is used up (Plan 071).
+  // Obsidian is busy: not saved, an answer like any other, sent once; GTD does not send it again (Plan 071). The same draft
+  // saves when he saves it again, with a new operation and the version it was drafted from (Plan 072).
   draftId = await draft();
   out.clear();
   out.obsidian = call => call.method === 'savePersonBio' ? { operationId: call.input.operationId, outcome: 'not_saved', reason: 'busy' } : undefined;
   assert.deepEqual(await save(draftId, 15), quiet({ operationId: op(15), outcome: 'not_saved', reason: 'busy' }));
   assert.deepEqual(out.made().map(([method]) => method), ['savePersonBio']);
-  assert.deepEqual(await save(draftId, 16), quiet({ operationId: op(16), outcome: 'not_saved', reason: 'expired' }));
-  assert.deepEqual(out.made().map(([method]) => method), ['savePersonBio']);
   out.obsidian = undefined;
+  const drafted = sha(d.installation.notes.get(avery)!);
+  assert.deepEqual(await save(draftId, 16, 'His synthetic bio, saved again.'), quiet({ operationId: op(16), outcome: 'saved_locally_pending_sync' }));
+  assert.deepEqual(out.made().filter(([method]) => method === 'savePersonBio').map(([, input]) => [input.operationId, input.expectedHash, input.bio]),
+    [[op(15), drafted, 'A synthetic bio.'], [op(16), drafted, 'His synthetic bio, saved again.']]);
   // The vault setting changed since the draft: the note is no longer the vault's, so unavailable, without asking Obsidian.
   draftId = await draft();
   await d.installation.host.harness.behavior.setSettings({ vaultId: '__none__' });
@@ -535,6 +538,93 @@ test('saving a bio: saved, changed underneath, expired, refused, busy, uncertain
   assert.deepEqual(await save(draftId, 14), logged({ operationId: op(14), outcome: 'not_saved', reason: 'unavailable' }, 'warn GTD person_bio_save unavailable'));
   assert.deepEqual(out.made(), []);
   assert.doesNotMatch(JSON.stringify(d.installation.host.harness.inspection.logEntries), /PRIVATE_|Avery|synthetic bio/);
+});
+
+test('a bio save not saved where saving again may work keeps its draft for 15 minutes from that answer; any other answer forgets it (Plan 072)', async t => {
+  const { d, out, id } = await people(t);
+  const A = { source, id: id(avery) };
+  out.research = async () => ({ outcome: 'draft', text: 'A synthetic draft.', sources: [{ title: 'Board', url: 'https://example.org/profile/avery' }] });
+  const draft = async () => (await d.rpc('draftPersonBio', A)).draftId as string;
+  const save = async (draftId: string, text = 'A synthetic bio.') =>
+    (await d.rpc('savePersonBio', { ...A, draftId, text, operationId: randomUUID() })) as { outcome: string; reason?: string };
+  const refuse = (reply: object | Error) => { out.obsidian = call => call.method === 'savePersonBio' ? reply instanceof Error ? reply : { operationId: call.input.operationId, ...reply } : undefined; };
+  const sent = () => out.made().filter(([method]) => method === 'savePersonBio').length;
+  let now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const later = (minutes: number) => { now += minutes * 60_000; t.mock.timers.setTime(now); };
+  // Each answer where saving again may work: the same draft is sent again, 14 minutes after the answer, though 28 after drafting.
+  for (const reply of [{ outcome: 'not_saved', reason: 'busy' }, { outcome: 'not_saved', reason: 'invalid_section' }, { outcome: 'not_saved' }]) {
+    const draftId = await draft();
+    later(14);
+    out.clear();
+    refuse(reply);
+    assert.deepEqual(await save(draftId), { operationId: (out.calls[0]!.input as any).operationId, ...reply });
+    out.obsidian = undefined;
+    later(14);
+    assert.equal((await save(draftId, 'His synthetic bio.')).outcome, 'saved_locally_pending_sync', JSON.stringify(reply));
+    assert.equal(sent(), 2);
+    // Saved: the draft is forgotten.
+    assert.equal((await save(draftId)).reason, 'expired');
+    assert.equal(sent(), 2);
+  }
+  // Not sent by GTD (the vault setting changed): the draft is kept, and saves once the setting is back.
+  let draftId = await draft();
+  later(14);
+  await d.installation.host.harness.behavior.setSettings({ vaultId: '__none__' });
+  assert.equal((await save(draftId)).reason, 'unavailable');
+  await d.installation.host.harness.behavior.setSettings({ vaultId: 'vault' });
+  later(14);
+  out.clear();
+  assert.equal((await save(draftId)).outcome, 'saved_locally_pending_sync');
+  // 15 minutes after the answer, it has expired, and is not sent.
+  draftId = await draft();
+  refuse({ outcome: 'not_saved', reason: 'busy' });
+  await save(draftId);
+  out.obsidian = undefined;
+  later(15);
+  out.clear();
+  assert.equal((await save(draftId)).reason, 'expired');
+  assert.equal(sent(), 0);
+  // An expired draft is not brought back by a save that could not be sent.
+  draftId = await draft();
+  later(15);
+  await d.installation.host.harness.behavior.setSettings({ vaultId: '__none__' });
+  assert.equal((await save(draftId)).reason, 'unavailable');
+  await d.installation.host.harness.behavior.setSettings({ vaultId: 'vault' });
+  assert.equal((await save(draftId)).reason, 'expired');
+  // Changed, uncertain, a throw after sending: forgotten, and the next save is not sent.
+  for (const reply of [{ outcome: 'not_saved', reason: 'changed' }, { outcome: 'uncertain' }, new Error('Synthetic failure')]) {
+    draftId = await draft();
+    refuse(reply);
+    await save(draftId);
+    out.obsidian = undefined;
+    out.clear();
+    assert.equal((await save(draftId)).reason, 'expired', String(reply instanceof Error ? 'thrown' : JSON.stringify(reply)));
+    assert.equal(sent(), 0);
+  }
+  d.logs();
+});
+
+test('a save after one that reached the note is refused as changed and writes nothing: every save carries the drafted version (Plan 072)', async t => {
+  const { d, out, id } = await people(t);
+  const A = { source, id: id(avery) };
+  out.research = async () => ({ outcome: 'draft', text: 'A synthetic draft.', sources: [{ title: 'Board', url: 'https://example.org/profile/avery' }] });
+  const { draftId } = await d.rpc('draftPersonBio', A);
+  // A form the Obsidian contract does not allow: the first save is written, yet answered busy.
+  out.obsidian = call => {
+    if (call.method !== 'savePersonBio') return undefined;
+    out.obsidian = undefined;
+    return standIn(out.vault, call.method, call.input).then(() => ({ operationId: call.input.operationId, outcome: 'not_saved', reason: 'busy' }));
+  };
+  d.installation.personWrites.length = 0;
+  assert.equal((await d.rpc('savePersonBio', { ...A, draftId, text: 'A synthetic bio.', operationId: randomUUID() })).reason, 'busy');
+  const written = d.installation.notes.get(avery);
+  // He saves again: the same version goes with it, and the stand-in, as the Obsidian plugin does, refuses it.
+  assert.equal((await d.rpc('savePersonBio', { ...A, draftId, text: 'A synthetic bio.', operationId: randomUUID() })).reason, 'changed');
+  assert.equal(d.installation.notes.get(avery), written);
+  assert.deepEqual(d.installation.personWrites.map(write => [write.method, write.outcome]),
+    [['savePersonBio', 'saved_locally_pending_sync'], ['savePersonBio', 'not_saved']]);
+  d.logs();
 });
 
 test('the bio tool drafts, asks the owner, saves, and forgets the draft on every path', held, async t => {
@@ -999,7 +1089,6 @@ test('a bio draft or photo search while GTD shuts down leaves GTD\'s copy of the
   out.research = async () => ({ outcome: 'draft', text: 'A synthetic draft.', sources: [{ title: 'Board', url: 'https://example.org/profile/avery' }] });
   // Both read the note, and Obsidian's answers arrive just as GTD has begun to shut down.
   out.hold('readPerson');
-  out.answerAfterAbort = true;
   const search = answer(d, d.tool('gtd_lookup_person_avatar', { ...A, organization: '' }));
   const draft = answer(d, d.tool('gtd_draft_person_bio', A));
   for (let tries = 0; tries < 200 && out.calls.filter(call => call.method === 'readPerson').length < 2; tries++) await setImmediate();

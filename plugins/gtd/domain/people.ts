@@ -12,3 +12,10 @@ export function bioAffiliation(bio: string | undefined) {
   const namedEmployer = /\b(?:works at|founded|leads|(?:director|partner|professor|researcher|founder|CEO) (?:of|at)) (?:the )?([\p{Lu}][\p{L}’'-]*(?: [\p{Lu}][\p{L}’'-]*){0,5})(?![\p{L}’'-])/u.exec(text)?.[1];
   if (namedEmployer && namedEmployer.length <= 120) return namedEmployer;
 }
+
+/**
+ * A bio save not saved that the same draft may make again: nothing was written and the note is as it was drafted from. A
+ * changed note or an expired draft can never be saved, and an unconfirmed save is not offered again.
+ */
+export const bioRetryable = (saved: { outcome: string; reason?: string }) =>
+  saved.outcome === 'not_saved' && saved.reason !== 'changed' && saved.reason !== 'expired';

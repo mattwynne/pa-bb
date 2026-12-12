@@ -5,18 +5,19 @@ import type { z } from 'zod';
 import { peopleIndex, readRoute, recordDestination } from './app-routes.ts';
 import { rpcContract } from './contract.ts';
 import { PanelLink } from './panel-link.tsx';
-import { BioForm } from './person-bio-form.tsx';
+import { BioForm, bioSaveWords } from './person-bio-form.tsx';
 import { GtdTabs } from './gtd-tabs.tsx';
 import { imageUrl, PersonAvatar, PersonLink } from './person-link.tsx';
 import { obsidianNoteActions, RowActions } from './row-actions.tsx';
 import { FilterControls, FilterOption } from './filter-controls.tsx';
 import { importWaitingMessage } from './app.tsx';
 import type { Area } from './core/model.ts';
-import { imageBytes, pageUrl, type avatarResults, type avatarSave, type personPage, type personReference } from './person-contract.ts';
+import { imageBytes, pageUrl, type avatarResults, type avatarSave, type bioSaved, type personPage, type personReference } from './person-contract.ts';
 
 type Page = z.infer<typeof personPage>;
 type Results = z.infer<typeof avatarResults>;
 type Selection = z.infer<typeof avatarSave>['selection'];
+type BioSaved = z.infer<typeof bioSaved>;
 type Draft = Extract<z.infer<typeof rpcContract.draftPersonBio.output>, { outcome: 'draft' }>;
 const formats = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 
@@ -169,6 +170,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
   const [drafting, setDrafting] = useState(false);
   const [bioStatus, setBioStatus] = useState('');
   const [bioUnconfirmed, setBioUnconfirmed] = useState(false);
+  const [bioAnswer, setBioAnswer] = useState<BioSaved>();
   const draftButton = useRef<HTMLButtonElement>(null);
   const [results, setResults] = useState<Results>();
   const [choice, setChoice] = useState<string>();
@@ -191,7 +193,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
   }, [record.source, record.id, revision]);
 
   async function draftBio() {
-    setDrafting(true); setBioStatus('');
+    setDrafting(true); setBioStatus(''); setBioAnswer(undefined);
     try {
       const result = await rpc.call('draftPersonBio', record);
       if (!alive.current) return;
@@ -205,35 +207,25 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
   }
 
   function closeDraft() {
-    setDraft(undefined);
+    // Closing an unconfirmed save keeps its receipt in view, without his text.
+    if (bioAnswer?.outcome === 'uncertain') setBioStatus(`Save unconfirmed. Check Obsidian receipt ${bioAnswer.operationId}.`);
+    setDraft(undefined); setBioAnswer(undefined);
     requestAnimationFrame(() => draftButton.current?.focus());
   }
 
+  /** Save his text from the open draft. A save not saved leaves the form open with his text, to save again or to copy. */
   async function saveBio(text: string) {
     if (!draft || bioUnconfirmed) return;
     const operationId = noteOperationId();
-    try {
-      const result = await rpc.call('savePersonBio', { ...record, draftId: draft.draftId, text, operationId });
-      if (!alive.current) return;
-      if (result.outcome === 'saved_locally_pending_sync') setBioStatus('Bio saved in Obsidian.');
-      else if (result.outcome === 'not_saved') setBioStatus(result.reason === 'changed'
-        ? 'The People note changed. Draft a new bio to review the current note.'
-        : result.reason === 'expired' ? 'This draft expired. Draft a new bio.'
-        : result.reason === 'busy' ? 'Obsidian is busy, so the bio was not saved. Draft it again in a moment.'
-        : 'Could not save the bio. Check the People note in Obsidian, then try again.');
-      else {
-        setBioUnconfirmed(true);
-        setBioStatus(`Save unconfirmed. Check Obsidian receipt ${operationId}.`);
-      }
-    } catch {
-      if (alive.current) {
-        setBioUnconfirmed(true);
-        setBioStatus(`Save unconfirmed. Check Obsidian receipt ${operationId}.`);
-      }
-    }
-    if (alive.current) {
-      closeDraft(); refresh(value => value + 1);
-    }
+    setBioAnswer(undefined);
+    let result: BioSaved;
+    try { result = await rpc.call('savePersonBio', { ...record, draftId: draft.draftId, text, operationId }); }
+    catch { result = { operationId, outcome: 'uncertain' }; }
+    if (!alive.current) return;
+    if (result.outcome === 'uncertain') setBioUnconfirmed(true);
+    if (result.outcome === 'saved_locally_pending_sync') { setBioStatus(bioSaveWords(result)); closeDraft(); }
+    else setBioAnswer(result);
+    refresh(value => value + 1);
   }
 
   async function search() {
@@ -316,7 +308,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
     {openNotice && <p role="status">{openNotice}</p>}
     <div className="gtd-person-bio">
       {page.bio && <p>{page.bio}</p>}
-      {draft ? <BioForm key={draft.draftId} draft={draft} onSave={saveBio} onCancel={closeDraft} />
+      {draft ? <BioForm key={draft.draftId} draft={draft} notSaved={bioAnswer} onSave={saveBio} onCancel={closeDraft} />
         : <button type="button" ref={draftButton} disabled={drafting || bioUnconfirmed} onClick={() => void draftBio()}>Draft bio</button>}
       {(drafting || bioStatus) && <p role="status">{drafting ? 'Researching public sources…' : bioStatus}</p>}
     </div>
