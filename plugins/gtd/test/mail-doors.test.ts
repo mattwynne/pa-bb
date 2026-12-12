@@ -787,7 +787,10 @@ test('an add repeated with a stale version, a snooze whose date passes while its
   now = noon + 24 * 60 * 60_000;
   t.after(() => { now = noon; });
   mail.release();
-  assert.deepEqual(await answer(d, snooze), quiet({ state: 'blocked', reason: 'date_due' }));
+  // The snooze is blocked. The projection of the start and of the add runs on its own turns and may land
+  // meanwhile, as the unsnooze's does below.
+  const snoozed = await answer(d, snooze);
+  assert.deepEqual({ ...snoozed, logs: snoozed.logs.filter(text => !text.includes('GTD projection')) }, quiet({ state: 'blocked', reason: 'date_due' }));
   now = noon;
   // Booking has unread mail, but is returned to Active by hand while the refresh waits: the refresh does not report it.
   mail.calls.length = 0;
