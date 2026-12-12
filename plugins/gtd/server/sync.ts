@@ -202,6 +202,7 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
       }
     }
     unlistedLookedAt = key; unlistedCheckedAt = Date.now();
+    unreadable.conflicts(conflicted);
     if (listings.copyNotes('conflicts', { source: scope.source, folder: '', items: conflicted }))
       log.info(`GTD unlisted_notes looked_at=${paths.length} conflicted=${conflicted.length}`);
   }

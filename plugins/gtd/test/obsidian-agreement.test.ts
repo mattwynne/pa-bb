@@ -100,7 +100,7 @@ describe('GTD\'s stand-in agrees with the Obsidian plugin', () => {
   // enum or literal field, and each optional top-level field left out. Nested fields, null for a nullable field, other
   // booleans and string lengths are not varied; the deliberate checks the variants cannot reach have an example each.
   // GTD's checks accept them all but the deliberate five (Plan 071).
-  it('GTD\'s own checks accept every answer the Obsidian plugin\'s contract allows, but five deliberate ones', () => {
+  it('GTD\'s own checks accept each variant of the answers given that the Obsidian plugin\'s contract allows, but five deliberate ones', () => {
     const refused = new Set<string>(), met = new Set<string>(), metDeliberate = new Set<(typeof deliberate)[number]>();
     for (const { call, input, value } of answers) {
       const contract = rpcContract[call]?.output;

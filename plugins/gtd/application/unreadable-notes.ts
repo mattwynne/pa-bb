@@ -12,18 +12,25 @@ export const propertiesUnreadable = 'properties_unreadable';
  */
 export function unreadableNotes(besideConflict: (path: string) => boolean = () => false) {
   const copies = new Map<HoldOwner, ReadonlySet<string>>();
-  let changes = 0;
+  let changes = 0, conflicted: ReadonlySet<string> = new Set();
+  const differs = (next: ReadonlySet<string>, before: ReadonlySet<string>) => next.size !== before.size || [...next].some(path => !before.has(path));
   // An Area kept as a folder is followed by its folder path, which GTD stores with a trailing slash; it has no note.
   const unreadable = (owner: HoldOwner, path: string | null | undefined) => !!path && !!copies.get(owner)?.has(path);
   return {
     /** Keep the notes a complete listing of the owner's folder found Obsidian cannot read the properties of. */
     listed(owner: HoldOwner, paths: Iterable<string>) {
-      const next = new Set(paths), before = copies.get(owner) ?? new Set<string>();
-      if (next.size !== before.size || [...next].some(path => !before.has(path))) changes++;
+      const next = new Set(paths);
+      if (differs(next, copies.get(owner) ?? new Set())) changes++;
       copies.set(owner, next);
     },
     unreadable,
-    /** Changes whenever the copy does, so a page showing reasons refreshes (Plan 071). */
+    /** The notes a sync conflict holds, as GTD last found them: one found or gone changes the reason shown, as the copy does. */
+    conflicts(paths: Iterable<string>) {
+      const next = new Set(paths);
+      if (differs(next, conflicted)) changes++;
+      conflicted = next;
+    },
+    /** Changes whenever the copy or the conflicts beside its notes do, so a page showing reasons refreshes (Plan 071). */
     revision: () => changes,
     /** The reason GTD shows for what it recorded about the note at `path`: none when it recorded none. */
     reason<R extends string | null | undefined>(owner: HoldOwner, path: string | null | undefined, recorded: R): R | typeof propertiesUnreadable {

@@ -52,7 +52,7 @@ test('a note with a conflict copy beside it keeps what was recorded, as the out-
   assert.equal(notes.reason('project', 'Projects/Active/A.md', 'note_missing'), propertiesUnreadable, 'once the copy has gone');
 });
 
-test('the copy\'s revision moves when, and only when, a complete listing changes it, so an open page refreshes', () => {
+test('the copy\'s revision moves when, and only when, a complete listing changes it or the conflicts beside its notes change, so an open page refreshes', () => {
   const notes = unreadableNotes();
   const at = () => notes.revision();
   const start = at();
@@ -68,6 +68,14 @@ test('the copy\'s revision moves when, and only when, a complete listing changes
   assert.equal(at(), start + 3, 'one note for another');
   notes.listed('project', []);
   assert.equal(at(), start + 4, 'corrected');
+  notes.conflicts([]);
+  assert.equal(at(), start + 4, 'a first conflict check finding none');
+  notes.conflicts(['Projects/Active/A.md']);
+  assert.equal(at(), start + 5, 'a sync conflict found');
+  notes.conflicts(['Projects/Active/A.md']);
+  assert.equal(at(), start + 5, 'the same conflict again');
+  notes.conflicts([]);
+  assert.equal(at(), start + 6, 'the conflict gone');
 });
 
 test('counts by reason are in reason order, as catalog status gave them', () => {
