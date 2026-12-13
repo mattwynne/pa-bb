@@ -522,6 +522,7 @@ try {
         const projects = mode === 'empty' ? [] : [{ id: projectId, title, status: projectStatus, areaId: assignedAreas[0], ...(assignedAreas.length > 1 ? { areaIds: assignedAreas } : {}) }];
         if (mode === 'project-status') projects.push(...statusProjects.map(({ id, title, status }) => ({ id, title, status, areaId: assignedAreas[0] })),
           ...doneReasons.map(project => ({ ...project, areaId: assignedAreas[0] })));
+        if (mode === 'in-step') projects.push({ id: 'project-fence', title: 'Fix the fence', status: 'done' });
         if (extraProject) projects.push(extraProject);
         if (mode === 'area-mail') projects.push(
           { id: 'Projects/Unknown.md', title: 'Unknown mail', status: 'active', areaId: assignedAreas[0] },

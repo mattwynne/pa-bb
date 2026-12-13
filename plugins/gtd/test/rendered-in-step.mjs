@@ -212,6 +212,7 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
   await capture('done-from-notes');
   await page.keyboard.press('Enter');
   await page.waitForURL(base + page64('projects', 'project-fence'));
+  await nav.getByRole('heading', { name: 'Fix the fence', exact: true }).waitFor();
   await tabs.getByRole('link', { name: /^Obsidian/ }).click();
   await page.waitForURL('**/plugins/gtd/obsidian');
 
