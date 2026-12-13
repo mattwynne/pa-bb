@@ -401,7 +401,7 @@ Evidence (data): ${evidence}`,
     if (!value.success) throw new DeckError('This tool belongs to the email’s Inbox Zero conversation.');
     return [value.data.inboxReviewSession, value.data.inboxReviewConversation] as const;
   }
-  tool('inbox_review_plan_ready', 'Mark this email’s Checklist plan ready for approval. First write the ordered steps with todo_write, even for one step or an empty plan. Supply a brief headed by the decision and verified deadline, any short verbatim excerpt, and the archive default. Return any refresh or recheck key provided in the preparation prompt.', planReady,
+  tool('inbox_review_plan_ready', 'Mark this email’s Checklist plan ready for approval. First write the ordered steps with todo_write, even for one step or an empty plan. Supply one short, conversational paragraph starting with who wrote, their organization or role if verified, what happened or why they wrote, and any verified connection to a named GTD project or Area. Explain how related mail fits together and include a verified deadline when it matters. Keep proposed actions in Checklist. Supply the archive default separately and a short verbatim excerpt if helpful. Return any refresh or recheck key provided in the preparation prompt.', planReady,
     async (input, threadId) => deck.ready(threadId, ...await identity(threadId), input), true);
   tool('inbox_review_wait_for_owner', 'In the email thread, record what the owner must decide before you can continue the approved plan. Ask the owner and go idle before any new effect. Clear with an empty object after the owner resolves the question.', z.strictObject({ action: ownerAction.optional() }),
     async ({ action }, threadId) => deck.waitForOwner(threadId, ...await identity(threadId), action), true);
