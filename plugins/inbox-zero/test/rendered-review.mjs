@@ -14,7 +14,7 @@ import { promisify } from 'node:util';
 import { renderedHistory } from './rendered-history.mjs';
 import { renderedHistoryLoading } from './rendered-history-loading.mjs';
 import { renderedHistoryTouch } from './rendered-history-touch.mjs';
-import { reviewViewportAndReturn, reviewQueue } from './rendered-review-interactions.mjs';
+import { reviewAdvice, reviewViewportAndReturn, reviewQueue } from './rendered-review-interactions.mjs';
 import { venue } from './plan-fixture.mjs';
 
 const script = fileURLToPath(import.meta.url);
@@ -142,7 +142,7 @@ async function agent() {
           }
           await tool(bridge, 'todo_write', { todos: list(venueMail ? venue : ownerReply ? [refundStep] : []) });
           await json(bridge, 'inbox_review_plan_ready', {
-            brief: venueMail ? '**Confirm 14 March** for the spring workshop.\n\nThe coordinator followed up separately.' : ownerReply ? refundBrief :
+            brief: venueMail ? '**Confirm 14 March** for the spring workshop.\n\nThe coordinator followed up separately. [See the venue guide](https://example.com/venue).' : ownerReply ? refundBrief :
               newMail ? 'The catering conversation has another message.' : 'Read the venue newsletter.',
             archive: !emailIds.includes('Mnews'), ...(venueMail ? { project: { source: 'synthetic', id: 'project-fixture' } } : {}), excerpt: original.text, ...(refreshId ? { refreshId } : {}), ...(recheckKey ? { recheckKey } : {}),
           });
@@ -632,6 +632,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await currentCard.getByRole('link', { name: 'Workshops', exact: true }).waitFor();
     await currentCard.getByRole('link', { name: 'Spring workshop', exact: true }).waitFor();
     await currentCard.getByText('The coordinator followed up separately.').waitFor();
+    await reviewAdvice({ page, modal, artifacts });
     await screenshot('ready-plan');
     await currentCard.getByText('Read email', { exact: true }).click();
     await currentCard.getByText('Can you confirm 14 March?', { exact: true }).waitFor();

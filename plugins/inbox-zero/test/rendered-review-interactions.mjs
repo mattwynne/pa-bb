@@ -1,6 +1,53 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 
+export async function reviewAdvice({ page, modal, artifacts }) {
+  const advice = modal.locator('.deck-advice');
+  const surfaces = new Set();
+  for (const colorScheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme });
+    for (const [name, width, height] of [['desktop', 1280, 960], ['phone', 390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await page.waitForFunction(dark => document.documentElement.classList.contains('dark') === dark, colorScheme === 'dark');
+      await advice.waitFor();
+      assert.equal(await advice.getByRole('heading').count(), 0);
+      assert.equal(await advice.locator('p').count(), 2);
+      assert.equal(await advice.locator('strong').textContent(), 'Confirm 14 March');
+      assert.equal(await advice.getByRole('link', { name: 'See the venue guide' }).getAttribute('href'), 'https://example.com/venue');
+      const geometry = await advice.evaluate(node => {
+        const style = getComputedStyle(node);
+        const card = getComputedStyle(node.closest('dialog'));
+        const checklist = getComputedStyle(node.closest('dialog').querySelector('.deck-checklist'));
+        const [first, second] = node.querySelectorAll('p');
+        return {
+          edges: [style.borderTop, style.borderRight, style.borderBottom, style.borderLeft],
+          expectedEdge: checklist.borderTop,
+          surface: style.backgroundColor, neutral: checklist.backgroundColor, card: card.backgroundColor,
+          padding: style.padding, radius: style.borderRadius, size: getComputedStyle(first).fontSize,
+          leading: parseFloat(getComputedStyle(first).lineHeight),
+          paragraphGap: second.getBoundingClientRect().top - first.getBoundingClientRect().bottom,
+          linkDecoration: getComputedStyle(second.querySelector('a')).textDecorationLine,
+        };
+      });
+      assert.deepEqual(geometry.edges, Array(4).fill(geometry.expectedEdge));
+      assert.equal(geometry.surface, geometry.neutral);
+      assert.notEqual(geometry.surface, geometry.card);
+      assert.equal(geometry.padding, '12px 14px');
+      assert.equal(geometry.radius, '9px');
+      assert.equal(geometry.size, '13px');
+      assert.ok(Math.abs(geometry.leading - 13 * 1.55) < .1);
+      assert.equal(geometry.paragraphGap, 9);
+      assert.equal(geometry.linkDecoration, 'underline');
+      surfaces.add(geometry.surface);
+      await page.screenshot({ path: join(artifacts, `review-summary-${colorScheme}-${name}.png`) });
+    }
+  }
+  assert.equal(surfaces.size, 2);
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.setViewportSize({ width: 1280, height: 960 });
+  await advice.waitFor();
+}
+
 export async function reviewViewportAndReturn({ page, modal, session, artifacts }) {
   const selector = '.deck-modal-scroll';
   const footer = modal.locator('.deck-modal-actions');
