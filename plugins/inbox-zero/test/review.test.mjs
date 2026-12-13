@@ -284,9 +284,7 @@ test('similar mail in other conversations never holds the archive', async t => {
   f.host.busy = true;
   await f.deck.approve(f.decision(), f.threadId);
   // A busy subject: more than ten similar emails in other conversations appear after approval.
-  const state = f.store.read();
-  state.session.discovery.skim.push(...similar);
-  f.store.save(state);
+  f.control.stray.push(...similar);
   f.host.busy = false;
   await f.until(() => f.email().status === 'done');
   assert.equal(f.email().result.archiveState, 'confirmed');
@@ -356,12 +354,12 @@ test('the owner’s own drafts and sent copies admit the changed thread version;
   assert.equal(calls.at(-1).length, 20);
 });
 
-test('registration retires 005 without replay and preserves legacy paged history', async () => {
+test('registration retires a saved 006 review without replay and preserves legacy paged history', async () => {
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE decision_deck_v1 (id INTEGER PRIMARY KEY, body TEXT NOT NULL); ${historyMigration}`);
   const sessionId = randomUUID();
   db.prepare('INSERT INTO decision_deck_v1 VALUES (1, ?)').run(JSON.stringify({ revision: 2,
-    session: { id: sessionId, phase: 'active', conversations: [{ status: 'applying', apply: { started: true } }] } }));
+    session: { id: sessionId, version: 6, phase: 'active', conversations: [{ status: 'applying', archiveStarted: true }] } }));
   db.prepare('INSERT INTO iz_review_sessions (session, started) VALUES (?, 1)').run(sessionId);
   db.prepare('INSERT INTO iz_review_history (session, body) VALUES (?, ?)').run(sessionId,
     JSON.stringify({ event: 'approval', proposalId: 'legacy-row' }));

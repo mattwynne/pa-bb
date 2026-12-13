@@ -41,7 +41,9 @@ test('Fastmail account churn during preview and the original body read still yie
       case 'Mailbox/get': return reply({ list: ['inbox', 'archive'].map(role => ({
         id: role, role, name: role, parentId: null, myRights: { mayReadItems: true, mayAddItems: true, mayRemoveItems: true },
       })), notFound: [] });
-      case 'Email/query': return reply({ ids: [], total: 0 });
+      case 'Email/query':
+        assert.deepEqual(args.filter, { subject: message.subject });
+        return reply({ ids: [emailId], position: 0, total: 1, queryState: 'stable-search' });
       case 'Thread/get': return reply({ list: [{ id: conversationId, emailIds: memberIds }], notFound: [] });
       case 'Email/get':
         // A different conversation changes between every Email/get, including during body reads.
@@ -69,7 +71,6 @@ test('Fastmail account churn during preview and the original body read still yie
     folder: async () => ({ folder: 'Inbox', inbox: true, projectId: 'personal' }),
     page: async () => ({ status: 'page', state: 'stable-inbox', total: 1, rows }),
     conversation: async () => ({ rows }),
-    skim: async () => ({ rows: [] }),
     membership: async (_mailbox, emailIds) =>
       (await call('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: false })).rows,
     find: async () => undefined, parent: async () => 'parent', reopen: async () => true,
@@ -89,6 +90,8 @@ test('Fastmail account churn during preview and the original body read still yie
   await deck.start({ accountId, mailboxId });
   await until(() => view().conversations[0]?.threadId === 'thread');
   const sessionId = view().id;
+  await deck.searchMail('thread', sessionId, conversationId, { filter: { subject: message.subject } });
+  await deck.selectGroup('thread', sessionId, conversationId, []);
   const body = await deck.reviewOriginal('thread', sessionId, conversationId, emailId);
   assert.equal(body.text, 'The venue is available on Saturday.');
   assert.equal(bodyReads, 1);

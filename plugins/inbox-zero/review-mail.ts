@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { bodyUnavailable, mailCard, mailId } from './deck-contract.ts';
+import { bodyUnavailable, mailCard, mailId, reviewMessage, reviewSearch, reviewSearchPage } from './deck-contract.ts';
 import { ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -9,7 +9,7 @@ const exactSource = z.object({ accountId: mailId, emailId: mailId, identity: has
 const source = exactSource.extend({ version: hash });
 const previewSource = exactSource.extend({ conversationId: mailId });
 const conversationSource = source.extend({ conversationId: mailId, memberIds: z.array(mailId).min(1) });
-const original = z.object({ id: mailId, subject: z.string().max(400), url: z.string(), receivedAt: z.iso.datetime({ offset: true }) });
+const original = reviewMessage;
 export const evidence = source.extend({
   messages: z.array(original.extend({ text: z.string().max(12000), partial: z.literal(true).optional() })).max(100),
   coverage: z.object({ total: z.number().int().positive(), incomplete: z.boolean() }),
@@ -22,11 +22,15 @@ const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'p
 type RpcInput = Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>;
 type Call = <T extends z.ZodType>(method: string, input: RpcInput, schema: T, signal?: AbortSignal) => Promise<z.output<T>>;
 export type MailTarget = { accountId: string; mailboxId: string; conversationId: string; emailIds: string[]; anchorId: string };
-export type MailSnapshot = { mail: z.infer<typeof mailCard>; sources: z.infer<typeof source>[]; memberIds?: string[] };
+export type MailSnapshot = { mail: z.infer<typeof mailCard>; messages: z.infer<typeof original>[];
+  sources: z.infer<typeof source>[]; memberIds?: string[] };
 /** unchanged: archive as reviewed. new_mail: someone else wrote in the conversation. changed: anything else. */
 export type SourceCheck = { status: 'unchanged' | 'changed' } | { status: 'new_mail'; sender?: string };
 
 export function reviewMail(mail: Call) {
+  const search = (scope: { accountId: string; mailboxId: string }, input: z.output<typeof reviewSearch>) =>
+    reviewCheck('account_search', () => mail('searchReviewMail', { ...scope, ...input }, reviewSearchPage));
+
   async function readRelated(accountId: string, candidate: { emailId: string; conversationId: string }, expected?: z.infer<typeof source>) {
     const { emailId, conversationId } = candidate;
     const detail = await reviewCheck('body_evidence', () => mail('readMailEvidence', { accountId, emailId }, evidence), emailId);
@@ -35,9 +39,9 @@ export function reviewMail(mail: Call) {
       throw new ReviewCheckError('body_evidence', 'selected_evidence_changed', emailId);
     const message = detail.messages.find(row => row.id === emailId);
     if (detail.accountId !== accountId || detail.emailId !== emailId || !message ||
-        new URL(message.url).pathname.split('/').at(-1)?.split('.')[0] !== conversationId)
-      throw new Error('Related original could not be verified');
-    return { ...message, sender: detail.sender ?? null };
+        new URL(message.url).pathname.split('/').at(-1) !== conversationId + '.' + emailId)
+      throw new ReviewCheckError('body_evidence', 'source_mismatch', emailId);
+    return { ...message, sender: detail.sender ?? null, coverage: detail.coverage };
   }
 
   async function readOriginal(target: MailTarget) {
@@ -88,27 +92,51 @@ export function reviewMail(mail: Call) {
         !isDeepStrictEqual(conversation.mailboxIds, exactAnchor.mailboxIds))
       throw new ReviewCheckError('original_metadata', 'source_mismatch', anchor.emailId);
     const sources = previews.map(({ conversationId: _, ...row }) => ({ ...row, version: conversation.version }));
-    return { sources, mail: metadata.mail, memberIds: [...members].sort() };
+    const messages = [metadata.mail.message];
+    for (const row of sources) {
+      if (row.emailId === anchor.emailId) continue;
+      const exact = await readOriginal({ ...target, anchorId: row.emailId });
+      if (exact.identity !== row.identity) throw new ReviewCheckError('original_metadata', 'source_mismatch', row.emailId);
+      messages.push(exact.mail.message);
+    }
+    return { sources, messages, mail: metadata.mail, memberIds: [...members].sort() };
   }
 
   /**
    * The plan's drafts, and replies or forwards the owner sends, can add conversation members.
    * Fastmail verifies which additions are the owner's own drafts or sent copies. Any other addition is new mail.
    */
-  async function archiveSource(target: MailTarget, before: MailSnapshot, after: MailSnapshot): Promise<SourceCheck> {
+  async function checkAdditions(target: MailTarget, old: string[], latest: string[]): Promise<SourceCheck> {
     const unchanged = { status: 'unchanged' } as const, changed = { status: 'changed' } as const;
-    if (!isDeepStrictEqual(before.sources.map(({ version, ...row }) => row), after.sources.map(({ version, ...row }) => row))) return changed;
-    if (isDeepStrictEqual(before.sources, after.sources) && isDeepStrictEqual(before.memberIds, after.memberIds)) return unchanged;
-    const old = before.memberIds ?? [];
-    const latest = after.memberIds ?? [];
+    if (isDeepStrictEqual(old, latest)) return unchanged;
     const added = latest.filter(id => !old.includes(id));
-    if (!old.length || !added.length || old.some(id => !latest.includes(id))) return changed;
+    if (!old.length || !added.length) return changed;
     // Check the newest additions. More than 20 new messages is new mail whatever they are.
     const { own, others } = await reviewCheck('archive_own_messages', () => mail('inboxZeroOwnMessages',
       { accountId: target.accountId, emailId: target.anchorId, emailIds: added.slice(-20) }, ownMessages), target.anchorId);
-    if (added.length <= 20 && added.every(id => own.includes(id))) return unchanged;
+    if (added.length <= 20 && added.every(id => own.includes(id))) return old.every(id => latest.includes(id)) ? unchanged : changed;
     const sender = [...others].reverse().find(row => row.sender)?.sender;
     return { status: 'new_mail', ...(sender ? { sender: sender.name || sender.email } : {}) };
+  }
+
+  async function archiveSource(target: MailTarget, before: MailSnapshot, after: MailSnapshot): Promise<SourceCheck> {
+    if (!isDeepStrictEqual(before.sources.map(({ version, ...row }) => row), after.sources.map(({ version, ...row }) => row)))
+      return { status: 'changed' };
+    if (isDeepStrictEqual(before.sources, after.sources) && isDeepStrictEqual(before.memberIds, after.memberIds))
+      return { status: 'unchanged' };
+    if (isDeepStrictEqual(before.memberIds, after.memberIds)) return { status: 'changed' };
+    return checkAdditions(target, before.memberIds ?? [], after.memberIds ?? []);
+  }
+
+  async function movedSource(target: MailTarget, before: MailSnapshot): Promise<SourceCheck> {
+    const { accountId, anchorId: emailId, conversationId } = target;
+    const detail = await reviewCheck('conversation_evidence', () => mail('readMailConversation',
+      { accountId, emailId }, conversationSource), emailId);
+    const anchor = before.sources.find(source => source.emailId === emailId);
+    if (detail.accountId !== accountId || detail.emailId !== emailId || detail.conversationId !== conversationId ||
+        detail.identity !== anchor?.identity || new Set(detail.memberIds).size !== detail.memberIds.length)
+      throw new ReviewCheckError('conversation_evidence', 'source_mismatch', emailId);
+    return checkAdditions(target, before.memberIds ?? [], [...detail.memberIds].sort());
   }
 
   function archive(row: MailSnapshot['sources'][number], mailboxId: string, signal: AbortSignal) {
@@ -116,5 +144,5 @@ export function reviewMail(mail: Call) {
     return mail('archive', { ...source, removeMailboxIds: [mailboxId], threadVersion: version }, archiveResult, signal);
   }
 
-  return { readMail, readRelated, archiveSource, archive };
+  return { search, readMail, readRelated, archiveSource, movedSource, archive };
 }

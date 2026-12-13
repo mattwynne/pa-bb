@@ -34,12 +34,28 @@ const messageSource = exact.extend({ mailboxIds: z.array(id).max(128), identity:
 const observedSource = messageSource.extend({ version: hash });
 const previewFields = { before: z.array(z.string()).max(128), after: z.array(z.string()).max(128), removed: z.string() };
 const archivePreviewInput = exact.extend({ mailboxId: id });
+const searchTerm = z.string().trim().min(1).max(256);
+const searchFilter = z.strictObject({ text: searchTerm.optional(), subject: searchTerm.optional(),
+  from: searchTerm.optional(), to: searchTerm.optional() }).refine(value => Object.values(value).some(Boolean));
+const searchCursor = z.object({ state: z.string().min(1).max(4096), offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) });
+const searchRole = z.enum(['inbox', 'archive', 'sent', 'drafts', 'trash', 'junk']);
+const accountSearch = {
+  input: account.extend({ mailboxId: id, filter: searchFilter, cursor: searchCursor.optional() }).strict(),
+  output: z.discriminatedUnion('status', [
+    z.object({ status: z.literal('changed') }),
+    z.object({ status: z.literal('page'), rows: z.array(z.object({
+      emailId: id, conversationId: id, subject: evidence.shape.subject, receivedAt: observed.shape.receivedAt,
+      inFolder: z.boolean(), sender: z.email().nullable(), roles: z.array(searchRole),
+    })).max(25), next: searchCursor.nullable() }),
+  ]),
+};
 const mailEvidence = {
   input: exact.extend({ standing: z.literal(true).optional(), reportEmpty: z.literal(true).optional() }),
   output: observedSource.extend({ messages: z.array(evidence).max(evidenceLimit), coverage, sender: z.email().optional(),
     standingMetadata: standingMetadata.optional(), bodyUnavailable: bodyUnavailable.optional() }),
 };
 export const mailReadContract = {
+  searchReviewMail: accountSearch,
   readEmailPermalink: { input: exact, output: z.discriminatedUnion('status', [
     z.object({ status: z.literal('verified'), accountId: id, emailId: id, conversationId: id, identity: hash,
       subject: evidence.shape.subject, receivedAt: evidence.shape.receivedAt, url: z.url() }),
@@ -152,13 +168,15 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
     if (expected !== undefined && client.accountId !== expected) invalid('account_mismatch');
     return client;
   }
-  async function connectReviewFolder(accountId: string, mailboxId: string) {
+  async function reviewFolderAccess(accountId: string, mailboxId: string) {
     const client = await connect(accountId);
     const { boxes } = await client.mailboxes();
     const box = boxes.get(mailboxId);
     if (!box || !reviewable(box.role) || box.rights.mayReadItems !== true) invalid('mailbox_unavailable');
-    return client;
+    return { client, boxes };
   }
+  const connectReviewFolder = async (accountId: string, mailboxId: string) =>
+    (await reviewFolderAccess(accountId, mailboxId)).client;
   const standingFields = ['from', 'to', 'attachments'];
   const metadataObservation = observed.extend({ from: from.optional(), to: standingMetadata.shape.to.optional(),
     attachments: standingMetadata.shape.attachments.optional() });
@@ -319,6 +337,32 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       ...(primary.from?.length === 1 ? { sender: primary.from[0].email } : {}) };
   }
   return {
+    async searchReviewMail({ accountId, mailboxId, filter, cursor }: z.infer<typeof accountSearch.input>) {
+      const { client, boxes } = await reviewFolderAccess(accountId, mailboxId);
+      const query = { filter, sort: [{ property: 'receivedAt', isAscending: false }] };
+      const offset = cursor?.offset ?? 0;
+      const response = await client.call('Email/query', { ...query, position: offset, limit: reviewPageSize, calculateTotal: true }, 'review_search_query');
+      const state = queryState.parse(response.queryState);
+      if (cursor && cursor.state !== state) return { status: 'changed' as const };
+      const { ids, total } = z.object({ ids: z.array(id).max(reviewPageSize), position: z.literal(offset), total: reviewCount }).parse(response);
+      if (new Set(ids).size !== ids.length || offset + ids.length > total || (!ids.length && offset !== total)) invalid();
+      const metadata = observed.pick({ id: true, threadId: true, mailboxIds: true, receivedAt: true })
+        .extend({ subject: z.string().nullable(), from });
+      const rows = ids.length ? getRows(await client.call('Email/get', {
+        ids, properties: ['id', 'threadId', 'mailboxIds', 'receivedAt', 'subject', 'from'],
+      }, 'review_search_metadata'), metadata, ids) : [];
+      const verified = await client.call('Email/query', { ...query, limit: 1 }, 'review_search_verify');
+      if (queryState.parse(verified.queryState) !== state) return { status: 'changed' as const };
+      const byId = new Map(rows.map(row => [row.id, row]));
+      return { status: 'page' as const, next: offset + ids.length < total ? { state, offset: offset + ids.length } : null,
+        rows: ids.map(emailId => {
+          const row = byId.get(emailId)!;
+          const roles = searchRole.options.filter(role => Object.keys(row.mailboxIds).some(id => boxes.get(id)?.role === role));
+          return { emailId, conversationId: row.threadId, subject: (row.subject ?? '').slice(0, 400),
+            receivedAt: row.receivedAt, sender: row.from?.[0]?.email ?? null, roles,
+            inFolder: Object.hasOwn(row.mailboxIds, mailboxId) };
+        }) };
+    },
     async completionPoll(input: Parameters<typeof completionPoll>[1], imap: Parameters<typeof completionPoll>[2]) {
       return completionPoll(await connect(input.accountId), input, imap, diagnose);
     },

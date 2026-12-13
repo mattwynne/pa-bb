@@ -43,8 +43,7 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
   const ports = {
     folder: async () => ({ folder: 'Screener', projectId: 'personal' }),
     page: async () => ({ status: 'page', state: 'fixed', total: rows.length, rows }),
-    conversation: async () => ({ rows: [...rows.filter(item => inFolder(item.emailId)), ...control.stray] }),
-    skim: async () => ({ rows: [] }),
+    conversation: async (_folder, _before, id) => ({ rows: [...rows.filter(item => inFolder(item.emailId)), ...control.stray].filter(item => item.conversationId === id) }),
     membership: async (_mailbox, emailIds) => emailIds.map(id =>
       ({ ...[...rows, ...control.stray].find(item => item.emailId === id), inFolder: inFolder(id) })),
     find: async () => control.spawn ? threadId : undefined,
@@ -66,6 +65,8 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
     }),
     diagnose: reviewDiagnostics(value => logs.push(value)),
     review: {
+      search: async () => ({ status: 'page', rows: [], next: null }),
+      readRelated: async () => ({ text: 'Could you confirm 14 March?' }),
       readMail: async () => ({ sources: [{ emailId, identity: control.identity }], mail }),
       archiveSource: async (_target, before, after) => before.sources[0].identity !== after.sources[0].identity ? { status: 'changed' } :
         control.newMail ? { status: 'new_mail', ...control.newMail } : { status: 'unchanged' },
@@ -95,6 +96,14 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
   const steps = (contents, status = 'pending') => { control.todos = contents.map(content => ({ content, status })); };
   const ready = async (contents = venue, fields = {}) => {
     steps(contents);
+    const saved = store.read().session.conversations[0];
+    const preparation = saved.refresh?.status === 'sent' ? saved.refresh.id : saved.preparationId;
+    if (saved.groupChecked !== preparation) {
+      await deck.searchMail(threadId, view().id, conversationId, { filter: { subject } });
+      await deck.selectGroup(threadId, view().id, conversationId, []);
+      for (const id of saved.refresh?.emailIds ?? saved.emailIds)
+        await deck.reviewOriginal(threadId, view().id, conversationId, id);
+    }
     await deck.ready(threadId, view().id, conversationId, planReady.parse({
       brief: 'Confirm 14 March for the spring workshop.', excerpt: 'Could you confirm 14 March?', ...fields,
     }));

@@ -478,6 +478,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     return jmapAccess(context, stage, run, undefined, true);
   }
   bb.rpc.register(mailReadContract, {
+    searchReviewMail: (input, context) => mailReadAccess(context, 'review_search', mail => mail.searchReviewMail(input)),
     readEmailPermalink: (input, context) => mailReadAccess(context, 'mail_permalink', async (mail, _token, signal) => {
       try {
         const result = await mail.original(input);

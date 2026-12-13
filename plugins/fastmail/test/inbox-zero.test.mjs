@@ -699,3 +699,55 @@ test('a body beyond the part bound is reported with its reason instead of being 
     assert.equal(result.bodyUnavailable, 'body_parts_limit');
   } finally { await f.close(); }
 });
+
+test('Review search is account-wide, ties pages to query state, and reports only safe failures', async t => {
+  const host = createFakePluginHost({ pluginId: 'fastmail', settings: { jmapApiToken: token } });
+  t.after(() => host.harness.lifecycle.dispose());
+  const filter = { text: 'Synthetic workshop', from: 'supplier@example.test' };
+  const data = Array.from({ length: 27 }, (_, index) => ({
+    id: 'M' + index, threadId: 'T' + index, subject: 'Workshop', from: [{ email: 'supplier@example.test' }],
+    receivedAt: '2026-11-29T10:00:00Z', mailboxIds: { [index === 0 ? 'sent' : index === 25 ? 'archive' : 'inbox']: true },
+  }));
+  let queryState = 'initial', fail = false;
+  const logs = [];
+  host.bb.log.warn = (...parts) => logs.push(parts.join(' '));
+  await plugin(host.bb, undefined, async (url, init) => {
+    if (url.endsWith('/session')) return Response.json({
+      apiUrl: 'https://api.fastmail.com/jmap/api/', primaryAccounts: { [capability]: accountId },
+      accounts: { [accountId]: { isPersonal: true, accountCapabilities: { [capability]: {} } } },
+    });
+    const [[method, input, tag]] = JSON.parse(init.body).methodCalls;
+    assert.equal(input.accountId, accountId);
+    const reply = result => Response.json({ methodResponses: [[method, { accountId, ...result }, tag]] });
+    if (method === 'Mailbox/get') return reply({ list: ['inbox', 'sent', 'archive'].map(role => ({
+      id: role, role, name: role, parentId: null, myRights: { mayReadItems: true },
+    })) });
+    if (method === 'Email/query') {
+      assert.deepEqual(input.filter, filter);
+      if (fail) throw new Error('PRIVATE_QUERY_BODY', { cause: token });
+      const position = input.position ?? 0;
+      return reply({ queryState, position, total: data.length, ids: data.slice(position, position + input.limit).map(row => row.id) });
+    }
+    assert.equal(method, 'Email/get');
+    return reply({ list: data.filter(row => input.ids.includes(row.id)), notFound: [] });
+  });
+  const search = (overrides, context = caller) => host.harness.behavior.callRpc('searchReviewMail',
+    { accountId, mailboxId: 'inbox', filter, ...overrides }, context);
+  const first = await search();
+  assert.equal(first.rows.length, 25);
+  assert.deepEqual(first.rows[0].roles, ['sent']);
+  assert.equal(first.rows[0].inFolder, false);
+  const next = await search({ cursor: first.next });
+  assert.deepEqual(next.rows.map(row => [row.emailId, row.roles, row.inFolder]), [
+    ['M25', ['archive'], false], ['M26', ['inbox'], true],
+  ]);
+  assert.equal(next.next, null);
+  queryState = 'changed';
+  assert.deepEqual(await search({ cursor: first.next }), { status: 'changed' });
+  await assert.rejects(search({ accountId: 'u999' }));
+  await assert.rejects(search({}, { experimental_caller: { kind: 'plugin', pluginId: 'unrelated' } }));
+  fail = true;
+  await assert.rejects(search());
+  assert.match(logs.join('\n'), /review_search/);
+  assert.doesNotMatch(logs.join('\n'), /SYNTHETIC_PRIVATE_TOKEN|PRIVATE_QUERY_BODY|supplier@example.test/);
+});

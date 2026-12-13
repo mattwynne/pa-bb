@@ -121,3 +121,37 @@ Then('the board records that the email had already moved', async function () {
   assert.equal(f.email().attention, undefined);
   assert.deepEqual(f.writes, []);
 });
+
+Given('two related Fastmail conversations share one ready review', async function () {
+  const { harness, scope } = await import('../../test/folder-fixture.mjs');
+  this.grouped = harness(undefined, { inventoryRows: [
+    { emailId: 'Mfirst', conversationId: 'Tfirst', subject: 'Workshop booking' },
+    { emailId: 'Msecond', conversationId: 'Tsecond', subject: 'Workshop capacity update' },
+  ] });
+  const h = this.grouped;
+  await h.deck.start(scope);
+  await h.until(() => h.threads.has('Tfirst'));
+  await h.group(h.view().conversations[0], ['Tsecond']);
+  await h.prepare();
+  assert.deepEqual([...h.threads.keys()], ['Tfirst']);
+});
+When('a new sender replies in the second conversation after approval', async function () {
+  const h = this.grouped;
+  h.controls.newMail.set('Tsecond', { status: 'new_mail', sender: 'Dana Example' });
+  h.inventory.set('Mreply', { emailId: 'Mreply', conversationId: 'Tsecond', subject: 'New capacity' });
+  h.inFolder.add('Mreply');
+  await h.deck.approve(h.decision());
+});
+Then('neither reviewed message is archived and both return to the same review thread', async function () {
+  const h = this.grouped;
+  await h.until(() => h.view().conversations[0].notice?.includes('preparing again'));
+  const [review] = h.view().conversations;
+  assert.equal(review.attention, undefined);
+  assert.equal(review.threadId, 'Tfirst');
+  assert.deepEqual(review.covered, [
+    { conversationId: 'Tfirst', emailIds: ['Mfirst'] },
+    { conversationId: 'Tsecond', emailIds: ['Msecond', 'Mreply'] },
+  ]);
+  assert.deepEqual(h.writes, []);
+});
+After(async function () { await this.grouped?.deck.dispose(); });

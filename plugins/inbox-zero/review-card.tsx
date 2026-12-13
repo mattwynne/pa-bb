@@ -59,10 +59,10 @@ export function ReviewCard({ row, busy, approve, skip, refresh, open }: {
       </div>
       {card.excerpt && <blockquote className="deck-excerpt">{card.excerpt}</blockquote>}
       <UrlLink href={mail.message.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>
-      {Boolean(card.otherMessages?.length) && <details className="deck-other-emails">
+      {Boolean(card.otherMessages?.length) && <details className="deck-other-emails" open={row.covered ? true : undefined}>
         <summary>Other reviewed emails ({card.otherMessages!.length})</summary>
         <ul>{card.otherMessages!.map(message => <li key={message.id}>
-          <bdi>{message.subject || '(No subject)'}</bdi>
+          <UrlLink href={message.url} target="_blank" rel="noreferrer"><bdi>{message.subject || '(No subject)'}</bdi></UrlLink>
           <ReceivedDate receivedAt={message.receivedAt} />
         </li>)}</ul>
       </details>}
@@ -72,7 +72,7 @@ export function ReviewCard({ row, busy, approve, skip, refresh, open }: {
         <p className="deck-error" role="status">Plan unavailable. Check Checklist in the BB conversation.</p>}
       {row.refresh?.status === 'failed' && <p className="deck-error" role="alert">{row.refresh.message}</p>}
       <label className="deck-archive-choice"><input type="checkbox" checked={archive} disabled={disabled}
-        onChange={event => setChoice(event.target.checked)} /> Archive after the plan is complete</label>
+        onChange={event => setChoice(event.target.checked)} /> {row.covered ? 'Archive all reviewed emails after the plan is complete' : 'Archive after the plan is complete'}</label>
       <div className="deck-controls">
         <button className="deck-primary" disabled={disabled || row.refresh?.status === 'failed' || !token} onClick={() => { if (token) approve(token, archive); }}>Approve</button>
         <button disabled={disabled} onClick={skip}>Skip</button>
@@ -88,7 +88,7 @@ export function ReviewCard({ row, busy, approve, skip, refresh, open }: {
 export function ConversationChat({ threadId }: { threadId: string }) {
   return <details className="deck-thread">
     <summary>Ask or change something</summary>
-    <p className="deck-muted deck-small">Questions and changes go to this email’s conversation. Approve the exact plan here or on the board.</p>
+    <p className="deck-muted deck-small">Ask questions or ask to add or split a related conversation here. Approve the exact plan in chat or on the board.</p>
     <UrlLink href={'/threads/' + encodeURIComponent(threadId)}>Open in BB</UrlLink>
     <ThreadChat threadId={threadId} variant="compact" layout="document" />
   </details>;

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { cleanupResults, planSteps, type DeckState } from './deck.ts';
+import { cleanupResults, coverageOf, deckVersion, planSteps, type DeckState } from './deck.ts';
 export const historyInput = z.strictObject({
   sessionId: z.uuid().optional(),
   after: z.number().int().nonnegative().optional(),
@@ -46,7 +46,7 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     const emit = (sessionId: string, event: string, details: object = {}) =>
       insert.run(sessionId, JSON.stringify({ at, event, ...details }));
     if (before && before.id !== session?.id && sessionExists.get(before.id))
-      emit(before.id, 'closed', before.version !== 6 ? { state: 'cutover' } : {});
+      emit(before.id, 'closed', before.version !== deckVersion ? { state: 'cutover' } : {});
     if (!session) return;
     const previous = before?.id === session.id ? before : null;
     if (register.run(session.id, at, session.parentThreadId ?? null).changes) emit(session.id, 'opened', { state: 'started' });
@@ -63,10 +63,14 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     const prior = new Map(previous?.conversations.map(item => [item.conversationId, item]));
     for (const item of session.conversations) {
       const old = prior.get(item.conversationId);
+      if (item.coveredBy) continue;
       const ref = { conversationId: item.conversationId, threadId: item.threadId,
-        messageIds: (item.startingIds ?? item.emailIds).slice(-1), revision: item.revision,
+        messageIds: (item.startingIds ?? item.emailIds).slice(-1), covered: coverageOf(item), revision: item.revision,
         requestId: item.approved?.requestId };
       const add = (event: string, details: object = {}) => emit(session.id, event, { ...ref, ...details });
+      if (old && (old.coveredBy || !isDeepStrictEqual(old.related?.map(member => member.conversationId) ?? [],
+        item.related?.map(member => member.conversationId) ?? [])))
+        add('review_regrouped', { previousCoverage: old.coveredBy ? [] : coverageOf(old), previousOwner: old.coveredBy });
       const steps = item.todos && planSteps(item.todos);
       const previousSteps = old?.todos && planSteps(old.todos);
       if (item.brief && !item.approved &&

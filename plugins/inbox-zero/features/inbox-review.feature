@@ -56,3 +56,8 @@ Feature: Approve the email thread's Inbox Zero plan
     And a new message in the same conversation arrives in the folder
     When the plan has finished
     Then Review prepares the conversation again in the same thread without archiving
+
+  Scenario: New mail in the second conversation returns the entire review for preparation
+    Given two related Fastmail conversations share one ready review
+    When a new sender replies in the second conversation after approval
+    Then neither reviewed message is archived and both return to the same review thread

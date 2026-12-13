@@ -20,6 +20,7 @@ const script = fileURLToPath(import.meta.url);
 const pkg = fileURLToPath(new URL('../', import.meta.url));
 const accountId = 'u12345678';
 const subject = 'Spring workshop venue';
+const relatedSubject = 'Venue confirmation from the workshop coordinator';
 const otherSubject = 'March venue newsletter';
 const movedSubject = 'Venue deposit receipt';
 const repliedSubject = 'Workshop catering update';
@@ -110,6 +111,15 @@ async function agent() {
             (await json(bridge, 'inbox_review_read', {})).session.conversations.some(row =>
               row.conversationId === 'Tvenue' && ['ready', 'applying', 'done'].includes(row.status)), 'The earlier fixture should be ready first');
           const original = await json(bridge, 'inbox_review_original', { emailId: emailIds[0] });
+          const search = await json(bridge, 'inbox_review_search', { filter: { text: 'venue' } });
+          assert.ok(search.rows.some(row => row.emailId === 'Mprevious' && !row.inFolder));
+          await json(bridge, 'inbox_review_original', { emailId: 'Mprevious' });
+          if (venueMail) await json(bridge, 'inbox_review_original', { emailId: 'Mrelay' });
+          const group = await json(bridge, 'inbox_review_select_group', { conversationIds: venueMail ? ['Trelay'] : [] });
+          for (const member of group.covered) {
+            for (const emailId of member.emailIds) await json(bridge, 'inbox_review_original', { emailId });
+          }
+          if (venueMail) assert.deepEqual(group.covered.map(row => row.conversationId), ['Tvenue', 'Trelay']);
           await tool(bridge, 'todo_write', { todos: list(venueMail ? venue : []) });
           await json(bridge, 'inbox_review_plan_ready', {
             brief: venueMail ? '**Confirm 14 March** for the spring workshop.' : 'Read the venue newsletter.',
@@ -118,7 +128,9 @@ async function agent() {
         } else if (approved) {
           const plan = JSON.parse(approved[1]);
           if (plan.steps.length) {
-            assert.deepEqual(plan, { steps: venue, archive: true });
+            assert.deepEqual(plan, { steps: venue, archive: true, covered: [
+              { conversationId: 'Tvenue', emailIds: ['Mvenue'] }, { conversationId: 'Trelay', emailIds: ['Mrelay'] },
+            ] });
             await syntheticEffect('project');
             await tool(bridge, 'todo_write', { todos: list(venue, ['completed', 'in_progress']) });
             await waitForFile(argument('--drift'));
@@ -199,6 +211,8 @@ const accountId = ${JSON.stringify(accountId)};
 const rows = [...Object.entries(${JSON.stringify(standingSubjects)}).map(([action, subject]) =>
     ({ emailId: 'M-' + action, conversationId: 'T-' + action, subject })),
   { emailId: 'Mvenue', conversationId: 'Tvenue', subject: ${JSON.stringify(subject)} },
+  { emailId: 'Mrelay', conversationId: 'Trelay', subject: ${JSON.stringify(relatedSubject)} },
+  { emailId: 'Mprevious', conversationId: 'Tprevious', subject: 'Existing venue correspondence' },
   { emailId: 'Mnews', conversationId: 'Tnews', subject: ${JSON.stringify(otherSubject)} },
   { emailId: 'Mmoved', conversationId: 'Tmoved', subject: ${JSON.stringify(movedSubject)} },
   { emailId: 'Mupdate', conversationId: 'Tupdate', subject: ${JSON.stringify(repliedSubject)} }];
@@ -206,7 +220,7 @@ const sourceRow = id => rows.find(row => row.emailId === id);
 const archived = new Set();
 const trashed = new Set();
 // The owner moves the receipt out of the folder in Fastmail before Review archives it.
-const gone = id => archived.has(id) || trashed.has(id) || id === 'Mmoved' && existsSync(${JSON.stringify(moved)});
+const gone = id => id === 'Mprevious' || archived.has(id) || trashed.has(id) || id === 'Mmoved' && existsSync(${JSON.stringify(moved)});
 const applied = [];
 let drafted = false;
 // Someone else replies in the catering conversation after its plan is approved.
@@ -215,7 +229,7 @@ const members = id => drafted && id === 'Mvenue' ? [id, 'Mdraft'] :
 const time = '2026-03-01T17:00:00Z';
 const original = emailId => ({ id: emailId, subject: sourceRow(emailId)?.subject ?? 'Re: Venue', receivedAt: time,
   url: 'https://app.fastmail.com/mail/Archive/' + (sourceRow(emailId)?.conversationId ?? 'Tvenue') + '.' + emailId + '?u=12345678' });
-const source = ({ emailId }) => ({ accountId, emailId, mailboxIds: [trashed.has(emailId) ? 'trash' : archived.has(emailId) ? 'archive' : 'screener'],
+const source = ({ emailId }) => ({ accountId, emailId, mailboxIds: [emailId === 'Mprevious' ? 'sent' : trashed.has(emailId) ? 'trash' : archived.has(emailId) ? 'archive' : 'screener'],
   identity: hash(emailId), version: hash(members(emailId)) });
 const standingMetadata = ({ emailId }) => ({ sender: (emailId === 'M-trash' ? 'trash' : emailId === 'M-archive' ? 'archive' : 'regular') + '@example.test',
   standingMetadata: { to: [], attachments: [] } });
@@ -229,6 +243,9 @@ const handlers = {
   inboxZeroReviewMetadata: ({ emailIds, skim }) => ({ rows: emailIds.map(sourceRow).map(row => ({ ...row, inFolder: !gone(row.emailId),
     ...(skim ? { skim: { subject: row.subject, receivedAt: time, sender: 'dana@example.com', preview: 'Can you confirm 14 March?' } } : {}) })) }),
   inboxZeroOriginal: input => ({ ...source(input), original: original(input.emailId), sender: 'dana@example.com' }),
+  searchReviewMail: () => ({ status: 'page', next: null, rows: rows.map(row => ({
+    ...row, inFolder: !gone(row.emailId), roles: row.emailId === 'Mprevious' ? ['sent'] : [], receivedAt: time, sender: 'dana@example.com',
+  })) }),
   previewArchive: input => ({ ...source(input), conversationId: sourceRow(input.emailId).conversationId }),
   readMailConversation: input => ({ ...source(input), conversationId: sourceRow(input.emailId).conversationId, memberIds: members(input.emailId) }),
   readMailEvidence: input => ({ ...source(input), messages: [{ ...original(input.emailId), text: 'Can you confirm 14 March?' }],
@@ -257,9 +274,9 @@ const handlers = {
     return 'Verified synthetic effect.';
   },
   archive: async ({ emailId, threadVersion, removeMailboxIds, identity }) => {
-    if (emailId !== 'Mvenue' || !drafted || archived.has(emailId) || identity !== hash(emailId) ||
+    if (!['Mvenue', 'Mrelay'].includes(emailId) || !drafted || archived.has(emailId) || identity !== hash(emailId) ||
       threadVersion !== hash(members(emailId)) || removeMailboxIds.join() !== 'screener') return 'changed';
-    await effect('archive');
+    await effect(emailId === 'Mvenue' ? 'archive' : 'archive-related');
     archived.add(emailId);
     return 'confirmed';
   },
@@ -409,6 +426,15 @@ export default bb => {
     const currentCard = panel.getByRole('region', { name: 'Current email' });
     await currentCard.getByRole('heading', { name: subject }).waitFor();
     for (const step of venue) await currentCard.getByText(step, { exact: true }).waitFor();
+    const relatedLink = currentCard.getByRole('link', { name: relatedSubject });
+    await relatedLink.waitFor();
+    assert.match(await relatedLink.getAttribute('href'), /Trelay\.Mrelay/);
+    await currentCard.getByRole('link', { name: 'Open original in Fastmail' }).focus();
+    await page.keyboard.press('Tab');
+    await currentCard.getByText('Other reviewed emails (1)', { exact: true }).and(page.locator(':focus-visible')).waitFor();
+    await page.keyboard.press('Tab');
+    await relatedLink.and(page.locator(':focus-visible')).waitFor();
+    assert.ok(!(await board()).conversations.some(row => row.conversationId === 'Trelay'));
     await screenshot('now');
 
     const threadId = (await board()).conversations.find(row => row.conversationId === 'Tvenue').threadId;
@@ -428,7 +454,7 @@ export default bb => {
     await chat.screenshot({ path: join(artifacts, 'checklist-tab-narrow.png') });
     await chat.close();
 
-    const archive = panel.getByRole('checkbox', { name: /archive after/i });
+    const archive = panel.getByRole('checkbox', { name: /archive.*after/i });
     const approve = panel.getByRole('button', { name: 'Approve', exact: true });
     await archive.uncheck();
     assert.equal(await archive.isChecked(), false);
@@ -457,7 +483,7 @@ export default bb => {
       'The venue plan did not reach Done');
     const actual = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     assert.deepEqual(actual.filter(stage => stage.startsWith('standing-')).sort(), ['standing-archive', 'standing-trash']);
-    assert.deepEqual(actual.filter(stage => !stage.startsWith('standing-')), ['project', 'action', 'draft', 'archive']);
+    assert.deepEqual(actual.filter(stage => !stage.startsWith('standing-')), ['project', 'action', 'draft', 'archive', 'archive-related']);
 
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
     await tab('Now').click();
@@ -481,7 +507,7 @@ export default bb => {
       'The receipt that already left the folder did not reach Done');
     await tab('Done').click();
     await panel.getByText('Plan complete. The email stays in the mailbox.').waitFor();
-    await panel.getByText('Archived the email.').waitFor();
+    await panel.getByText('Archived 2 emails.').waitFor();
     await panel.getByText('Already moved out of Screener before Inbox Zero archived it.').waitFor();
     assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
     await screenshot('done');

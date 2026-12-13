@@ -43,7 +43,7 @@ export const bodyUnavailable = z.enum(['no_visible_html', 'incomplete_html', 'bo
 const message = z.object({
   id: mailId, subject: z.string().max(400), url, receivedAt: z.iso.datetime({ offset: true }),
 });
-const messageDate = message.pick({ id: true, subject: true, receivedAt: true });
+export const reviewMessage = message;
 /** Card metadata. The quote comes from the preparing agent's excerpt. */
 export const mailCard = z.object({ message, sender: z.email().optional() });
 const recheckStatus = z.enum(['queued', 'working', 'recovered', 'failed']);
@@ -67,13 +67,14 @@ const row = z.object({
   attention: z.object({ reason: z.string(), nextStep: z.string(), thread: attentionThread }).optional(),
   chatArchive: z.enum(['checking', 'busy', 'dependent', 'unconfirmed', 'archived']).optional(),
   threadId: z.string().optional(), emailCount: z.number().int().nonnegative(),
+  covered: z.array(z.object({ conversationId: mailId, emailIds: z.array(mailId) })).optional(),
   markDoneKey: z.hash('sha256').optional(),
   recheckKey: z.hash('sha256').optional(),
   recheck: z.object({ status: recheckStatus }).optional(),
   archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
   mail: mailCard.optional(), sourceUrl: url.optional(), revision: id.optional(),
   card: z.object({ brief: z.string(), excerpt: z.string().optional(), archive: z.boolean(),
-    otherMessages: z.array(messageDate).optional(),
+    otherMessages: z.array(message).optional(),
     plan: z.discriminatedUnion('state', [
       z.object({ state: z.literal('available'), todos, fingerprints: z.object({ archive: fingerprint, keep: fingerprint }) }),
       z.object({ state: z.literal('unavailable') }),
@@ -122,6 +123,22 @@ export const approval = z.strictObject({
 export const skip = z.strictObject({ sessionId: id, conversationId: mailId });
 export const refresh = skip.extend({ revision: id });
 export const recheck = skip.extend({ recheckKey: z.hash('sha256') });
+const searchTerm = z.string().trim().min(1).max(256);
+const searchCursor = z.object({ state: z.string().min(1).max(4096), offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) });
+export const reviewSearch = z.strictObject({
+  filter: z.strictObject({ text: searchTerm.optional(), subject: searchTerm.optional(), from: searchTerm.optional(),
+    to: searchTerm.optional() }).refine(value => Object.values(value).some(Boolean)),
+  cursor: searchCursor.optional(),
+});
+export const reviewSearchPage = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('changed') }),
+  z.object({ status: z.literal('page'), rows: z.array(z.object({
+    emailId: mailId, conversationId: mailId, subject: message.shape.subject, receivedAt: message.shape.receivedAt,
+    inFolder: z.boolean(), sender: z.email().nullable(), roles: z.array(z.enum(['inbox', 'archive', 'sent', 'drafts', 'trash', 'junk'])),
+  })).max(25), next: searchCursor.nullable() }),
+]);
+export const groupSelection = z.strictObject({ conversationIds: z.array(mailId).max(25) });
+export const regroup = z.strictObject({ action: z.enum(['add', 'split']), conversationId: mailId, revision: id });
 const resultKey = z.hash('sha256');
 const resultArchiveOutput = z.object({ view, outcome: z.enum(['archived', 'busy', 'dependent', 'unconfirmed']) });
 export const deckRpc = {

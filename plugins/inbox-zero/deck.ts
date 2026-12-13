@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
-import type { approval, automaticResult, deckRpc, mailbox, OwnerAction, PlanReady, progress, recheck, refresh, skip, Todo, View } from './deck-contract.ts';
+import type { approval, automaticResult, deckRpc, mailbox, OwnerAction, PlanReady, progress, recheck, refresh, regroup, reviewSearch, reviewSearchPage, skip, Todo, View } from './deck-contract.ts';
 import { standingResultSentence } from './deck-contract.ts';
 import { approvedPrompt, preparePrompt } from './deck-prompts.ts';
-import { pageSize, relatedCandidates, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
+import { pageSize, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import { isStandingAction, type CleanupTarget, type startupCleanup } from './startup-cleanup.ts';
 import type { MailSnapshot, MailTarget, reviewMail } from './review-mail.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
@@ -16,7 +17,8 @@ type Result = NonNullable<NonNullable<View['session']>['conversations'][number][
 type ArchiveOutcome = z.output<typeof deckRpc.deckArchiveResult.output>['outcome'];
 type AttentionThread = NonNullable<Row['attention']>['thread'];
 type Opened = Omit<z.output<typeof deckRpc.deckOpenThread.output>, 'view'>;
-type Preparation = { source: MailSnapshot };
+type Member = { conversationId: string; emailIds: string[]; source?: MailSnapshot };
+type Preparation = { source?: MailSnapshot; related?: Member[] };
 type RefreshRequest = { id: string; requestedAt: number };
 type ContextRefresh = (RefreshRequest & ({ status: 'queued' } |
   { status: 'sent'; preparation: Preparation; emailIds: string[] })) | { status: 'failed'; message: string };
@@ -25,6 +27,7 @@ type PreparationRecheck = { key: string } & (
 type Progress = z.output<typeof progress>;
 type Approved = {
   requestId: string; fingerprint: string; archive: boolean; steps: string[];
+  covered: ReturnType<typeof coverageOf>;
   dispatch: 'queued' | 'sending' | 'sent' | 'uncertain';
 };
 type Conversation = {
@@ -33,7 +36,8 @@ type Conversation = {
   threadId?: string; prep?: 'pending' | 'sent'; prompts?: number; spawnUnconfirmed?: true;
   recheck?: PreparationRecheck; preparationNextStep?: string;
   originalLink?: { emailId: string; url: string };
-  source?: MailSnapshot; candidateIds?: string[];
+  source?: MailSnapshot; related?: Member[]; coveredBy?: string; separate?: true;
+  preparationId?: string; groupChecked?: string; selected?: true;
   /** Prepared again because someone else wrote in the conversation after approval. */
   newMail?: { sender?: string }; requeues?: number;
   refresh?: ContextRefresh;
@@ -41,7 +45,7 @@ type Conversation = {
   todos?: Todo[]; checklistIssue?: 'unavailable' | 'invalid_response'; progress?: Progress;
   approved?: Approved;
   ownerAction?: OwnerAction; attention?: OwnerAction; awaitingInteraction?: true;
-  archiveStarted?: true; archivedCount?: number; markDoneReceipt?: string;
+  archiveStarted?: true; archiveExpected?: number; archivedCount?: number; markDoneReceipt?: string;
   result?: Result; archiveThread?: true; notice?: string; detail?: string;
   chatArchive?: ArchiveOutcome | 'checking'; resultArchived?: true;
 };
@@ -50,8 +54,9 @@ type Cleanup = { archived: number; archives: CleanupResult[]; trashes?: CleanupR
   ambiguous: number; blocked: number; uncertain: number; issue?: string };
 export const cleanupResults = ({ archives, trashes }: Cleanup) => [...archives, ...(trashes ?? [])];
 type Next = { mailbox: Mailbox; folder: string; projectId: string; inbox: boolean };
+export const deckVersion = 7;
 type Session = {
-  version: 6; id: string; mailbox: Mailbox; folder: string; projectId: string; inbox: boolean;
+  version: typeof deckVersion; id: string; mailbox: Mailbox; folder: string; projectId: string; inbox: boolean;
   phase: 'active' | 'switching' | 'clear'; round: number; next?: Next;
   current?: string;
   parentThreadId?: string; discovery: Discovery & { slots: string[] }; cleanup: Cleanup;
@@ -64,7 +69,6 @@ export type DeckPorts = {
   cleanup?: ReturnType<typeof startupCleanup>;
   page(mailbox: Mailbox, before: string, cursor: { state: string; offset: number } | undefined, signal: AbortSignal): Promise<z.output<typeof page>>;
   conversation(mailbox: Mailbox, before: string, conversationId: string, signal: AbortSignal): Promise<z.output<typeof conversation>>;
-  skim(mailbox: Mailbox, emailIds: string[], signal: AbortSignal): Promise<z.output<typeof reviewMetadata>>;
   membership(mailbox: Mailbox, emailIds: string[]): Promise<z.output<typeof reviewMetadata>['rows']>;
   find(projectId: string, sessionId: string, conversationId: string): Promise<string | undefined>;
   parent(projectId: string, sessionId: string): Promise<string | undefined>;
@@ -86,7 +90,11 @@ const lookAhead = 5;
 const refreshTimeout = 5 * 60_000;
 const findThreadStep = 'Open this email’s conversation and check its status, then recheck preparation.';
 const openStatuses: Status[] = ['found', 'screening', 'preparing', 'ready'];
-const isOpen = (item: Conversation) => openStatuses.includes(item.status);
+const isOpen = (item: Conversation) => !item.coveredBy && openStatuses.includes(item.status);
+const membersOf = (item: Member & { related?: Member[] }) => [item, ...(item.related ?? [])];
+export const coverageOf = (item: Member & { related?: Member[] }) =>
+  membersOf(item).map(({ conversationId, emailIds }) => ({ conversationId, emailIds }));
+const emailCount = (item: Conversation) => membersOf(item).reduce((total, member) => total + member.emailIds.length, 0);
 const pendingRecheck = (item: Conversation) =>
   item.recheck?.status === 'queued' || item.recheck?.status === 'working' ? item.recheck : undefined;
 type Task = { controller: AbortController; done: Promise<void> };
@@ -149,7 +157,8 @@ export function planSteps(todos: Todo[]) {
 
 function fingerprint(sessionId: string, item: Conversation, todos: Todo[], archive: boolean) {
   return createHash('sha256').update(JSON.stringify([
-    sessionId, item.conversationId, item.revision, planSteps(todos), archive,
+    sessionId, item.conversationId, item.revision, coverageOf(item),
+    membersOf(item).map(member => member.source?.sources), planSteps(todos), archive,
   ])).digest('hex');
 }
 
@@ -174,17 +183,25 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   let disposed = false;
   let working: Promise<void> | undefined;
   let scan: Task | undefined;
-  let skimScan: Task | undefined;
   let cleanupRun: Task | undefined;
   let execution: Task | undefined;
   let retryScanAt = 0;
-  let retrySkimAt = 0;
   let rules: { sessionId: string; loaded: Awaited<ReturnType<NonNullable<DeckPorts['cleanup']>['load']>> } | undefined;
   const launches = new Map<string, Promise<void>>();
   let parenting: { sessionId: string; done: Promise<string | undefined> } | undefined;
   const warnings = new Map<string, string>();
   const resultTasks = new Map<string, { action: 'archiveResult' | 'archiveThread'; done: Promise<ArchiveOutcome> }>();
   const opening = new Map<string, Promise<Opened>>();
+  type SearchRow = Extract<z.output<typeof reviewSearchPage>, { status: 'page' }>['rows'][number];
+  const searches = new Map<string, { id: string; results: Map<string, SearchRow>; read: Set<string>; searched: boolean }>();
+  function searchRun(threadId: string, id: string) {
+    let run = searches.get(threadId);
+    if (!run || run.id !== id) {
+      run = { id, results: new Map(), read: new Set(), searched: false };
+      searches.set(threadId, run);
+    }
+    return run;
+  }
 
   function runResultTask(conversationId: string, action: 'archiveResult' | 'archiveThread', work: () => Promise<ArchiveOutcome>) {
     const done = Promise.resolve().then(work).finally(() => { resultTasks.delete(conversationId); });
@@ -194,17 +211,25 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   function read(): DeckState {
     const state = store.read();
-    if (state.session?.version !== 6) state.session = null;
+    if (state.session?.version !== deckVersion) state.session = null;
     return state;
   }
   const lookup = (session: Session, id: string) => session.conversations.find(item => item.conversationId === id);
   const queue = (session: Session) => session.conversations.filter(isOpen);
   const windowOf = (session: Session) => queue(session).slice(0, 1 + lookAhead);
+  function eligible(session: Session, item: Conversation) {
+    if (item.coveredBy || item.status !== 'ready' || !item.selected) return false;
+    for (const row of session.conversations) {
+      if (row === item) return true;
+      if (isOpen(row) && !row.selected) return false;
+    }
+    return false;
+  }
   const currentOf = (session: Session) => {
     if (session.phase !== 'active') return;
     const current = session.current ? lookup(session, session.current) : undefined;
-    if (current?.status === 'ready') return current.conversationId;
-    return session.conversations.find(item => item.status === 'ready')?.conversationId;
+    if (current && eligible(session, current)) return current.conversationId;
+    return session.conversations.find(item => eligible(session, item))?.conversationId;
   };
   function update<T>(change: (state: DeckState) => T) {
     const state = read();
@@ -241,36 +266,35 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   function view(): View {
     const { revision, session } = read();
     if (!session) return { revision, session: null };
-    const reviewable = session.conversations.filter(item => !item.result?.automatic && item.round === session.round);
+    const visible = session.conversations.filter(item => !item.coveredBy);
+    const reviewable = visible.filter(item => !item.result?.automatic && item.round === session.round);
     const activity: NonNullable<View['session']>['activity'] = [];
     if (session.phase === 'switching') activity.push('switching');
     if (session.phase === 'active') {
       if (ports.cleanup && rules?.sessionId !== session.id) activity.push('rules');
       if (session.discovery.total === null) activity.push('discovering');
       if (session.conversations.some(item => item.status === 'screening')) activity.push('screening');
-      if (session.conversations.some(item => item.status === 'preparing')) activity.push('preparing');
+      if (visible.some(item => item.status === 'preparing')) activity.push('preparing');
     }
     if (session.conversations.some(item => item.status === 'applying' && !item.attention)) activity.push('applying');
     const current = currentOf(session);
-    const skimById = new Map(session.discovery.skim?.map(row => [row.emailId, row]));
-    const conversations: Row[] = session.conversations.map(item => {
+    const conversations: Row[] = visible.map(item => {
       const { lane, recheckKey, attention } = flag(session, item, current);
       const work = item.status === 'applying' && !attention ? item.archiveStarted ? 'archive' :
         item.approved?.dispatch === 'queued' ? 'queued' : 'running' : undefined;
       const steps = item.todos && planSteps(item.todos);
       const drift = item.approved && steps && !isDeepStrictEqual(item.approved.steps, steps);
-      // The displayed original already has its own verified date. Use the existing mailbox skim for the rest.
-      const otherMessages = item.status === 'ready' ? item.emailIds.flatMap(id => {
-        const metadata = skimById.get(id);
-        if (id === item.source?.mail.message.id || metadata?.conversationId !== item.conversationId) return [];
-        return [{ id, subject: metadata.subject, receivedAt: metadata.receivedAt }];
-      }).sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt)) : [];
+      const mail = membersOf(item).find(member => member.source)?.source?.mail;
+      const otherMessages = item.status === 'ready' ? membersOf(item)
+        .flatMap(member => member.source?.messages ?? []).filter(message => message.id !== mail?.message.id)
+        .sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt)) : [];
       return {
-        conversationId: item.conversationId, subject: item.subject, status: lane === 'applying' && !attention ? 'applying' : item.status, emailCount: item.emailIds.length,
+        conversationId: item.conversationId, subject: item.subject, status: lane === 'applying' && !attention ? 'applying' : item.status,
+        emailCount: emailCount(item), ...(item.related?.length ? { covered: coverageOf(item) } : {}),
         lane, ...(work ? { work } : {}), ...(attention ? { attention } : {}),
         ...(item.chatArchive ? { chatArchive: item.chatArchive } : {}),
         ...(item.threadId ? { threadId: item.threadId } : {}),
-        ...(item.source ? { mail: item.source.mail } :
+        ...(mail ? { mail } :
           item.originalLink && item.originalLink.emailId === item.emailIds.at(-1) ? { sourceUrl: item.originalLink.url } : {}),
         ...(item.revision ? { revision: item.revision } : {}),
         ...(item.brief && item.status === 'ready' ? { card: {
@@ -312,25 +336,22 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     } };
   }
 
-  const target = (session: Session, item: Conversation, emailIds = item.emailIds): MailTarget => ({
+  const target = (session: Session, item: Member, emailIds = item.emailIds): MailTarget => ({
     accountId: session.mailbox.accountId, mailboxId: session.mailbox.mailboxId, conversationId: item.conversationId,
     emailIds, anchorId: emailIds.at(-1)!,
   });
-  const candidates = (session: Session, item: Conversation) => item.source
-    // Subject and sender only: Review does not read the body for cards.
-    ? relatedCandidates(session.discovery.skim, item.conversationId, item.source.mail.message.subject, '', item.source.mail.sender) : [];
   function reprepare(item: Conversation, notice: string) {
     item.status = 'preparing';
     item.prep = 'pending';
     item.notice = notice;
-    for (const key of ['source', 'candidateIds', 'brief', 'revision', 'todos', 'progress', 'checklistIssue', 'refresh'] as const) delete item[key];
+    for (const key of ['source', 'brief', 'revision', 'todos', 'progress', 'checklistIssue', 'refresh', 'preparationId'] as const) delete item[key];
   }
   function applyMembership(item: Conversation, emailIds: string[], countMoved = true) {
     item.startingIds ??= item.emailIds;
     if (countMoved) item.moved = (item.moved ?? 0) + item.emailIds.length - emailIds.length;
     if (!isDeepStrictEqual(item.emailIds, emailIds)) delete item.originalLink;
     item.emailIds = emailIds;
-    if (!emailIds.length) {
+    if (!emailIds.length && !item.related?.some(member => member.emailIds.length)) {
       item.status = 'moved';
       if (item.threadId) item.archiveThread = true;
       for (const key of ['notice', 'refresh'] as const) delete item[key];
@@ -344,16 +365,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
 
   function newSession(next: Next): Session {
-    return { version: 6, id: randomUUID(), mailbox: next.mailbox, folder: next.folder, projectId: next.projectId, inbox: next.inbox,
+    searches.clear();
+    return { version: deckVersion, id: randomUUID(), mailbox: next.mailbox, folder: next.folder, projectId: next.projectId, inbox: next.inbox,
       phase: 'active', round: 1, conversations: [],
-      discovery: { before: new Date().toISOString(), total: null, skimOffset: 0, skim: [], slots: [] },
+      discovery: { before: new Date().toISOString(), total: null, slots: [] },
       cleanup: { archived: 0, archives: [], ambiguous: 0, blocked: 0, uncertain: 0 } };
   }
   function halt() {
     scan?.controller.abort();
-    skimScan?.controller.abort();
     cleanupRun?.controller.abort();
-    retryScanAt = retrySkimAt = 0;
+    retryScanAt = 0;
   }
 
   /** Choose the mailbox. A different mailbox ends this review once any running write settles. The same mailbox checks for new mail when clear. */
@@ -363,11 +384,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const prior = read().session;
     if (prior && isDeepStrictEqual(prior.mailbox, input) && prior.phase !== 'switching') {
       if (prior.phase === 'clear') {
+        searches.clear();
         update(state => {
           const session = state.session!;
           session.phase = 'active';
           session.round++;
-          session.discovery = { before: new Date().toISOString(), total: null, skimOffset: 0, skim: [], slots: [] };
+          session.discovery = { before: new Date().toISOString(), total: null, slots: [] };
           // Keep board results and their original outcomes when Review checks for new mail.
           session.cleanup = { archived: 0, archives: [], ambiguous: 0, blocked: 0, uncertain: 0 };
         });
@@ -415,7 +437,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const sameRequest = (current: Conversation) => current.approved?.requestId === requestId &&
       current.approved.fingerprint === input.fingerprint && current.approved.archive === archive;
     if (item && sameRequest(item)) return { view: view(), approved: item.approved!, inThread: false };
-    if (session.phase !== 'active' || item?.status !== 'ready' || !item.threadId || !item.brief ||
+    if (session.phase !== 'active' || !item || !eligible(session, item) || !item.threadId || !item.brief ||
         item.refresh) throw changed();
     const inThread = callingThread === item.threadId;
     const threadId = item.threadId;
@@ -424,7 +446,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const observed = await readPlan(threadId);
     const current = lookup(live(sessionId), conversationId);
     if (current && sameRequest(current)) return { view: view(), approved: current.approved!, inThread: false };
-    if (current?.status !== 'ready' || current.revision !== item.revision ||
+    if (current?.status !== 'ready' || current.coveredBy || current.revision !== item.revision ||
         current.refresh) throw changed();
     if (observed.issue) {
       observeChecklist(sessionId, current, observed);
@@ -434,10 +456,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       observeChecklist(sessionId, current, observed);
       throw changed();
     }
-    const approved: Approved = { requestId, fingerprint: input.fingerprint, archive, steps: planSteps(observed.todos),
+    const approved: Approved = { requestId, fingerprint: input.fingerprint, archive, steps: planSteps(observed.todos), covered: coverageOf(item),
       dispatch: inThread ? 'sent' : 'queued' };
     edit(sessionId, conversationId, (live, review) => {
-      if (review.phase !== 'active' || !inThread && currentOf(review) !== conversationId) throw changed();
+      if (review.phase !== 'active' || !eligible(review, live) || live.revision !== item.revision ||
+          !inThread && currentOf(review) !== conversationId) throw changed();
       savePlan(live, observed.todos);
       live.approved = approved;
       live.status = 'applying';
@@ -495,14 +518,186 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       throw new DeckError('This tool belongs to the email’s Inbox Zero conversation.');
   }
 
+  async function preparation(threadId: string, sessionId: string, conversationId: string) {
+    await bound(threadId, sessionId, conversationId);
+    const session = live(sessionId);
+    const item = lookup(session, conversationId);
+    const id = item?.refresh?.status === 'sent' ? item.refresh.id : item?.preparationId;
+    if (disposed || session.phase === 'switching' || !item || item.coveredBy || !id ||
+        (item.status !== 'preparing' && item.status !== 'ready'))
+      throw new DeckError('This review is no longer preparing a plan.');
+    return { session, item, run: searchRun(threadId, id) };
+  }
+
+  async function searchMail(threadId: string, sessionId: string, conversationId: string, input: z.output<typeof reviewSearch>) {
+    const { session, run } = await preparation(threadId, sessionId, conversationId);
+    const page = await ports.review.search(session.mailbox, input);
+    if (page.status === 'page') {
+      run.searched = true;
+      for (const row of page.rows) run.results.set(row.emailId, row);
+      // Keep bounded evidence references in memory for this preparation.
+      while (run.results.size > 1000) {
+        const oldest = run.results.keys().next().value!;
+        run.results.delete(oldest);
+        run.read.delete(oldest);
+      }
+    }
+    return page;
+  }
+
+  async function screenedCandidate(session: Session, conversationId: string) {
+    const timeout = AbortSignal.timeout(35_000);
+    let current = live(session.id);
+    let row = lookup(current, conversationId);
+    if ((!row || row.round !== current.round) && current.discovery.total === null) {
+      // A search can reach a later page before the folder scan does.
+      const rows = await ports.conversation(session.mailbox, session.discovery.before, conversationId, timeout);
+      if (!rows.rows.length) return;
+      while (!disposed && current.phase === 'active' && current.discovery.total === null &&
+          (!row || row.round !== current.round)) {
+        await delay(100, undefined, { signal: timeout });
+        current = live(session.id);
+        row = lookup(current, conversationId);
+      }
+    }
+    if (!row || row.round !== current.round || disposed || current.phase !== 'active') return;
+    while (row.status === 'found' || row.status === 'screening') {
+      if (!cleanupRun) startScreening(current, [row], rules?.sessionId === current.id ? rules.loaded : null);
+      await cleanupRun?.done;
+      current = live(session.id);
+      row = lookup(current, conversationId);
+      if (!row || disposed || current.phase !== 'active') return;
+      timeout.throwIfAborted();
+    }
+    if (!row.emailIds.length || row.coveredBy || !isOpen(row)) return;
+    const emailIds = await members(current, row);
+    if (emailIds.length) return { row, member: { conversationId, emailIds, source: await ports.review.readMail(target(current, row, emailIds)) } };
+  }
+
+  function attach(lead: Conversation, other: Conversation, member: Member) {
+    (lead.related ??= []).push(member);
+    other.coveredBy = lead.conversationId;
+    if (other.threadId) {
+      other.archiveThread = true;
+      delete other.chatArchive;
+    }
+  }
+
+  async function selectGroup(threadId: string, sessionId: string, conversationId: string, ids: string[]) {
+    const { session, item, run } = await preparation(threadId, sessionId, conversationId);
+    if (item.groupChecked === run.id) throw new DeckError('This preparation already chose its conversations. Use the chat regrouping tool for an owner correction.');
+    if (!run.searched) throw new DeckError('Search the Fastmail account before choosing the conversations for this review.');
+    const wanted = [...new Set(ids)].filter(id => id !== conversationId && !item.related?.some(member => member.conversationId === id));
+    const evidenced = new Set([...run.read].map(id => run.results.get(id)?.conversationId));
+    if (wanted.some(id => !evidenced.has(id))) throw new DeckError('Read a verified search result from each conversation you want to add.');
+    const candidates: (NonNullable<Awaited<ReturnType<typeof screenedCandidate>>> & { idleReady: boolean })[] = [];
+    for (const id of wanted) {
+      const candidate = item.separate ? undefined : await screenedCandidate(session, id);
+      if (!candidate) continue;
+      const { row } = candidate;
+      const idleReady = row.status === 'ready' && !!row.threadId && !row.related?.length &&
+        idle(await ports.state(row.threadId));
+      candidates.push({ ...candidate, idleReady });
+    }
+    const result = edit(sessionId, conversationId, (lead, current) => {
+      const refreshId = lead.refresh?.status === 'sent' ? lead.refresh.id : undefined;
+      if (disposed || current.phase === 'switching' || lead.coveredBy ||
+          lead.groupChecked === run.id || (refreshId ?? lead.preparationId) !== run.id || (lead.status !== 'preparing' && !refreshId))
+        throw new DeckError('This preparation changed. Read the current review.');
+      const added: string[] = [];
+      for (const { row, member, idleReady } of candidates) {
+        const other = lookup(current, row.conversationId);
+        if (!other || other.round !== current.round || other.coveredBy || other.separate || other.spawnUnconfirmed ||
+            launches.has(other.conversationId) || other.approved || other.refresh || other.related?.length ||
+            !isDeepStrictEqual(other.emailIds, row.emailIds)) continue;
+        const unassigned = other.status === 'preparing' && other.prep === 'pending' && !other.threadId;
+        const youngerReady = idleReady && other.status === 'ready' && other.revision === row.revision &&
+          other.threadId === row.threadId && current.conversations.indexOf(other) > current.conversations.indexOf(lead) &&
+          !eligible(current, other);
+        if (!unassigned && !youngerReady) continue;
+        attach(lead, other, member);
+        if (lead.refresh?.status === 'sent') (lead.refresh.preparation.related ??= []).push(member);
+        for (const id of member.emailIds) run.read.delete(id);
+        added.push(other.conversationId);
+      }
+      lead.selected = true;
+      lead.groupChecked = run.id;
+      return { covered: coverageOf(lead), unavailable: wanted.filter(id => !added.includes(id)) };
+    });
+    wake();
+    return result;
+  }
+
+  async function regroupReview(threadId: string, sessionId: string, leadId: string, input: z.output<typeof regroup>) {
+    await bound(threadId, sessionId, leadId);
+    const session = live(sessionId);
+    const { action, conversationId, revision } = input;
+    const before = lookup(session, leadId);
+    if (session.phase !== 'active' || before?.status !== 'ready' || before.coveredBy || before.refresh || before.revision !== revision)
+      throw new DeckError('The plan changed. Read the current card before changing its conversations.');
+    const candidate = action === 'add' && conversationId !== leadId ? await screenedCandidate(session, conversationId) : undefined;
+    if (candidate?.row.threadId && !idle(await ports.state(candidate.row.threadId)))
+      throw new DeckError('The other review thread is still active. Try again once it finishes.');
+    const result = edit(sessionId, leadId, (lead, current) => {
+      if (disposed || current.phase !== 'active' || lead.coveredBy || lead.status !== 'ready' || lead.refresh || lead.revision !== revision)
+        throw new DeckError('The plan changed. Read the current card before changing its conversations.');
+      if (action === 'add') {
+        const other = lookup(current, conversationId);
+        if (!other || !candidate || other.coveredBy || other.related?.length || other.round !== current.round ||
+            !['preparing', 'ready'].includes(other.status) || launches.has(conversationId) ||
+            other.prep === 'sent' && !other.threadId || other.approved ||
+            other.threadId !== candidate.row.threadId || other.revision !== candidate.row.revision ||
+            !isDeepStrictEqual(other.emailIds, candidate.row.emailIds))
+          throw new DeckError('That conversation is no longer available to add. Read the current review.');
+        attach(lead, other, candidate.member);
+      } else {
+        const remaining = lead.related ?? [];
+        const split = (member: Member) => {
+          const other = lookup(current, member.conversationId);
+          if (!other || other.coveredBy !== leadId) throw new DeckError('The covered conversation changed.');
+          if (resultTasks.has(other.conversationId)) throw new DeckError('The earlier thread is still being closed. Try splitting again once it settles.');
+          delete other.coveredBy;
+          delete other.archiveThread;
+          delete other.chatArchive;
+          other.emailIds = member.emailIds;
+          other.separate = true;
+          other.prompts = 0;
+          reprepare(other, 'Separated from the earlier review.');
+          return other;
+        };
+        if (conversationId === leadId && remaining.length) {
+          const ordered = current.conversations.flatMap(row => remaining.filter(member => member.conversationId === row.conversationId));
+          const [first, ...rest] = ordered;
+          if (!first) throw new DeckError('The covered conversations changed.');
+          const next = split(first);
+          for (const member of rest) {
+            const other = lookup(current, member.conversationId)!;
+            attach(next, other, member);
+          }
+          lead.related = [];
+          lead.separate = true;
+        } else {
+          const member = remaining.find(row => row.conversationId === conversationId);
+          if (!member) throw new DeckError('That conversation is outside this review.');
+          split(member);
+          lead.related = remaining.filter(row => row !== member);
+        }
+      }
+      reprepare(lead, 'Review is updating the plan for the changed group.');
+      return { covered: coverageOf(lead) };
+    });
+    wake();
+    return result;
+  }
+
   async function ready(threadId: string, sessionId: string, conversationId: string, input: PlanReady) {
     await bound(threadId, sessionId, conversationId);
     const before = lookup(live(sessionId), conversationId);
     const observed = await readPlan(threadId);
     const { refreshId, recheckKey, ...brief } = input;
     edit(sessionId, conversationId, (item, session) => {
-      if (disposed || session.phase === 'switching' || item.threadId && item.threadId !== threadId ||
-          (item.status !== 'preparing' && item.status !== 'ready') || !item.source ||
+      if (disposed || session.phase === 'switching' || item.coveredBy || item.threadId && item.threadId !== threadId ||
+          (item.status !== 'preparing' && item.status !== 'ready') || !membersOf(item).some(member => member.source) ||
           item.status === 'preparing' && item.prep !== 'sent' || item.revision !== before?.revision)
         throw new DeckError('This review is no longer preparing a plan.');
       const refresh = item.refresh;
@@ -510,6 +705,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (refreshId !== (refresh?.status === 'sent' ? refresh.id : undefined) ||
           refresh?.status === 'queued' || recheckKey !== recheck?.key)
         throw new DeckError('The preparation request changed. Read its current message.');
+      if (item.groupChecked !== (refreshId ?? item.preparationId))
+        throw new DeckError('Search for related mail and choose the conversations before marking the plan ready.');
+      const run = searches.get(threadId);
+      const assigned = refresh?.status === 'sent' ? { ...item, ...refresh.preparation, emailIds: refresh.emailIds } : item;
+      if ((item.status === 'preparing' || refreshId) && run && run.id === item.groupChecked && membersOf(assigned).some(member => member.emailIds.some(id => !run.read.has(id))))
+        throw new DeckError('Read every covered message before marking the plan ready.');
       if (refresh?.status === 'sent') {
         Object.assign(item, refresh.preparation);
         item.emailIds = refresh.emailIds;
@@ -528,6 +729,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       savePlan(item, observed.todos, observed.issue);
       if (session.phase === 'clear') session.phase = 'active';
     });
+    searches.delete(threadId);
     return { ready: true, available: !observed.issue };
   }
 
@@ -541,29 +743,28 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return { saved: true };
   }
 
-  async function relatedOriginal(threadId: string, sessionId: string, conversationId: string, emailId: string) {
-    const session = live(sessionId);
-    const item = lookup(session, conversationId);
-    const candidate = session.discovery.skim.find(row => row.emailId === emailId);
-    if (!candidate || !item?.candidateIds?.includes(emailId) || !await ports.matches(threadId, sessionId, conversationId))
-      throw new DeckError('This original is outside the current card’s related evidence.');
-    return ports.review.readRelated(session.mailbox.accountId, candidate);
-  }
-
   async function reviewOriginal(threadId: string, sessionId: string, conversationId: string, emailId: string) {
     const session = live(sessionId);
     const item = lookup(session, conversationId);
-    if (!item?.emailIds.includes(emailId) || !await ports.matches(threadId, sessionId, conversationId))
+    if (!item || item.coveredBy || !await ports.matches(threadId, sessionId, conversationId))
       throw new DeckError('This message is outside the current conversation’s review.');
-    const expected = (item.refresh?.status === 'sent' ? item.refresh.preparation.source : item.source)?.sources
-      .find(row => row.emailId === emailId);
-    return ports.review.readRelated(session.mailbox.accountId, { emailId, conversationId }, expected);
+    const inputs = item.refresh?.status === 'sent' ? { ...item, ...item.refresh.preparation, emailIds: item.refresh.emailIds } : item;
+    const member = membersOf(inputs).find(row => row.emailIds.includes(emailId));
+    const id = item.refresh?.status === 'sent' ? item.refresh.id : item.preparationId;
+    const run = id && (item.status === 'preparing' || item.status === 'ready') ? searchRun(threadId, id) : undefined;
+    const candidate = run?.results.get(emailId);
+    if (!member && (!candidate || item.status !== 'preparing' && item.status !== 'ready'))
+      throw new DeckError('Read an assigned message or a result from this review’s Fastmail search.');
+    const result = await ports.review.readRelated(session.mailbox.accountId,
+      { emailId, conversationId: member?.conversationId ?? candidate!.conversationId }, member?.source?.sources.find(row => row.emailId === emailId));
+    run?.read.add(emailId);
+    return result;
   }
 
   async function resolveThread(sessionId: string, conversationId: string): Promise<Opened> {
     const session = live(sessionId);
     const item = lookup(session, conversationId);
-    if (!item || item.resultArchived) throw new DeckError('This email is no longer on the board.');
+    if (!item || item.coveredBy || item.resultArchived) throw new DeckError('This email is no longer on the board.');
     const existing = item.threadId ?? await ports.find(session.projectId, session.id, conversationId);
     if (existing) {
       if (!await ports.matches(existing, sessionId, conversationId) || !await ports.reopen(existing))
@@ -665,7 +866,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const session = read().session;
     if (session?.mailbox.accountId !== accountId) return false;
     if (session.phase === 'active' && session.discovery.total === null && mailboxIds.includes(session.mailbox.mailboxId)) return true;
-    const item = session.conversations.find(row => row.conversationId === conversationId || row.emailIds.includes(emailId));
+    const found = session.conversations.find(row => row.conversationId === conversationId || row.emailIds.includes(emailId));
+    const owner = found?.coveredBy ? lookup(session, found.coveredBy) : found;
+    const item = owner?.round === found?.round ? owner : undefined;
     return Boolean(item && ((item.status === 'applying' || item.status === 'needs_you' && item.approved?.archive) ||
       pendingRecheck(item) || session.phase === 'active' && isOpen(item)));
   }
@@ -693,54 +896,38 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
   }
 
-  async function scanPage(session: Session, signal: AbortSignal, skimming: boolean) {
+  async function scanPage(session: Session, signal: AbortSignal) {
     const discovery = session.discovery;
     const save = (change: (current: Session) => void) => {
       if (signal.aborted || disposed) return;
       update(state => { if (state.session?.id === session.id) change(state.session); });
     };
     try {
-      if (!skimming) {
-        const previous = discovery.inventory;
-        const next = await ports.page(session.mailbox, discovery.before, previous && { state: previous.state, offset: previous.rows.length }, signal);
-        if (next.status === 'changed') return save(current => { delete current.discovery.inventory; });
-        const rows = [...(previous?.rows ?? []), ...next.rows];
-        if (previous && (previous.state !== next.state || previous.total !== next.total) ||
-            new Set(rows.map(row => row.emailId)).size !== rows.length || rows.length > next.total ||
-            (!next.rows.length && rows.length !== next.total)) {
-          save(current => { delete current.discovery.inventory; });
-          ports.diagnose('review_inventory', 'inconsistent');
-          throw new DeckError('The folder inventory changed.');
-        }
-        // A new message can replace an older result. Let an in-flight thread archive settle first.
-        while (resultTasks.size && !signal.aborted) await Promise.allSettled([...resultTasks.values()].map(task => task.done));
-        return save(current => {
-          delete current.discovery.loadingError;
-          addPage(current, next.rows);
-          if (rows.length === next.total) {
-            current.discovery.total = current.discovery.slots.length;
-            delete current.discovery.inventory;
-          } else current.discovery.inventory = { state: next.state, total: next.total, rows };
-        });
+      const previous = discovery.inventory;
+      const next = await ports.page(session.mailbox, discovery.before, previous && { state: previous.state, offset: previous.rows.length }, signal);
+      if (next.status === 'changed') return save(current => { delete current.discovery.inventory; });
+      const rows = [...(previous?.rows ?? []), ...next.rows];
+      if (previous && (previous.state !== next.state || previous.total !== next.total) ||
+          new Set(rows.map(row => row.emailId)).size !== rows.length || rows.length > next.total ||
+          (!next.rows.length && rows.length !== next.total)) {
+        save(current => { delete current.discovery.inventory; });
+        ports.diagnose('review_inventory', 'inconsistent');
+        throw new DeckError('The folder inventory changed.');
       }
-      const emailIds = discovery.slots.slice(discovery.skimOffset, discovery.skimOffset + pageSize);
-      const { rows } = emailIds.length ? await ports.skim(session.mailbox, emailIds, signal) : { rows: [] };
-      const byId = new Map(rows.map(row => [row.emailId, row]));
-      save(current => {
-        for (const emailId of emailIds) {
-          const row = byId.get(emailId);
-          if (row?.skim) current.discovery.skim.push({ emailId, conversationId: row.conversationId, ...row.skim });
-          else current.discovery.skimIncomplete = true;
-        }
-        current.discovery.skimOffset = discovery.skimOffset + emailIds.length;
+      // A new message can replace an older result. Let an in-flight thread archive settle first.
+      while (resultTasks.size && !signal.aborted) await Promise.allSettled([...resultTasks.values()].map(task => task.done));
+      return save(current => {
+        delete current.discovery.loadingError;
+        addPage(current, next.rows);
+        if (rows.length === next.total) {
+          current.discovery.total = current.discovery.slots.length;
+          delete current.discovery.inventory;
+        } else current.discovery.inventory = { state: next.state, total: next.total, rows };
       });
     } catch {
       if (signal.aborted) return;
-      if (skimming) retrySkimAt = Date.now() + 3000;
-      else {
-        retryScanAt = Date.now() + 3000;
-        save(current => { current.discovery.loadingError = true; });
-      }
+      retryScanAt = Date.now() + 3000;
+      save(current => { current.discovery.loadingError = true; });
     }
   }
 
@@ -748,15 +935,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const { discovery } = session;
     if (discovery.total === null && !scan && Date.now() >= retryScanAt) {
       const controller = new AbortController();
-      scan = { controller, done: scanPage(session, controller.signal, false).finally(() => { scan = undefined; }) };
-    }
-    if (discovery.skimOffset < discovery.slots.length && !skimScan && Date.now() >= retrySkimAt) {
-      const controller = new AbortController();
-      skimScan = { controller, done: scanPage(session, controller.signal, true).finally(() => { skimScan = undefined; }) };
+      scan = { controller, done: scanPage(session, controller.signal).finally(() => { scan = undefined; }) };
     }
   }
 
-  async function members(session: Session, item: Conversation) {
+  async function members(session: Session, item: Member) {
     const eligible = new Set<string>();
     for (let offset = 0; offset < item.emailIds.length; offset += pageSize) {
       const batch = item.emailIds.slice(offset, offset + pageSize);
@@ -831,9 +1014,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const wave = windowOf(session).filter(item => item.status === 'found' || item.status === 'screening');
     if (!wave.length) return;
     const loaded = rules?.sessionId === session.id ? rules.loaded : null;
-    const standing = loaded?.rules.some(rule => rule.action === 'archive') || wave.some(item => item.screened !== undefined);
+    const standing = loaded?.rules.some(rule => isStandingAction(rule.action)) || wave.some(item => item.screened !== undefined);
+    startScreening(session, standing ? wave.slice(0, 1) : wave, loaded);
+  }
+
+  function startScreening(session: Session, wave: Conversation[], loaded: NonNullable<typeof rules>['loaded']) {
     const controller = new AbortController();
-    const done = Promise.all((standing ? wave.slice(0, 1) : wave).map(item =>
+    const done = Promise.all(wave.map(item =>
       screenConversation(session, item, loaded, controller.signal).catch(() => {
         if (!controller.signal.aborted) ports.diagnose('review_cleanup_checkpoint', 'unavailable');
       }))).then(() => {}).finally(() => { cleanupRun = undefined; });
@@ -954,7 +1141,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     let stage = 'membership';
     const save = <T>(change: (live: Conversation, current: Session) => T) =>
       edit(session.id, item.conversationId, (live, current) => {
-        if (disposed || current.phase === 'switching' || live.status !== 'preparing' ||
+        if (disposed || current.phase === 'switching' || live.coveredBy || live.status !== 'preparing' ||
             pendingRecheck(live)?.key !== request?.key) throw new DeckError('Preparation changed.');
         return change(live, current);
       });
@@ -968,19 +1155,19 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       }
       stage = 'membership';
       const emailIds = await members(session, item);
-      if (request && !emailIds.length)
+      if (request && !emailIds.length && !item.related?.length)
         return fail('mailbox_membership_missing', 'Review could not find any of the original messages in this mailbox.',
           'Check the original conversation in Fastmail and confirm which mailbox contains it.');
       if (emailIds.length !== item.emailIds.length) {
         item = save(live => { applyMembership(live, emailIds); return live; });
-        if (!emailIds.length) return;
+        if (item.status === 'moved') return;
       }
       stage = 'source';
-      let source: MailSnapshot;
+      let source: MailSnapshot | undefined;
       try {
-        source = await ports.review.readMail(target(session, item), originalLink => save(live => {
+        source = emailIds.length ? await ports.review.readMail(target(session, item), originalLink => save(live => {
           if (live.emailIds.at(-1) === originalLink.emailId) live.originalLink = originalLink;
-        }));
+        })) : undefined;
       }
       catch (error) {
         // A message can leave after the membership read.
@@ -991,7 +1178,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         return;
       }
       stage = 'card_context';
-      const context: Preparation = { source };
+      const related = await refreshMembers(session, item);
+      if (!source && !related?.some(member => member.source)) {
+        save(live => { live.related = related; applyMembership(live, emailIds); });
+        return;
+      }
+      const context: Preparation = { source, related };
+      const subject = source?.mail.message.subject ?? related?.find(member => member.source)?.source?.mail.message.subject ?? item.subject;
       stage = 'thread_lookup';
       const existing = item.threadId ?? await ports.find(session.projectId, session.id, item.conversationId);
       let parent: string | undefined;
@@ -1015,10 +1208,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         parent = await ensureParent(session);
         if (!parent) return fail('parent_unavailable', 'BB could not open the Inbox Zero review’s parent conversation.');
       }
-      const related = save((live, current) => {
-        Object.assign(live, context, { subject: source.mail.message.subject });
-        const found = candidates(current, live);
-        live.candidateIds = found.map(row => row.emailId);
+      const assigned = save(live => {
+        Object.assign(live, context, { subject, preparationId: randomUUID() });
         // Checkpoint dispatch so a restart can check the original thread before attempting recovery.
         live.prep = 'sent';
         live.prompts = (live.prompts ?? 0) + 1;
@@ -1027,17 +1218,17 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           delete live.spawnUnconfirmed;
         } else live.spawnUnconfirmed = true;
         if (request) live.recheck = { key: request.key, status: 'working', dispatchedAt: Date.now() };
-        return live.candidateIds;
+        return coverageOf(live);
       });
       const prompt = preparePrompt(session.mailbox.accountId, session.folder, item.conversationId,
-        item.emailIds, related, { ...(request ? { recheckKey: request.key } : {}), ...(item.newMail ? { newMail: true } : {}) });
+        assigned, { ...(request ? { recheckKey: request.key } : {}), ...(item.newMail ? { newMail: true } : {}) });
       if (existing) {
         stage = 'thread_send';
         await ports.send(existing, prompt);
         return;
       }
       stage = 'thread_spawn';
-      const threadId = await ports.spawn(session.projectId, session.id, item.conversationId, prompt, source.mail.message.subject, parent);
+      const threadId = await ports.spawn(session.projectId, session.id, item.conversationId, prompt, subject, parent);
       save(live => { live.threadId = threadId; delete live.spawnUnconfirmed; });
     } catch (error) {
       if (disposed || error instanceof DeckError) return;
@@ -1101,7 +1292,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       }
       if (host.busy || host.pending.length) return;
       const remaining = await members(session, item).catch(() => item.emailIds);
-      if (!remaining.length) {
+      if (!remaining.length && !item.related?.some(member => member.emailIds.length)) {
         edit(session.id, item.conversationId, live => {
           if (live.status === 'preparing') applyMembership(live, remaining);
         });
@@ -1124,6 +1315,17 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     edit(session.id, item.conversationId, live => { live.refresh = { status: 'failed', message }; });
   }
 
+  async function refreshMembers(session: Session, item: Conversation) {
+    if (!item.related?.length) return;
+    const related: Member[] = [];
+    for (const member of item.related) {
+      const emailIds = await members(session, member);
+      const source = emailIds.length ? await ports.review.readMail(target(session, member, emailIds)) : undefined;
+      related.push({ conversationId: member.conversationId, emailIds, ...(source ? { source } : {}) });
+    }
+    return related;
+  }
+
   async function refreshContext(session: Session, item: Conversation) {
     const request = item.refresh;
     if (!request || request.status === 'failed') return;
@@ -1143,18 +1345,20 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (!host.archived && (host.busy || host.pending.length)) return;
       const emailIds = await members(session, item);
       const mail = target(session, item, emailIds);
-      const context: Preparation | undefined = emailIds.length ? { source: await ports.review.readMail(mail) } : undefined;
+      const related = await refreshMembers(session, item);
+      const context: Preparation = { related, source: emailIds.length ? await ports.review.readMail(mail) : undefined };
       if (!await ports.matches(threadId, session.id, item.conversationId) || !await ports.reopen(threadId))
         throw new ReviewCheckError('context_refresh', 'thread_unverified');
       const prompt = edit(session.id, item.conversationId, (live, current) => {
         if (currentOf(current) !== item.conversationId || live.refresh?.status !== 'queued' || live.refresh.id !== request.id ||
             !live.revision) return;
-        if (!context) return applyMembership(live, emailIds);
-        const related = candidates(current, { ...live, source: context.source });
-        live.candidateIds = related.map(row => row.emailId);
+        if (!context.source && !related?.some(member => member.source)) {
+          live.related = related;
+          return applyMembership(live, emailIds);
+        }
         live.refresh = { ...request, status: 'sent', preparation: context, emailIds };
-        return preparePrompt(session.mailbox.accountId, session.folder, item.conversationId, emailIds,
-          related.map(row => row.emailId), { refreshId: request.id });
+        return preparePrompt(session.mailbox.accountId, session.folder, item.conversationId,
+          coverageOf({ ...live, ...context, emailIds }), { refreshId: request.id });
       });
       if (prompt) await ports.send(threadId, prompt);
     } catch (error) {
@@ -1190,7 +1394,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
 
   async function observePlans(session: Session) {
-    const rows = session.conversations.filter(item => item.threadId && (item.status === 'ready' || item.status === 'applying'));
+    const rows = session.conversations.filter(item => !item.coveredBy && item.threadId && (item.status === 'ready' || item.status === 'applying'));
     // Read keyed progress in batches. Read full steps too: progress can stay identical when a step is reworded or reordered.
     for (let offset = 0; offset < rows.length; offset += 25) {
       const batch = rows.slice(offset, offset + 25);
@@ -1225,7 +1429,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     ports.diagnose('plan_archive', reason);
     const dispatched = item.archiveStarted && !['changed', 'skipped', 'permanent', 'retryable'].includes(reason);
     const state = count ? 'partial' : dispatched ? 'unconfirmed' : 'not_run';
-    const detail = count ? `Archived ${count} of ${item.emailIds.length} emails.` :
+    const detail = count ? `Archived ${count} of ${emailCount(item)} emails.` :
       dispatched ? 'The archive could not be confirmed.' : 'The reviewed email could not be verified for archive.';
     edit(session.id, item.conversationId, row => {
       row.status = 'needs_you';
@@ -1235,14 +1439,21 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
 
   /** Someone else wrote in the conversation after approval. Prepare it again in the same thread; nothing is archived. */
-  function requeue(session: Session, item: Conversation, folderIds: string[], sender?: string) {
+  function requeue(session: Session, item: Conversation, additions: Map<string, string[]>, sender?: string) {
     ports.diagnose('plan_requeue', 'new_mail');
-    edit(session.id, item.conversationId, row => {
+    edit(session.id, item.conversationId, (row, current) => {
       reprepare(row, newMailNotice(sender, true));
       for (const key of ['approved', 'ownerAction', 'attention', 'awaitingInteraction', 'originalLink'] as const) delete row[key];
       // New mail in the folder joins the review, so the next plan's archive covers it.
-      row.emailIds = [...new Set([...row.emailIds, ...folderIds])];
-      if (row.startingIds) row.startingIds = [...new Set([...row.startingIds, ...folderIds])];
+      for (const member of membersOf(row)) {
+        member.emailIds = [...new Set([...member.emailIds, ...(additions.get(member.conversationId) ?? [])])];
+        const claimed = lookup(current, member.conversationId);
+        if (claimed?.coveredBy === row.conversationId) {
+          claimed.emailIds = member.emailIds;
+          claimed.startingIds = [...new Set([...(claimed.startingIds ?? []), ...member.emailIds])];
+        }
+      }
+      if (row.startingIds) row.startingIds = [...new Set([...row.startingIds, ...row.emailIds])];
       row.newMail = sender ? { sender } : {};
       row.requeues = (row.requeues ?? 0) + 1;
       row.prompts = 0;
@@ -1251,28 +1462,45 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   async function archivePlan(session: Session, item: Conversation, signal: AbortSignal) {
     if (item.archiveStarted) return archiveStopped(session, item, 'dispatch_unconfirmed', item.archivedCount ?? 0);
-    const mail = target(session, item);
-    let snapshot: MailSnapshot | undefined;
-    let newMail: { folderIds: string[]; sender?: string } | undefined;
+    const sources: MailSnapshot['sources'] = [];
+    const additions = new Map<string, string[]>();
+    let sender: string | undefined;
+    let changed: 'membership_changed' | 'source_changed' | undefined;
     try {
-      const before = item.source!;
-      const present = await members(session, item);
-      // Mail of this conversation now in the folder, including anything new.
-      const inFolder = async () => (await reviewCheck('conversation_membership', () =>
-        ports.conversation(session.mailbox, new Date().toISOString(), item.conversationId, signal), item.emailIds[0])).rows;
-      if (!present.length) {
-        // Every reviewed email left the folder another way: Done, unless newer mail in this conversation is there now.
-        const rows = await inFolder();
-        if (rows.length) newMail = { folderIds: rows.map(row => row.emailId) };
-      } else if (present.length !== item.emailIds.length) throw new ReviewCheckError('archive', 'membership_changed');
-      else {
-        snapshot = await ports.review.readMail(mail);
-        // The only archive rule: nothing new from anyone else in this conversation since review.
-        const check = await ports.review.archiveSource(mail, before, snapshot);
-        if (check.status === 'changed') throw new ReviewCheckError('archive', 'source_changed');
-        if (check.status === 'new_mail')
-          newMail = { folderIds: (await inFolder()).map(row => row.emailId), sender: check.sender };
+      for (const member of membersOf(item)) {
+        const mail = target(session, member);
+        const present = await members(session, member);
+        const inFolder = async () => {
+          const { rows } = await reviewCheck('conversation_membership', () =>
+            ports.conversation(session.mailbox, new Date().toISOString(), member.conversationId, signal), member.emailIds[0]);
+          if (rows.some(row => row.conversationId !== member.conversationId))
+            throw new ReviewCheckError('archive', 'conversation_mismatch');
+          return rows.map(row => row.emailId);
+        };
+        if (!present.length) {
+          const ids = await inFolder();
+          if (ids.length) additions.set(member.conversationId, ids);
+          else if (item.related?.length && member.source) {
+            // Another member can still be waiting even though these messages moved elsewhere.
+            const check = await ports.review.movedSource(mail, member.source);
+            if (check.status === 'new_mail') {
+              additions.set(member.conversationId, []);
+              sender ??= check.sender;
+            }
+          }
+        } else if (present.length !== member.emailIds.length || !member.source) {
+          changed = 'membership_changed';
+        } else {
+          const snapshot = await ports.review.readMail(mail);
+          const check = await ports.review.archiveSource(mail, member.source, snapshot);
+          if (check.status === 'changed') changed ??= 'source_changed';
+          else if (check.status === 'new_mail') {
+            additions.set(member.conversationId, await inFolder());
+            sender ??= check.sender;
+          } else sources.push(...snapshot.sources);
+        }
       }
+      if (!additions.size && changed) throw new ReviewCheckError('archive', changed);
       // Recheck Checklist and the host after the provider reads. New work or a newly opened interaction must settle.
       const latest = await readPlan(item.threadId!);
       const host = await ports.state(item.threadId!);
@@ -1284,17 +1512,21 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       return;
     }
     signal.throwIfAborted();
-    if (newMail) return requeue(session, item, newMail.folderIds, newMail.sender);
-    if (!snapshot) {
+    if (additions.size) return requeue(session, item, additions, sender);
+    if (!sources.length) {
       const folder = session.folder.split('/').at(-1) || session.folder;
       return edit(session.id, item.conversationId, row => finished(row, 'already_moved',
         `Already moved out of ${folder} before Inbox Zero archived it.`));
     }
-    item = edit(session.id, item.conversationId, row => { row.archiveStarted = true; return row; });
+    item = edit(session.id, item.conversationId, row => {
+      row.archiveStarted = true;
+      row.archiveExpected = sources.length;
+      return row;
+    });
     let count = 0;
-    for (const row of snapshot.sources) {
+    for (const row of sources) {
       if (signal.aborted) return;
-      const outcome = await ports.review.archive(row, mail.mailboxId, signal).catch(() => 'uncertain' as const);
+      const outcome = await ports.review.archive(row, session.mailbox.mailboxId, signal).catch(() => 'uncertain' as const);
       if (signal.aborted) return;
       if (outcome !== 'confirmed') return archiveStopped(session, item, outcome, count);
       count++;
@@ -1308,7 +1540,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     let outcome: Approved['dispatch'] = 'uncertain';
     try {
       if (await ports.matches(item.threadId!, session.id, item.conversationId) && await ports.reopen(item.threadId!)) {
-        await ports.send(item.threadId!, approvedPrompt(item.approved!.steps, item.approved!.archive));
+        await ports.send(item.threadId!, approvedPrompt(item.approved!.steps, item.approved!.archive, item.approved!.covered));
         outcome = 'sent';
       }
     } catch {
@@ -1326,7 +1558,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         if (item.approved!.dispatch === 'queued') { await dispatch(session, item); continue; }
         // An archive checkpoint from an earlier runtime is terminal and never replayed.
         if (item.archiveStarted && !execution) {
-          if (item.archivedCount === item.emailIds.length)
+          if (item.archivedCount === (item.archiveExpected ?? emailCount(item)))
             edit(session.id, item.conversationId, row => finished(row, 'confirmed', `Archived ${item.archivedCount} emails.`));
           else archiveStopped(session, item, 'dispatch_unconfirmed', item.archivedCount ?? 0);
           continue;
@@ -1379,7 +1611,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   async function archiveThread(session: Session, item: Conversation) {
     if (resultTasks.has(item.conversationId)) return;
-    if (item.status !== 'moved' || !item.threadId || item.resultArchived) {
+    if (item.status !== 'moved' && !item.coveredBy || !item.threadId || item.resultArchived) {
       if (item.archiveThread) edit(session.id, item.conversationId, live => { delete live.archiveThread; });
       return;
     }
@@ -1404,7 +1636,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     await Promise.all(session.conversations.map(async item => {
       if (item.archiveThread || item.status === 'moved' && item.threadId && !item.chatArchive)
         return archiveThread(session, item);
-      if (item.status !== 'moved' || !item.threadId || item.resultArchived || item.chatArchive === 'archived') return;
+      if (item.status !== 'moved' && !item.coveredBy || !item.threadId || item.resultArchived || item.chatArchive === 'archived') return;
       if (item.chatArchive === 'busy') {
         const host = await ports.state(item.threadId);
         if (!host.archived && (host.busy || host.pending.length)) return;
@@ -1432,7 +1664,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       }
       return;
     }
-    await Promise.all(session.conversations.filter(item => item.status === 'preparing' && item.prep === 'sent' &&
+    await Promise.all(session.conversations.filter(item => !item.coveredBy && item.status === 'preparing' && item.prep === 'sent' &&
       !launches.has(item.conversationId)).map(item => settle(session!, item).catch(error => {
       diagnose(session!, item, 'reconcile_' + (error instanceof ReviewCheckError ? error.stage : 'thread'),
         error instanceof ReviewCheckError ? error.reason : 'unavailable', 'uncertain');
@@ -1440,7 +1672,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     session = read().session;
     if (!session || disposed) return;
     // A clear review can still have a flagged preparation. Recheck only that row.
-    const pending = session.conversations.find(item => item.prep === 'pending' && pendingRecheck(item) &&
+    const pending = session.conversations.find(item => !item.coveredBy && item.prep === 'pending' && pendingRecheck(item) &&
       !launches.has(item.conversationId));
     if (pending) startPreparation(session, pending);
     if (session.phase === 'active') {
@@ -1453,8 +1685,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       }
       if (ports.cleanup && rules?.sessionId !== session.id) loadRules(session);
       else screenAhead(session);
-      for (const item of windowOf(session)) {
+      const window = windowOf(session);
+      const undecided = queue(session).find(item => !item.selected);
+      for (const item of window) {
         if (item.status !== 'preparing' || item.prep !== 'pending' || pendingRecheck(item) || launches.has(item.conversationId)) continue;
+        if (!item.selected && item !== undecided) continue;
         startPreparation(session, item);
       }
     }
@@ -1465,7 +1700,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         !session.conversations.some(item => isOpen(item) || item.status === 'applying' || item.archiveThread)) {
       update(state => {
         state.session!.phase = 'clear';
-        state.session!.discovery.skim = [];
       });
       halt();
     }
@@ -1483,12 +1717,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
 
   return { view, start, approve, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone, archiveResult,
-    ready, waitForOwner, owns, wake, relatedOriginal, reviewOriginal,
+    ready, waitForOwner, owns, wake, searchMail, selectGroup, regroupReview, reviewOriginal,
     async dispose() {
       disposed = true;
       halt();
       execution?.controller.abort();
-      await Promise.all([working, scan?.done, skimScan?.done, execution?.done, cleanupRun?.done, ...launches.values()]);
+      await Promise.all([working, scan?.done, execution?.done, cleanupRun?.done, ...launches.values()]);
       await Promise.allSettled([...resultTasks.values()].map(task => task.done));
       await Promise.allSettled(opening.values());
     } };
