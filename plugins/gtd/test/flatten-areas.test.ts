@@ -12,17 +12,18 @@ const formerPath = 'Areas/Work/Former workshops.md';
 const todo = '## TODO\n\n- [ ] Call the venue [[Contexts/Phone]]\n  Ask about the side entrance.\n- [x] Send the schedule\n';
 const standard = '## Standard\n\nConfirm accessibility before booking.\n';
 const roles = '## Relationships\n\n| Person | Role |\n| --- | --- |\n| [[People/Alex Example]] | Coordinator |\n';
+const uncatalogedRoles = roles.replace('Coordinator', 'Reviewer');
 const count = (db: ReturnType<Installation['host']['bb']['storage']['database']>, sql: string) =>
   db.prepare<[], { n: number }>(sql).get()!.n;
 
-async function legacy(options?: ConstructorParameters<typeof Installation>[0]) {
+async function legacy(options?: ConstructorParameters<typeof Installation>[0], childRelationships = roles) {
   // Build legacy records with the real stores and indexes, then put the synthetic Area under its original parent.
   const installation = new Installation(options);
   const ids = { home: 'area-' + randomUUID(), work: 'area-' + randomUUID(), child: 'area-' + randomUUID() };
   const note = (id: string, text: string) => `---\nid: ${id}\n---\n\n${text}`;
   installation.notes.set('Areas/Home.md', note(ids.home, '# Home\n'));
   installation.notes.set(parentNote, note(ids.work, '## TODO\n\n- [/] Review the calendar\n\n## Notes\n\nParent prose.\n'));
-  installation.notes.set('Areas/Workshops.md', note(ids.child, [todo, standard, roles, '## Notes\n\nChild prose.\n'].join('\n')));
+  installation.notes.set('Areas/Workshops.md', note(ids.child, [todo, standard, childRelationships, '## Notes\n\nChild prose.\n'].join('\n')));
   installation.notes.set('People/Alex Example.md', '# Alex Example\n');
   const residual = installation.project(projectNote, '## Notes\n\nProject prose.\n', { area: '["Areas/Workshops.md", "Areas/Work.md", "Areas/Home.md"]' });
   const explicit = installation.project('Projects/Active/Buy a rug.md', '', { area: 'Areas/Home.md' });
@@ -126,6 +127,53 @@ test('an incompatible Standard holds the upgrade before any catalog or note muta
   assert.match(logs, /stage=area_flattening outcome=waiting reason=standard_collision/);
   assert.doesNotMatch(logs, /PRIVATE_STANDARD_SENTINEL|Workshops\.md|area-[a-f0-9-]{36}/);
 });
+
+test('a destination keeps its Obsidian Relationships section and absent role records when no child contributes roles', async t => {
+  const { installation: app, ids } = await legacy(undefined, '');
+  t.after(() => app.host.harness.lifecycle.dispose());
+  app.host.bb.storage.database().prepare('DELETE FROM gtd_role_tables WHERE owner_id = ?').run(ids.work);
+  app.notes.set(parentNote, app.notes.get(parentNote)! + '\n' + uncatalogedRoles);
+  const childBefore = app.notes.get(childNote)!;
+
+  await app.restart();
+  assert.deepEqual((await app.cli('catalog', 'status')).areaMigration, { state: 'applied', retiredAreas: 1, cleanupOperations: 1 });
+  await app.startImport();
+  await app.nextMinute();
+  await app.projected();
+
+  const parent = app.notes.get(parentNote)!;
+  assert.ok(parent.includes(uncatalogedRoles));
+  assert.match(parent, /- \[x\] Send the schedule/);
+  assert.match(parent, /Confirm accessibility before booking/);
+  assert.equal(app.notes.get(childNote), childBefore.replace('- [ ] Call', '- Call').replace('- [x] Send', '- Send'));
+  const db = app.host.bb.storage.database();
+  for (const table of ['gtd_role_tables', 'gtd_roles']) {
+    assert.deepEqual(db.prepare(`SELECT * FROM ${table} WHERE owner_id = ?`).all(ids.work), []);
+  }
+});
+
+for (const owner of ['work', 'child'] as const) {
+  test(`uncataloged Relationships on the ${owner === 'work' ? 'destination hold a role merge' : 'retiring child hold the upgrade'}`, async t => {
+    const { installation: app, ids } = await legacy(undefined, owner === 'work' ? roles : '');
+    t.after(() => app.host.harness.lifecycle.dispose());
+    app.host.bb.storage.database().prepare('DELETE FROM gtd_role_tables WHERE owner_id = ?').run(ids[owner]);
+    const path = owner === 'work' ? parentNote : childNote;
+    app.notes.set(path, app.notes.get(path)! + '\n' + uncatalogedRoles);
+    const notes = new Map(app.notes);
+    const writes = app.writes.length;
+    await app.restart();
+
+    assert.deepEqual((await app.cli('catalog', 'status')).areaMigration, {
+      state: 'held', reason: 'relationships_changed', areaId: ids[owner], cleanupOperations: 0,
+      message: 'GTD cannot reconcile the Relationships section with the catalog.',
+    });
+    assert.deepEqual(app.notes, notes);
+    assert.equal(app.writes.length, writes);
+    const db = app.host.bb.storage.database();
+    assert.equal(count(db, 'SELECT count(*) AS n FROM gtd_areas WHERE parent_id IS NOT NULL'), 1);
+    assert.equal(count(db, "SELECT count(*) AS n FROM sqlite_master WHERE name = 'gtd_area_flattening_writes'"), 0);
+  });
+}
 
 test('a lost child save reply resumes from the original receipt and projects once', async t => {
   let lose = false;

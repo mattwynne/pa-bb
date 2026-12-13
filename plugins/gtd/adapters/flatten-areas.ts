@@ -121,7 +121,7 @@ export async function flattenAreas(db: Db, sdk: BbPluginApi['sdk'], config: () =
   }
 
   const landing = (area: Area) => area.folder ? area.path.replace(/\/$/u, '') + '.md' : area.path;
-  async function readOwner(area: Area): Promise<Owner> {
+  async function readOwner(area: Area, checkRelationships: boolean): Promise<Owner> {
     try {
       const record = db.prepare<[string], { checkpoint: string }>(
         'SELECT checkpoint FROM gtd_production_owners WHERE generation = ? AND active = 1').get(area.generation);
@@ -149,19 +149,23 @@ export async function flattenAreas(db: Db, sdk: BbPluginApi['sdk'], config: () =
         : sameIdentity(registry, note.properties)))) return stop('note_identity', area);
       if (!note && (!area.folder || !registry.localOnly || attempts.has(area.id))) return stop('note_missing', area);
       const standard = readAreaStandard(db, area.id);
-      const table = db.prepare<[string], RoleTable>('SELECT * FROM gtd_role_tables WHERE owner_id = ?').get(area.id);
-      const roles = db.prepare<[string], Role>(`SELECT r.*, p.path FROM gtd_roles r LEFT JOIN gtd_people p ON p.id = r.person_id
-        WHERE r.owner_id = ? ORDER BY position`).all(area.id);
+      const table = checkRelationships
+        ? db.prepare<[string], RoleTable>('SELECT * FROM gtd_role_tables WHERE owner_id = ?').get(area.id) : undefined;
+      const roles = checkRelationships
+        ? db.prepare<[string], Role>(`SELECT r.*, p.path FROM gtd_roles r LEFT JOIN gtd_people p ON p.id = r.person_id
+          WHERE r.owner_id = ? ORDER BY position`).all(area.id) : [];
       if (roles.some(role => !role.path) || roles.length && !table) return stop('role_person_missing', area);
       if (note) {
         const std = await vault.checkedSection(path, 'Standard', signal);
-        const relationships = await vault.checkedSection(path, 'Relationships', signal);
-        if (!std || !relationships || std.hash !== note.hash || relationships.hash !== note.hash) return stop('note_changed', area);
+        const relationships = checkRelationships ? await vault.checkedSection(path, 'Relationships', signal) : null;
+        if (!std || std.hash !== note.hash || checkRelationships && relationships?.hash !== note.hash) return stop('note_changed', area);
         const actual = standardText(std.text);
         if (standard?.failure || actual !== (standard?.baseline ?? '') && actual !== standard?.text) return stop('standard_changed', area);
-        const wanted = renderRelationships(table?.baseline ?? '', peopleFolder, roles.map(role => ({ ...role, path: role.path! })));
-        if (table?.failure || !sameRelationships(relationships.text, table?.baseline ?? '', peopleFolder) &&
-            !sameRelationships(relationships.text, wanted, peopleFolder)) return stop('relationships_changed', area);
+        if (relationships) {
+          const wanted = renderRelationships(table?.baseline ?? '', peopleFolder, roles.map(role => ({ ...role, path: role.path! })));
+          if (table?.failure || !sameRelationships(relationships.text, table?.baseline ?? '', peopleFolder) &&
+              !sameRelationships(relationships.text, wanted, peopleFolder)) return stop('relationships_changed', area);
+        }
       }
       return { area, registry, order, actions, note, standard, table, roles };
     } catch (error) {
@@ -172,7 +176,14 @@ export async function flattenAreas(db: Db, sdk: BbPluginApi['sdk'], config: () =
   }
 
   const owners = new Map<string, Owner>();
-  for (const area of new Set([...children, ...parentOf.values()])) owners.set(area.id, await readOwner(area));
+  const roleDestinations = new Set<string>();
+  // Check every retiring child's section for roles that GTD hasn't taken in. The destination's section matters only for a merge.
+  for (const child of children) {
+    const owner = await readOwner(child, true);
+    owners.set(child.id, owner);
+    if (owner.roles.length) roleDestinations.add(parentOf.get(child.id)!.id);
+  }
+  for (const parent of new Set(parentOf.values())) owners.set(parent.id, await readOwner(parent, roleDestinations.has(parent.id)));
   const parents = new Map<string, { owner: Owner; actions: BoundAction[]; standard: string; roles: Role[] }>();
   const cleanups: Cleanup[] = [];
   const actionValues = (area: Area, text: string, newline?: NoteSnapshot['sectionNewline']) => {
@@ -229,8 +240,10 @@ export async function flattenAreas(db: Db, sdk: BbPluginApi['sdk'], config: () =
     try {
       if (renderTodo(todo, actions).length > 16000) return stop('todo_projection', owner.area);
     } catch { return stop('todo_projection', owner.area); }
-    const wanted = renderRelationships(owner.table?.baseline ?? '', peopleFolder, roles.map(role => ({ ...role, path: role.path! })));
-    if (wanted.length > 16000 || !parseRelationships(wanted, peopleFolder)) return stop('relationships_changed', owner.area);
+    if (roleDestinations.has(owner.area.id)) {
+      const wanted = renderRelationships(owner.table?.baseline ?? '', peopleFolder, roles.map(role => ({ ...role, path: role.path! })));
+      if (wanted.length > 16000 || !parseRelationships(wanted, peopleFolder)) return stop('relationships_changed', owner.area);
+    }
   }
 
   // Only now can the first external write be dispatched. A reserved operation survives a lost reply or restart.
