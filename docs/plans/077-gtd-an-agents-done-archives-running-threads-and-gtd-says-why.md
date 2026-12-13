@@ -1,6 +1,6 @@
 # 077 — GTD: an agent's Done archives running threads too, and GTD says how each Project became Done
 
-**Status** · Built; not yet live.
+**Status** · Delivered in `2cd647e9` and verified in the running installation.
 
 [Plan 076](076-gtd-a-note-moved-into-done-runs-the-done-button.md) left the agent's `gtd_change_project` keeping every running turn open. Asked on 12 December 2026, the owner answered "I think all of the threads for the projects should get archived", and asked that GTD record why a Project was marked Done and tell him.
 
