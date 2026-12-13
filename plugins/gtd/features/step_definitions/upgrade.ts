@@ -111,7 +111,7 @@ Then('every Project is served from GTD with its previous ID, status, deferral da
 });
 /** The folders for Area notes that had none, in path order. */
 const folderList = (folders: string) => folders.split(/, | and /).map(folder => JSON.parse(folder) as string).sort();
-Then('the first projection makes only the landing note {string}, with {int} Actions, the folders {}, and each People note\'s ID',
+Then('the first projection makes only the landing note {string}, with {int} Actions, the folder(s) {}, and each People note\'s ID',
   async function (this: UpgradeWorld, path: string, actions: number, folders: string) {
     await areasProjected(this);
     const status = await this.installation.projected();
@@ -369,7 +369,7 @@ Then('the catalog check lists {string} as information and nothing else', async f
 });
 
 // Areas at the upgrade.
-type ListedArea = { id: string; title: string; notePath: string; parentId?: string };
+type ListedArea = { id: string; title: string; notePath: string };
 const areaIdPattern = /^area-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 /** Run the scheduled pass until no Area waits for the projection. */
 async function areasProjected(world: UpgradeWorld) {
@@ -413,27 +413,26 @@ Given('an installation whose Areas are notes with and without an id, a folder, a
     notes.set(fence, notes.get(fence)!.replace('area: "Areas/Home.md"', 'area: "Areas/Home/Garden.md"'));
     this.expected.find(project => project.title === 'Paint the fence')!.areaIds = ['Areas/Home/Garden.md'];
   });
-Then('every Area is served from GTD with an Area ID, the nested note as a child of its Area, and each Area\'s Actions',
+Then('every Area is served from GTD with an Area ID, each Area\'s Actions and the nested note left in Obsidian',
   async function (this: UpgradeWorld) {
     assert.equal(this.status.areas.state, 'imported', JSON.stringify(this.status));
     // The Area that is only a folder gets its landing note from the first projection.
     await areasProjected(this);
     const areas = await areasOf(this);
     assert.deepEqual(areas.map(({ title, notePath }) => [title, notePath]).sort(), [
-      ['Garden', 'Areas/Home/Garden.md'], ['Hobbies', 'Areas/Hobbies.md'], ['Home', 'Areas/Home.md'], ['Work', 'Areas/Work.md']]);
+      ['Hobbies', 'Areas/Hobbies.md'], ['Home', 'Areas/Home.md'], ['Work', 'Areas/Work.md']]);
     for (const area of areas) assert.match(area.id, areaIdPattern);
     const byTitle = new Map(areas.map(area => [area.title, area]));
     assert.match(this.installation.notes.get('Areas/Home.md')!, new RegExp(`id: ${byTitle.get('Home')!.id}`));
-    assert.equal(byTitle.get('Garden')!.parentId, byTitle.get('Home')!.id);
     assert.deepEqual(await areaActions(this, byTitle.get('Home')!.id), ['Review the Area', 'Sweep the porch']);
-    assert.deepEqual(await areaActions(this, byTitle.get('Garden')!.id), ['Water the beds']);
+    assert.match(this.installation.notes.get('Areas/Home/Garden.md')!, /Water the beds/);
     assert.deepEqual(await areaActions(this, byTitle.get('Hobbies')!.id), []);
   });
 Then('Projects are filed by Area ID', async function (this: UpgradeWorld) {
   const ids = new Set((await areasOf(this)).map(area => area.id));
   const { projects } = await this.installation.tool('gtd_list_projects', { status: 'all' }) as { projects: Listed[] };
   for (const project of projects) for (const id of project.areaIds ?? []) assert.ok(ids.has(id), id);
-  assert.deepEqual((await listed(this)).find(project => project.title === 'Paint the fence')?.areaIds, ['Areas/Home/Garden.md']);
+  assert.equal((await listed(this)).find(project => project.title === 'Paint the fence')?.areaIds, undefined);
 });
 
 Given('an installation where GTD holds Actions for {string} and Obsidian now has {string} only as a folder',

@@ -58,22 +58,6 @@ test('invalid or unavailable model output leaves a usable project and logs only 
   assert.doesNotMatch(logs, /PRIVATE_MODEL_RESPONSE|Renew meter|Review meter/);
 });
 
-test('Area browsing lists exact note and folder targets one level at a time', async t => {
-  const installation = new Installation();
-  t.after(() => installation.host.harness.lifecycle.dispose());
-  installation.folders.push('Areas/Work');
-  installation.notes.set('Areas/Work.md', '## TODO\n\n');
-  installation.notes.set('Areas/Work/Example.md', '## TODO\n\n');
-  await installation.imported();
-  assert.deepEqual((await installation.tool('gtd_browse_area_targets', {})).entries,
-    [{ path: 'Areas/Work', kind: 'folder' }, { path: 'Areas/Work.md', kind: 'note' }]);
-  assert.deepEqual((await installation.tool('gtd_browse_area_targets', { folder: 'Areas/Work' })).entries,
-    [{ path: 'Areas/Work/Example.md', kind: 'note' }]);
-  const outside = await installation.host.harness.behavior.callAgentTool('gtd_browse_area_targets', { folder: 'Projects' });
-  assert.ok(typeof outside !== 'string' && outside.isError);
-  assert.match((outside.content[0] as { text: string }).text, /inside the configured Areas folder/);
-});
-
 test('panel completion archives the linked thread and can finish after an archive failure', async t => {
   const threadId = 'thr_000test123';
   const archived = new Set<string>();

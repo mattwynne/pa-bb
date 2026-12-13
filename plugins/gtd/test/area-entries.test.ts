@@ -1,15 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { enclosingArea } from '../core/area-presentation.ts';
-import { Areas } from '../core/areas.ts';
-const state = { propertiesAccessVersion: 1, childrenAccessVersion: 1, vaults: [{ vaultId: 'one', name: 'Synthetic', source: { local: { available: true }, cloudConnected: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null } }] };
-test('nested areaId roll-up is exact-path presentation only, never display-title guessing or mutation', () => {
-  const areas = [{ id: 'Life/Areas/Community.md', title: 'Renamed' }, { id: 'Life/Areas/Other/', title: 'Community' }];
-  const project = { areaId: 'Life/Areas/Community/Example Committee/Meeting.md' };
-  assert.equal(enclosingArea(areas, project.areaId)?.id, areas[0].id);
-  assert.equal(project.areaId, 'Life/Areas/Community/Example Committee/Meeting.md');
-  assert.equal(enclosingArea(areas, 'Life/Areas/Other/Meeting.md')?.id, areas[1].id);
-  assert.equal(enclosingArea(areas, 'Life/Areas/Other/')?.id, areas[1].id);
-  assert.equal(enclosingArea(areas, 'Life/Areas/Community-copy/Meeting.md'), undefined);
-  assert.equal(enclosingArea(areas, 'Community'), undefined);
+import { projectAreas } from '../core/area-presentation.ts';
+
+test('Project Area membership uses the catalog ID', () => {
+  const area = { id: 'area-work', title: 'Work', notePath: 'Areas/Work.md' };
+  const project = { id: 'project-1', title: 'Plan', status: 'active' as const };
+  assert.deepEqual(projectAreas([area], { ...project, areaId: area.id }), [area]);
+  assert.deepEqual(projectAreas([area], { ...project, areaId: 'Areas/Work/Plan.md' }), []);
 });

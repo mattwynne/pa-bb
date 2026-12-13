@@ -58,7 +58,7 @@ test('one Desktop query gives note-backed project IDs, status and Area assignmen
   assert.deepEqual(snapshot.source.obsidian, { vault: 'Life', root: 'Life' });
   assert.deepEqual(snapshot.projects, [
     { id: projects + '/Example.md', title: 'Example', status: 'active', areaId: areas + '/Finance.md' },
-    { id: projects + '/Completed/Pilot.md', title: 'Pilot', status: 'done', areaId: areas + '/Work/Nested.md' },
+    { id: projects + '/Completed/Pilot.md', title: 'Pilot', status: 'done' },
   ]);
   const expectedAreas = [
     { id: areas + '/Finance.md', title: 'Finance' },
@@ -95,7 +95,7 @@ test('colliding bare names and partial source evidence cannot create an inferred
   let result = await f.backend.readProjects(signal());
   assert.equal(result.complete, true);
   assert.equal(result.projects[0].areaId, undefined);
-  assert.equal(result.projects[1].areaId, areas + '/Work/Nested.md');
+  assert.equal(result.projects[1].areaId, undefined);
   f.result.incomplete = true;
   result = await f.backend.readProjects(signal());
   assert.equal(result.complete, false);

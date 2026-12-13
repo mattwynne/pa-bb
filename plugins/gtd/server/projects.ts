@@ -4,8 +4,7 @@ import { noteOperationId } from '../core/operation-id.ts';
 import { chooseProjectEmoji, leadingEmoji, parseProjectEmoji } from '../core/project-emoji.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { scopeFor } from '../adapters/settings.ts';
-import { archiveConversations, areaTargets, browseInput, changeInput, changeNames, childAreas, deferToolInput, noteTitle,
+import { archiveConversations, changeInput, changeNames, deferToolInput, noteTitle,
   pacificCalendar, safeChangeError } from '../core/project-changes.ts';
 import { createLocalProjectInput, createProjectNoteInput, reference } from '../contract.ts';
 import { areaListInput, areaPageSchema, listInput, pageSchema, refusedWhileStopping, safeError, shuttingDown } from '../core/model.ts';
@@ -14,12 +13,8 @@ import { answerTool, plainText, safeRefusal, ToolRefusal, type Handlers } from '
 import type { TrackProjectCreation } from '../core/thread-suggestions.ts';
 
 export function projectSurface(guarded: BbPluginApi, gtd: Gtd, trackCreation: TrackProjectCreation) {
-  const { settings, writes, diagnose, catalog, areaCatalog, listings, ready, localArea, projects, areaCmds, configured, invalidate, schedule, imports, projectList, areas, dependencies, reactivationClock } = gtd;
-  const ports: ProjectPorts = { catalog, projects, areaCommands: areaCmds, area: localArea, areasReady: ready.areas, noteTitle, writes,
-    async childAreas() {
-      const { vaultId, root, areasFolder } = scopeFor((await configured('areasFolder')).config);
-      return childAreas(path => listings.hasNote(vaultId, [root, areasFolder].filter(Boolean).join('/'), path), areaCatalog.listed());
-    },
+  const { settings, writes, diagnose, catalog, areaCatalog, ready, projects, areaCmds, invalidate, schedule, imports, projectList, areas, dependencies, reactivationClock } = gtd;
+  const ports: ProjectPorts = { catalog, projects, areaCommands: areaCmds, filingArea: ref => ref.source === catalog.scope()?.source ? areaCatalog.filing(ref.id) : undefined, areasReady: ready.areas, noteTitle, writes,
     blocked: imports.blockedUntilImport, waiting: () => imports.importWaiting().message, invalidate, newId: randomUUID,
     emoji: { leading: leadingEmoji, choose: async (title, signal) => parseProjectEmoji(await (dependencies?.chooseEmoji ?? chooseProjectEmoji)(title, signal)) },
     archiveThreads: (project, signal, keep) => {
@@ -52,7 +47,6 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd, trackCreation: Tr
       } catch (error) { const safe = safeError(error, signal); diagnose(stage, safe.code); throw safe; }
     };
   const listAreas = listing('areas', areaPageSchema, areas.list.bind(areas)), list = listing('list', pageSchema, projectList.list.bind(projectList));
-  const browseAreaTargets = areaTargets(() => settings.get(), listings);
   let reactivation: Promise<void> | undefined;
   let localReactivationDay: string | undefined;
   const tickReactivation = (startup = false) => {
@@ -80,16 +74,13 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd, trackCreation: Tr
     guarded.log.warn(line);
     return plainText(safeChangeError(error));
   };
-  answerTool(guarded, { name: changeNames[0], parameters: browseInput, description: 'Browse the selected Areas folder one level at a time. Pass an exact returned folder path to discover nested Area note targets. Distinguish identical names by full path. Read only.' },
-    (input, context) => { writes.admit(context.signal); return browseAreaTargets(input); },
-    changeRefusal('GTD project_change not_confirmed', 'nothing was browsed', 'Browse again once GTD is running.'));
-  answerTool(guarded, { name: changeNames[1], parameters: deferToolInput, description: 'Explicitly defer one project to a local calendar date (YYYY-MM-DD). Use the stable ID and source, and reuse any supplied requestId for the same save. This saves the date in GTD.' },
+  answerTool(guarded, { name: changeNames[0], parameters: deferToolInput, description: 'Explicitly defer one project to a local calendar date (YYYY-MM-DD). Use the stable ID and source, and reuse any supplied requestId for the same save. This saves the date in GTD.' },
     async (input, context) => {
       const result = await operations.defer(input, context.signal);
       // Keep the tool's established answer: a saved deferral reports `deferred`.
       return 'project' in result ? { ...result, state: 'deferred', deferUntil: input.deferUntil, dateVerified: true } : result;
     }, changeRefusal('GTD project_defer not_confirmed'));
-  answerTool(guarded, { name: changeNames[2], parameters: changeInput, description: 'Apply one requested project change directly. Use its exact source and ID. Use name to rename, status active, someday or done, areaPaths for the complete list of Area IDs ([] clears), or gtd_defer_project to set a deferral date. Reuse any supplied requestId for the same save. Status done also archives the Project\'s linked threads, including any with a turn running, except the calling thread and any thread whose archive would reach it. A turn running in an archived thread carries on for about 30 seconds and is then interrupted; unarchiving the thread within that time lets it carry on.' },
+  answerTool(guarded, { name: changeNames[1], parameters: changeInput, description: 'Apply one requested project change directly. Use its exact source and ID. Use name to rename, status active, someday or done, areaPaths for the complete list of Area IDs ([] clears), or gtd_defer_project to set a deferral date. Reuse any supplied requestId for the same save. Status done also archives the Project\'s linked threads, including any with a turn running, except the calling thread and any thread whose archive would reach it. A turn running in an archived thread carries on for about 30 seconds and is then interrupted; unarchiving the thread within that time lets it carry on.' },
     async (input, context) => {
       const result = await operations.change(input, input.name !== undefined ? { name: input.name } : input.status ? { status: input.status }
         : { areaPaths: input.areaPaths ?? (input.areaPath ? [input.areaPath] : []) }, context.signal,
@@ -159,7 +150,7 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd, trackCreation: Tr
     });
   };
   const changes = { rename: 'renamed', area: 'assigned', reopen: 'reopened' } as const;
-  return { notRenamed, prefixCatalogEmoji: operations.prefixEmoji, list, listAreas, runPrefix: operations.prefix, prefixActive: operations.prefixActive, browseAreaTargets, startReactivation, rpc: {
+  return { notRenamed, prefixCatalogEmoji: operations.prefixEmoji, list, listAreas, runPrefix: operations.prefix, prefixActive: operations.prefixActive, startReactivation, rpc: {
       async changeProject(input, context) {
         const { change } = input;
         const result = await operations.change(input, change.kind === 'rename' ? { name: change.name } : change.kind === 'area'

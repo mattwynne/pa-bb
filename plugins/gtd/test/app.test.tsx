@@ -30,13 +30,13 @@ function setup(mode = 'normal', newThread = async () => ({ threadId: 'created' }
         if (mode === 'loading') await new Promise(() => {});
         return {
           projects: { source, projects: mode === 'empty' ? [] : [
-            { ...project, areaId: mode === 'nested' ? 'Areas/Learning/Committee/Meeting.md' : project.areaId,
+            { ...project, areaId: project.areaId,
               ...(mode === 'done-agent' && { status: 'done', done: { at: '2026-12-12T21:02:00.000Z', route: 'agent', threadId: 'thr_agent',
                 words: 'Marked Done on 12 December 2026 at 2:02 pm by an agent in a thread. 1 linked thread was archived.' } }),
               ...(mode === 'done-unknown' && { status: 'done' }) },
-            ...(mode === 'nested' ? [{ id: 'Projects/Deferred/Tools.md', title: 'Deferred tools', status: 'deferred', areaId: project.areaId }] : []),
+            ...(mode === 'deferred' ? [{ id: 'Projects/Deferred/Tools.md', title: 'Deferred tools', status: 'deferred', areaId: project.areaId }] : []),
             ...(mode === 'counts' ? [
-              { ...project, areaId: 'Areas/Learning/Committee/Meeting.md', id: 'Projects/Nested.md' },
+              { ...project, areaId: project.areaId, id: 'Projects/Another.md' },
               ...['deferred', 'someday', 'done'].map(status => ({ ...project, id: `Projects/${status}.md`, status })),
               { id: 'Projects/Unassigned.md', title: 'Unassigned project', status: 'active' },
             ] : []),
@@ -223,8 +223,8 @@ test('exact record routes round-trip Unicode, delimiters, and source identity', 
   expect(readRoute('projects', 'bad/%2F')).toEqual({ kind: 'invalid' });
 });
 
-test('the Area filter rolls up nested projects, includes Deferred in All, and persists across Area pages', async () => {
-  const slot = setup('nested');
+test('the Area filter includes Deferred in All, and persists across Area pages', async () => {
+  const slot = setup('deferred');
   await slot.findByRole('link', { name: 'Learn woodworking' });
   expect(slot.queryAllByRole('link', { name: /^Empty Area \d$/ })).toHaveLength(0);
   expect(slot.queryByRole('link', { name: 'Unassigned area' })).toBeNull();
@@ -235,7 +235,7 @@ test('the Area filter rolls up nested projects, includes Deferred in All, and pe
   fireEvent.click(projectFilters.getByRole('radio', { name: 'All' }));
   expect(slot.getByRole('link', { name: /Deferred tools/ })).toBeTruthy();
   slot.lifecycle.unmount();
-  const empty = setup('nested', undefined, recordDestination('areas', ref.source, 'Areas/Empty0/'));
+  const empty = setup('deferred', undefined, recordDestination('areas', ref.source, 'Areas/Empty0/'));
   await empty.findByText('No projects in this Area yet.');
   fireEvent.click(empty.getByLabelText('Filter by project status'));
   expect((empty.getByRole('radio', { name: 'All' }) as HTMLInputElement).checked).toBe(true);
@@ -252,7 +252,7 @@ test('the index and former browser path both list Areas even if there are no pro
   }
 });
 
-test('the Areas index counts only active projects, including nested and unassigned projects', async () => {
+test('the Areas index counts only active projects, including unassigned projects', async () => {
   const slot = setup('counts', undefined, areasIndex);
   expect((await slot.findByRole('link', { name: 'Learning', description: '2 projects' })).getAttribute('href')).toBe(panelHref(learning));
   expect(slot.getByRole('link', { name: 'Unassigned area', description: '1 project' })).toBeTruthy();
@@ -434,7 +434,7 @@ test('a conversion or its undo whose reply is lost shows the save unconfirmed, w
   expect(await operationId(undone.slot)).toBe(calls.undoActionProjectRemoval![0]!.operationId);
 });
 
-/** The panel over GTD's catalog: Areas have IDs, a child Area names its parent, and Projects are filed by Area ID. */
+/** The panel over GTD's catalog: Projects are filed by Area ID. */
 function catalogSetup(destination: Destination, waiting?: object) {
   const panel = app.navPanels.find(panel => panel.path === destination.panel)!;
   const gtd = { ...source, backend: 'gtd' };
@@ -442,10 +442,9 @@ function catalogSetup(destination: Destination, waiting?: object) {
     inventoryRevision: async () => null,
     browseInventory: async () => waiting ? { waiting } : {
       projects: { source: gtd, complete: true, warnings: [], projects: [
-        { id: 'project-1', title: 'Learn woodworking', status: 'active', areaIds: ['area-2'], notePath: 'Projects/Learn woodworking.md' }] },
+        { id: 'project-1', title: 'Learn woodworking', status: 'active', areaIds: ['area-1'], notePath: 'Projects/Learn woodworking.md' }] },
       areas: { source: gtd, complete: true, warnings: [], areas: [
         { id: 'area-1', title: 'Learning', notePath: 'Areas/Learning.md' },
-        { id: 'area-2', title: 'Committee', notePath: 'Areas/Learning/Committee.md', parentId: 'area-1' },
         { id: 'area-3', title: 'Workshop', notePath: 'Areas/Workshop/' }] },
     },
     resolveAreaReference: async (input: unknown) => (input as { id: string }).id === 'Areas/Learning.md' ? 'area-1' : null,
@@ -460,7 +459,7 @@ function catalogSetup(destination: Destination, waiting?: object) {
   }, sidebarThreads: { status: 'ready', threads: [] } as any });
 }
 
-test('the index lists top-level Areas, with a child Area’s Projects under its parent', async () => {
+test('the index lists Areas and counts Projects filed by Area ID', async () => {
   const slot = catalogSetup(areasIndex);
   expect((await slot.findByRole('link', { name: 'Learning', description: '1 project' })).getAttribute('href'))
     .toBe(panelHref(recordDestination('areas', 'one', 'area-1')));

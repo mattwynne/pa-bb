@@ -77,21 +77,6 @@ Feature: Obsidian shows what GTD decided
     Then the Area note and companion folder are called "House"
     And the note for "Paint the fence" links to "Areas/House.md"
 
-  Scenario: A child Area follows its parent's companion folder
-    Given GTD has imported the Areas and "Home" has a companion folder
-    And the nested note "Areas/Home/Garden.md"
-    And I file "Paint the fence" in the nested note "Areas/Home/Garden.md"
-    When I rename the Area "Home" to "House"
-    Then the note for "Paint the fence" links to "Areas/House/Garden.md"
-    And "Areas/Home/Garden.md" still refers to the Area "Garden"
-
-  Scenario: Filing a Project in a nested note links it there and creates no note
-    Given GTD has imported the Areas and "Home" has a companion folder
-    And the nested note "Areas/Home/Garden.md"
-    When I file "Paint the fence" in the nested note "Areas/Home/Garden.md"
-    Then the note for "Paint the fence" links to "Areas/Home/Garden.md"
-    And no note was created
-
   Scenario: An Area note that has gone missing is not recreated
     Given GTD has imported the Areas and "Home" has a companion folder
     And someone deletes the note for the Area "Home" in Obsidian
@@ -321,7 +306,6 @@ Feature: Obsidian shows what GTD decided
     Then the note "Areas/Garden.md" declares the Area "Garden" and nothing else
     And GTD has the Area "Garden" at "Areas/Garden.md" and nothing waits
     And nothing but that note changed in the vault
-    And "Areas/Garden/Beds.md" still refers to the Area "Beds"
     When the projection runs again
     Then nothing in the vault changes
 
@@ -391,14 +375,6 @@ Feature: Obsidian shows what GTD decided
     When the projection runs
     Then no note is created for it
     And GTD shows that Obsidian is not yet updated for the Area "Garden" because folder_missing
-
-  Scenario: A child Area recorded by filing is projected once and gets its folder beside its note
-    Given GTD has imported the Areas and "Home" has a companion folder
-    And the nested note "Areas/Home/Garden.md"
-    When I file "Paint the fence" in the nested note "Areas/Home/Garden.md" without letting the projection run
-    Then the Area "Garden" waits to be projected
-    When the projection runs
-    Then nothing was written to the vault for the Area "Garden" but its folder "Areas/Home/Garden", and nothing waits
 
   Scenario: An Area that is only a note gets its folder beside the note, once
     Given GTD has imported the Areas, whose notes have no folders

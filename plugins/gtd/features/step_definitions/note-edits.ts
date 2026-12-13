@@ -94,13 +94,8 @@ Given('GTD keeps {int} more Projects, each with its note', async function (this:
   await looked(this);
 });
 When('GTD looks once', async function (this: NoteWorld) { await pass(this); });
-Given('the Area {string} has the child Area {string}', async function (this: NoteWorld, parent: string, child: string) {
-  const path = `Areas/${parent}/${child}.md`;
-  this.installation!.notes.set(path, `# ${child}\n`);
-  await pass(this);
-  // A nested note becomes a child Area once a Project is filed in it.
-  await tool(this, 'gtd_change_project', { id: project(this, 'Learn the ukulele'), areaPaths: [path] });
-  await looked(this);
+Given('the Area {string} has the supporting note {string}', function (this: NoteWorld, parent: string, child: string) {
+  this.installation!.notes.set(`Areas/${parent}/${child}.md`, '# Supporting material\n');
 });
 Given('the Area {string} keeps the note {string} in its folder', async function (this: NoteWorld, area: string, note: string) {
   this.installation!.notes.set(`Areas/${area}/${note}.md`, `# ${note}\n`);

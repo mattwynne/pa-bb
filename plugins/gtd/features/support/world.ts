@@ -262,10 +262,7 @@ export class GtdWorld extends World {
       this.areaCatalog = sqliteAreaStore(this.db as never);
       this.areaStore = this.areaCatalog.store;
     }
-    // A child Area's Action list starts empty, as a Project's does.
-    const areaActions = { create: (id: string) => { this.actions.commands.execute({ kind: 'reconcile', requestId: `seed:${id}`,
-      owner: { kind: 'area', id }, actions: [] }); } };
-    this.areas = areaCommands(this.areaStore, this.store, this.projects, areaActions, projectRules, () => 'area-' + randomUUID());
+    this.areas = areaCommands(this.areaStore, this.projects, projectRules);
     this.standards = areaStandards(this.areaStore, standardRules);
     if (kind === 'memory') this.peopleStore = (this.memoryPeople ??= memoryPeopleStore()).store;
     else this.peopleStore = (this.peopleCatalog = sqlitePeopleStore(this.db as never)).store;
@@ -314,12 +311,17 @@ export class GtdWorld extends World {
   }
   /** GTD's Areas, as the one-time import leaves them: top-level Areas with notes, each with an ID. */
   importAreas(titles: string[]) {
-    const areas = titles.map(title => ({ area: { id: 'area-' + randomUUID(), title, parentId: null, folder: false }, path: areaId(title) }));
+    const areas = titles.map(title => ({ area: { id: 'area-' + randomUUID(), title, folder: false }, path: areaId(title) }));
     if (this.areaCatalog) this.areaCatalog.importAreas(() => areas.map(row => ({ ...row, generation: randomUUID(), aliases: [] })),
       toId => this.catalog!.rewriteAreas(toId));
-    else this.areaStore.transaction(() => areas.forEach(({ area, path }) => this.areaStore.add(area, path)));
+    else areas.forEach(({ area, path }) => this.memoryAreas!.seed(area, path));
     for (const { area } of areas) this.actions.commands.execute({ kind: 'reconcile', requestId: `seed:${area.id}`,
       owner: { kind: 'area', id: area.id }, actions: [] });
+  }
+  seedArea(area: import('../../application/areas.ts').AreaState, path: string) {
+    if (this.memoryAreas) this.memoryAreas.seed(area, path);
+    else this.db!.prepare('INSERT INTO gtd_areas (id, generation, title, folder, path, revision, pending) VALUES (?, ?, ?, ?, ?, 1, 1)')
+      .run(area.id, randomUUID(), area.title, Number(area.folder), path);
   }
   /** The vault as the Standards' source: each Area note's Standard section and version. */
   get standardSource(): StandardSource {
@@ -378,7 +380,7 @@ export class GtdWorld extends World {
   async project() {
     const vault = this.vault!;
     const areas = this.areaCatalog?.imported() ? this.areaCatalog : undefined;
-    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {}, follow: async () => {}, attach: async () => {} }, this.catalog!.aliasOwner, areas);
+    const run = obsidianProjection(vault, layout, { hold: (_generation, run) => run(), rebind: async () => {}, attach: async () => {} }, this.catalog!.aliasOwner, areas);
     // Roles are projected to each owner's current note.
     const people = this.peopleCatalog!;
     const roles = { projected: people.projected, failed: people.failed, pending: (limit: number) => people.pending(limit).map(item => {

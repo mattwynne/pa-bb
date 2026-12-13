@@ -58,7 +58,7 @@ class Answers {
 
 const json = (result: { stdout?: string }) => JSON.parse(result.stdout ?? 'null');
 const emoji = { chooseEmoji: async () => '🌱' };
-/** A vault with Areas, a nested Area note, two Contexts, a person and Projects in each status. */
+/** A vault with Areas, a supporting note, two Contexts, a person and Projects in each status. */
 function vault(i: Doors['installation']) {
   i.folders.push('Areas/Work', 'Contexts', 'People');
   i.notes.set('Areas/Home.md', '## TODO\n\n- [ ] Sweep the porch\n- [/] Wash the windows [[Contexts/Errands]]\n');
@@ -88,7 +88,6 @@ test('before a vault is chosen', async t => {
   await a.cli('actions add', ['actions', 'add', '--kind', 'project', '--source', source, '--id', 'Projects/Fix the gate.md', '--text', 'Oil it']);
   await a.cli('prefix-project-emoji', ['prefix-project-emoji', '--source', source, '--id', 'Projects/Fix the gate.md']);
   await a.cli('prefix-active-projects', ['prefix-active-projects', '--limit', '1']);
-  await a.cli('area-targets', ['area-targets']);
   await a.cli('areas', ['areas']);
   await a.cli('areas --json', ['areas', '--json']);
   await a.cli('projects', ['projects']);
@@ -115,7 +114,6 @@ test('before the import', async t => {
   await a.cli('prefix-project-emoji', ['prefix-project-emoji', '--source', source, '--id', 'Projects/Fix the gate.md']);
   await a.cli('prefix-project-emoji --json', ['prefix-project-emoji', '--source', source, '--id', 'Projects/Fix the gate.md', '--json']);
   await a.cli('prefix-active-projects', ['prefix-active-projects', '--limit', '1']);
-  await a.cli('area-targets', ['area-targets']);
   await a.cli('areas', ['areas']);
   await a.cli('projects', ['projects']);
   await a.cli('projects --json', ['projects', '--json']);
@@ -201,7 +199,7 @@ test('a held owner, a page of owners and catalog check findings', async t => {
   a.check('imported: pages and findings');
 });
 
-test('the listings: projects, areas, Area targets, contexts and actions', async t => {
+test('the listings: projects, areas, contexts and actions', async t => {
   const d = await doors(vault);
   t.after(() => d.dispose());
   const a = new Answers(d);
@@ -229,16 +227,6 @@ test('the listings: projects, areas, Area targets, contexts and actions', async 
   await a.cli('areas stale cursor', ['areas', '--cursor', randomUUID()]);
   await a.cli('areas stale cursor --json', ['areas', '--cursor', randomUUID(), '--json']);
   await a.cli('areas aborted', ['areas'], { signal: AbortSignal.abort() });
-  await a.cli('area-targets', ['area-targets']);
-  await a.cli('area-targets --json', ['area-targets', '--json']);
-  await a.cli('area-targets --folder', ['area-targets', '--folder', 'Areas/Work']);
-  await a.cli('area-targets --folder --json', ['area-targets', '--folder', 'Areas/Work', '--json']);
-  await a.cli('area-targets --offset', ['area-targets', '--offset', '1']);
-  await a.cli('area-targets --offset past the end', ['area-targets', '--offset', '9']);
-  await a.cli('area-targets outside the Areas folder', ['area-targets', '--folder', 'Projects']);
-  await a.cli('area-targets a folder GTD has not listed', ['area-targets', '--folder', 'Areas/Nope']);
-  await a.cli('area-targets invalid folder', ['area-targets', '--folder', '../Areas']);
-  await a.cli('area-targets aborted', ['area-targets'], { signal: AbortSignal.abort() });
   await a.cli('contexts', ['contexts']);
   await a.cli('contexts --json', ['contexts', '--json']);
   await a.cli('contexts --limit 1', ['contexts', '--limit', '1']);
@@ -421,7 +409,6 @@ test('with Obsidian refusing every call', async t => {
   await a.cli('catalog check', ['catalog', 'check']);
   await a.cli('ownership status', ['ownership', 'status', '--project', 'Projects/Fix the gate.md']);
   await a.cli('projects', ['projects']);
-  await a.cli('area-targets', ['area-targets']);
   await a.cli('contexts', ['contexts']);
   await a.cli('actions browse', ['actions', 'browse']);
   await a.revision('inventoryRevision');
@@ -457,7 +444,6 @@ test('every command after shutdown begins', async t => {
   await a.cli('actions browse', ['actions', 'browse']);
   await a.cli('prefix-project-emoji', ['prefix-project-emoji', '--source', source, '--id', gate]);
   await a.cli('prefix-active-projects', ['prefix-active-projects', '--limit', '1']);
-  await a.cli('area-targets', ['area-targets']);
   await a.cli('areas', ['areas']);
   await a.cli('sources', ['sources']);
   await a.cli('projects', ['projects']);

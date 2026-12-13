@@ -60,14 +60,6 @@ Feature: An Area's Standard is GTD's
       And GTD shows nothing waiting for Standards
       And another projection pass writes nothing
 
-    Scenario: A child Area's note gets a Standard section on its first save
-      Given the child Area "Garden" of "Home" with its note and no Standard section
-      Then the Standard of "Garden" waits until GTD has read its note, and a save is refused until then
-      When GTD checks the Area notes
-      Then the Standard of "Garden" is ""
-      When I save the Standard "Water before nine." for "Garden"
-      Then the note for the Area "Home/Garden" has the Standard "Water before nine." and is otherwise unchanged
-
     Scenario: An Area whose note has gone keeps its Standard and no note is created
       Given someone deletes the note for the Area "Home" in Obsidian
       When I save the Standard "Sweep daily." for "Home"
@@ -200,7 +192,7 @@ Feature: An Area's Standard is GTD's
     Scenario: The first start imports every Standard once and writes nothing
       Given an installation whose Area notes have Standards and whose nested note a Project is filed in has none
       When GTD starts on the new version
-      Then every Standard is served from GTD and the nested note's Area has an empty one
+      Then every Standard is served from GTD for the top-level Areas
       And nothing in the vault changed
       When GTD starts again
       Then no Standard import runs and the Standards are the same
@@ -231,4 +223,4 @@ Feature: An Area's Standard is GTD's
       Then the Standard import waits with the category standard_unreadable, and the panel and the agent say so
       And nothing in the vault changed
       When the note "Areas/Work.md" has one Standard section again and GTD starts again
-      Then every Standard is served from GTD and the nested note's Area has an empty one
+      Then every Standard is served from GTD for the top-level Areas

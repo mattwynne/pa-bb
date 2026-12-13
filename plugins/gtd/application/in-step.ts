@@ -66,7 +66,7 @@ export function inStep(sources: InStepSources) {
     const copies = sources.copies(), entities = sources.store.entities();
     // An Area kept as a folder is followed by its folder path, which GTD stores with a trailing slash.
     const followed = new Set(entities.map(entity => `${folders[entity.owner]}:${entity.path.replace(/\/$/, '')}`));
-    // Only notes directly in the Areas folder are Areas; deeper notes are supporting material or child Areas.
+    // Only notes directly in the Areas folder are Areas; deeper notes are supporting material.
     const listed = { projects: copies.projects?.items, people: copies.people?.items, areas: copies.areas?.items.map(item => item.path) };
     const notes = { ...listed, areas: copies.areas?.items.filter(item => item.kind === 'note' &&
       item.path.slice(0, item.path.lastIndexOf('/')) === copies.areas!.folder).map(item => item.path) };

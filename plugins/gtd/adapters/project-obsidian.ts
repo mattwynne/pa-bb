@@ -41,8 +41,6 @@ export interface ProjectVault {
 export interface ProjectOwners {
   hold<T>(generation: string, run: () => Promise<T>): Promise<T>;
   rebind(generation: string, path: string, signal: AbortSignal): Promise<void>;
-  /** Re-point a child Area's owner after its parent's folder moved. */
-  follow(generation: string, path: string, signal: AbortSignal): Promise<void>;
   /** Bind an owner GTD alone holds to the note GTD made for its Area, then deliver its TODO section. Otherwise nothing. */
   attach(generation: string, path: string, signal: AbortSignal): Promise<void>;
 }
@@ -288,8 +286,7 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
     for (const item of items) {
       if (signal.aborted) break;
       try {
-        results.push({ id: item.area.id, ...item.area.parentId ? await followParent(item, signal)
-          : await owners.hold(item.generation, () => item.area.folder ? land(item, signal) : projectArea(item, signal)) });
+        results.push({ id: item.area.id, ...await owners.hold(item.generation, () => item.area.folder ? land(item, signal) : projectArea(item, signal)) });
       } catch (error) {
         results.push({ id: item.area.id, failure: error instanceof ProjectionHold ? error.reason : 'unavailable' });
       }
@@ -321,12 +318,6 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       }
     }
     return results;
-  }
-  /** A child Area's note moves with its parent's folder. Its TODO section follows the note. */
-  async function followParent({ generation, path }: AreaProjectionItem, signal: AbortSignal) {
-    if (!await vault.note(path, signal)) throw new ProjectionHold('note_missing');
-    await owners.follow(generation, path, signal);
-    return { path, changed: 0 };
   }
   /**
    * Make the landing note of a top-level Area that is only a folder, beside the folder and named as it is. The note

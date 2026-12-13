@@ -69,7 +69,7 @@ Given('GTD has imported their Standards, which are empty', function (this: Stand
     { text: '', revision: 0, baseline: '', version: null, pending: false, failure: null }); });
 });
 Given('the Area {string} that is only a folder', function (this: StandardWorld, title: string) {
-  this.areaStore.transaction(() => this.areaStore.add({ id: 'area-' + randomUUID(), title, parentId: null, folder: true }, `Areas/${title}/`));
+  this.seedArea({ id: 'area-' + randomUUID(), title, folder: true }, `Areas/${title}/`);
 });
 Then('{string} has no Standard and saving one is refused', function (this: StandardWorld, title: string) {
   const { id } = this.area(title);
@@ -125,16 +125,6 @@ Then('GTD shows that Obsidian is not yet updated for the Standard of {string} be
   assert.deepEqual(this.areaCatalog!.standardFailures(), [{ id, reason }]);
   assert.deepEqual(view(this, title).notUpdated, { id, reason });
   assert.equal(this.areaCatalog!.standardCounts().awaitingObsidian, 1);
-});
-Given('the child Area {string} of {string} with its note and no Standard section', async function (this: StandardWorld, child: string, parent: string) {
-  const path = `Areas/${parent}/${child}.md`;
-  this.vault!.folders.add(`Areas/${parent}`);
-  this.vault!.entries.set(path, { properties: {}, body: '## TODO\n\n- [ ] Water the beds\n' });
-  const outcome = this.areas.fileProject({ requestId: randomUUID(), projectId: this.byTitle('Paint the fence').id, areaIds: [],
-    children: [{ parentId: this.area(parent).id, title: child, path }] });
-  assert.equal(outcome.state, 'applied');
-  await this.settle();
-  this.vaultBefore = this.vault!.snapshot();
 });
 When('someone changes the Standard of {string} to {string} in Obsidian', function (this: StandardWorld, title: string, standard: string) {
   const entry = noteBody(this, title);
@@ -309,10 +299,10 @@ When('the note {string} has one Standard section again and GTD starts again', as
     await new Promise(resolve => setTimeout(resolve, 10));
   }
 });
-const expectedStandards = { Home: 'Sweep weekly.', Work: '### Weekly\n\nClear the desk.', Garden: '' };
+const expectedStandards = { Home: 'Sweep weekly.', Work: '### Weekly\n\nClear the desk.' };
 const served = async (world: StandardWorld) => Object.fromEntries(await Promise.all(Object.keys(expectedStandards)
   .map(async title => [title, (await readTool(world, title)).text])));
-Then('every Standard is served from GTD and the nested note\'s Area has an empty one', async function (this: StandardWorld) {
+Then('every Standard is served from GTD for the top-level Areas', async function (this: StandardWorld) {
   assert.equal(this.status.areas.standards.state, 'imported', JSON.stringify(this.status.areas.standards));
   assert.equal(this.status.areas.standards.standards, 2);
   assert.deepEqual(await served(this), expectedStandards);

@@ -53,9 +53,7 @@ test('changeProject words each answer the panel shows', async t => {
   assert.deepEqual(await change('project-nope', { kind: 'rename', name: 'X' }), blocked('Use a valid Obsidian filename.'));
   const home = (await d.tool('gtd_list_areas', {})).areas.find((area: { title: string }) => area.title === 'Home').id;
   assert.deepEqual(await change(gate, { kind: 'area', areaPaths: [home] }), { answer: { state: 'assigned', message: 'Project Areas updated in GTD.' }, logs: [] });
-  // A nested note GTD has listed but does not yet know becomes a child Area.
-  assert.deepEqual(await change(gate, { kind: 'area', areaPaths: ['Areas/Work/Child.md'] }),
-    { answer: { state: 'assigned', message: 'Project Areas updated in GTD.' }, logs: [] });
+  assert.deepEqual(await change(gate, { kind: 'area', areaPaths: ['Areas/Work/Child.md'] }), blocked('This Project is unavailable.'));
   assert.deepEqual(await change(gate, { kind: 'area', areaPaths: ['Areas/Nope/X.md'] }), blocked('This Project is unavailable.'));
   assert.deepEqual(await change('project-nope', { kind: 'area', areaPaths: [] }), blocked('This Project is unavailable.'));
   assert.deepEqual(await change(gate, { kind: 'reopen' }), { answer: { state: 'reopened', message: 'Project reopened in GTD.' }, logs: [] });
@@ -213,17 +211,9 @@ test('the Area tools answer their outcomes and refusals', async t => {
   const { d, home } = await catalog();
   t.after(() => d.dispose());
   const tool = (name: string, input: object, signal?: AbortSignal) => answer(d, d.tool(name, input, 'thr_caller', signal));
-  const notConfirmed = ['warn GTD project_change not_confirmed'];
-  assert.deepEqual(await tool('gtd_browse_area_targets', {}), { answer: { source, folder: 'Areas', entries: [{ path: 'Areas/Home.md', kind: 'note' },
-    { path: 'Areas/Work', kind: 'folder' }, { path: 'Areas/Work.md', kind: 'note' }], nextOffset: null }, logs: [] });
-  assert.deepEqual(await tool('gtd_browse_area_targets', { folder: 'Areas/Nope' }),
-    { answer: { source, folder: 'Areas/Nope', entries: [], nextOffset: null }, logs: [] });
-  assert.deepEqual(await tool('gtd_browse_area_targets', { folder: 'Projects' }),
-    { answer: { isError: true, answer: 'Choose a folder inside the configured Areas folder.' }, logs: notConfirmed });
-  assert.deepEqual(await tool('gtd_browse_area_targets', {}, aborted()), { answer: { isError: true, answer: evidence }, logs: notConfirmed });
   const rename = (input: object, signal?: AbortSignal) => tool('gtd_rename_area', { source, id: home, ...input }, signal);
   assert.deepEqual(await rename({ newFilename: 'House.md' }),
-    { answer: { state: 'applied', area: { id: home, title: 'House', parentId: null, folder: false } }, logs: [] });
+    { answer: { state: 'applied', area: { id: home, title: 'House', folder: false } }, logs: [] });
   assert.deepEqual(await rename({ newFilename: 'Work.md' }), { answer: { state: 'exists' }, logs: [] });
   assert.deepEqual(await rename({ newFilename: 'a:b?.md' }), { answer: { state: 'invalid' }, logs: [] });
   assert.deepEqual(await rename({ id: 'area-nope', newFilename: 'Nope.md' }), { answer: { state: 'not_found' }, logs: [] });
@@ -260,8 +250,6 @@ test('before the import every door says what it waits for', async t => {
     ['warn GTD browse_inventory outcome=failed scope=projects_and_areas elapsed_ms=* correlation_id=* reason=import_waiting']);
   assert.deepEqual(await rpc('resolveAreaReference', { source, id: 'Areas/Home.md' }), { answer: null, logs: [] });
   assert.deepEqual(await rpc('resolveProjectReference', { source, id: 'Projects/A.md' }), { answer: null, logs: [] });
-  assert.deepEqual(await tool('gtd_browse_area_targets', {}),
-    { answer: { isError: true, answer: 'GTD has not listed this Areas folder yet. Try again in a minute.' }, logs: ['warn GTD project_change not_confirmed'] });
   const detail = await tool('gtd_resolve_detail_link', { kind: 'project', source, id: 'x' });
   assert.deepEqual(detail.answer, { isError: true, answer: importWaiting });
   assert.deepEqual(detail.logs.map(line => line.replace(/correlation_id=\S+/, 'correlation_id=*').replace(/elapsed_ms=\d+/, 'elapsed_ms=*')),

@@ -114,19 +114,6 @@ export function ownerBinding({ db, registry, info, serial, access, snapshot, own
     await syncOrHold(registry.generation(generation)!, signal, undefined, undefined, undefined, row.localOnly ? undefined : settled);
   }
   /**
-   * Point a child Area's Action owner at where its note now is, after its parent's folder moved. Its TODO section
-   * cannot be delivered until then, so unsent Actions do not hold this; an attempt in flight does.
-   */
-  function follow(generation: string, path: string, signal: AbortSignal) {
-    return serial(generation, async () => {
-      const row = registry.generation(generation);
-      if (!row?.active || row.move) throw new ProjectionHold('binding');
-      if (row.localOnly || row.path === path) return;
-      if (row.attempt) throw new ProjectionHold('todo_pending');
-      await rebind(generation, path, signal);
-    });
-  }
-  /**
    * Bind an Action owner GTD alone holds to its Area's note at another path, and deliver its TODO section: a note GTD has
    * just made, or one the projection found carrying the Area's ID, such as a note that came back. Task lines already in
    * it are taken in as `rebind` says. Any other owner, including one whose own note has gone, is left as it is. Runs
@@ -137,6 +124,6 @@ export function ownerBinding({ db, registry, info, serial, access, snapshot, own
     if (!row?.localOnly || row.path === path) return;
     await rebind(generation, path, signal);
   }
-  return { statusRow, status, activate, holdOwner, rebind, follow, attach };
+  return { statusRow, status, activate, holdOwner, rebind, attach };
 }
 export type OwnerBinding = ReturnType<typeof ownerBinding>;

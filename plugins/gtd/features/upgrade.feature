@@ -86,9 +86,9 @@ Feature: An existing installation upgrades itself
   Scenario: The first start gives every Area an ID and keeps its Actions
     Given an installation whose Areas are notes with and without an id, a folder, and a nested note a Project is filed in
     When GTD starts on the new version
-    Then every Area is served from GTD with an Area ID, the nested note as a child of its Area, and each Area's Actions
+    Then every Area is served from GTD with an Area ID, each Area's Actions and the nested note left in Obsidian
     And Projects are filed by Area ID
-    And the first projection makes only the landing note "Areas/Hobbies.md", with 0 Actions, the folders "Areas/Work" and "Areas/Home/Garden", and each People note's ID
+    And the first projection makes only the landing note "Areas/Hobbies.md", with 0 Actions, the folder "Areas/Work", and each People note's ID
 
   Scenario: An Area whose Actions GTD held keeps them
     Given an installation where GTD holds Actions for "Areas/Garden.md" and Obsidian now has "Garden" only as a folder

@@ -23,23 +23,6 @@ Feature: Areas are saved in GTD
     When I reuse that request to rename "House" to "Garden"
     Then I am told the request conflicts
 
-  Scenario: Filing a Project in a nested note records a child Area
-    Given the Project "Paint the fence"
-    When I file "Paint the fence" in the nested note "Areas/Home/Garden.md"
-    Then "Garden" is a child Area of "Home"
-    And "Paint the fence" is filed in "Garden"
-    And the child Area was recorded with the filing, under the same request
-
-  Scenario: A refused filing records no child Area
-    When I file a Project that does not exist in the nested note "Areas/Home/Garden.md"
-    Then there is no Area "Garden"
-
-  Scenario: An Action can be added to a new Area as soon as GTD saved it
-    Given the Project "Paint the fence"
-    When I file "Paint the fence" in the nested note "Areas/Home/Garden.md"
-    And I add the Action "Water the beds" to the Area "Garden"
-    Then "Water the beds" is in the Next Actions of the Area "Garden"
-
   @installation
   Scenario: An Action can be added to a Project GTD has just created, before Obsidian has its note
     Given an installation that has imported its Areas
@@ -55,19 +38,8 @@ Feature: Areas are saved in GTD
     Then the Area "Areas/School.md" lists "Review the whole term" and not "Review the term"
 
   @installation
-  Scenario: A child Area's Actions follow its parent's rename
-    Given an installation whose Area "Home" has a folder with the nested note "Areas/Home/Garden.md" a Project is filed in
-    When an agent renames the Area "Home" to "House"
-    And Obsidian catches up
-    And someone adds the Action "Weed the beds" to the note "Areas/House/Garden.md"
-    And GTD checks Obsidian for changes
-    And an agent adds the Action "Mulch the beds" to the Area "Garden"
-    And GTD checks Obsidian for changes
-    Then the Area "Garden" and its note "Areas/House/Garden.md" list "Water the beds", "Weed the beds" and "Mulch the beds"
-
-  @installation
   Scenario: A rename interrupted after an Area note without an id moved finishes later
-    Given an installation whose Area "Home" has no id and has a folder with the nested note "Areas/Home/Garden.md" a Project is filed in
+    Given an installation whose Area "Home" has no id and has a folder with the supporting note "Areas/Home/Garden.md"
     And Obsidian refuses the next folder move
     When an agent renames the Area "Home" to "House"
     And Obsidian catches up

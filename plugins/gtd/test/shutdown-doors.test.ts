@@ -79,7 +79,6 @@ async function shutdownAnswers() {
   await tool('gtd_create_project_note', { source, id: 'Projects/Plant bulbs.md', text: '', operationId: noteOperation });
   await tool('gtd_prefix_project_emoji', { source, id: fence });
   await tool('gtd_rename_area', { source, id: home, newFilename: 'House.md' });
-  await tool('gtd_browse_area_targets', {});
   await tool('gtd_list_projects', {});
   await tool('gtd_list_areas', {});
   await tool('gtd_resolve_detail_link', { kind: 'project', source, id: fence });
@@ -153,7 +152,6 @@ test('after shutdown begins, each door answers as it does today', async () => {
     gtd_prefix_project_emoji: { isError: true, answer: stopping('the Project was not renamed', 'List the project again once GTD is running before any repeat.') },
     gtd_rename_area: { answer: { isError: true, answer: 'The Area rename was not confirmed. List Areas before trying again with the same request ID.' },
       logs: ['warn GTD area_rename write_boundary refused'] },
-    gtd_browse_area_targets: { isError: true, answer: stopping('nothing was browsed', 'Browse again once GTD is running.') },
     gtd_resolve_detail_link: { title: 'Fence', href: `/plugins/gtd/projects/${Buffer.from(JSON.stringify([source, fence])).toString('base64url')}` },
     // Thread links and thread starts.
     readThreadLinks: { thr_one: { project: { source, id: fence } } },

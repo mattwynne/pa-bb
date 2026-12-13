@@ -545,11 +545,9 @@ try {
           );
         }
         if (mode === 'area-boundary') {
-          projects[0].areaId = 'Areas/Learning/Example Committee/Meeting.md';
           areas.push(...Array.from({ length: 8 }, (_, i) => ({ id: `Areas/Empty${i}/`, title: `Empty Area ${i}` })));
         }
         if (mode === 'relationships') {
-          projects[0].areaId = 'Areas/Learning/Consulting.md';
           projects.push({ id: 'Projects/Unresolved.md', title: 'Unresolved project', status: 'active' });
         }
         // As GTD's catalog lists them: every Area with its note or folder path.

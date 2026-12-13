@@ -21,7 +21,7 @@ export function personSurface(guarded: BbPluginApi, gtd: Gtd) {
   const notes = personNotes(guarded.sdk, guarded.log);
   const operations = peopleOperations({ ready, waiting: imports.waitingState, importWaiting: imports.importWaiting, people, profiles,
     scope: () => catalog.scope(), peopleFolder,
-    areaOwners: areaRoleOwners({ areasReady: ready.areas, area: localArea, areas: () => areaCatalog.listed(), projects: () => catalog.store.list() }),
+    areaOwners: areaRoleOwners({ areasReady: ready.areas, area: localArea, projects: () => catalog.store.list() }),
     involvedIn: owners => peopleCatalog.involvedIn(owners),
     settings: () => settings.get(), photoSettings: photoSettingsKey, notes, photos: lookup,
     research: bioResearcher(dependencies?.researchBio ?? researchPersonBio(guarded, dependencies?.publicRead, writes.lifetime)), publicLinks, citable,

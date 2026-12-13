@@ -71,9 +71,8 @@ export const pageSchema = z.object({
 }).strict();
 export type ProjectPage = z.infer<typeof pageSchema>;
 
-/** An Area of focus. A child Area, a nested note a Project is filed in, names its parent. */
-export const areaSchema = projectSchema.omit({ status: true, deferUntil: true, areaId: true, areaIds: true, done: true })
-  .extend({ parentId: z.string().min(1).max(1024).optional() });
+/** An Area of focus. */
+export const areaSchema = projectSchema.omit({ status: true, deferUntil: true, areaId: true, areaIds: true, done: true });
 export type Area = z.infer<typeof areaSchema>;
 export const areaSnapshotSchema = snapshotSchema.omit({ projects: true }).extend({ areas: z.array(areaSchema).max(5000) });
 export type AreaSnapshot = z.infer<typeof areaSnapshotSchema>;

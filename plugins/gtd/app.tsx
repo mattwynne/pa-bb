@@ -816,8 +816,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
   const title = project?.title ?? area?.title ?? (unassigned ? 'Unassigned area' :
     route.kind === 'index' ? 'Areas' : route.kind === 'project' ? 'Project' : route.kind === 'area' ? 'Area' : 'Page unavailable');
   const areaDestination = (item: Area) => recordDestination('areas', inventory.source, item.id);
-  // The index lists top-level Areas; a child Area's Projects appear under its parent.
-  const entries = inventory.areas.filter(area => !area.parentId).map(area => ({ title: area.title, destination: areaDestination(area), area }));
+  const entries = inventory.areas.map(area => ({ title: area.title, destination: areaDestination(area), area }));
   const projectsByArea = useMemo(() => {
     const groups = new Map<string | undefined, Project[]>();
     for (const item of inventory.projects) {

@@ -51,15 +51,7 @@ test('reading a Standard: the text and its version, an Area with no Standard yet
     { rpc: { answer: { thrown: none }, logs: [] }, tool: { answer: { isError: true, answer: 'No Area with a note has this ID. Use the exact source and Area ID from gtd_list_areas.' }, logs: [] } });
   assert.deepEqual(await read(d, { source: 'other', id: home }),
     { rpc: { answer: { thrown: none }, logs: [] }, tool: { answer: { isError: true, answer: 'No Area with a note has this ID. Use the exact source and Area ID from gtd_list_areas.' }, logs: [] } });
-  // A child Area made after the import waits until GTD has read its note.
-  const gate = (await d.tool('gtd_list_projects', {})).projects[0].id;
-  assert.equal((await d.tool('gtd_change_project', { source, id: gate, areaPaths: ['Areas/Work/Child.md'] })).state, 'applied');
-  d.logs();
-  const child = (await d.tool('gtd_list_areas', {})).areas.find((area: { title: string }) => area.title === 'Child').id;
-  assert.deepEqual(await read(d, { source, id: child }), same({ waiting: { stage: 'standards', reason: 'not_read', categories: [] } }));
-  assert.deepEqual(await save(d, { source, id: child, text: 'Grow.', expectedHash: homeHash, operationId: randomUUID() })
-    .then(({ rpc, tool }) => ({ rpc: { ...rpc, answer: { ...rpc.answer, operationId: 'op' } }, tool: { ...tool, answer: { ...tool.answer, operationId: 'op' } } })),
-  same({ operationId: 'op', outcome: 'not_saved', reason: 'import_waiting' }));
+
 });
 
 test('saving a Standard through either door, and every refusal', async t => {

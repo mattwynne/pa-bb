@@ -20,11 +20,6 @@ export function memoryAreaStore(initial: { area: AreaState; path: string }[] = [
     list: () => [...areas.values()],
     get: id => areas.get(id),
     byPath: path => areas.get(paths.get(pathKey(path)) ?? ''),
-    add(area, path) {
-      if (paths.has(pathKey(path))) throw new Error('Area path in use');
-      areas.set(area.id, structuredClone(area));
-      paths.set(pathKey(path), area.id);
-    },
     save: area => { areas.set(area.id, structuredClone(area)); },
     request: id => requests.get(id),
     recordRequest: (id, fingerprint, outcome) => { requests.set(id, { fingerprint, outcome }); },
@@ -32,5 +27,9 @@ export function memoryAreaStore(initial: { area: AreaState; path: string }[] = [
     standard: id => structuredClone(standards.get(id)),
     putStandard: (id, value) => { standards.set(id, structuredClone(value)); },
   };
-  return { store, journal: () => [...entries].reverse() };
+  return { store, seed(area: AreaState, path: string) {
+    if (paths.has(pathKey(path))) throw new Error('Area path in use');
+    areas.set(area.id, structuredClone(area));
+    paths.set(pathKey(path), area.id);
+  }, journal: () => [...entries].reverse() };
 }

@@ -60,7 +60,7 @@ export function ownerImports({ catalog, areas, registry, access, snapshot, listi
       const problems: { title: string; reason: string }[] = [];
       const candidates: { area: AreaState; path: string; aliases: string[]; owner?: Registry; undeclared: boolean;
         note?: NoteSnapshot; values: ActionValues[] }[] = [];
-      const add = async (title: string, path: string, parentId: string | null, owner: Registry | undefined, aliases: string[]) => {
+      const add = async (title: string, path: string, owner: Registry | undefined, aliases: string[]) => {
         try {
           const entries = evidence.paths.get(pathKey(path));
           if (entries && entries.length > 1) throw new Hold('binding');
@@ -72,7 +72,7 @@ export function ownerImports({ catalog, areas, registry, access, snapshot, listi
           const id = declared ?? (owner?.kind === 'area' ? owner.areaId : 'area-' + randomUUID());
           const note = !owner && entries ? await snapshot({ source: selected.source, path }, signal) : undefined;
           const values = note ? observeTodo(note.section, note.sectionNewline).map(row => row.value) : [];
-          candidates.push({ area: { id, title, parentId, folder: path.endsWith('/') }, path, aliases, owner, undeclared: declared === undefined,
+          candidates.push({ area: { id, title, folder: path.endsWith('/') }, path, aliases, owner, undeclared: declared === undefined,
             note, values });
         } catch (error) {
           signal.throwIfAborted();
@@ -87,16 +87,13 @@ export function ownerImports({ catalog, areas, registry, access, snapshot, listi
         const aliases = landing !== area.id && !evidence.paths.has(pathKey(landing)) ? [landing] : [];
         const owner = [area.id, ...aliases].map(path => registry.activePath(selected.source, pathKey(path))).find(row => row?.kind === 'area');
         if (owner) found.add(pathKey(owner.path));
-        await add(area.title, area.id, null, owner, aliases);
+        await add(area.title, area.id, owner, aliases);
       }
-      // A nested note a Project is filed in becomes a child Area of the Area it is in.
-      // A listed Area with a problem, or a note within one, already has its problem listed.
-      const within = (ref: string) => listed.areas.find(area => ref === area.id || ref === stem(area.id) + '.md' || ref.startsWith(stem(area.id) + '/'));
+      // Older Project catalogs can still hold the paths they imported before the Area catalog existed.
+      const enclosing = (ref: string) => candidates.find(({ path }) => ref.startsWith(stem(path) + '/'))?.area.id;
       for (const ref of new Set(catalog.store.list().flatMap(project => project.areaIds))) {
-        if (candidates.some(({ path, aliases }) => path === ref || aliases.includes(ref))) continue;
-        const parent = candidates.find(({ area, path }) => area.parentId === null && ref.startsWith(stem(path) + '/'));
-        if (parent) await add(posix.basename(ref.replace(/\/$/u, ''), '.md'), ref, parent.area.id, undefined, []);
-        else if (!within(ref)) problems.push({ title: posix.basename(ref, '.md'), reason: 'area_outside_areas' });
+        if (!listed.areas.some(({ id }) => ref === id || ref === stem(id) + '.md' || ref.startsWith(stem(id) + '/')))
+          problems.push({ title: posix.basename(ref, '.md'), reason: 'area_outside_areas' });
       }
       // Every Area whose Actions GTD holds must be found, so none of them is left behind.
       for (const row of registry.activeBindings(selected.source))
@@ -117,7 +114,7 @@ export function ownerImports({ catalog, areas, registry, access, snapshot, listi
         else activate({ binding: { ...scopeOf(selected), path, kind: 'area', areaId: area.id, ...(undeclared ? { undeclared: true as const } : {}),
           fingerprint: access }, note, values, identityRevision: '' }, generation);
         return { area, path, aliases, generation };
-      }), toId => catalog.rewriteAreas(toId));
+      }), toId => catalog.rewriteAreas(path => toId(path) ?? enclosing(path)));
       return { state: 'imported' as const, ...imported };
     } catch (error) {
       if (signal.aborted) return { state: 'waiting' as const, reason: 'cancelled' };

@@ -54,24 +54,8 @@ export function listingCopies(store: ListingStore) {
     contexts: () => store.transaction(() => store.contexts()),
     /** The whole copy of the Areas folder, nested entries included. */
     areas: () => store.transaction(() => store.targets()),
-    /** The notes and folders directly in `folder`, from the copy, in path order. */
-    targets(folder?: string) {
-      return store.transaction(() => {
-        const copy = store.targets();
-        return copy && { source: copy.source, root: copy.folder,
-          entries: copy.items.filter(item => item.path.slice(0, item.path.lastIndexOf('/')) === (folder ?? copy.folder)) };
-      });
-    },
     /** How many Contexts and Areas folder entries the copies hold, `null` before the first listing. */
-    counts: () => store.transaction(() => ({ contexts: store.contexts()?.items.length ?? null, areaTargets: store.targets()?.items.length ?? null })),
-    /** Whether the copy has this note under the Areas folder. */
-    /** Whether the copy of `folder` in `source` lists the note. A copy of another vault or folder lists nothing. */
-    hasNote(source: string, folder: string, path: string) {
-      return store.transaction(() => {
-        const copy = store.targets();
-        return copy?.source === source && copy.folder === folder && copy.items.some(item => item.kind === 'note' && item.path === path);
-      });
-    },
+    counts: () => store.transaction(() => ({ contexts: store.contexts()?.items.length ?? null, areaEntries: store.targets()?.items.length ?? null })),
   };
 }
 export type ListingCopies = ReturnType<typeof listingCopies>;

@@ -44,7 +44,7 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
   /** What the projection writes a Project's note with. Before the Area import, a Project's Area references are still paths. */
   const projector = (scope: NonNullable<ReturnType<typeof catalog.scope>>, areas?: typeof areaCatalog) =>
     obsidianProjection(obsidianVault(projectionSdk, scope.source, scope.root), scope,
-      { hold: production.holdOwner, rebind: production.rebind, follow: production.follow, attach: production.attach }, catalog.aliasOwner, areas, edits);
+      { hold: production.holdOwner, rebind: production.rebind, attach: production.attach }, catalog.aliasOwner, areas, edits);
   // Obsidian catches up with committed Project state. A failure leaves the Project marked for the next pass.
   let projecting: Promise<void> | undefined;
   let projectAgain = false;
@@ -252,8 +252,8 @@ export function obsidianSync({ log, projectionSdk, run, writes, sources, ready, 
         if (projecting) projectAgain = true;
       }
       await lookAtUnlisted(signal);
-      const { contexts, areaTargets } = listings.counts();
-      return { covered: (contexts ?? 0) + (areaTargets ?? 0), result: 'complete' };
+      const { contexts, areaEntries } = listings.counts();
+      return { covered: (contexts ?? 0) + (areaEntries ?? 0), result: 'complete' };
     } catch {
       if (!signal.aborted) log.warn('GTD listing_refresh unavailable');
       return { covered: 0, result: 'unavailable' };

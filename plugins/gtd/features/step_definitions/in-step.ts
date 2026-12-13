@@ -46,13 +46,12 @@ Given('GTD is installed over a vault with one of everything a page shows, with a
   this.now = Date.now();
   this.installation = await offlineInstallation(offlineNotes(), { clock: () => this.now });
 });
-Given('GTD is installed over a vault that also has the Area folder {string} and the note {string} with a Project filed in it',
+Given('GTD is installed over a vault that also has the Area folder {string} and the supporting note {string}',
   async function (this: InStepWorld, folder: string, nested: string) {
     this.now = Date.now();
     const notes = offlineNotes();
-    // A nested note becomes a child Area once a Project is filed in it.
     notes.set(`${folder}/Plan.md`, '# Plan\n').set(nested, '# Kitchen\n')
-      .set('Projects/Tile the kitchen.md', `---\nid: project-${randomUUID()}\narea: ${nested}\n---\n\n## TODO\n\n- [ ] Buy tiles\n`);
+      .set('Projects/Tile the kitchen.md', `---\nid: project-${randomUUID()}\narea: Areas/Home.md\n---\n\n## TODO\n\n- [ ] Buy tiles\n`);
     this.installation = await offlineInstallation(notes, { clock: () => this.now });
   });
 Then('GTD keeps {int} Areas', async function (this: InStepWorld, count: number) {

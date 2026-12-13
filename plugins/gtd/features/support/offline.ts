@@ -110,7 +110,6 @@ export const classification: Record<string, Entry> = {
   'tool:gtd_snooze_correspondence': needs('mail', 'a snooze needs the mail plugin to confirm no unread messages', fx => ({ ...conversation(fx, 'order'), returnDate: '2027-02-01' })),
   'tool:gtd_unsnooze_correspondence': changes(fx => conversation(fx, 'receipt')),
   'tool:gtd_refresh_correspondence': needs('mail', 'asks the mail plugins for unread counts, then returns due conversations in GTD', project),
-  'tool:gtd_browse_area_targets': shows(() => ({})),
   'tool:gtd_defer_project': changes(fx => ({ ...project(fx), deferUntil: '2027-03-01' })),
   'tool:gtd_change_project': changes(fx => ({ ...project(fx), status: 'active' })),
   'tool:gtd_rename_area': changes(fx => ({ ...area(fx), newFilename: 'House.md' })),
@@ -164,7 +163,6 @@ export const cliClassification: Record<string, CliEntry> = {
   'actions-browse': { inherits: 'tool:gtd_browse_actions', argv: () => ['actions', 'browse', '--json'] },
   'prefix-project-emoji': { inherits: 'tool:gtd_prefix_project_emoji', argv: fx => ['prefix-project-emoji', '--source', fx.source, '--id', fx.project] },
   'prefix-active-projects': { group: 'source', source: 'model', reason: 'asks the naming helper for emoji, then renames Projects in GTD' },
-  'area-targets': { inherits: 'tool:gtd_browse_area_targets', argv: () => ['area-targets', '--json'] },
   'areas': { inherits: 'tool:gtd_list_areas', argv: () => ['areas', '--json'] },
   'projects': { inherits: 'tool:gtd_list_projects', argv: () => ['projects', '--json'] },
 };

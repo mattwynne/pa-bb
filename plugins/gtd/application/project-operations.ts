@@ -1,5 +1,5 @@
 import { safeError } from '../domain/errors.ts';
-import type { ChildArea, AreaCommands } from './areas.ts';
+import type { AreaCommands } from './areas.ts';
 import type { ProjectCommands, ProjectOutcome, ProjectState, ProjectStore, StatusRoute } from './projects.ts';
 import type { DoneThreads } from '../domain/hold-words.ts';
 
@@ -21,9 +21,7 @@ export type ProjectPorts = {
     /** Record what the Done a request made did to its linked threads, once. */
     doneThreads(requestId: string, threads: DoneThreads): void };
   projects: ProjectCommands; areaCommands: AreaCommands;
-  area(ref: Ref): { area: { id: string } } | undefined; areasReady(): boolean;
-  /** Which child Area each nested note GTD has listed but does not yet know would become, from the configured Areas folder. */
-  childAreas(): Promise<(path: string) => ChildArea | undefined>;
+  filingArea(ref: Ref): { area: { id: string } } | undefined; areasReady(): boolean;
   /** The Project title a note path names, when it is a valid Markdown note name. */
   noteTitle(path: string): string | undefined;
   writes: { withWrite<T>(run: () => Promise<T>): Promise<T>; admit(signal: AbortSignal): void; lifetime: AbortSignal };
@@ -92,17 +90,13 @@ export function projectOperations(ports: ProjectPorts) {
     const id = record.project.id, requestId = ref.requestId;
     if ('name' in change) return projects.rename({ requestId, id, title: change.name });
     if (!ports.areasReady()) return { state: 'invalid' };
-    const childArea = await ports.childAreas();
-    // Each reference is an Area ID or a path GTD knows. A nested note GTD does not yet know becomes a child Area.
-    const areaIds: string[] = [], children: ChildArea[] = [];
+    const areaIds: string[] = [];
     for (const path of change.areaPaths) {
-      const known = ports.area({ source: ref.source, id: path });
-      if (known) { areaIds.push(known.area.id); continue; }
-      const child = childArea(path);
-      if (!child) return { state: 'invalid' };
-      children.push(child);
+      const known = ports.filingArea({ source: ref.source, id: path });
+      if (!known) return { state: 'invalid' };
+      areaIds.push(known.area.id);
     }
-    return areaCommands.fileProject({ requestId, projectId: id, areaIds, children });
+    return areaCommands.fileProject({ requestId, projectId: id, areaIds });
   }
   /** Prefix the title of the Project a reference names, as the tool and the CLI do. */
   const prefix = (ref: Ref, signal: AbortSignal) => writes.withWrite(async () => {
@@ -148,7 +142,7 @@ export function projectOperations(ports: ProjectPorts) {
       !catalog.scope() ? Promise.resolve({ state: 'blocked' } as const) : creating(signal, async () => {
       const local = catalog.scope();
       if (!local || input.source !== local.source) return { state: 'blocked' } as const;
-      const area = input.areaId ? ports.area({ source: input.source, id: input.areaId }) : undefined;
+      const area = input.areaId ? ports.filingArea({ source: input.source, id: input.areaId }) : undefined;
       if (input.areaId && (!ports.areasReady() || !area)) return { state: 'blocked' } as const;
       return createInCatalog({ requestId: input.operationId, title: input.name, areaIds: area ? [area.area.id] : [] }, signal, onCreated);
     }),
@@ -210,11 +204,11 @@ export function projectOperations(ports: ProjectPorts) {
 }
 
 /** Each user operation on an Area that GTD's Project front doors offer: an Area keeps its ID, Projects and links through a rename. */
-export const areaOperations = ({ areaCommands, area, areasReady, blocked, writes, newId }: ProjectPorts) => ({
+export const areaOperations = ({ areaCommands, filingArea, areasReady, blocked, writes, newId }: ProjectPorts) => ({
   async rename(input: Ref & { newFilename: string; requestId?: string }, signal: AbortSignal) {
     signal.throwIfAborted();
     if (!areasReady()) return blocked();
-    const found = area(input);
+    const found = filingArea(input);
     return !found ? { state: 'not_found' as const } : writes.withWrite(async () =>
       areaCommands.rename({ requestId: input.requestId ?? newId(), id: found.area.id, title: input.newFilename.slice(0, -3) }));
   },

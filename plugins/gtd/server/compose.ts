@@ -8,6 +8,7 @@ import { areaNames } from '../adapters/obsidian.ts';
 import { obsidianVault } from '../adapters/project-obsidian.ts';
 import { pacificCalendar } from '../core/project-changes.ts';
 import { sqliteAreaStore } from '../adapters/area-sqlite.ts';
+import { flattenAreas, AreaFlatteningHold } from '../adapters/flatten-areas.ts';
 import { sqlitePeopleStore } from '../adapters/people-sqlite.ts';
 import { peopleCommands, peopleProfiles } from '../application/people.ts';
 import { pathKey } from '../core/path-key.ts';
@@ -60,9 +61,17 @@ export type Late = { readActions(target: ActionTarget, signal: AbortSignal): Pro
 /** Builds GTD's stores, commands, adapters and schedule, in the order every module and the root rely on. */
 export async function compose(bb: BbPluginApi, dependencies: Dependencies | undefined, reactivationClock: () => number, late: Late) {
   const db = bb.storage.database();
+  const { settings, choices } = await gtdSettings(bb);
+  try {
+    const migrated = await flattenAreas(db, bb.sdk, () => settings.get(), reactivationClock, AbortSignal.timeout(120_000));
+    if (migrated) bb.log.info(`GTD catalog stage=area_flattening outcome=applied areas=${migrated.areas} notes=${migrated.notes}`);
+  } catch (error) {
+    const problem = error instanceof AreaFlatteningHold ? error : new AreaFlatteningHold('unavailable');
+    bb.log.warn(`GTD catalog stage=area_flattening outcome=waiting reason=${problem.reason}`);
+    throw problem;
+  }
   // When each scheduled job last ran, for `catalog status` and the in-step view.
   const jobs = checks(sqliteCheckStore(db), reactivationClock);
-  const { settings, choices } = await gtdSettings(bb);
   const writes = writeAdmission();
   const diagnose = (stage: 'list' | 'areas' | 'sources' | 'watch' | 'actions_read' | 'actions_write' | 'actions_browse_notes' | 'contexts_read' | 'correspondence_mail' | 'project_create' | 'action_project_create' | 'action_project_remove' | 'relationships_read' | 'relationships_write', code: string) => {
     const safe = ['unconfigured', 'source_unavailable', 'incompatible', 'invalid_configuration', 'invalid_source', 'cancelled', 'cursor_expired', 'capacity', 'partial',
@@ -124,10 +133,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const threadLinks = sqliteThreadLinkStore(db);
   const ready = readiness({ catalog, areaCatalog, peopleCatalog, conversationCatalog, threadLinks });
   const projects = projectCommands(catalog.store, projectActions, projectRules, () => 'project-' + randomUUID(), wakeProjection);
-  // A child Area's generation is its ID; it has no note GTD reads Actions from.
-  const areaCmds = areaCommands(areaCatalog.store, catalog.store, projects,
-    { create: (id, path) => production.initializeLocalActions(catalog.scope()!, id, id, 'area', path) },
-    projectRules, () => 'area-' + randomUUID(), wakeProjection);
+  const areaCmds = areaCommands(areaCatalog.store, projects, projectRules, wakeProjection);
   edits = noteEdits({ fields: noteFieldStore, project: id => catalog.store.get(id), transaction: catalog.store.transaction,
     defer: projects.defer, wake: input => projects.setStatus({ ...input, route: { route: 'note' } }),
     setStatus: input => projects.setStatus({ ...input, route: { route: 'note' } }),
@@ -206,7 +212,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
           const path = (id: string) => areaCatalog.pathOf(id) ?? id;
           return {
             projects: { ...projects, projects: projects.projects.map(project => ({ ...project, areaIds: project.areaIds?.map(path) })) },
-            areas: { ...areas, areas: areas.areas.filter(area => !area.parentId).map(area => ({ id: area.notePath!, title: area.title })) },
+            areas: { ...areas, areas: areas.areas.map(area => ({ id: area.notePath!, title: area.title })) },
           };
         },
         readActions: (target, signal) => late.readActions(target, signal),

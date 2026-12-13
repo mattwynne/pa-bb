@@ -57,40 +57,6 @@ When('I reuse that request to rename {string} to {string}', function (this: Area
 Then('I am told the request conflicts', function (this: AreaWorld) {
   assert.equal(this.areaOutcome?.state, 'conflict');
 });
-When('I file {string} in the nested note {string}', async function (this: AreaWorld, title: string, path: string) {
-  const parent = this.area(path.split('/')[1]);
-  this.request = randomUUID();
-  this.areaOutcome = this.areas.fileProject({ requestId: this.request, projectId: this.byTitle(title).id, areaIds: [],
-    children: [{ parentId: parent.id, title: path.split('/').at(-1)!.replace(/\.md$/u, ''), path }] });
-  assert.equal(this.areaOutcome.state, 'applied');
-  await this.catchUp();
-});
-When('I file a Project that does not exist in the nested note {string}', function (this: AreaWorld, path: string) {
-  this.areaOutcome = this.areas.fileProject({ requestId: randomUUID(), projectId: 'project-' + randomUUID(), areaIds: [],
-    children: [{ parentId: this.area('Home').id, title: 'Garden', path }] });
-  assert.equal(this.areaOutcome.state, 'not_found');
-});
-Then('{string} is a child Area of {string}', function (this: AreaWorld, child: string, parent: string) {
-  assert.equal(this.area(child).parentId, this.area(parent).id);
-});
-Then('{string} is filed in {string}', function (this: AreaWorld, project: string, area: string) {
-  assert.deepEqual(this.byTitle(project).areaIds, [this.area(area).id]);
-});
-Then('the child Area was recorded with the filing, under the same request', function (this: AreaWorld) {
-  const [entry] = this.areaJournal().filter(row => row.command === 'file_child');
-  assert.equal(entry.requestId, this.request);
-  assert.ok(this.journal().some(row => row.requestId === this.request));
-});
-Then('there is no Area {string}', function (this: AreaWorld, title: string) {
-  assert.equal(this.areaStore.transaction(() => this.areaStore.list()).filter(area => area.title === title).length, 0);
-});
-When('I add the Action {string} to the Area {string}', function (this: AreaWorld, title: string, area: string) {
-  this.addAction(area, title, areaOwner(this, area));
-});
-Then('{string} is in the Next Actions of the Area {string}', function (this: AreaWorld, title: string, area: string) {
-  assert.deepEqual(this.actions.queries.next(areaOwner(this, area)).map(action => action.title), [title]);
-});
-
 // The installed plugin over a synthetic vault.
 After(async function (this: AreaWorld) {
   await this.installation?.host.harness.lifecycle.dispose();
@@ -137,12 +103,12 @@ Then('the Area {string} lists {string} and not {string}', async function (this: 
   assert.ok(!texts.includes(before));
 });
 
-async function nestedInstallation(world: AreaWorld, declared: boolean) {
+async function installationWithSupportingNote(world: AreaWorld) {
   const installation = world.installation = new Installation();
-  installation.notes.set('Areas/Home.md', (declared ? `---\nid: area-${randomUUID()}\n---\n\n` : '') + '## TODO\n\n- [ ] Review the Area\n');
+  installation.notes.set('Areas/Home.md', '## TODO\n\n- [ ] Review the Area\n');
   installation.folders.push('Areas/Home');
   installation.notes.set('Areas/Home/Garden.md', '## TODO\n\n- [ ] Water the beds\n');
-  installation.notes.set('Projects/Active/Paint the fence.md', `---\nid: project-${randomUUID()}\narea: "Areas/Home/Garden.md"\n---\n\n## TODO\n\n`);
+  installation.notes.set('Projects/Active/Paint the fence.md', `---\nid: project-${randomUUID()}\narea: "Areas/Home.md"\n---\n\n## TODO\n\n`);
   await installation.imported();
 }
 const areaId = async (world: AreaWorld, title: string) => {
@@ -151,10 +117,8 @@ const areaId = async (world: AreaWorld, title: string) => {
 };
 const listed = async (world: AreaWorld, id: string) => (await world.installation!.tool('gtd_list_actions', { source: 'vault', id, kind: 'area' }))
   .actions.map((row: { text: string }) => row.text);
-Given('an installation whose Area {string} has a folder with the nested note {string} a Project is filed in',
-  async function (this: AreaWorld, _area: string, _note: string) { await nestedInstallation(this, true); });
-Given('an installation whose Area {string} has no id and has a folder with the nested note {string} a Project is filed in',
-  async function (this: AreaWorld, _area: string, _note: string) { await nestedInstallation(this, false); });
+Given('an installation whose Area {string} has no id and has a folder with the supporting note {string}',
+  async function (this: AreaWorld, _area: string, _note: string) { await installationWithSupportingNote(this); });
 Given('Obsidian refuses the next folder move', function (this: AreaWorld) { this.installation!.refuseFolderMove = true; });
 When('an agent renames the Area {string} to {string}', async function (this: AreaWorld, from: string, to: string) {
   const outcome = await this.installation!.tool('gtd_rename_area', { source: 'vault', id: (await areaId(this, from)).id, newFilename: to + '.md' });
@@ -177,13 +141,6 @@ When('an agent adds the Action {string} to the Area {string}', async function (t
   const added = await this.installation!.tool('gtd_add_action', { source: 'vault', id: (await areaId(this, title)).id, kind: 'area', text: action });
   assert.ok(!added.isError, JSON.stringify(added));
 });
-Then('the Area {string} and its note {string} list {string}, {string} and {string}',
-  async function (this: AreaWorld, title: string, path: string, first: string, second: string, third: string) {
-    const actions = [first, second, third];
-    assert.deepEqual((await listed(this, (await areaId(this, title)).id)).sort(), [...actions].sort());
-    const note = this.installation!.notes.get(path) ?? '';
-    for (const action of actions) assert.ok(note.includes(`- [ ] ${action}`), note);
-  });
 Then('the Area {string} is at {string} with its folder, and lists {string} and {string}',
   async function (this: AreaWorld, title: string, path: string, first: string, second: string) {
     const actions = [first, second];

@@ -1,9 +1,9 @@
+import { areaFlatteningSummary } from '../adapters/flatten-areas.ts';
 import { actionCommands } from '../core/action-tools.ts';
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { connectedVaults } from '../adapters/obsidian.ts';
 import { withinLimit } from '../adapters/time-limit.ts';
 import { TimeLimitReached } from '../domain/errors.ts';
-import { browseInput, safeChangeError } from '../core/project-changes.ts';
 import { reference } from '../contract.ts';
 import { areaListInput } from '../core/model.ts';
 import type { AreaPage } from '../core/model.ts';
@@ -41,7 +41,7 @@ export function formatAreas(page: AreaPage): string {
   out.push(page.consistency);
   return out.join('\n') + '\n';
 }
-export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPrefix, prefixActive, browseAreaTargets, notRenamed }: ProjectSurface,
+export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPrefix, prefixActive, notRenamed }: ProjectSurface,
   { actionPorts }: ActionSurface, { actionBrowseCommands, catalogOps }: InventorySurface) {
   const { diagnose, production } = gtd;
   const ownershipSelection = {
@@ -52,7 +52,10 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
   } as const;
   return defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
     'catalog status': cliCommand({ summary: 'Show whether GTD serves Projects from its own catalog and what Obsidian has not yet caught up on',
-      async run() { return { exitCode: 0, stdout: JSON.stringify(catalogOps.status()) }; },
+      async run() {
+        const areaMigration = areaFlatteningSummary(guarded.storage.database());
+        return { exitCode: 0, stdout: JSON.stringify({ ...catalogOps.status(), areaMigration }) };
+      },
     }),
     'catalog check': cliCommand({ summary: 'List Projects whose notes differ from what GTD would project, before or after the import. Reads only.',
       async run() { return { exitCode: 0, stdout: JSON.stringify(await catalogOps.check()) }; },
@@ -100,7 +103,6 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
         return { exitCode: outcome.state === 'stopped' ? 2 : 0, stdout: stdout || 'No active projects without an emoji prefix.' };
       },
     }),
-    'area-targets': cliCommand({summary:'Browse exact Area note targets, including nested notes',options:{folder:{type:'string',description:'Full folder path returned by a previous browse'},offset:{type:'integer',min:0,max:5000,description:'Continue at returned nextOffset'},json:{type:'boolean',description:'Emit structured target paths'}},async run(input,context){try{const {json,...args}=input.options;const result=await browseAreaTargets(browseInput.parse(args));return {exitCode:0,stdout:json?JSON.stringify(result):[...result.entries.map(e=>`${e.kind}: ${e.path}`),...(result.nextOffset===null?[]:[`Continue with --offset ${result.nextOffset}`])].join('\n')};}catch(e){throw new PluginCliError(safeChangeError(e),{code:'source_unavailable'});}}}),
     areas: cliCommand({ summary: 'List areas of focus from the Areas folder', options: {
       limit: { type: 'integer', min: 1, max: 200, description: 'Areas per page, 1–200 (default 200); output may page earlier at 48 KB' },
       cursor: { type: 'string', description: 'Continue a returned listing; expires after five idle minutes' },

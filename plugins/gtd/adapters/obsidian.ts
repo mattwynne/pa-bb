@@ -172,7 +172,7 @@ export function areaLookup(root: string, areaFolder: string, notes: Set<string>,
   return (ref: unknown, source: string): string | undefined => {
     if (typeof ref !== 'string' || !ref.trim() || ref.length > 1024 || ref.startsWith('!')) return;
     const directory = ref.slice(0, -1);
-    if (within(ref, areaFolder) && (notes.has(ref) ||
+    if (immediate(ref.replace(/\/$/u, ''), areaFolder) && (notes.has(ref) ||
         (ref.endsWith('/') && folders.has(directory) && !notes.has(directory + '.md')))) {
       return ref;
     }
@@ -186,7 +186,7 @@ export function areaLookup(root: string, areaFolder: string, notes: Set<string>,
       const note = path.endsWith('.md') ? path : path + '.md';
       match = notes.has(note) ? note : folders.has(path) ? path + '/' : undefined;
     } else match = names.get(target.replace(/\.md$/, '').toLocaleLowerCase('und'));
-    if (!match || !within(match, areaFolder)) return;
+    if (!match || !immediate(match.replace(/\/$/u, ''), areaFolder)) return;
     return match;
   };
 }

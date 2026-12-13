@@ -237,10 +237,10 @@ Feature: GTD shows whether it and Obsidian agree
     And 6 minutes pass by BB's clock with GTD's scheduled checks running
     Then the person page shows no organisation and the bio "Grows tomatoes."
 
-  Scenario: An Area kept as a folder and a child Area are not reported gone
-    Given GTD is installed over a vault that also has the Area folder "Areas/Garden" and the note "Areas/Home/Kitchen.md" with a Project filed in it
+  Scenario: An Area kept as a folder and a supporting note do not show discrepancies
+    Given GTD is installed over a vault that also has the Area folder "Areas/Garden" and the supporting note "Areas/Home/Kitchen.md"
     And GTD's scheduled checks have run
-    Then GTD keeps 3 Areas
+    Then GTD keeps 2 Areas
     And the view says GTD and Obsidian agree, with the time of the last check
 
   Scenario: Two People notes naming one person hold that person, and the second note is not followed

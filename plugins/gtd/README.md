@@ -25,13 +25,15 @@ Areas use immediate Markdown notes and folders. The filename without `.md`, or t
 
 ## Areas saved in GTD
 
-GTD saves each Area in SQLite with a stable `area-<uuid>` ID, its title and, for a nested note, its parent. Area Actions share the Project Action store. On the first start after the Project import, GTD imports every Area in one transaction and writes nothing to the vault. Each note path, including the `.md` form of a folder-only Area, remains an alias, so old links still open the Area. If any Area's TODO section cannot be read exactly, the whole Area import waits and retries. The panel and `bb gtd catalog check` name the category.
+GTD saves each Area in SQLite with a stable `area-<uuid>` ID and its title. Area Actions share the Project Action store. On the first start after the Project import, GTD imports every Area in one transaction and writes nothing to the vault. Each note path, including the `.md` form of a folder-only Area, remains an alias, so old links still open the Area. If any Area's TODO section cannot be read exactly, the whole Area import waits and retries. The panel and `bb gtd catalog check` name the category.
 
 Obsidian is a one-way view of Areas, as it is of Projects. GTD never creates an Area note; one that has gone keeps its Actions and reports `note_missing`. A folder-only Area has no note, so Obsidian does not show its Actions. `bb gtd ownership status --area <path>` reports an Area's TODO delivery; GTD reconciles it when its every-minute rotation reaches the Area.
 
 ## Move one project or change its Areas
 
-Use `gtd_change_project` with the exact source and project ID. Pass a status or the complete list of Area IDs in `areaPaths`. A known Area path also works. A nested note GTD does not yet know becomes a child Area. Use an empty list to clear the assignments. `bb gtd area-targets --json` lists one level of Area note and folder paths. Pass `--folder` to descend and `--offset` for the next page.
+Use `gtd_change_project` with the exact source and project ID. Pass a status or the complete list of Area IDs in `areaPaths`. Use `gtd_list_areas` or `bb gtd areas --json` for the available Areas. Use an empty list to clear the assignments. Notes inside Area folders are supporting material.
+
+[Upgrading an existing Area catalog](docs/area-upgrade.md) describes the startup checks, backup, verification, and recovery.
 
 GTD saves the change at once and the project keeps its ID. Obsidian then catches up: GTD moves the landing note and any same-name support folder to the selected status folder, or updates its `area` property. Reuse a `requestId` to repeat a request safely. See the [GTD skill](skills/gtd-projects/SKILL.md#change-one-projects-area-or-status).
 
@@ -107,7 +109,7 @@ In the BB composer, type `@` and part of a name to find **GTD projects** and **G
 
 Open **GTD → History** for a cumulative flow chart. Switch between **Actions** and **Projects**, select an Area or **All Areas**, and choose 30, 90, or 365 days. The legend shows the latest verified counts for the selection. Expand **Exact counts by observation** for the dated counts behind the chart.
 
-Actions include all checkbox states in the TODO sections of Area notes and project landing notes across all project statuses. Assignments use GTD’s Area index, including its existing roll-up of nested assignment targets. Projects and their actions count once in each assigned Area. **All Areas** counts each item once and includes unassigned work. Historical filters use the Area IDs observed at capture time. A path rename creates a new Area ID.
+Actions include all checkbox states in the TODO sections of Area notes and project landing notes across all project statuses. Assignments use the Area filings saved in GTD. Projects and their actions count once in each assigned Area. **All Areas** counts each item once and includes unassigned work. Historical filters use the Area IDs observed at capture time. A path rename creates a new Area ID.
 
 GTD checks at startup and at ten minutes past each hour, independently of the view. It keeps the first verified observation per dataset per Vancouver day for up to 365 days across the four most recently sampled configurations. The starting point is the first verified observation. Unavailable sources, incomplete inventories, unreadable TODO sections, and missed runs leave gaps in the affected chart. Action counts use per-note local reads and recheck the project and Area inventory at the end of collection. Observations cover local reads during the collection interval.
 
@@ -135,17 +137,13 @@ Opening a detail page directly from a native mention pill requires BB core suppo
 
 Open a project to see its linked threads. The **Filter** menu starts with **Active** checked. Select **Archived** to include archived threads, and clear **Active** if you want to see only archived threads. Use **Show more archived threads** when there are more pages. The breadcrumb returns to the project’s Area. Thread links support BB’s ordinary menus, modifier-clicks and split drags.
 
-Area and project links use the source ID and the exact inventory record ID. Renaming or moving a note can change its ID and invalidate an older bookmark. The former `/plugins/gtd/projects` address still opens the Areas index.
+Area and Project links use the source ID and the stable catalog ID. GTD keeps earlier references so bookmarks and thread associations can still open the matching record. The former `/plugins/gtd/projects` address opens the Areas index.
 
 BB’s **Automatic** thread-list setting uses its bundled list when no other replacement is installed. If you previously selected GTD explicitly as the thread-list provider, choose **Thread list (built-in)** under **Settings → Appearance → Sidebar** to restore it. BB keeps that saved provider choice until you change it.
 
-Project-to-Area relationships come **only from the `area` YAML key on the selected project root note**. Use a local path/wikilink string or a flat list of up to eight strings (quote wikilinks in YAML). A project appears in each of its resolved Areas. Null, blank scalar and empty list values are absent evidence. The old YAML key `areaId`, body headings (including `## Area`), prose, tags and supporting notes never assign an Area. If any reference in the declaration is ambiguous, missing or unsupported, GTD leaves the project unassigned.
+A Project appears under each Area saved in GTD. The Project landing note’s `area` YAML property accepts a local path, a quoted wikilink, or a flat list of up to eight such references. GTD can take in references to existing Areas from a Project note. It keeps a note with an ambiguous or unsupported reference for review. An unfiled Project appears under **Unassigned area**.
 
-GTD resolves vault-relative paths, paths relative to the project note, and unique local basenames using the Desktop vault inventory. References can include a Markdown extension or a wikilink display alias. An incomplete source does not confirm assignments. For a status move, if Desktop leaves an existing relative Area reference pointing elsewhere, GTD can save the original Areas' exact paths after checking the moved note and target. Other reads leave frontmatter untouched.
-
-For example, `area: Areas/Learning.md` in `Projects/Woodworking.md` can resolve to `areaId: Areas/Learning.md` in the returned project. The optional `areaId` output retains the first resolved Area path for compatibility. When a project has multiple Areas, `areaIds` contains all distinct resolved paths. With a nested vault, the exact Area ID from the area listing is the full mirror-relative path. No area is guessed from a display title. For display only, an exact returned Area ID wins; otherwise a nested path below an Area's entry folder rolls up to that enclosing top-level Area (for example `Areas/Community/Committee/Meeting.md` displays beneath `Areas/Community.md` or `Areas/Community/`). This uses exact path segments, not display titles, and never rewrites note frontmatter or thread references. Multiple targets inside the same top-level Area count as one project in that Area. A project with no matching Area appears under **Unassigned area**.
-
-Use **Edit Areas…** on a project to select its Areas, then choose **Save Areas**. Clear all checkboxes to unassign it. Agents can set the complete list of exact Area paths with `gtd_change_project` and `areaPaths` (use an empty list to clear).
+Use **Edit Areas…** on a project to select its Areas, then choose **Save Areas**. Clear all checkboxes to unassign it. Agents can set the complete list of exact Area IDs with `gtd_change_project` and `areaPaths` (use an empty list to clear).
 
 Use **GTD project** in any thread's ordinary menu to link, reassign or unlink it. Exactly one `{ source, id }` reference is persisted in the GTD thread metadata namespace. Other metadata, BB project membership and coding environments are untouched. Open **Thread associations** on the Areas index to find active unassigned threads and threads whose linked Area or project is unavailable. Physical path moves outside GTD are not automatically remapped.
 
@@ -155,7 +153,7 @@ Creation uses a durable request receipt and a synchronous uniqueness claim befor
 
 ### Rename an Area
 
-For an explicitly requested rename, pass the exact source and top-level Area ID from `gtd_list_areas` to `gtd_rename_area`, with the new filename including `.md`. For example, `{ "source": "vault-id", "id": "area-…", "newFilename": "Community Club.md" }`. GTD saves the new title at once (`applied`, or `unchanged` for the same name). The Area keeps its ID, Projects, Actions and linked threads. Obsidian then catches up: GTD moves the note and its same-name support folder, and updates the `area` links of the Projects filed in it. The tool refuses folder-only and nested Areas (`invalid`) and a name another top-level Area has (`exists`). Reuse the `requestId` to repeat a request safely.
+For an explicitly requested rename, pass the exact source and top-level Area ID from `gtd_list_areas` to `gtd_rename_area`, with the new filename including `.md`. For example, `{ "source": "vault-id", "id": "area-…", "newFilename": "Community Club.md" }`. GTD saves the new title at once (`applied`, or `unchanged` for the same name). The Area keeps its ID, Projects, Actions and linked threads. Obsidian then catches up: GTD moves the note and its same-name support folder, and updates the `area` links of the Projects filed in it. The tool requires a landing note (`invalid`) and a name that is available (`exists` if it is taken). Reuse the `requestId` to repeat a request safely.
 
 ## Bounds and diagnostics
 

@@ -33,11 +33,12 @@ Feature: An Area or defer date typed into a Project note is taken in
       And GTD has looked at the note
       Then "Replace the dishwasher" is filed under no Area
 
-    Scenario: A child Area is named like any other
-      Given the Area "Kitchen" has the child Area "Appliances"
+    Scenario: A supporting note cannot file a Project
+      Given the Area "Kitchen" has the supporting note "Appliances"
       When the owner changes the Area in "Replace the dishwasher"'s note to "[[Appliances]]"
       And GTD has looked at the note
-      Then "Replace the dishwasher" is filed under "Appliances"
+      Then "Replace the dishwasher" is filed under "Kitchen"
+      And the out-of-step view says of "Replace the dishwasher" that the note names an Area GTD does not have
 
     Scenario Outline: Writing the same Area another way is not an edit
       When the owner changes the Area in "Replace the dishwasher"'s note to <same Area>
@@ -362,13 +363,6 @@ Feature: An Area or defer date typed into a Project note is taken in
       And GTD has looked at the note
       Then "Replace the dishwasher" is filed under "Kitchen" and "Budget"
       And its note says "Areas/Kitchen.md" and "Areas/Budget.md"
-
-    Scenario: A name an Area once had, which another Area has now, names the Area that has it now
-      Given the Area "Garden" was renamed in GTD from "Yard"
-      And the Area "Family" has the child Area "Yard"
-      When the owner changes the Area in "Replace the dishwasher"'s note to "[[Yard]]"
-      And GTD has looked at the note
-      Then "Replace the dishwasher" is filed under "Yard"
 
     Scenario: A name only another Area once had does not file the Project there
       Given the Area "Garden" was renamed in GTD from "Yard"
