@@ -109,6 +109,7 @@
   ],
   "suggestion check": [
     "threads.get {\"threadId\":\"thr_his\"}",
+    "projects.list {\"includePersonal\":true}",
     "threads.events.list {\"threadId\":\"thr_his\",\"types\":[\"client/turn/requested\"],\"order\":\"asc\",\"limit\":\"32\"}"
   ],
   "done page": [

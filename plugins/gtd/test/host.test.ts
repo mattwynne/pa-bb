@@ -36,6 +36,31 @@ test('host registers the GTD tools and CLI help, validation, listing and RPC sha
     const tool = await harness.behavior.callAgentTool('gtd_list_projects', {}); assert.ok(typeof tool !== 'string'); assert.equal(tool.isError, undefined); assert.equal(JSON.parse((tool.content[0] as any).text).totalProjects, 1);
   }
 });
+test('ongoing work guidance reaches ordinary Personal agents, including Area-linked threads', async t => {
+  const { harness } = await setup();
+  t.after(() => harness.lifecycle.dispose());
+  const config = (overrides: Parameters<typeof makePluginAgentConfigurationContext>[0]) =>
+    harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext(overrides));
+  const project = { kind: 'personal' as const };
+  const ordinary = { project, thread: { parentThreadId: null, sourceThreadId: null }, origin: { kind: null, pluginId: null } };
+  for (const areaLinked of [false, true]) {
+    const { instructions } = await config({ ...ordinary,
+      pluginMetadata: areaLinked ? { area: { source: 'vault', id: 'area-test' } } : {} });
+    assert.match(instructions!, /ongoing work normally belongs to a GTD Project.*Quick capture and one-off actions/);
+    assert.match(instructions!, /six genuine user prompts.*gtd_read_thread_suggestion.*gtd_list_projects/);
+    assert.match(instructions!, /An Area link or suggestion.*suggest a specific new GTD Project.*once for that outcome/);
+    assert.match(instructions!, /Wait for the user to request creation or linking/);
+  }
+  for (const other of [
+    { ...ordinary, project: { kind: 'standard' as const } },
+    { ...ordinary, thread: { parentThreadId: 'thr_parent' } },
+    { ...ordinary, origin: { pluginId: 'automation' } },
+    { ...ordinary, pluginMetadata: { actionProjectNaming: true } },
+  ]) {
+    assert.doesNotMatch((await config(other)).instructions ?? '', /ongoing work normally belongs/);
+  }
+});
+
 test('Area mentions and detail links preserve exact hard-to-guess IDs and recheck availability', async t => {
   const installation = new Installation();
   t.after(() => installation.host.harness.lifecycle.dispose());

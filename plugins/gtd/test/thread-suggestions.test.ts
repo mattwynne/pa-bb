@@ -84,22 +84,23 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1', extra
       experimental_listPluginMetadata: async () => ({ threads: [{ threadId, metadata }] }),
       events: { list: async ({ types, order, limit, afterSeq }: { types?: string[]; order: string; limit: string; afterSeq?: string }) => {
         if (historyFailure) throw new Error('PRIVATE-HISTORY-FAILURE');
-        if (order === 'desc') {
+        if (order === 'desc' && afterSeq === undefined) {
           assert.deepEqual(types, ['turn/started', 'item/completed', 'turn/completed']);
           assert.equal(limit, '100');
           return replyEvents.filter(event => types!.includes(event.type)).sort((a, b) => b.seq - a.seq).slice(0, Number(limit));
         }
-        assert.equal(order, 'asc');
         if (types?.includes('client/turn/requested')) {
+          assert.equal(order, 'asc');
           assert.deepEqual(types, ['client/turn/requested']);
-          assert.equal(limit, '32');
-          return [...requests];
+          assert.ok(limit === '32' || limit === '100');
+          return requests.filter(event => afterSeq === undefined || event.seq > Number(afterSeq)).slice(0, Number(limit));
         }
         assert.deepEqual(types, ['turn/started', 'turn/input/accepted', 'item/completed', 'turn/completed']);
         assert.equal(limit, '100');
         replyReads++;
         if (replyHistoryFailure) throw new Error('PRIVATE-REPLY-HISTORY-FAILURE');
-        return replyEvents.filter(event => types!.includes(event.type) && event.seq > Number(afterSeq)).slice(0, Number(limit));
+        const matching = replyEvents.filter(event => types!.includes(event.type) && event.seq > Number(afterSeq));
+        return (order === 'desc' ? matching.reverse() : matching).slice(0, Number(limit));
       } },
       updatePluginMetadata: async ({ set, remove }: { set?: Record<string, unknown>; remove?: string[] }) => {
         linkWrites++;
@@ -697,9 +698,106 @@ test('Area suggestion after abstention at two and dismissal survives duplicate l
     assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [2, 3]);
     assert.deepEqual(await f.read(), { ...f.areaRef, title: area.title });
     await f.decide('dismiss', f.areaRef);
+    for (let i = 4; i <= 9; i++) f.requests.push(request(i, 'Continue with the studio operations.'));
     await f.created(); await f.idle();
     assert.equal(await f.read(), null); assert.equal(f.classifications.length, 2);
     assert.deepEqual(f.metadata(), {});
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('a late clarification supports a specific active Project in Personal and never links it automatically', async () => {
+  const grant = 'Prepare neighbourhood association grant claim';
+  for (const bbProjectId of [personalId, 'coding']) {
+    const f = await fixture(async (_, candidates) => String(candidates.find(candidate => candidate.title === grant)?.number ?? 0),
+      [{ title: grant }, { title: 'Review previous neighbourhood association grant claim', status: 'done' }]);
+    try {
+      f.setThread({ projectId: bbProjectId });
+      f.requests.splice(0, 2, request(1, 'Help me set up a spreadsheet.'), request(2, 'Make a subtotal for each category.'));
+      await f.created();
+      await f.idle();
+      f.requests.push(request(3, 'Please check the formulas.'));
+      await f.idle();
+      assert.equal(await f.read(), null);
+      f.requests.push(request(4, 'Can we group entries by date?'), request(5, 'Let’s add the supporting receipts.'));
+      f.requests.push(request(6, 'PRIVATE DUPLICATE', { requestId: f.requests[4]!.data.requestId }),
+        request(7, 'PRIVATE RETRY', { retryOfRequestId: f.requests[4]!.data.requestId }),
+        request(8, 'PRIVATE AGENT', { initiator: 'agent' }), request(9, 'PRIVATE SYSTEM', { initiator: 'system' }));
+      await f.idle();
+      assert.equal(f.classifications.length, 0);
+      f.requests.push(request(10, 'This is to prepare the neighbourhood association grant claim.'));
+      await Promise.all([f.idle(), f.idle()]);
+      await f.idle();
+      if (bbProjectId === personalId) {
+        assert.equal(f.classifications.length, 1);
+        assert.deepEqual(f.classifications[0]![1], [{ number: 1, title: grant, kind: 'project' }]);
+        assert.deepEqual(await f.read(), { ...ref, id: projectId(10), title: grant });
+      } else {
+        assert.equal(f.classifications.length, 0);
+        assert.equal(await f.read(), null);
+      }
+      assert.equal(f.linkWrites(), 0);
+      assert.doesNotMatch(JSON.stringify(f.classifications), /PRIVATE/);
+    } finally { await f.harness.lifecycle.dispose(); }
+  }
+});
+
+test('checks at six, nine and twelve after abstention, using only six recent prompts', async () => {
+  const f = await fixture(async prompts => prompts.some(text => text.includes('Area overview')) ? '2' : '0');
+  try {
+    await f.created();
+    await f.idle();
+    for (let i = 3; i <= 12; i++) {
+      const focus = i === 12 ? 'Area overview for studio operations' : 'Studio lease figures for the spreadsheet';
+      f.requests.push(request(i, `Prompt ${i}. ${focus}`));
+      await f.idle();
+      await f.idle();
+    }
+    assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [2, 3, 6, 6, 6]);
+    assert.deepEqual(f.classifications.slice(1).map(([prompts]) => prompts.at(-1)!.match(/Prompt (\d+)/)?.[1]), ['3', '6', '9', '12']);
+    assert.match(f.classifications.at(-1)![0][0]!, /^Prompt 7\./);
+    assert.deepEqual(await f.read(), { ...f.areaRef, title: area.title });
+    assert.equal(f.linkWrites(), 0);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('legacy exhausted rows resume on activity across history pages while legacy suppression remains authoritative', async () => {
+  for (const attempted of [3, 4]) {
+    const f = await fixture();
+    let active = f.harness;
+    try {
+      const db = f.installation.host.bb.storage.database();
+      db.exec('ALTER TABLE thread_suggestions DROP COLUMN suppressed');
+      db.prepare('INSERT INTO thread_suggestions (thread_id, attempted) VALUES (?, ?)').run(threadId, attempted);
+      f.requests.splice(0, 2, ...Array.from({ length: 119 }, (_, i) => request(i + 1, 'Generic spreadsheet work.')));
+      await f.installation.restart();
+      active = f.installation.host.harness;
+      assert.equal(f.classifications.length, 0);
+      f.requests.push(request(120, 'The work is to renew the studio lease.'));
+      const event = { thread: makeThreadResponse({ id: threadId, projectId: personalId, createdAt: Date.now() }), lastAssistantText: null };
+      await active.behavior.emitThreadEvent('thread.idle', event);
+      await active.behavior.emitThreadEvent('thread.idle', event);
+      assert.equal(f.classifications.length, attempted === 3 ? 1 : 0);
+      assert.deepEqual(await active.behavior.callRpc('readThreadSuggestion', { threadId }),
+        attempted === 3 ? { ...ref, title: project.title } : null);
+      assert.equal(f.linkWrites(), 0);
+    } finally { await active.lifecycle.dispose(); }
+  }
+});
+
+test('a late confirmed action can support an existing Project suggestion without extending receipt auto-linking', async () => {
+  const f = await fixture(async () => '1');
+  try {
+    f.requests.splice(0, 2, ...Array.from({ length: 5 }, (_, i) => request(i * 10 + 1, 'Work on the spreadsheet.')));
+    await f.created();
+    await f.idle();
+    const sixth = request(51, 'Please add the next action we discussed.');
+    f.requests.push(sixth);
+    await f.active();
+    f.replyEvents.push(...turn(sixth, [await f.action(ref), assistant(`Added it to ${project.title}.`)]));
+    await f.idle();
+    assert.deepEqual(f.classifications[0]![1], [{ number: 1, title: project.title, kind: 'project', mentionedInAssistantReply: true }]);
+    assert.deepEqual(await f.read(), { ...ref, title: project.title });
+    assert.equal(f.linkWrites(), 0);
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
@@ -729,23 +827,26 @@ test('explicit association precedence and lifecycle races discard an in-flight m
   }
 });
 
-test('an explicit unlink also invalidates an in-flight third-prompt evaluation', async () => {
-  let started!: () => void, finish!: () => void;
-  const entered = new Promise<void>(resolve => { started = resolve; });
-  const release = new Promise<void>(resolve => { finish = resolve; });
-  const f = await fixture(async prompts => {
-    if (prompts.length === 2) return '0';
-    started(); await release; return '1';
-  });
-  try {
-    await f.created(); await f.idle();
-    f.requests.push(request(3, 'Let’s schedule the studio lease renewal.'));
-    const inFlight = f.idle();
-    await entered;
-    await f.harness.behavior.callRpc('associate', { threadId, project: null });
-    finish(); await inFlight;
-    assert.equal(await f.read(), null);
-  } finally { finish(); await f.harness.lifecycle.dispose(); }
+test('an explicit unlink invalidates an in-flight early or recurring evaluation', async () => {
+  for (const count of [3, 6]) {
+    let started!: () => void, finish!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    const release = new Promise<void>(resolve => { finish = resolve; });
+    const f = await fixture(async prompts => {
+      if (prompts.length < count) return '0';
+      started(); await release; return '1';
+    });
+    try {
+      await f.created(); await f.idle();
+      for (let i = 3; i <= count; i++) f.requests.push(request(i, 'Let’s schedule the studio lease renewal.'));
+      const inFlight = f.idle();
+      await entered;
+      await f.harness.behavior.callRpc('associate', { threadId, project: null });
+      finish(); await inFlight;
+      assert.equal(await f.read(), null);
+      assert.equal(f.linkWrites(), 1);
+    } finally { finish(); await f.harness.lifecycle.dispose(); }
+  }
 });
 
 test('rejects ineligible threads and duplicate titles and attributes invalid output to the third prompt', async () => {
