@@ -2,17 +2,18 @@
   "title": "Observed today: PA for BB context map",
   "system": "PA for BB",
   "width": 780,
-  "height": 430,
+  "height": 505,
   "seed": 1,
   "contexts": [
-    { "name": "Inbox Zero", "x": 108, "y": 90, "rx": 86, "ry": 35, "note": "Review" },
-    { "name": "GTD", "x": 385, "y": 125, "rx": 102, "ry": 43, "note": "Projects and Actions" }
+    { "name": "Inbox Zero", "x": 108, "y": 165, "rx": 86, "ry": 35, "note": "Review" },
+    { "name": "GTD", "x": 385, "y": 200, "rx": 102, "ry": 43, "note": "Projects and Actions" }
   ],
   "outside": [
-    { "name": "Fastmail", "lines": ["Fastmail", "Live mail"], "x": 151, "y": 282, "rx": 84, "ry": 35 },
-    { "name": "Gmail", "lines": ["Gmail", "Live mail"], "x": 407, "y": 282, "rx": 84, "ry": 35 },
-    { "name": "MsgVault", "lines": ["MsgVault", "Archived mail"], "x": 663, "y": 90, "rx": 93, "ry": 35 },
-    { "name": "Obsidian", "lines": ["Obsidian", "Vault notes"], "x": 663, "y": 282, "rx": 93, "ry": 35 }
+    { "name": "BB", "lines": ["BB", "Host platform"], "x": 240, "y": 55, "rx": 82, "ry": 35 },
+    { "name": "Fastmail", "lines": ["Fastmail", "Live mail"], "x": 151, "y": 357, "rx": 84, "ry": 35 },
+    { "name": "Gmail", "lines": ["Gmail", "Live mail"], "x": 407, "y": 357, "rx": 84, "ry": 35 },
+    { "name": "MsgVault", "lines": ["MsgVault", "Archived mail"], "x": 663, "y": 165, "rx": 93, "ry": 35 },
+    { "name": "Obsidian", "lines": ["Obsidian", "Vault notes"], "x": 663, "y": 357, "rx": 93, "ry": 35 }
   ],
   "relationships": [
     {
@@ -26,6 +27,18 @@
       "to": "GTD",
       "pattern": "upstream-downstream",
       "crosses": "Project or Area references and captured follow-up Actions."
+    },
+    {
+      "from": "Inbox Zero",
+      "to": "BB",
+      "pattern": "upstream-downstream",
+      "crosses": "Review threads and the plan steps and progress displayed by the Checklist extension. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail)"
+    },
+    {
+      "from": "GTD",
+      "to": "BB",
+      "pattern": "upstream-downstream",
+      "crosses": "Thread references for Projects and Areas, and requests to start work on an Action in a thread. [Thread associations](../plugins/gtd/README.md#sidebar-and-thread-associations) · [Start a thread](../plugins/gtd/README.md#actions)"
     },
     {
       "from": "GTD",
@@ -52,5 +65,5 @@
       "crosses": "People profiles from notes, and project and Action state, role associations, and saved correspondence projected into notes."
     }
   ],
-  "key": { "x": 44, "y": 340, "columns": 2, "column_width": 320 }
+  "key": { "x": 44, "y": 415, "columns": 2, "column_width": 320 }
 }

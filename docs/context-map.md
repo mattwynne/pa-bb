@@ -4,18 +4,22 @@ PA works in the domain of personal assistance. It gathers existing information, 
 
 ## Observed today
 
-Inbox Zero and GTD are the PA bounded contexts shown here. Dashed outlines mark external providers and software, including MsgVault even when it runs locally. Arrows point toward the supplier. The relationships are classified as upstream/downstream. The map leaves subdomain classifications open. [Map source](context-map.json)
+Inbox Zero and GTD are the PA bounded contexts shown here. Dashed outlines mark systems outside those contexts, including BB, the host platform, and MsgVault, which can run locally. Arrows point from each dependent context toward its supplier. The arrows show upstream/downstream dependencies. The map leaves subdomain classifications open. [Map source](context-map.json)
 
-![Observed today. Inbox Zero depends on Fastmail and GTD. GTD depends on Fastmail, Gmail, MsgVault, and Obsidian. The table below describes each dependency.](context-map.svg)
+![Observed PA dependencies. Inbox Zero and GTD both point to BB, the host platform outside PA's bounded contexts. Inbox Zero also points to Fastmail and GTD. GTD also points to Fastmail, Gmail, MsgVault, and Obsidian. Dashed outlines mark outside systems.](context-map.svg)
 
 | Context | Depends on | Relationship | What crosses the boundary |
 | --- | --- | --- | --- |
 | Inbox Zero | Fastmail | Upstream / downstream | Messages and mailbox membership for review, plus an archive request and its outcome. |
 | Inbox Zero | GTD | Upstream / downstream | Project or Area references and captured follow-up Actions. |
+| Inbox Zero | BB | Upstream / downstream | Review threads and the plan steps and progress displayed by the Checklist extension. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail) |
+| GTD | BB | Upstream / downstream | Thread references for Projects and Areas, and requests to start work on an Action in a thread. [Thread associations](../plugins/gtd/README.md#sidebar-and-thread-associations) · [Start a thread](../plugins/gtd/README.md#actions) |
 | GTD | Fastmail | Upstream / downstream | Verified conversation links and live correspondence metadata, including unread state. |
 | GTD | Gmail | Upstream / downstream | Verified conversation links and live correspondence metadata, including unread state. |
 | GTD | MsgVault | Upstream / downstream | Archived mail search results used to find a conversation to attach. |
 | GTD | Obsidian | Upstream / downstream | People profiles from notes, and project and Action state, role associations, and saved correspondence projected into notes. |
+
+BB owns agent threads, their conversation history, and their lifecycle. It supports questions, pending interactions, and attention indicators. BB hosts Inbox Zero review threads, where the Checklist extension displays plan steps and progress. Inbox Zero owns the review and approval of the exact plan. GTD can link Projects and Areas to BB threads and start work on an Action in a thread. GTD owns the tracked Projects, Areas, and Actions and records changes to them through its own operations. [BB thread history](references/bb-configuration.md#thread-timeline-window)
 
 - **Live mail and Inbox Zero.** The live provider owns messages, unread state, and mailbox membership. Inbox Zero owns the review, its evidence, approval, and completion. Review helps capture and clarify Fastmail for GTD. A review can finish once the follow-up is captured and the approved steps are complete, while the GTD Action stays open. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail) · [Review guidance](../plugins/inbox-zero/skills/inbox-review/SKILL.md)
 - **GTD and correspondence.** GTD owns project and Action tracking and each project's saved correspondence state. Archiving correspondence moves a saved conversation to Archived in the project. Archiving a message changes its mailbox membership at the provider. PA searches archived copies in MsgVault and uses the originating mail provider to verify a conversation link when needed. [GTD Actions](../plugins/gtd/README.md#actions) · [Project correspondence](../plugins/gtd/docs/project-email-correspondence.md) · [Archive contract](../plugins/gtd/core/correspondence-tools.ts) · [MsgVault](../plugins/msgvault/README.md)
