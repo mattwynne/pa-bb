@@ -7,7 +7,7 @@ import { standingResultSentence } from './deck-contract.ts';
 import { approvedPrompt, preparePrompt } from './deck-prompts.ts';
 import { pageSize, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import { isStandingAction, type CleanupTarget, type startupCleanup } from './startup-cleanup.ts';
-import type { MailSnapshot, MailTarget, reviewMail } from './review-mail.ts';
+import type { ConversationUpdate, MailSnapshot, MailTarget, reviewMail } from './review-mail.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
 type Mailbox = z.infer<typeof mailbox>;
@@ -38,8 +38,8 @@ type Conversation = {
   originalLink?: { emailId: string; url: string };
   source?: MailSnapshot; related?: Member[]; coveredBy?: string; separate?: true;
   preparationId?: string; groupChecked?: string; selected?: true;
-  /** Prepared again because someone else wrote in the conversation after approval. */
-  newMail?: { sender?: string }; requeues?: number;
+  /** Prepared again because the conversation gained messages after approval. */
+  newMail?: ConversationUpdate; requeues?: number;
   refresh?: ContextRefresh;
   brief?: Pick<PlanReady, 'brief' | 'excerpt' | 'archive'>; revision?: string;
   todos?: Todo[]; checklistIssue?: 'unavailable' | 'invalid_response'; progress?: Progress;
@@ -137,9 +137,10 @@ function resultControls(item: Conversation) {
   return { ...(archive ? { archiveResultKey: archive } : {}), ...(markDone ? { markDoneKey: markDone } : {}) };
 }
 
-function newMailNotice(sender: string | undefined, preparing: boolean) {
-  const who = sender ? `New email from ${sender}` : 'New email in this conversation';
-  return preparing ? `${who}, preparing again.` : `${who}. Review the updated plan.`;
+function newMailNotice({ incomingSender, ownerReply }: ConversationUpdate, preparing: boolean) {
+  const update = incomingSender ? `New email from ${incomingSender}.` :
+    ownerReply ? 'You replied.' : 'This conversation changed.';
+  return preparing ? update : `${update} Review the updated plan.`;
 }
 
 function attentionFor(item: Conversation, recheckKey: string | undefined): OwnerAction | undefined {
@@ -721,7 +722,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       item.brief = brief;
       item.threadId = threadId;
       item.status = 'ready';
-      if (item.newMail) item.notice = newMailNotice(item.newMail.sender, false);
+      if (item.newMail) item.notice = newMailNotice(item.newMail, false);
       delete item.newMail;
       delete item.detail;
       delete item.spawnUnconfirmed;
@@ -757,8 +758,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       throw new DeckError('Read an assigned message or a result from this review’s Fastmail search.');
     const result = await ports.review.readRelated(session.mailbox.accountId,
       { emailId, conversationId: member?.conversationId ?? candidate!.conversationId }, member?.source?.sources.find(row => row.emailId === emailId));
+    let ownerReply = item.newMail?.ownerReply?.id === emailId ? item.newMail.ownerReply : undefined;
+    if (!ownerReply && candidate?.roles.includes('sent')) {
+      ({ ownerReply } = await describeConversationUpdate({ accountId: session.mailbox.accountId, anchorId: emailId }, [emailId]));
+    }
     run?.read.add(emailId);
-    return result;
+    return { ...result, ...(ownerReply ? { ownerReply } : {}) };
   }
 
   async function resolveThread(sessionId: string, conversationId: string): Promise<Opened> {
@@ -1221,7 +1226,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         return coverageOf(live);
       });
       const prompt = preparePrompt(session.mailbox.accountId, session.folder, item.conversationId,
-        assigned, { ...(request ? { recheckKey: request.key } : {}), ...(item.newMail ? { newMail: true } : {}) });
+        assigned, { ...(request ? { recheckKey: request.key } : {}), ...(item.newMail ? { newMail: true, ownerReply: item.newMail.ownerReply } : {}) });
       if (existing) {
         stage = 'thread_send';
         await ports.send(existing, prompt);
@@ -1438,11 +1443,19 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     });
   }
 
-  /** Someone else wrote in the conversation after approval. Prepare it again in the same thread; nothing is archived. */
-  function requeue(session: Session, item: Conversation, additions: Map<string, string[]>, sender?: string) {
+  async function describeConversationUpdate(mail: Pick<MailTarget, 'accountId' | 'anchorId'>, ids: string[]): Promise<ConversationUpdate> {
+    try { return await ports.review.conversationUpdate(mail, ids); }
+    catch (error) {
+      ports.diagnose('conversation_update', error instanceof ReviewCheckError ? error.reason : 'unavailable');
+      return {};
+    }
+  }
+
+  /** Prepare the updated conversation again in the same review thread. */
+  function requeue(session: Session, item: Conversation, additions: Map<string, string[]>, update: ConversationUpdate) {
     ports.diagnose('plan_requeue', 'new_mail');
     edit(session.id, item.conversationId, (row, current) => {
-      reprepare(row, newMailNotice(sender, true));
+      reprepare(row, newMailNotice(update, true));
       for (const key of ['approved', 'ownerAction', 'attention', 'awaitingInteraction', 'originalLink'] as const) delete row[key];
       // New mail in the folder joins the review, so the next plan's archive covers it.
       for (const member of membersOf(row)) {
@@ -1454,7 +1467,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         }
       }
       if (row.startingIds) row.startingIds = [...new Set([...row.startingIds, ...row.emailIds])];
-      row.newMail = sender ? { sender } : {};
+      row.newMail = update;
       row.requeues = (row.requeues ?? 0) + 1;
       row.prompts = 0;
     });
@@ -1464,7 +1477,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (item.archiveStarted) return archiveStopped(session, item, 'dispatch_unconfirmed', item.archivedCount ?? 0);
     const sources: MailSnapshot['sources'] = [];
     const additions = new Map<string, string[]>();
-    let sender: string | undefined;
+    const update: ConversationUpdate = {};
+    const rememberUpdate = ({ incomingSender, ownerReply }: ConversationUpdate) => {
+      if (incomingSender) update.incomingSender ??= incomingSender;
+      if (ownerReply) update.ownerReply ??= ownerReply;
+    };
     let changed: 'membership_changed' | 'source_changed' | undefined;
     try {
       for (const member of membersOf(item)) {
@@ -1479,13 +1496,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         };
         if (!present.length) {
           const ids = await inFolder();
-          if (ids.length) additions.set(member.conversationId, ids);
+          if (ids.length) {
+            additions.set(member.conversationId, ids);
+            rememberUpdate(await describeConversationUpdate(mail, ids));
+          }
           else if (item.related?.length && member.source) {
             // Another member can still be waiting even though these messages moved elsewhere.
             const check = await ports.review.movedSource(mail, member.source);
             if (check.status === 'new_mail') {
               additions.set(member.conversationId, []);
-              sender ??= check.sender;
+              rememberUpdate(check);
             }
           }
         } else if (present.length !== member.emailIds.length || !member.source) {
@@ -1496,7 +1516,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           if (check.status === 'changed') changed ??= 'source_changed';
           else if (check.status === 'new_mail') {
             additions.set(member.conversationId, await inFolder());
-            sender ??= check.sender;
+            rememberUpdate(check);
           } else sources.push(...snapshot.sources);
         }
       }
@@ -1512,7 +1532,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       return;
     }
     signal.throwIfAborted();
-    if (additions.size) return requeue(session, item, additions, sender);
+    if (additions.size) return requeue(session, item, additions, update);
     if (!sources.length) {
       const folder = session.folder.split('/').at(-1) || session.folder;
       return edit(session.id, item.conversationId, row => finished(row, 'already_moved',

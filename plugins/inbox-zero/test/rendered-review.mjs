@@ -24,6 +24,8 @@ const relatedSubject = 'Venue confirmation from the workshop coordinator';
 const otherSubject = 'March venue newsletter';
 const movedSubject = 'Venue deposit receipt';
 const repliedSubject = 'Workshop catering update';
+const refundBrief = 'You confirmed the catering refund.';
+const refundStep = 'Close the catering refund action.';
 const standingSubjects = { archive: 'Workshop digest', trash: 'Unsolicited promotion' };
 const standingRules = { archive: 'Workshop digests', trash: 'Promotions' };
 const fallbackModel = 'claude-fable-5-2';
@@ -109,11 +111,11 @@ async function agent() {
             return { emailId: row.emailId, kind: rule.action, ruleId: rule.id };
           }) });
         } else if (assignment) {
-          const { emailIds, refreshId, recheckKey } = JSON.parse(assignment[1]);
+          const { emailIds, refreshId, recheckKey, newMail, ownerReply } = JSON.parse(assignment[1]);
           const venueMail = emailIds.includes('Mvenue');
           await waitForFile(argument('--prepare'));
-          if (prompt.includes('New mail arrived in this conversation')) await waitForFile(argument('--requeued'));
-          if (!venueMail) await waitFor(async () =>
+          if (newMail) await waitForFile(argument('--requeued'));
+          if (!venueMail && !process.argv.includes('--updates')) await waitFor(async () =>
             (await json(bridge, 'inbox_review_read', {})).session.conversations.some(row =>
               row.conversationId === 'Tvenue' && ['ready', 'applying', 'done'].includes(row.status)), 'The earlier fixture should be ready first');
           const original = await json(bridge, 'inbox_review_original', { emailId: emailIds[0] });
@@ -126,13 +128,19 @@ async function agent() {
             for (const emailId of member.emailIds) await json(bridge, 'inbox_review_original', { emailId });
           }
           if (venueMail) assert.deepEqual(group.covered.map(row => row.conversationId), ['Tvenue', 'Trelay']);
-          if (prompt.includes('New mail arrived in this conversation')) {
+          if (newMail) {
             const { entries } = await json(bridge, 'inbox_zero_triage_read', { action: 'list', emailIds });
             assert.equal(entries[0].status, 'requeued');
           }
-          await tool(bridge, 'todo_write', { todos: list(venueMail ? venue : []) });
+          if (ownerReply) {
+            const reply = await json(bridge, 'inbox_review_original', { emailId: ownerReply.id });
+            assert.deepEqual(reply.ownerReply, ownerReply);
+            assert.equal(reply.text, 'The catering refund came through.');
+          }
+          await tool(bridge, 'todo_write', { todos: list(venueMail ? venue : ownerReply ? [refundStep] : []) });
           await json(bridge, 'inbox_review_plan_ready', {
-            brief: venueMail ? '**Confirm 14 March** for the spring workshop.' : 'Read the venue newsletter.',
+            brief: venueMail ? '**Confirm 14 March** for the spring workshop.' : ownerReply ? refundBrief :
+              newMail ? 'The catering conversation has another message.' : 'Read the venue newsletter.',
             excerpt: original.text, ...(refreshId ? { refreshId } : {}), ...(recheckKey ? { recheckKey } : {}),
           });
         } else if (approved) {
@@ -177,7 +185,10 @@ async function renderedReview() {
   const bb = process.env.BB_REVIEW_APP_ROOT;
   const chrome = process.env.BB_REVIEW_CHROME;
   const checklist = process.env.BB_REVIEW_CHECKLIST_ROOT;
+  const updateKind = process.env.BB_REVIEW_UPDATE ?? 'incoming';
+  assert.ok(['incoming', 'owner', 'uncertain'].includes(updateKind));
   const historyOnly = process.argv.includes('--history');
+  const updatesOnly = process.argv.includes('--updates');
   assert.ok(bb && chrome && (checklist || historyOnly), 'Set BB_REVIEW_APP_ROOT, BB_REVIEW_CHROME and BB_REVIEW_CHECKLIST_ROOT');
   const port = Number(process.env.BB_REVIEW_PORT ?? 43014);
   const root = await mkdtemp(join(tmpdir(), 'inbox-bb-review-'));
@@ -227,6 +238,7 @@ import { createHash } from 'node:crypto';
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const effect = operation => appendFile(${JSON.stringify(effects)}, JSON.stringify(operation) + '\\n');
 const accountId = ${JSON.stringify(accountId)};
+const updateKind = ${JSON.stringify(updateKind)};
 const rows = [...Object.entries(${JSON.stringify(standingSubjects)}).map(([action, subject]) =>
     ({ emailId: 'M-' + action, conversationId: 'T-' + action, subject })),
   { emailId: 'Mvenue', conversationId: 'Tvenue', subject: ${JSON.stringify(subject)} },
@@ -235,15 +247,17 @@ const rows = [...Object.entries(${JSON.stringify(standingSubjects)}).map(([actio
   { emailId: 'Mnews', conversationId: 'Tnews', subject: ${JSON.stringify(otherSubject)} },
   { emailId: 'Mmoved', conversationId: 'Tmoved', subject: ${JSON.stringify(movedSubject)} },
   { emailId: 'Mupdate', conversationId: 'Tupdate', subject: ${JSON.stringify(repliedSubject)} },
+  { emailId: 'Mupdate-reply', conversationId: 'Tupdate', subject: 'Re: Workshop catering update' },
   { emailId: 'Mmodel', conversationId: 'Tmodel', subject: 'Model check message' }];
 const sourceRow = id => rows.find(row => row.emailId === id);
 const archived = new Set();
 const trashed = new Set();
 // The owner moves the receipt out of the folder in Fastmail before Review archives it.
-const gone = id => id === 'Mprevious' || archived.has(id) || trashed.has(id) || id === 'Mmoved' && existsSync(${JSON.stringify(moved)});
+const gone = id => ['Mprevious', 'Mupdate-reply'].includes(id) || archived.has(id) || trashed.has(id) ||
+  id === 'Mmoved' && existsSync(${JSON.stringify(moved)});
 const applied = [];
 let drafted = false;
-// Someone else replies in the catering conversation after its plan is approved.
+// A reply joins the catering conversation while its reviewed email stays in the folder.
 const members = id => drafted && id === 'Mvenue' ? [id, 'Mdraft'] :
   id === 'Mupdate' && existsSync(${JSON.stringify(replied)}) ? [id, 'Mupdate-reply'] : [id];
 const time = '2026-03-01T17:00:00Z';
@@ -258,6 +272,7 @@ const handlers = {
     { id: 'empty', path: 'Empty folder', inbox: false }, { id: 'model-check', path: 'Model check', inbox: false }] }),
   inboxZeroReviewPage: ({ mailboxId }) => {
     const eligible = mailboxId === 'empty' ? [] : rows.filter(row => !gone(row.emailId) &&
+      (!${updatesOnly} || row.emailId === 'Mupdate') &&
       (row.emailId === 'Mmodel') === (mailboxId === 'model-check'));
     return { status: 'page', state: 'fixed', total: eligible.length, rows: eligible };
   },
@@ -265,12 +280,15 @@ const handlers = {
   inboxZeroReviewMetadata: ({ emailIds, skim }) => ({ rows: emailIds.map(sourceRow).map(row => ({ ...row, inFolder: !gone(row.emailId),
     ...(skim ? { skim: { subject: row.subject, receivedAt: time, sender: 'dana@example.com', preview: 'Can you confirm 14 March?' } } : {}) })) }),
   inboxZeroOriginal: input => ({ ...source(input), original: original(input.emailId), sender: 'dana@example.com' }),
-  searchReviewMail: () => ({ status: 'page', next: null, rows: rows.map(row => ({
-    ...row, inFolder: !gone(row.emailId), roles: row.emailId === 'Mprevious' ? ['sent'] : [], receivedAt: time, sender: 'dana@example.com',
+  searchReviewMail: () => ({ status: 'page', next: null, rows: rows.filter(row =>
+    row.emailId !== 'Mupdate-reply' || existsSync(${JSON.stringify(replied)})).map(row => ({
+    ...row, inFolder: !gone(row.emailId), roles: row.emailId === 'Mprevious' ||
+      row.emailId === 'Mupdate-reply' && updateKind === 'owner' ? ['sent'] : [], receivedAt: time, sender: 'dana@example.com',
   })) }),
   previewArchive: input => ({ ...source(input), conversationId: sourceRow(input.emailId).conversationId }),
   readMailConversation: input => ({ ...source(input), conversationId: sourceRow(input.emailId).conversationId, memberIds: members(input.emailId) }),
-  readMailEvidence: input => ({ ...source(input), messages: [{ ...original(input.emailId), text: 'Can you confirm 14 March?' }],
+  readMailEvidence: input => ({ ...source(input), messages: [{ ...original(input.emailId),
+    text: input.emailId === 'Mupdate-reply' ? 'The catering refund came through.' : 'Can you confirm 14 March?' }],
     coverage: { total: 1, incomplete: false }, sender: 'dana@example.com' }),
   inboxZeroStandingMetadata: input => ({ ...source(input), ...standingMetadata(input) }),
   inboxZeroEvidence: input => ({ ...handlers.readMailEvidence(input), ...standingMetadata(input) }),
@@ -287,7 +305,9 @@ const handlers = {
     return 'confirmed';
   },
   inboxZeroOwnMessages: input => ({ own: drafted ? input.emailIds.filter(id => id === 'Mdraft') : [],
-    others: input.emailIds.filter(id => id === 'Mupdate-reply').map(id => ({ id, sender: { email: 'sam@example.com', name: 'Sam Example' } })) }),
+    others: updateKind === 'owner' ? [] : input.emailIds.filter(id => id === 'Mupdate-reply').map(id => updateKind === 'incoming' ?
+      { id, incoming: true, sender: { email: 'sam@example.com', name: 'Sam Example' } } : { id, sender: null }),
+    sentReplies: updateKind === 'owner' ? input.emailIds.filter(id => id === 'Mupdate-reply').map(id => ({ id, sentAt: time })) : [] }),
   syntheticVenueEffect: async ({ stage }) => {
     if (stage !== ['project', 'action', 'draft'][applied.length]) throw new Error('Wrong plan order');
     await effect(stage);
@@ -358,7 +378,7 @@ export default bb => {
     start('daemon', 'dist/bb-app.js', 'host-daemon', 'join', '--server-url', base);
     await installFastmail();
     if (!historyOnly) {
-      await installObsidian();
+      if (!updatesOnly) await installObsidian();
       const target = join(root, 'checklist');
       await mkdir(target);
       for (const path of ['package.json', 'package-lock.json', 'dist', 'skills', 'server.ts', 'app.tsx', 'lib', 'components', 'tsconfig.json'])
@@ -373,11 +393,12 @@ export default bb => {
       await cp(join(pkg, path), join(inboxZero, path), { recursive: true });
     await symlink(join(pkg, 'node_modules'), join(inboxZero, 'node_modules'));
     await cli('plugin', 'install', inboxZero, '--yes', '--json');
-    if (!historyOnly) for (const [setting, value] of Object.entries({ vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' }))
+    if (!historyOnly && !updatesOnly) for (const [setting, value] of Object.entries({ vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' }))
       await cli('plugin', 'config', 'inbox-zero', 'set', setting, value);
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
-      args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner, '--requeued', requeued],
+      args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner, '--requeued', requeued,
+        ...(updatesOnly ? ['--updates'] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
     await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
@@ -421,6 +442,60 @@ export default bb => {
     };
     const configuration = base + '/settings/plugins/inbox-zero';
     const reviewPage = base + '/plugins/inbox-zero/inbox-zero';
+    const archive = panel.getByRole('checkbox', { name: /archive.*after/i });
+    const approve = panel.getByRole('button', { name: 'Approve', exact: true });
+    async function checkConversationUpdate() {
+      // The conversation is prepared again and still needs approval.
+      await tab('Now').click();
+      await panel.getByRole('heading', { name: repliedSubject }).waitFor();
+      await writeFile(replied, '');
+      await approve.click();
+      const update = { owner: 'You replied', uncertain: 'This conversation changed', incoming: 'New email from Sam Example' }[updateKind];
+      const notice = update + '.';
+      await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tupdate').notice === notice,
+        'The replied conversation was not sent back to preparation');
+      await tab('Preparing').click();
+      await panel.getByRole('status').filter({ hasText: notice }).waitFor();
+      await screenshot('requeued');
+      await writeFile(requeued, '');
+      await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tupdate').status === 'ready',
+        'The replied conversation was not prepared again');
+      await tab('Now').click();
+      await panel.getByRole('heading', { name: repliedSubject }).waitFor();
+      await panel.getByRole('status').filter({ hasText: update + '. Review the updated plan.' }).waitFor();
+      if (updateKind === 'owner') {
+        const card = panel.getByRole('region', { name: 'Current email' });
+        await card.getByText(refundBrief, { exact: true }).waitFor();
+        await card.getByText(refundStep, { exact: true }).waitFor();
+      }
+      await page.setViewportSize({ width: 390, height: 844 });
+      await archive.focus();
+      await page.keyboard.press('Tab');
+      await approve.and(page.locator(':focus-visible')).waitFor();
+      assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
+      const updated = (await board()).conversations.find(row => row.conversationId === 'Tupdate');
+      assert.equal(updated.attention, undefined);
+      assert.ok(!(await readFile(effects, 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return '';
+      })).includes('Mupdate'));
+      await screenshot('requeued-now');
+    }
+    if (updatesOnly) {
+      const modelInput = join(root, 'review-model.json');
+      await waitFor(() => cli('provider', 'models', 'acp-inbox-review', '--json')
+        .then(catalog => catalog.includes(JSON.stringify(chosenModel)), () => false), 'The synthetic review model is not available');
+      await writeFile(modelInput, JSON.stringify({ providerId: 'acp-inbox-review', model: chosenModel, reasoningLevel: 'medium' }));
+      await cli('plugin', 'rpc', 'call', 'inbox-zero', 'reviewModelSave', '--input-file', modelInput, '--json');
+      await page.goto(reviewPage, { waitUntil: 'domcontentloaded' });
+      await writeFile(prepare, '');
+      await deck.getByRole('button', { name: 'Start review' }).click();
+      await waitFor(async () => (await board()).current === 'Tupdate', 'The update fixture was not ready');
+      await checkConversationUpdate();
+      assert.deepEqual(errors, []);
+      console.log('Rendered desktop and narrow conversation update passed. Screenshots: ' + artifacts);
+      return;
+    }
     const modelSettings = page.locator('.inbox-review-model');
     const saveModel = modelSettings.getByRole('button', { name: 'Save model' });
     const picker = modelSettings.getByRole('button', { name: 'Provider, model and reasoning' });
@@ -548,8 +623,6 @@ export default bb => {
     await chat.screenshot({ path: join(artifacts, 'checklist-tab-narrow.png') });
     await chat.close();
 
-    const archive = panel.getByRole('checkbox', { name: /archive.*after/i });
-    const approve = panel.getByRole('button', { name: 'Approve', exact: true });
     await archive.uncheck();
     assert.equal(await archive.isChecked(), false);
     await archive.check();
@@ -606,28 +679,7 @@ export default bb => {
     assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
     await screenshot('done');
 
-    // A reply from someone else after approval: nothing is archived, and the conversation is prepared again.
-    await tab('Now').click();
-    await panel.getByRole('heading', { name: repliedSubject }).waitFor();
-    await writeFile(replied, '');
-    await approve.click();
-    const notice = 'New email from Sam Example, preparing again.';
-    await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tupdate').notice === notice,
-      'The replied conversation was not sent back to preparation');
-    await tab('Preparing').click();
-    await panel.getByRole('status').filter({ hasText: notice }).waitFor();
-    await screenshot('requeued');
-    await writeFile(requeued, '');
-    await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tupdate').status === 'ready',
-      'The replied conversation was not prepared again');
-    await tab('Now').click();
-    await panel.getByRole('heading', { name: repliedSubject }).waitFor();
-    await panel.getByRole('status').filter({ hasText: 'New email from Sam Example. Review the updated plan.' }).waitFor();
-    assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
-    const updated = (await board()).conversations.find(row => row.conversationId === 'Tupdate');
-    assert.equal(updated.attention, undefined);
-    assert.ok(!(await readFile(effects, 'utf8')).includes('Mupdate'));
-    await screenshot('requeued-now');
+    await checkConversationUpdate();
     assert.deepEqual(errors, []);
     const logs = await cli('plugin', 'logs', 'inbox-zero', '-n', '40');
     assert.match(logs, /stage=plan_drift reason=changed/);

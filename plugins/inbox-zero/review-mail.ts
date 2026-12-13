@@ -16,20 +16,39 @@ export const evidence = source.extend({
   sender: z.email().optional(),
   bodyUnavailable: bodyUnavailable.optional(),
 });
+const sentReply = z.object({ id: mailId, sentAt: z.iso.datetime().optional() });
 const ownMessages = z.object({ own: z.array(mailId).max(20), others: z.array(z.object({ id: mailId,
-  sender: z.object({ email: z.email(), name: z.string().max(120).optional() }).nullable() })).max(20) });
+  incoming: z.literal(true).optional(),
+  sender: z.object({ email: z.email(), name: z.string().max(120).optional() }).nullable() })).max(20),
+  sentReplies: z.array(sentReply).max(20).optional() });
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
 type RpcInput = Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>;
 type Call = <T extends z.ZodType>(method: string, input: RpcInput, schema: T, signal?: AbortSignal) => Promise<z.output<T>>;
 export type MailTarget = { accountId: string; mailboxId: string; conversationId: string; emailIds: string[]; anchorId: string };
 export type MailSnapshot = { mail: z.infer<typeof mailCard>; messages: z.infer<typeof original>[];
   sources: z.infer<typeof source>[]; memberIds?: string[] };
-/** unchanged: archive as reviewed. new_mail: someone else wrote in the conversation. changed: anything else. */
-export type SourceCheck = { status: 'unchanged' | 'changed' } | { status: 'new_mail'; sender?: string };
+export type ConversationUpdate = { incomingSender?: string; ownerReply?: z.infer<typeof sentReply> };
+/** Only unchanged sources can be archived. New mail returns the plan to preparation. */
+export type SourceCheck = { status: 'unchanged' | 'changed' } | ({ status: 'new_mail' } & ConversationUpdate);
+
+function describeUpdate(evidence: z.infer<typeof ownMessages>, ids: string[]): ConversationUpdate {
+  const sender = [...evidence.others].reverse().find(row => ids.includes(row.id) && row.incoming && row.sender)?.sender;
+  const ownerReply = evidence.sentReplies?.filter(row => ids.includes(row.id))
+    .sort((a, b) => (Date.parse(b.sentAt ?? '') || 0) - (Date.parse(a.sentAt ?? '') || 0))[0];
+  return { ...(sender ? { incomingSender: sender.name || sender.email } : {}), ...(ownerReply ? { ownerReply } : {}) };
+}
 
 export function reviewMail(mail: Call) {
   const search = (scope: { accountId: string; mailboxId: string }, input: z.output<typeof reviewSearch>) =>
     reviewCheck('account_search', () => mail('searchReviewMail', { ...scope, ...input }, reviewSearchPage));
+  const classify = (target: Pick<MailTarget, 'accountId' | 'anchorId'>, ids: string[]) =>
+    reviewCheck('archive_own_messages', () => mail('inboxZeroOwnMessages',
+      { accountId: target.accountId, emailId: target.anchorId, emailIds: ids }, ownMessages), target.anchorId);
+
+  async function conversationUpdate(target: Pick<MailTarget, 'accountId' | 'anchorId'>, emailIds: string[]) {
+    const ids = emailIds.slice(-20);
+    return describeUpdate(await classify(target, ids), ids);
+  }
 
   async function readRelated(accountId: string, candidate: { emailId: string; conversationId: string }, expected?: z.infer<typeof source>) {
     const { emailId, conversationId } = candidate;
@@ -111,12 +130,12 @@ export function reviewMail(mail: Call) {
     if (isDeepStrictEqual(old, latest)) return unchanged;
     const added = latest.filter(id => !old.includes(id));
     if (!old.length || !added.length) return changed;
-    // Check the newest additions. More than 20 new messages is new mail whatever they are.
-    const { own, others } = await reviewCheck('archive_own_messages', () => mail('inboxZeroOwnMessages',
-      { accountId: target.accountId, emailId: target.anchorId, emailIds: added.slice(-20) }, ownMessages), target.anchorId);
+    // Keep the archive exception bounded. More than 20 additions always requires fresh review.
+    const ids = added.slice(-20);
+    const evidence = await classify(target, ids);
+    const { own } = evidence;
     if (added.length <= 20 && added.every(id => own.includes(id))) return old.every(id => latest.includes(id)) ? unchanged : changed;
-    const sender = [...others].reverse().find(row => row.sender)?.sender;
-    return { status: 'new_mail', ...(sender ? { sender: sender.name || sender.email } : {}) };
+    return { status: 'new_mail', ...describeUpdate(evidence, ids) };
   }
 
   async function archiveSource(target: MailTarget, before: MailSnapshot, after: MailSnapshot): Promise<SourceCheck> {
@@ -144,5 +163,5 @@ export function reviewMail(mail: Call) {
     return mail('archive', { ...source, removeMailboxIds: [mailboxId], threadVersion: version }, archiveResult, signal);
   }
 
-  return { search, readMail, readRelated, archiveSource, movedSource, archive };
+  return { search, readMail, readRelated, archiveSource, movedSource, conversationUpdate, archive };
 }

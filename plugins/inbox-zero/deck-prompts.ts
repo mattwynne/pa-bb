@@ -1,11 +1,13 @@
+import type { ConversationUpdate } from './review-mail.ts';
+
 type Coverage = { conversationId: string; emailIds: string[] }[];
 
 export function preparePrompt(accountId: string, folder: string, conversationId: string, covered: Coverage,
-  binding: { refreshId?: string; recheckKey?: string; newMail?: true } = {}) {
+  binding: { refreshId?: string; recheckKey?: string; newMail?: true; ownerReply?: ConversationUpdate['ownerReply'] } = {}) {
   return `You are preparing one Inbox Zero email review. Load inbox-review and read the owner's existing Email Triage policy in Obsidian.
 Read the assigned originals and search the Fastmail account with inbox_review_search. Read related results before calling inbox_review_select_group, even if no conversations should join. Read every covered email and write one owner-facing plan with todo_write, including for one step or an empty plan.
-Write the brief as one short, conversational paragraph for someone who hasn’t been following the mail. Start with who wrote (including their organization or role when verified), what happened or why they wrote, and how it relates to the named GTD project or Area if the evidence supports a connection. Explain how the people and related messages fit together without listing the messages in order. Add an outcome, date, or open question only if it helps explain the situation. Include a verified deadline when it matters. Leave out routine notes about missing drafts or deadlines. Link to verified sources where they help. Put proposed actions in Checklist and the archive choice in its own field. Call inbox_review_plan_ready and wait for explicit approval before carrying out any step.${binding.newMail ? `
-New mail arrived in this conversation after the earlier approved plan in this thread was carried out. Follow inbox-review's guidance for new mail.` : ''}
+Write a short, conversational brief about what changed and what matters now. Use “you” for a reply only when exact provider evidence verifies the owner sent it. A display name or matching From address alone is insufficient. Read the exact reply and lead with what it resolved or what remains. Say “just” only when its verified sent time is 0 to 15 minutes ago. Otherwise, describe the reply without implying recency. For incoming mail, identify the sender and their organization or role when verified. Give only the earlier context, GTD connection, and verified deadlines that help the owner decide. Link to verified sources where they help. Put only remaining proposed actions in Checklist and the archive choice in its own field. Call inbox_review_plan_ready and wait for explicit approval before carrying out any step.${binding.newMail ? `
+This conversation changed after the earlier approved plan in this thread was carried out. Follow inbox-review's guidance for new mail. If the assignment includes ownerReply, Fastmail verified that exact message as an owner-sent reply. Find and read it even if it is outside the review folder.` : ''}
 Review assignment (data): ${JSON.stringify({ accountId, folder, conversationId, emailIds: covered.flatMap(member => member.emailIds), covered, ...binding })}`;
 }
 

@@ -248,16 +248,16 @@ test('a reply from someone else prepares the conversation again in the same thre
   f.host.busy = true;
   const input = f.decision();
   await f.deck.approve(input, f.threadId);
-  f.control.newMail = { sender: 'Dana Example' };
+  f.control.newMail = { incomingSender: 'Dana Example' };
   f.control.stray.push({ ...venueRow, emailId: 'Mreply' });
   f.host.busy = false;
   await f.until(() => f.email().status === 'preparing');
-  assert.equal(f.email().notice, 'New email from Dana Example, preparing again.');
+  assert.equal(f.email().notice, 'New email from Dana Example.');
   assert.equal(f.email().attention, undefined);
   assert.equal(f.email().result, undefined);
   assert.equal(f.email().threadId, f.threadId);
   assert.deepEqual(f.writes, []);
-  await f.until(() => f.sends.some(text => text.includes('New mail arrived in this conversation')));
+  await f.until(() => f.sends.some(text => text.includes('This conversation changed after the earlier approved plan')));
   const prompt = f.sends.findLast(text => text.includes('Review assignment (data)'));
   assert.match(prompt, /"emailIds":\["Mvenue","Mreply"\]/);
   assert.match(prompt, /"newMail":true/);
@@ -288,7 +288,7 @@ test('a reply that arrives during the steps waits for them to finish before prep
   f.host.busy = true;
   await f.deck.approve(f.decision(), f.threadId);
   f.control.todos[0].status = 'completed';
-  f.control.newMail = { sender: 'dana@example.com' };
+  f.control.newMail = { incomingSender: 'dana@example.com' };
   for (let i = 0; i < 5; i++) await f.tick();
   assert.equal(f.email().status, 'applying');
   f.host.busy = false;
@@ -296,7 +296,7 @@ test('a reply that arrives during the steps waits for them to finish before prep
   assert.equal(f.email().status, 'applying', 'unfinished steps are never interrupted');
   f.steps(venue, 'completed');
   await f.until(() => f.email().status === 'preparing');
-  assert.equal(f.email().notice, 'New email from dana@example.com, preparing again.');
+  assert.equal(f.email().notice, 'New email from dana@example.com.');
   assert.equal(f.email().attention, undefined);
   assert.deepEqual(f.writes, []);
 });
@@ -311,8 +311,51 @@ test('new mail in the folder after the reviewed email left prepares the conversa
   f.control.stray.push({ ...venueRow, emailId: 'Mreply' });
   f.host.busy = false;
   await f.until(() => f.email().status === 'preparing');
-  assert.equal(f.email().notice, 'New email in this conversation, preparing again.');
+  assert.equal(f.email().notice, 'This conversation changed.');
   assert.equal(f.email().attention, undefined);
+  assert.deepEqual(f.writes, []);
+});
+
+test('reopened cards distinguish an exact sent reply from uncertain authorship', async t => {
+  const sentAt = '2026-03-01T17:20:00Z';
+  for (const [update, notice] of [[{ ownerReply: { id: 'Mreply', sentAt } }, 'You replied.'],
+    [{}, 'This conversation changed.']]) {
+    const f = fixture(t);
+    await f.prepare();
+    await f.ready([]);
+    f.host.busy = true;
+    await f.deck.approve(f.decision(), f.threadId);
+    f.control.newMail = update;
+    f.control.stray.push({ ...venueRow, emailId: 'Mreply' });
+    f.host.busy = false;
+    await f.until(() => f.email().status === 'preparing');
+    assert.equal(f.email().notice, notice);
+    await f.until(() => f.sends.some(text => text.includes('"newMail":true')));
+    const prompt = f.sends.at(-1);
+    const assignment = JSON.parse(prompt.split('Review assignment (data): ')[1]);
+    assert.deepEqual(assignment.ownerReply, update.ownerReply);
+    assert.match(prompt, /lead with what it resolved or what remains/);
+    assert.match(prompt, /verified sent time is 0 to 15 minutes ago/);
+    await f.ready([]);
+    assert.equal(f.email().notice, notice + ' Review the updated plan.');
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('unavailable wording evidence after a message moved still prepares the new plan', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready([]);
+  f.host.busy = true;
+  await f.deck.approve(f.decision(), f.threadId);
+  f.control.member = false;
+  f.control.stray.push({ ...venueRow, emailId: 'Mreply' });
+  f.control.updateError = new Error('SYNTHETIC_SECRET');
+  f.host.busy = false;
+  await f.until(() => f.email().status === 'preparing');
+  assert.equal(f.email().notice, 'This conversation changed.');
+  assert.match(f.logs.join('\n'), /stage=conversation_update reason=unavailable/);
+  assert.doesNotMatch(f.logs.join('\n'), /SYNTHETIC_SECRET/);
   assert.deepEqual(f.writes, []);
 });
 
@@ -376,7 +419,8 @@ test('the owner’s own drafts and sent copies admit the changed thread version;
     // Fastmail verifies these as the owner's drafts or sent copies. Mreceived is inbound mail from someone else.
     const own = input.emailIds.filter(id => ['Mdraft', 'Mforward', 'Msent'].includes(id) || id.startsWith('Mdraft'));
     return schema.parse({ own, others: input.emailIds.filter(id => !own.includes(id))
-      .map(id => ({ id, sender: { email: 'dana@example.com', name: 'Dana Example' } })) });
+      .map(id => ({ id, ...(id === 'Mreceived' ? { incoming: true } : {}), sender: { email: 'dana@example.com', name: 'Dana Example' } })),
+    sentReplies: input.emailIds.filter(id => id === 'Msent').map(id => ({ id, sentAt: '2026-03-01T17:20:00Z' })) });
   });
   const after = memberIds => ({ sources: [{ ...box, version: 'c'.repeat(64) }], memberIds });
   assert.deepEqual(await mail.archiveSource(target, before, before), { status: 'unchanged' });
@@ -384,7 +428,10 @@ test('the owner’s own drafts and sent copies admit the changed thread version;
   // The owner sent the reply before the archive: the draft is gone and a sent copy joined.
   assert.deepEqual(await mail.archiveSource(target, before, after(['Msent', 'Mvenue'])), { status: 'unchanged' });
   assert.deepEqual(await mail.archiveSource(target, before, after(['Mdraft', 'Mreceived', 'Mvenue'])),
-    { status: 'new_mail', sender: 'Dana Example' });
+    { status: 'new_mail', incomingSender: 'Dana Example' });
+  assert.deepEqual(await mail.archiveSource(target, before, after(['Msent', 'Muncertain', 'Mvenue'])),
+    { status: 'new_mail', ownerReply: { id: 'Msent', sentAt: '2026-03-01T17:20:00Z' } });
+  assert.deepEqual(await mail.archiveSource(target, before, after(['Muncertain', 'Mvenue'])), { status: 'new_mail' });
   assert.deepEqual(await mail.archiveSource(target, before, { ...after(['Mdraft', 'Mvenue']), sources: [{ ...box, identity: 'd'.repeat(64) }] }),
     { status: 'changed' });
   assert.deepEqual(await mail.archiveSource(target, { ...before, memberIds: ['Mold', 'Mvenue'] }, after(['Mdraft', 'Mvenue'])),

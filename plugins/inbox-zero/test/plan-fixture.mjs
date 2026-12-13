@@ -30,7 +30,7 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
   const control = {
     todos: [], checklistIssue: null, summaryIssue: null, member: true, identity: 'original',
     archive: 'confirmed', spawn: true, binding: true, spawns: 0,
-    // Someone else wrote in the conversation: { sender } or null.
+    // Conversation update evidence, or null if the conversation is unchanged.
     newMail: null,
     // Reviewed emails no longer in the folder, and other conversation mail now in it.
     gone: new Set(), stray: [],
@@ -70,6 +70,10 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
       readMail: async () => ({ sources: [{ emailId, identity: control.identity }], mail }),
       archiveSource: async (_target, before, after) => before.sources[0].identity !== after.sources[0].identity ? { status: 'changed' } :
         control.newMail ? { status: 'new_mail', ...control.newMail } : { status: 'unchanged' },
+      conversationUpdate: async () => {
+        if (control.updateError) throw control.updateError;
+        return control.newMail ?? {};
+      },
       archive: async () => {
         writes.push(emailId);
         return typeof control.archive === 'function' ? control.archive() : control.archive;

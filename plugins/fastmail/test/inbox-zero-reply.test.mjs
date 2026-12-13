@@ -8,7 +8,7 @@ const auth = 'SYNTHETIC_TOKEN';
 const at = '2026-12-10T19:00:00Z';
 const capability = 'urn:ietf:params:jmap:mail';
 const respondent = 'teacher@example.org';
-const inbox = 'inbox', archive = 'archive', drafts = 'drafts', sent = 'sent';
+const inbox = 'inbox', archive = 'archive', drafts = 'drafts', sent = 'sent', label = 'label';
 const addr = email => [{ email }];
 const make = (id, box, parent, from, to, kws = {}) => ({
   id, blobId: 'B' + id, threadId: 'Tsame', subject: 'Synthetic conversation', receivedAt: at, mailboxIds: { [box]: true },
@@ -39,8 +39,8 @@ function allowProvider(conflicting = false) { return function provider(url, init
   assert.equal(input.accountId, accountId);
   const result = data => Response.json({ methodResponses: [[method, { ...data, accountId }, tag]] });
   if (method === 'Mailbox/get') return result({
-    notFound: [], list: [inbox, archive, drafts, sent].map(role => ({
-      id: role, name: role, role, parentId: null, myRights: { mayReadItems: true },
+    notFound: [], list: [inbox, archive, drafts, sent, label].map(id => ({
+      id, name: id, role: id === label ? null : id, parentId: null, myRights: { mayReadItems: true },
     })),
   });
   if (method === 'Email/get') {
@@ -80,9 +80,13 @@ test('own messages admit only the owner’s drafts and sent copies in the review
     Moriginal: rows.Moriginal,
     Mdraft: rows.Mdraft,
     Mforward: { ...make('Mforward', drafts, null, 'reader@example.org', 'family@example.org', { '$draft': true }) },
-    Msent: { ...make('Msent', sent, original, 'reader@example.org', respondent) },
+    Msent: { ...make('Msent', sent, original, 'reader@example.org', respondent), sentAt: at },
+    MsentWithLabel: { ...make('MsentWithLabel', sent, original, 'reader@example.org', respondent), mailboxIds: { [sent]: true, [label]: true } },
+    MsentWithoutReply: make('MsentWithoutReply', sent, null, 'reader@example.org', respondent),
     Mresponse: { ...rows.Mresponse, from: [{ email: respondent, name: 'Synthetic\u0007 Teacher' }] },
     MspoofedInbox: make('MspoofedInbox', inbox, original, 'reader@example.org', 'reader@example.org'),
+    MsameName: { ...make('MsameName', inbox, original, 'another@example.org', 'reader@example.org'),
+      from: [{ email: 'another@example.org', name: 'Reader Example' }] },
     MforeignDraft: make('MforeignDraft', drafts, original, 'another@example.org', respondent, { '$draft': true }),
     MundraftedDraftBox: make('MundraftedDraftBox', drafts, original, 'reader@example.org', respondent),
     MsentAndInbox: { ...make('MsentAndInbox', sent, original, 'reader@example.org', respondent), mailboxIds: { [sent]: true, [inbox]: true } },
@@ -96,15 +100,20 @@ test('own messages admit only the owner’s drafts and sent copies in the review
     methods.push(method);
     assert.ok(['Mailbox/get', 'Email/get', 'Identity/get'].includes(method), 'read-only methods only');
     if (method !== 'Email/get') return allowProvider()(url, init);
-    assert.deepEqual(input.properties, ['id', 'threadId', 'mailboxIds', 'keywords', 'from']);
+    assert.deepEqual(input.properties, ['id', 'threadId', 'mailboxIds', 'keywords', 'from', 'sentAt', 'inReplyTo']);
     const found = input.ids.filter(id => mail[id]);
     return Response.json({ methodResponses: [[method, { accountId, list: found.map(id => mail[id]),
       notFound: input.ids.filter(id => !mail[id]) }, tag]] });
   };
   const emailIds = [...Object.keys(mail).filter(id => id !== original), 'Mdeleted'];
   const result = await inboxZeroOwnMessages(auth, provider, AbortSignal.timeout(3000), { accountId, emailId: original, emailIds });
-  assert.deepEqual(result.own, ['Mdraft', 'Mforward', 'Msent']);
-  assert.deepEqual(result.others.find(row => row.id === 'Mresponse'), { id: 'Mresponse', sender: { email: respondent, name: 'Synthetic Teacher' } });
+  assert.deepEqual(result.own, ['Mdraft', 'Mforward', 'Msent', 'MsentWithoutReply']);
+  assert.deepEqual(result.sentReplies, [{ id: 'Msent', sentAt: at }, { id: 'MsentWithLabel' }]);
+  assert.deepEqual(result.others.filter(row => row.incoming), [
+    { id: 'Mresponse', incoming: true, sender: { email: respondent, name: 'Synthetic Teacher' } },
+    { id: 'MsameName', incoming: true, sender: { email: 'another@example.org', name: 'Reader Example' } },
+  ]);
+  assert.deepEqual(result.others.find(row => row.id === 'MspoofedInbox'), { id: 'MspoofedInbox', sender: null });
   assert.equal(result.others.some(row => row.id === 'Mdeleted' || result.own.includes(row.id)), false);
   assert.equal(result.others.length, emailIds.length - 1 - result.own.length);
   assert.ok(methods.every(method => method.endsWith('/get')));

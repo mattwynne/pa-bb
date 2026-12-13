@@ -98,16 +98,16 @@ Then('the plan becomes unavailable and approval is refused', async function () {
   assert.equal(f.email().card.plan.state, 'unavailable');
 });
 When('Dana replies in the conversation before the plan has finished', function () {
-  this.review.control.newMail = { sender: 'Dana Example' };
+  this.review.control.newMail = { incomingSender: 'Dana Example' };
 });
 Then('Review prepares the conversation again in the same thread without archiving', async function () {
   const f = this.review;
   await f.until(() => f.email().status === 'preparing');
-  assert.match(f.email().notice, /^New email (from Dana Example|in this conversation), preparing again\.$/);
+  assert.equal(f.email().notice, f.control.newMail ? 'New email from Dana Example.' : 'This conversation changed.');
   assert.equal(f.email().attention, undefined);
   assert.equal(f.email().threadId, f.threadId);
   assert.deepEqual(f.writes, []);
-  await f.until(() => f.sends.some(text => text.includes('New mail arrived in this conversation')));
+  await f.until(() => f.sends.some(text => text.includes('This conversation changed after the earlier approved plan')));
 });
 When('the venue email leaves the folder before the plan has finished', function () { this.review.control.member = false; });
 When('a new message in the same conversation arrives in the folder', function () {
@@ -137,15 +137,16 @@ Given('two related Fastmail conversations share one ready review', async functio
 });
 When('a new sender replies in the second conversation after approval', async function () {
   const h = this.grouped;
-  h.controls.newMail.set('Tsecond', { status: 'new_mail', sender: 'Dana Example' });
+  h.controls.newMail.set('Tsecond', { status: 'new_mail', incomingSender: 'Dana Example' });
   h.inventory.set('Mreply', { emailId: 'Mreply', conversationId: 'Tsecond', subject: 'New capacity' });
   h.inFolder.add('Mreply');
   await h.deck.approve(h.decision());
 });
 Then('neither reviewed message is archived and both return to the same review thread', async function () {
   const h = this.grouped;
-  await h.until(() => h.view().conversations[0].notice?.includes('preparing again'));
+  await h.until(() => h.view().conversations[0].status === 'preparing');
   const [review] = h.view().conversations;
+  assert.equal(review.notice, 'New email from Dana Example.');
   assert.equal(review.attention, undefined);
   assert.equal(review.threadId, 'Tfirst');
   assert.deepEqual(review.covered, [
