@@ -2,7 +2,8 @@ import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } f
 import { definePluginApp, experimental_Icon as Icon, UrlLink, useBbNavigate, useRpc, type PluginNavPanelProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { standingResultSentence, type deckRpc } from './deck-contract.ts';
-import { PlanSteps, ReviewDialog, RowArea, RowMetadata, subjectOf, type Row } from './review-card.tsx';
+import { approvalFor, planPreview, PlanSteps, ReviewDialog, RowArea, RowMetadata, subjectOf,
+  type ReviewPosition, type Row } from './review-card.tsx';
 import { MailboxList, stages } from './mailbox-list.tsx';
 import { HistoryPanel } from './history-panel.tsx';
 import { ReviewModelSettings } from './review-model-settings.tsx';
@@ -123,15 +124,17 @@ function BoardRows({ session, tab, busy, showReview, openThread, recheck, markDo
   return <ul className="deck-results" aria-label={tab === 'applying' ? 'Approved work' : undefined}>
     {rows.map(row => {
       const rechecking = row.recheck?.status === 'queued' || row.recheck?.status === 'working';
-      return <li key={row.conversationId}>
+      return <li key={row.conversationId} className={tab === 'now' && row.card ? 'deck-ready-card' : undefined}>
         <RowArea row={row} />
         <div className="deck-row-title">
-          {row.card ? <button className="deck-card-trigger" type="button" disabled={busy} data-conversation={row.conversationId}
-            onClick={event => showReview(row, event.currentTarget)}><bdi>{subjectOf(row)}</bdi></button> :
+          {row.card ? <button className="deck-card-trigger" type="button" aria-disabled={busy} aria-haspopup="dialog"
+            data-conversation={row.conversationId} onClick={event => { if (!busy) showReview(row, event.currentTarget); }}>
+            <bdi>{subjectOf(row)}</bdi></button> :
             <strong><bdi>{subjectOf(row)}</bdi></strong>}
           {row.attention && <AttentionBadge />}
         </div>
         <RowMetadata row={row} />
+        {tab === 'now' && row.card && <p className="deck-plan-preview deck-muted">{planPreview(row)}</p>}
         {row.emailCount > 1 && <p className="deck-muted deck-small">{row.emailCount} emails</p>}
         {tab === 'preparing' && !rechecking && preparationLabels[row.status] && <p className="deck-muted">{preparationLabels[row.status]}</p>}
         {tab === 'preparing' && row.notice && <p className="deck-notice" role="status">{row.notice}</p>}
@@ -154,6 +157,33 @@ function BoardRows({ session, tab, busy, showReview, openThread, recheck, markDo
 
 const boardRoute = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const modalKey = (sessionId: string) => 'inbox-zero:review:' + sessionId;
+const approvalTransitionMs = 240;
+
+function saveReviewPosition(sessionId: string, position?: ReviewPosition) {
+  try {
+    if (position) sessionStorage.setItem(modalKey(sessionId), JSON.stringify(position));
+    else sessionStorage.removeItem(modalKey(sessionId));
+  } catch { /* Session storage can be unavailable in the browser. */ }
+}
+
+function readReviewPosition(sessionId: string): ReviewPosition | undefined {
+  try {
+    const saved = sessionStorage.getItem(modalKey(sessionId));
+    if (!saved) return;
+    const position: ReviewPosition = JSON.parse(saved);
+    if (typeof position?.conversationId === 'string' && Number.isFinite(position.scrollTop) &&
+        typeof position.emailOpen === 'boolean') return position;
+  } catch { /* Session storage can be unavailable in the browser. */ }
+}
+
+function nextReview(rows: Row[], approvedId: string, previous: Row[]) {
+  const anchor = rows.findIndex(row => row.conversationId === approvedId);
+  if (anchor >= 0) return [...rows.slice(anchor + 1), ...rows.slice(0, anchor)].find(approvalFor);
+  // A refresh can remove the approved row while its animation is playing.
+  const index = previous.findIndex(row => row.conversationId === approvedId);
+  const earlier = new Set(previous.slice(0, index).map(row => row.conversationId));
+  return rows.find(row => !earlier.has(row.conversationId) && approvalFor(row)) ?? rows.find(approvalFor);
+}
 
 function ReviewPanel({ subPath }: PluginNavPanelProps) {
   const rpc = useRpc<typeof deckRpc>();
@@ -170,6 +200,10 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
   const [readError, setReadError] = useState(false);
   const [review, setReview] = useState<Row>();
   const [outgoing, setOutgoing] = useState<Row>();
+  const [entering, setEntering] = useState(false);
+  const [resume, setResume] = useState<ReviewPosition>();
+  const [approvedLast, setApprovedLast] = useState(false);
+  const exitAnimation = useRef<Animation | undefined>(undefined);
   const running = useRef(false);
   const selection = useRef<string | undefined>(pathBoard);
   const requests = useRef(new Map<string, string>());
@@ -204,8 +238,20 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     selection.current = pathBoard;
     setScreen(pathBoard ? 'board' : 'list');
     setReview(undefined);
+    setOutgoing(undefined);
+    setResume(undefined);
+    setEntering(false);
+    setApprovedLast(false);
   }, [pathBoard]);
-  useLayoutEffect(() => { heading.current?.focus(); }, [screen, session?.id]);
+  useLayoutEffect(() => {
+    if (!dialog.current?.open) heading.current?.focus();
+  }, [screen, session?.id]);
+  useLayoutEffect(() => {
+    if (!outgoing) {
+      exitAnimation.current?.cancel();
+      exitAnimation.current = undefined;
+    }
+  }, [outgoing]);
   useLayoutEffect(() => {
     if (!visibleReview && closing.current) {
       closing.current = false;
@@ -228,10 +274,13 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
             const firstRead = latest.current?.session?.id !== id;
             accept(value);
             if (firstRead) {
-              const pending = sessionStorage.getItem(modalKey(id));
-              const row = value.session?.conversations.find(row => row.conversationId === pending && row.card);
-              if (row) setReview(row);
-              else if (pending) sessionStorage.removeItem(modalKey(id));
+              const pending = readReviewPosition(id);
+              const row = value.session?.conversations.find(row => row.conversationId === pending?.conversationId && row.card);
+              if (row) {
+                setResume(pending);
+                setReview(row);
+                if (pending?.focusThread) saveReviewPosition(id, { ...pending, focusThread: false });
+              } else if (pending) saveReviewPosition(id);
             }
           }
         } else {
@@ -269,16 +318,20 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     goto('board');
     navigate.toPluginPanel('inbox-zero', { subPath: value.session.id });
   }
-  function close() {
+  function close(approved = false) {
     closing.current = true;
     returningTo.current = review?.conversationId;
     setError('');
     setReview(undefined);
     setOutgoing(undefined);
-    if (session) sessionStorage.removeItem(modalKey(session.id));
+    setResume(undefined);
+    setEntering(false);
+    setApprovedLast(approved);
+    if (session) saveReviewPosition(session.id);
   }
   async function approve(row: Row, fingerprint: string, archive: boolean) {
     if (!session || !dialog.current || running.current) return;
+    const box = dialog.current;
     const scope = { sessionId: session.id, conversationId: row.conversationId };
     const key = JSON.stringify([scope, fingerprint]);
     const requestId = requests.current.get(key) ?? crypto.randomUUID();
@@ -286,32 +339,39 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     await perform(async () => {
       const value = await rpc.call('deckApprove', { ...scope, requestId, fingerprint, archive });
       requests.current.delete(key);
+      if (dialog.current !== box || selection.current !== scope.sessionId) return;
       setOutgoing(row);
       accept(value);
-      const box = dialog.current;
-      if (box && typeof box.animate === 'function' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      if (typeof box.animate === 'function' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
         const distance = window.innerWidth - box.getBoundingClientRect().left + 20;
-        await box.animate([{ transform: 'translateX(0)', opacity: 1 },
-          { transform: `translateX(${distance}px)`, opacity: 0 }], { duration: 240, easing: 'ease-in' }).finished.catch(() => {});
-      }
-      const next = latest.current?.session?.conversations.find(candidate =>
-        candidate.conversationId !== row.conversationId && candidate.lane === 'now' && candidate.card && !candidate.refresh);
+        exitAnimation.current = box.animate([{ transform: 'translateX(0)', opacity: 1 },
+          { transform: `translateX(${distance}px)`, opacity: 0 }],
+        { duration: approvalTransitionMs, easing: 'ease-in', fill: 'forwards' });
+        await exitAnimation.current.finished.catch(() => {});
+      } else await new Promise(resolve => window.setTimeout(resolve, approvalTransitionMs));
+      if (dialog.current !== box || selection.current !== scope.sessionId) return;
+      const latestSession = latest.current?.session;
+      const next = latestSession?.id === scope.sessionId && latestSession.phase === 'active' ?
+        nextReview(latestSession.conversations, row.conversationId, session.conversations) : undefined;
       if (next) {
         returnFocus.current = null;
-        sessionStorage.setItem(modalKey(session.id), next.conversationId);
+        setResume(undefined);
+        setEntering(true);
+        saveReviewPosition(session.id, { conversationId: next.conversationId, scrollTop: 0, emailOpen: false });
         setReview(next);
         setOutgoing(undefined);
-      } else close();
+      } else close(true);
     }, error => error instanceof Error && error.message.includes('The plan changed') ?
       'The plan changed. Review the current steps before approving.' :
       'Approval could not be confirmed. Check Applying before trying again.');
   }
-  function openThread(row: Row) {
+  function openThread(row: Row, position?: ReviewPosition) {
     if (!session) return;
     void perform(async () => {
       const result = await rpc.call('deckOpenThread', { sessionId: session.id, conversationId: row.conversationId });
       accept(result.view);
       if (!result.threadId) throw new Error('Thread unavailable');
+      if (position) saveReviewPosition(session.id, { ...position, focusThread: true });
       navigate.toThread(result.threadId);
     }, 'Could not open the BB thread. Try again.');
   }
@@ -356,6 +416,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
       {session.discovery === 'retrying' && <p className="deck-error" role="status">Could not check for email. Inbox Zero is retrying.</p>}
       {session.discovery === 'loading' && <p className="deck-muted" role="status">Checking for email…</p>}
       {session.cleanup.issue && <p className="deck-muted">{session.cleanup.issue}</p>}
+      <span className="deck-sr-only" role="status">{approvedLast ? 'Plan approved.' : ''}</span>
       <div ref={board} className="deck-board" role="region" aria-label="Review board" tabIndex={0}>
         {stages.map(([tab, label]) => <section key={tab} className="deck-lane" data-stage={tab} aria-labelledby={'deck-lane-' + tab}>
           <h3 id={'deck-lane-' + tab}><span className="deck-stage-dot" data-stage={tab} />{label}
@@ -363,8 +424,9 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           <BoardRows session={session} tab={tab} busy={request || readError}
             showReview={(row, button) => {
               returnFocus.current = button;
-              sessionStorage.setItem(modalKey(session.id), row.conversationId);
               setError('');
+              setApprovedLast(false);
+              saveReviewPosition(session.id, { conversationId: row.conversationId, scrollTop: 0, emailOpen: false });
               setReview(row);
             }}
             openThread={openThread}
@@ -394,10 +456,11 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
             }} />
         </section>)}
       </div>
-      {visibleReview && <ReviewDialog row={visibleReview}
+      {visibleReview && <ReviewDialog key={visibleReview.conversationId} row={visibleReview} resume={resume}
         stage={stages.find(([id]) => id === visibleReview.lane)?.[1] ?? 'Review'}
-        dialog={dialog} busy={request} error={error}
-        close={close} open={() => openThread(visibleReview)} approve={(fingerprint, archive) => void approve(visibleReview, fingerprint, archive)}
+        dialog={dialog} busy={request} approved={Boolean(outgoing)} entering={entering} error={error}
+        close={() => close()} open={position => openThread(visibleReview, position)}
+        approve={(fingerprint, archive) => void approve(visibleReview, fingerprint, archive)}
         refresh={() => {
           if (!visibleReview.revision) return;
           void perform(async () => accept(await rpc.call('deckRefresh', {

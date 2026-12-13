@@ -14,6 +14,7 @@ import { promisify } from 'node:util';
 import { renderedHistory } from './rendered-history.mjs';
 import { renderedHistoryLoading } from './rendered-history-loading.mjs';
 import { renderedHistoryTouch } from './rendered-history-touch.mjs';
+import { reviewViewportAndReturn, reviewQueue } from './rendered-review-interactions.mjs';
 import { venue } from './plan-fixture.mjs';
 
 const script = fileURLToPath(import.meta.url);
@@ -288,7 +289,9 @@ const handlers = {
   previewArchive: input => ({ ...source(input), conversationId: sourceRow(input.emailId).conversationId }),
   readMailConversation: input => ({ ...source(input), conversationId: sourceRow(input.emailId).conversationId, memberIds: members(input.emailId) }),
   readMailEvidence: input => ({ ...source(input), messages: [{ ...original(input.emailId),
-    text: input.emailId === 'Mupdate-reply' ? 'The catering refund came through.' : 'Can you confirm 14 March?' }],
+    text: input.emailId === 'Mupdate-reply' ? 'The catering refund came through.' : input.emailId === 'Mrelay' ?
+      Array.from({ length: 45 }, (_, index) => 'Synthetic venue detail ' + (index + 1) + '.').join('\\n\\n') :
+      'Can you confirm 14 March?' }],
     coverage: { total: 1, incomplete: false }, sender: 'dana@example.com' }),
   inboxZeroStandingMetadata: input => ({ ...source(input), ...standingMetadata(input) }),
   inboxZeroEvidence: input => ({ ...handlers.readMailEvidence(input), ...standingMetadata(input) }),
@@ -643,6 +646,9 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await currentCard.getByLabel('Reviewed email').selectOption('Mrelay');
     await currentCard.getByText('Venue layout.pdf', { exact: true }).waitFor();
     await page.screenshot({ path: join(artifacts, 'read-email-narrow.png') });
+    const readySession = await board();
+    await reviewViewportAndReturn({ page, modal, session: readySession, artifacts });
+    await reviewQueue({ browser, url: page.url(), session: readySession, artifacts });
     await page.setViewportSize({ width: 1280, height: 960 });
     await currentCard.getByRole('button', { name: 'Review later' }).click();
     await modal.waitFor({ state: 'hidden' });
@@ -669,10 +675,32 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     assert.ok(Math.abs(widths[2] - 1) < .01);
     const touch = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
     await touch.goto(reviewPage);
+    const touchSegment = touch.getByRole('group', { name: 'Screener stage counts' }).getByRole('button', { name: /Ready to review/ });
+    await touchSegment.tap();
+    assert.equal(await touchSegment.getAttribute('aria-pressed'), 'true');
+    assert.equal(await touchSegment.locator('.deck-segment-number:visible').count(), 1);
     const touchMeter = touch.getByRole('button', { name: /^Screener, \d+ emails. Show all stage counts/ });
     await touchMeter.tap();
     assert.equal(await touchMeter.getAttribute('aria-expanded'), 'true');
     await touch.locator('.deck-meter-counts:visible').getByRole('listitem').filter({ hasText: /^Ready to review/ }).waitFor();
+    const paperworkRow = touch.locator('.deck-mailbox-row').filter({ has: touch.getByRole('button', { name: 'Screener', exact: true }) });
+    await paperworkRow.getByText('Running', { exact: true }).waitFor();
+    const label = await paperworkRow.locator('.deck-legend').getByText('Done', { exact: true }).boundingBox();
+    await touch.touchscreen.tap(label.x + label.width / 2, label.y + label.height / 2);
+    await touch.getByRole('region', { name: 'Review board' }).waitFor();
+    const snap = touch.locator('.deck-board');
+    assert.equal(await snap.evaluate(board => getComputedStyle(board).scrollSnapType), 'x mandatory');
+    for (const stage of ['now', 'done']) {
+      await snap.locator(`.deck-lane[data-stage=${stage}]`).evaluate(lane => {
+        const board = lane.parentElement;
+        board.scrollLeft += lane.getBoundingClientRect().left - board.getBoundingClientRect().left + 15;
+      });
+      await touch.waitForFunction(stage => {
+        const board = document.querySelector('.deck-board');
+        const lane = board.querySelector(`.deck-lane[data-stage=${stage}]`);
+        return Math.abs(lane.getBoundingClientRect().left - board.getBoundingClientRect().left - 2) < 2;
+      }, stage);
+    }
     await touch.close();
     await screenshot('mailboxes');
     await openMailbox('Screener');
@@ -736,6 +764,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await openMailbox('Screener');
     await openCard(otherSubject);
     await modal.getByText('No steps proposed.').waitFor();
+    assert.equal(await modal.locator('.deck-todos li').count(), 0);
     await cli('plugin', 'disable', 'checklist', '--json');
     await modal.getByText(/Plan unavailable/).waitFor();
     assert.equal(await approve.getAttribute('aria-disabled'), 'true');
@@ -758,11 +787,11 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
     await screenshot('done');
 
-    await checkConversationUpdate();
+    if (!process.argv.includes('--interactions')) await checkConversationUpdate();
     assert.deepEqual(errors, []);
     const logs = await cli('plugin', 'logs', 'inbox-zero', '-n', '40');
     assert.match(logs, /stage=plan_drift reason=changed/);
-    assert.match(logs, /stage=plan_requeue reason=new_mail/);
+    if (!process.argv.includes('--interactions')) assert.match(logs, /stage=plan_requeue reason=new_mail/);
     assert.doesNotMatch(logs, /Sam Example|sam@example.com/);
     assert.match(logs, /stage=plan_read reason=unavailable/);
     assert.doesNotMatch(logs, /dana@example.com|Spring workshop venue|Can you confirm/);
