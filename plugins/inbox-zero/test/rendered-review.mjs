@@ -139,9 +139,9 @@ async function agent() {
           }
           await tool(bridge, 'todo_write', { todos: list(venueMail ? venue : ownerReply ? [refundStep] : []) });
           await json(bridge, 'inbox_review_plan_ready', {
-            brief: venueMail ? '**Confirm 14 March** for the spring workshop.' : ownerReply ? refundBrief :
+            brief: venueMail ? '**Confirm 14 March** for the spring workshop.\n\nThe coordinator followed up separately.' : ownerReply ? refundBrief :
               newMail ? 'The catering conversation has another message.' : 'Read the venue newsletter.',
-            excerpt: original.text, ...(refreshId ? { refreshId } : {}), ...(recheckKey ? { recheckKey } : {}),
+            archive: !emailIds.includes('Mnews'), ...(venueMail ? { project: { source: 'synthetic', id: 'project-fixture' } } : {}), excerpt: original.text, ...(refreshId ? { refreshId } : {}), ...(recheckKey ? { recheckKey } : {}),
           });
         } else if (approved) {
           const plan = JSON.parse(approved[1]);
@@ -266,7 +266,7 @@ const original = emailId => ({ id: emailId, subject: sourceRow(emailId)?.subject
 const source = ({ emailId }) => ({ accountId, emailId, mailboxIds: [emailId === 'Mmodel' ? 'model-check' : emailId === 'Mprevious' ? 'sent' : trashed.has(emailId) ? 'trash' : archived.has(emailId) ? 'archive' : 'screener'],
   identity: hash(emailId), version: hash(members(emailId)) });
 const standingMetadata = ({ emailId }) => ({ sender: (emailId === 'M-trash' ? 'trash' : emailId === 'M-archive' ? 'archive' : 'regular') + '@example.test',
-  standingMetadata: { to: [], attachments: [] } });
+  standingMetadata: { to: [], attachments: emailId === 'Mrelay' ? [{ name: 'Venue layout.pdf' }] : [] } });
 const handlers = {
   inboxZeroFolders: () => ({ accountId, folders: [{ id: 'screener', path: 'Screener', inbox: false },
     { id: 'empty', path: 'Empty folder', inbox: false }, { id: 'model-check', path: 'Model check', inbox: false }] }),
@@ -368,6 +368,24 @@ export default bb => {
 };`);
     await cli('plugin', 'install', directory, '--yes', '--json');
   }
+  async function installReferences() {
+    const directory = join(root, 'gtd');
+    await mkdir(directory);
+    await symlink(join(pkg, 'node_modules'), join(directory, 'node_modules'));
+    await writeFile(join(directory, 'package.json'), JSON.stringify({ name: 'bb-plugin-gtd', version: '0.0.1', type: 'module',
+      engines: { bb: '>=0.50.1', bbPluginSdk: '>=0.6.157 <1' },
+      bb: { name: 'Synthetic GTD references', description: 'Fixture for GTD reference rendering', branding: { icon: 'ListTodo' }, server: './server.js' },
+    }));
+    await writeFile(join(directory, 'server.js'), `
+import { z } from 'zod';
+export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(), output: z.unknown() } }, {
+  readReviewReferences: ({ rows }) => Object.fromEntries(rows.map(row => [row.threadId, row.project ? {
+    areas: [{ title: 'Workshops', href: '/plugins/gtd/areas/area_fixture' }],
+    project: { title: 'Spring workshop', href: '/plugins/gtd/projects/project_fixture' },
+  } : { areas: [] }])),
+});`);
+    await cli('plugin', 'install', directory, '--yes', '--json');
+  }
   let browser;
   try {
     const server = start('server', 'server/dist/index.js');
@@ -378,7 +396,7 @@ export default bb => {
     start('daemon', 'dist/bb-app.js', 'host-daemon', 'join', '--server-url', base);
     await installFastmail();
     if (!historyOnly) {
-      if (!updatesOnly) await installObsidian();
+      if (!updatesOnly) { await installObsidian(); await installReferences(); }
       const target = join(root, 'checklist');
       await mkdir(target);
       for (const path of ['package.json', 'package-lock.json', 'dist', 'skills', 'server.ts', 'app.tsx', 'lib', 'components', 'tsconfig.json'])
@@ -418,8 +436,33 @@ export default bb => {
     }
 
     const deck = page.locator('.deck');
-    const panel = deck.getByRole('tabpanel');
-    const tab = label => deck.getByRole('tab', { name: new RegExp('^' + label + ' \\d+(?:, |$)') });
+    const panel = deck.getByRole('region', { name: 'Review board' });
+    const modal = deck.getByRole('dialog');
+    const lane = stage => panel.locator('.deck-lane').filter({ has: page.getByRole('heading', { name: new RegExp('^' + stage) }) });
+    const cardButton = name => lane('Ready to review').getByRole('button', { name, exact: true });
+    const openCard = async name => {
+      await panel.waitFor();
+      if (await modal.getByRole('heading', { name }).isVisible()) return;
+      if (await modal.isVisible()) await modal.getByRole('button', { name: 'Review later' }).click();
+      await cardButton(name).click();
+      await modal.getByRole('heading', { name }).waitFor();
+    };
+    async function addMailbox(id) {
+      await deck.getByRole('button', { name: 'Add mailbox', exact: true }).click();
+      await deck.getByLabel('Mailbox', { exact: true }).selectOption(id);
+      await deck.getByRole('button', { name: 'Add mailbox', exact: true }).click();
+      await panel.waitFor();
+    }
+    async function showMailboxes() {
+      const back = deck.getByRole('button', { name: '‹ Mailboxes', exact: true });
+      if (await back.isVisible()) await back.click();
+      await deck.getByRole('heading', { name: 'Mailboxes', exact: true }).waitFor();
+    }
+    async function openMailbox(name) {
+      await showMailboxes();
+      await deck.getByRole('button', { name, exact: true }).click();
+      await panel.waitFor();
+    }
     const screenshot = async name => {
       await page.setViewportSize({ width: 1280, height: 960 });
       await page.screenshot({ path: join(artifacts, name + '-desktop.png') });
@@ -442,34 +485,30 @@ export default bb => {
     };
     const configuration = base + '/settings/plugins/inbox-zero';
     const reviewPage = base + '/plugins/inbox-zero/inbox-zero';
-    const archive = panel.getByRole('checkbox', { name: /archive.*after/i });
-    const approve = panel.getByRole('button', { name: 'Approve', exact: true });
+    const approve = modal.getByRole('button', { name: 'Approve plan', exact: true });
     async function checkConversationUpdate() {
       // The conversation is prepared again and still needs approval.
-      await tab('Now').click();
-      await panel.getByRole('heading', { name: repliedSubject }).waitFor();
+      await openCard(repliedSubject);
       await writeFile(replied, '');
       await approve.click();
       const update = { owner: 'You replied', uncertain: 'This conversation changed', incoming: 'New email from Sam Example' }[updateKind];
       const notice = update + '.';
       await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tupdate').notice === notice,
         'The replied conversation was not sent back to preparation');
-      await tab('Preparing').click();
       await panel.getByRole('status').filter({ hasText: notice }).waitFor();
       await screenshot('requeued');
       await writeFile(requeued, '');
       await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tupdate').status === 'ready',
         'The replied conversation was not prepared again');
-      await tab('Now').click();
-      await panel.getByRole('heading', { name: repliedSubject }).waitFor();
-      await panel.getByRole('status').filter({ hasText: update + '. Review the updated plan.' }).waitFor();
+      await openCard(repliedSubject);
+      await modal.getByRole('status').filter({ hasText: update + '. Review the updated plan.' }).waitFor();
       if (updateKind === 'owner') {
-        const card = panel.getByRole('region', { name: 'Current email' });
+        const card = modal;
         await card.getByText(refundBrief, { exact: true }).waitFor();
         await card.getByText(refundStep, { exact: true }).waitFor();
       }
       await page.setViewportSize({ width: 390, height: 844 });
-      await archive.focus();
+      await modal.getByRole('button', { name: 'Review later' }).focus();
       await page.keyboard.press('Tab');
       await approve.and(page.locator(':focus-visible')).waitFor();
       assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
@@ -489,7 +528,7 @@ export default bb => {
       await cli('plugin', 'rpc', 'call', 'inbox-zero', 'reviewModelSave', '--input-file', modelInput, '--json');
       await page.goto(reviewPage, { waitUntil: 'domcontentloaded' });
       await writeFile(prepare, '');
-      await deck.getByRole('button', { name: 'Start review' }).click();
+      await addMailbox('screener');
       await waitFor(async () => (await board()).current === 'Tupdate', 'The update fixture was not ready');
       await checkConversationUpdate();
       assert.deepEqual(errors, []);
@@ -523,16 +562,13 @@ export default bb => {
     assert.equal(baseline.providerId, 'acp-inbox-review');
     assert.equal(await threadModel(baseline.id), fallbackModel);
     await page.goto(reviewPage);
-    const startButton = deck.getByRole('button', { name: 'Start review' });
-    await startButton.waitFor();
-    await page.waitForFunction(() => document.querySelector('.deck select')?.value === 'screener');
+    await deck.getByRole('button', { name: 'Add mailbox', exact: true }).waitFor();
     await screenshot('first-run');
-    await deck.getByLabel('Mailbox').selectOption('empty');
-    await startButton.click();
-    await deck.getByText(/Empty folder is clear/).waitFor();
+    await addMailbox('empty');
+    await panel.getByText('No queued conversations.').waitFor();
+    assert.equal(await panel.locator('.deck-lane').count(), 5);
     await screenshot('empty');
-    await deck.getByLabel('Mailbox').selectOption('model-check');
-    await deck.getByRole('button', { name: 'Switch to Model check' }).click();
+    await addMailbox('model-check');
     await waitFor(async () => (await board()).conversations.some(row => row.conversationId === 'Tmodel' && row.threadId),
       'The default-model conversation was not spawned');
     const original = (await board()).parentThreadId;
@@ -560,12 +596,8 @@ export default bb => {
     assert.equal((reopened.result ?? reopened).threadId, originalConversation);
     assert.equal(JSON.parse(await cli('thread', 'show', originalConversation, '--json')).thread.archivedAt, null);
     await page.goto(reviewPage);
-    await page.waitForFunction(() => document.querySelector('.deck select')?.value === 'model-check');
     assert.equal((await board()).parentThreadId, original);
-    await deck.getByLabel('Mailbox').selectOption('screener');
-    await deck.getByRole('button', { name: 'Switch to Screener' }).click();
-    await deck.getByText(/1 auto-archived · 1 auto-trashed/).waitFor();
-    await tab('Done').click();
+    await addMailbox('screener');
     await panel.getByText('Archived by Workshop digests.', { exact: true }).waitFor();
     await panel.getByText('Trashed by Promotions.', { exact: true }).waitFor();
     const standing = await board();
@@ -584,25 +616,67 @@ export default bb => {
     await panel.getByText('Trashed by Promotions.', { exact: true }).waitFor({ state: 'hidden' });
     assert.equal((await board()).cleanup.trashes[0].resultArchived, true);
     await page.setViewportSize({ width: 1280, height: 960 });
-    await tab('Preparing').click();
     await panel.getByText('Preparing plan').first().waitFor();
     await screenshot('preparing');
     await writeFile(prepare, '');
     await waitFor(async () => (await board()).current === 'Tvenue', 'The venue plan was not prepared');
-    await tab('Now').click();
-    const currentCard = panel.getByRole('region', { name: 'Current email' });
-    await currentCard.getByRole('heading', { name: subject }).waitFor();
+    await openCard(subject);
+    const currentCard = modal;
     for (const step of venue) await currentCard.getByText(step, { exact: true }).waitFor();
-    const relatedLink = currentCard.getByRole('link', { name: relatedSubject });
-    await relatedLink.waitFor();
+    await currentCard.getByText('Archive all 2 reviewed emails from this mailbox', { exact: true }).waitFor();
+    await currentCard.getByRole('link', { name: 'Workshops', exact: true }).waitFor();
+    await currentCard.getByRole('link', { name: 'Spring workshop', exact: true }).waitFor();
+    await currentCard.getByText('The coordinator followed up separately.').waitFor();
+    await screenshot('ready-plan');
+    await currentCard.getByText('Read email', { exact: true }).click();
+    await currentCard.getByText('Can you confirm 14 March?', { exact: true }).waitFor();
+    await currentCard.getByLabel('Reviewed email').selectOption('Mrelay');
+    const relatedLink = currentCard.getByRole('link', { name: 'Open original in Fastmail' });
     assert.match(await relatedLink.getAttribute('href'), /Trelay\.Mrelay/);
-    await currentCard.getByRole('link', { name: 'Open original in Fastmail' }).focus();
-    await page.keyboard.press('Tab');
-    await currentCard.getByText('Other reviewed emails (1)', { exact: true }).and(page.locator(':focus-visible')).waitFor();
-    await page.keyboard.press('Tab');
-    await relatedLink.and(page.locator(':focus-visible')).waitFor();
+    await currentCard.getByText('Venue layout.pdf', { exact: true }).waitFor();
     assert.ok(!(await board()).conversations.some(row => row.conversationId === 'Trelay'));
-    await screenshot('now');
+    await page.screenshot({ path: join(artifacts, 'read-email-desktop.png') });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const disclosure = currentCard.getByText('Read email', { exact: true });
+    await disclosure.waitFor();
+    if (!await currentCard.getByLabel('Reviewed email').isVisible()) await disclosure.click();
+    await currentCard.getByLabel('Reviewed email').selectOption('Mrelay');
+    await currentCard.getByText('Venue layout.pdf', { exact: true }).waitFor();
+    await page.screenshot({ path: join(artifacts, 'read-email-narrow.png') });
+    await page.setViewportSize({ width: 1280, height: 960 });
+    await currentCard.getByRole('button', { name: 'Review later' }).click();
+    await modal.waitFor({ state: 'hidden' });
+    await cardButton(subject).and(page.locator(':focus')).waitFor();
+    assert.equal((await board()).current, 'Tvenue');
+    await showMailboxes();
+    await deck.getByRole('button', { name: 'Screener', exact: true }).waitFor();
+    const meter = deck.getByRole('group', { name: 'Screener stage counts' });
+    const segment = meter.getByRole('button', { name: /Ready to review/ });
+    await segment.hover();
+    assert.equal(await meter.locator('.deck-segment-number:visible').count(), 1);
+    await segment.focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await segment.getAttribute('aria-pressed'), 'true');
+    const emptyRow = deck.getByRole('button', { name: 'Empty folder', exact: true }).locator('..');
+    assert.equal(await emptyRow.locator('.deck-meter').count(), 0);
+    const widths = await deck.locator('.deck-mailbox-row').evaluateAll(rows => rows.map(row => {
+      const meter = row.querySelector('.deck-meter');
+      return meter ? Array.from(meter.children).reduce((sum, segment) => sum + segment.getBoundingClientRect().width, 0) /
+        meter.getBoundingClientRect().width : 0;
+    }));
+    assert.equal(widths[0], 0);
+    assert.ok(widths[1] > 0 && widths[1] < 1);
+    assert.ok(Math.abs(widths[2] - 1) < .01);
+    const touch = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+    await touch.goto(reviewPage);
+    const touchMeter = touch.getByRole('button', { name: /^Screener, \d+ emails. Show all stage counts/ });
+    await touchMeter.tap();
+    assert.equal(await touchMeter.getAttribute('aria-expanded'), 'true');
+    await touch.locator('.deck-meter-counts:visible').getByRole('listitem').filter({ hasText: /^Ready to review/ }).waitFor();
+    await touch.close();
+    await screenshot('mailboxes');
+    await openMailbox('Screener');
+    await openCard(subject);
 
     const threadId = (await board()).conversations.find(row => row.conversationId === 'Tvenue').threadId;
     assert.equal(await threadModel((await board()).parentThreadId), chosenModel);
@@ -623,14 +697,20 @@ export default bb => {
     await chat.screenshot({ path: join(artifacts, 'checklist-tab-narrow.png') });
     await chat.close();
 
-    await archive.uncheck();
-    assert.equal(await archive.isChecked(), false);
-    await archive.check();
-    await archive.focus();
+    const failedApprovalRoute = '**/api/v1/plugins/inbox-zero/rpc/deckApprove';
+    await page.route(failedApprovalRoute, route => route.fulfill({ status: 503 }), { times: 1 });
+    await approve.click();
+    await modal.getByRole('alert').filter({ hasText: 'Approval could not be confirmed' }).waitFor();
+    assert.equal((await board()).current, 'Tvenue');
+    await modal.getByRole('button', { name: 'Review later' }).focus();
     await page.keyboard.press('Tab');
     await approve.and(page.locator(':focus-visible')).waitFor();
     await page.keyboard.press('Enter');
-    await tab('Applying').click();
+    await lane('Applying').getByText(subject, { exact: true }).waitFor();
+    await modal.getByRole('heading', { name: otherSubject }).waitFor();
+    await modal.getByRole('heading', { name: otherSubject }).and(page.locator(':focus')).waitFor();
+    await page.keyboard.press('Escape');
+    await modal.waitFor({ state: 'hidden' });
     await panel.getByText(/1 of 3 steps complete/).waitFor();
     await screenshot('applying');
     await writeFile(drift, '');
@@ -653,26 +733,25 @@ export default bb => {
     assert.deepEqual(actual.filter(stage => !stage.startsWith('standing-')), ['project', 'action', 'draft', 'archive', 'archive-related']);
 
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
-    await tab('Now').click();
-    await panel.getByRole('heading', { name: otherSubject }).waitFor();
-    await panel.getByText('No steps proposed.').waitFor();
+    await openMailbox('Screener');
+    await openCard(otherSubject);
+    await modal.getByText('No steps proposed.').waitFor();
     await cli('plugin', 'disable', 'checklist', '--json');
-    await panel.getByText(/Plan unavailable/).waitFor();
-    assert.ok(await approve.isDisabled());
+    await modal.getByText(/Plan unavailable/).waitFor();
+    assert.equal(await approve.getAttribute('aria-disabled'), 'true');
     await screenshot('unavailable');
     await cli('plugin', 'enable', 'checklist', '--json');
-    await panel.getByText('No steps proposed.').waitFor();
-    await archive.uncheck();
+    await modal.getByText('No steps proposed.').waitFor();
+    await page.emulateMedia({ reducedMotion: 'reduce' });
     await approve.click();
     await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tnews').status === 'done',
       'The archive-off empty plan did not reach Done');
-    await panel.getByRole('heading', { name: movedSubject }).waitFor();
+    await modal.getByRole('heading', { name: movedSubject }).waitFor();
     await writeFile(moved, '');
-    assert.equal(await archive.isChecked(), true);
+    await modal.getByText('Archive the email from this mailbox', { exact: true }).waitFor();
     await approve.click();
     await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tmoved').status === 'done',
       'The receipt that already left the folder did not reach Done');
-    await tab('Done').click();
     await panel.getByText('Plan complete. The email stays in the mailbox.').waitFor();
     await panel.getByText('Archived 2 emails.').waitFor();
     await panel.getByText('Already moved out of Screener before Inbox Zero archived it.').waitFor();

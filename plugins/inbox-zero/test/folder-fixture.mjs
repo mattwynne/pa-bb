@@ -140,7 +140,7 @@ export function harness(cleanup, { plain = false, inventoryRows = rows, contextI
     const row = session.conversations.find(row => row.conversationId === session.current);
     return { sessionId: session.id, conversationId: row.conversationId, fingerprint: row.card.plan.fingerprints.archive, archive: true, requestId: randomUUID() };
   };
-  return { get deck() { return deck; }, store, view, tick, until, prepare, group, ready, decision, threads, controls, evidence,
+  return { get deck() { return deck; }, ports, store, view, tick, until, prepare, group, ready, decision, threads, controls, evidence,
     writes, pages, inFolder, inventory, reopened, archived, parents,
     async restart() { await deck.dispose(); deck = decisionDeck(store, ports); },
   };

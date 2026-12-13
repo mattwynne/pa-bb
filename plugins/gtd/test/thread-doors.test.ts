@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { aborted, doors, source, type Doors } from './doors.ts';
+import { panelHref, recordDestination } from '../app-routes.ts';
 
 const answer = async (d: Doors, call: Promise<any>) => ({ answer: await call, logs: d.logs() });
 const unconfirmedLink = 'Association was not confirmed. Refresh the thread before another change. Its coding environment was not moved.';
@@ -71,6 +72,23 @@ test('until GTD has imported the links BB held, readThreadLinks refuses; a link 
   delete d.threads.threads.get('thr_unreadable')!.project;
   await d.importLinks();
   assert.deepEqual(await answer(d, d.rpc('readThreadLinks', { threadIds: ['thr_by_path'] })), { answer: { thr_by_path: { project: fence } }, logs: [] });
+});
+
+test('Inbox Zero gets GTD display references from current records and thread links', async t => {
+  const { d, fence, home, old } = await linked();
+  t.after(() => d.dispose());
+  d.threads.add({ id: 'thr_linked', project: fence }, { id: 'thr_unlinked' });
+  await d.importLinks();
+  const rows = [
+    { threadId: 'thr_linked', project: old, area: home },
+    { threadId: 'thr_unlinked', area: { source: 'another-source', id: home.id } },
+  ];
+  assert.deepEqual(await d.plugin('readReviewReferences', { rows }), {
+    thr_linked: { areas: [{ title: 'Home', href: panelHref(recordDestination('areas', source, home.id)) }],
+      project: { title: 'Paint the fence', href: panelHref(recordDestination('projects', source, fence.id)) } },
+    thr_unlinked: { areas: [] },
+  });
+  assert.deepEqual(await d.plugin('readReviewReferences', { rows }, { pluginId: 'unrelated-plugin' }), {});
 });
 
 test('associate and gtd_link_thread link a thread, unlink it, and refuse what they cannot confirm', async t => {

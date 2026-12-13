@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { bodyUnavailable, mailCard, mailId, reviewMessage, reviewSearch, reviewSearchPage } from './deck-contract.ts';
+import { bodyUnavailable, emailDetail, mailCard, mailId, reviewMessage, reviewSearch, reviewSearchPage } from './deck-contract.ts';
 import { ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -16,6 +16,9 @@ export const evidence = source.extend({
   sender: z.email().optional(),
   bodyUnavailable: bodyUnavailable.optional(),
 });
+const detailEvidence = evidence.extend({ standingMetadata: z.object({
+  attachments: emailDetail.shape.attachments.unwrap(),
+}).optional() });
 const sentReply = z.object({ id: mailId, sentAt: z.iso.datetime().optional() });
 const ownMessages = z.object({ own: z.array(mailId).max(20), others: z.array(z.object({ id: mailId,
   incoming: z.literal(true).optional(),
@@ -74,6 +77,24 @@ export function reviewMail(mail: Call) {
     if (new URL(card.data.message.url).pathname.split('/').at(-1) !== conversationId + '.' + emailId)
       throw new ReviewCheckError('original_metadata', 'conversation_link_mismatch', emailId);
     return { identity: metadata.identity, mail: card.data };
+  }
+
+  async function readDetail(accountId: string, { emailId, conversationId }: { emailId: string; conversationId: string },
+    expected: z.infer<typeof source>): Promise<z.output<typeof emailDetail>> {
+    const detail = await reviewCheck('body_evidence', () => mail('inboxZeroEvidence',
+      { accountId, emailId, standing: true, reportEmpty: true }, detailEvidence), emailId);
+    if (detail.accountId !== accountId || detail.emailId !== emailId || detail.identity !== expected.identity ||
+        detail.version !== expected.version || !isDeepStrictEqual(detail.mailboxIds, expected.mailboxIds))
+      throw new ReviewCheckError('body_evidence', 'selected_evidence_changed', emailId);
+    const message = detail.messages.find(row => row.id === emailId);
+    const fallback = message ? undefined : await readOriginal({ accountId, mailboxId: '', anchorId: emailId, emailIds: [emailId], conversationId });
+    if (fallback && fallback.identity !== expected.identity)
+      throw new ReviewCheckError('body_evidence', 'selected_evidence_changed', emailId);
+    const metadata = message ?? fallback!.mail.message;
+    if (new URL(metadata.url).pathname.split('/').at(-1) !== conversationId + '.' + emailId)
+      throw new ReviewCheckError('body_evidence', 'source_mismatch', emailId);
+    return { ...metadata, text: message?.text ?? '', sender: detail.sender ?? null,
+      ...(detail.standingMetadata ? { attachments: detail.standingMetadata.attachments } : {}) };
   }
 
   /** Card metadata and source fingerprints. Cards do not read message bodies; the agent supplies the quote. */
@@ -163,5 +184,5 @@ export function reviewMail(mail: Call) {
     return mail('archive', { ...source, removeMailboxIds: [mailboxId], threadVersion: version }, archiveResult, signal);
   }
 
-  return { search, readMail, readRelated, archiveSource, movedSource, conversationUpdate, archive };
+  return { search, readMail, readRelated, readDetail, archiveSource, movedSource, conversationUpdate, archive };
 }

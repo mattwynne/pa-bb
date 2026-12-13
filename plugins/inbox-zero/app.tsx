@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState, type ReactNode } from 'react';
-import { definePluginApp, UrlLink, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
+import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { definePluginApp, experimental_Icon as Icon, UrlLink, useBbNavigate, useRpc, type PluginNavPanelProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { standingResultSentence, type deckRpc } from './deck-contract.ts';
-import { ConversationChat, PlanSteps, ReviewCard, type Row } from './review-card.tsx';
+import { PlanSteps, ReviewDialog, RowArea, RowMetadata, subjectOf, type Row } from './review-card.tsx';
+import { MailboxList, stages } from './mailbox-list.tsx';
 import { HistoryPanel } from './history-panel.tsx';
 import { ReviewModelSettings } from './review-model-settings.tsx';
 import './history.css';
@@ -11,50 +12,16 @@ import './deck.css';
 type State = z.output<typeof deckRpc.deckRead.output>;
 type Session = NonNullable<State['session']>;
 type Catalog = z.output<typeof deckRpc.deckFolders.output>;
-const tabs = [
-  ['up_next', 'Up next'], ['preparing', 'Preparing'], ['now', 'Now'], ['applying', 'Applying'], ['done', 'Done'],
-] as const;
-type Tab = typeof tabs[number][0];
-const tabKey = 'inbox-zero-review-tab';
+type Tab = typeof stages[number][0];
+type Mailboxes = z.output<typeof deckRpc.deckMailboxes.output>;
 const preparationLabels: Partial<Record<Row['status'], string>> = {
   screening: 'Screening', preparing: 'Preparing plan', ready: 'Ready and waiting', blocked: 'Preparation stopped',
 };
 const recheckLabels = { queued: 'Recheck queued.', working: 'Rechecking preparation…', recovered: 'Recheck complete.', failed: 'Recheck stopped.' };
 const workLabels = { queued: 'Approved and queued', running: 'Carrying out plan', archive: 'Checking and archiving' };
-const subjectOf = (row: Row) => row.subject || '(No subject)';
 const automaticEntries = (session: Session) =>
   [...session.cleanup.archives, ...(session.cleanup.trashes ?? [])].filter(row => !row.resultArchived);
 type ResultReference = { resultKey: string } & ({ conversationId: string } | { emailId: string });
-
-/** One plain-language line for what Review is doing now. */
-function statusLine(session: Session, current: Row | undefined): { text: string; working: boolean } {
-  const { activity, phase, folder, discovery } = session;
-  const has = (value: Session['activity'][number]) => activity.includes(value);
-  if (phase === 'switching') return { text: 'Finishing the current write before switching mailboxes…', working: true };
-  if (phase === 'clear') return { text: folder + ' is clear. Review checks for new mail when you open it again.', working: false };
-  if (current?.refresh?.status === 'working') return { text: 'Refreshing context…', working: true };
-  if (current?.refresh?.status === 'failed') return { text: 'Context refresh needs attention.', working: false };
-  if (current) return { text: has('applying') ? 'Ready for your decision. Applying an earlier decision…' : 'Ready for your decision.', working: has('applying') };
-  if (has('rules')) return { text: 'Loading standing rules…', working: true };
-  if (has('applying')) return { text: 'Applying your decision…', working: true };
-  if (has('screening')) return { text: 'Screening emails with your standing rules…', working: true };
-  if (has('preparing')) return { text: 'Preparing the next card…', working: true };
-  if (has('discovering')) return { text: discovery === 'retrying' ? 'Could not read ' + folder + '. Retrying…' : 'Checking ' + folder + ' for email…', working: true };
-  return { text: 'Waiting for the next card…', working: true };
-}
-
-function Progress({ session }: { session: Session }) {
-  const { counts, cleanup } = session;
-  const parts = [counts.total ? counts.finished + ' of ' + counts.total + (counts.complete ? '' : ' found so far')
-    : counts.complete ? 'Nothing left to review' : 'Looking for email'];
-  if (cleanup.archived) parts.push(cleanup.archived + ' auto-archived');
-  if (cleanup.trashes?.length) parts.push(cleanup.trashes.length + ' auto-trashed');
-  if (counts.moved) parts.push(counts.moved + ' moved');
-  return <div className="deck-progress-line">
-    <span className="deck-muted">{parts.join(' · ')}</span>
-    {counts.total > 0 && <progress className="deck-progress" aria-label="Conversations reviewed" value={counts.finished} max={counts.total} />}
-  </div>;
-}
 
 function ConversationLinks({ row }: { row: Row }) {
   const sourceUrl = row.sourceUrl ?? row.mail?.message.url;
@@ -102,8 +69,9 @@ function AttentionThread({ row, busy, open }: { row: Row; busy: boolean; open: (
   </div>;
 }
 
-function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveResult }: {
-  session: Session; tab: Exclude<Tab, 'now'>; busy: boolean;
+function BoardRows({ session, tab, busy, showReview, openThread, recheck, markDone, archiveResult }: {
+  session: Session; tab: Tab; busy: boolean;
+  showReview: (row: Row, button: HTMLButtonElement) => void;
   openThread: (row: Row) => void;
   recheck: (row: Row, button: HTMLButtonElement) => void;
   markDone: (row: Row, button: HTMLButtonElement) => void;
@@ -112,11 +80,12 @@ function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveR
   const rows = session.conversations.filter(row => row.lane === tab);
   const automatic = tab === 'done' ? automaticEntries(session) : [];
   const empty = { up_next: 'No queued conversations.', preparing: 'No conversations are being prepared.',
-    applying: 'No approved work in progress or waiting for you.', done: 'No finished conversations.' };
+    now: 'No plans ready.', applying: 'No approved work.', done: 'No finished conversations.' };
   if (!rows.length && !automatic.length) return <p className="deck-muted">{empty[tab]}</p>;
   if (tab === 'done') {
     return <ul className="deck-results">
       {rows.map(row => <li key={row.conversationId}>
+        <RowArea row={row} />
         <div className="deck-result-head">
           <div className="deck-row-title"><strong><bdi>{subjectOf(row)}</bdi></strong>{row.attention && <AttentionBadge />}</div>
           <button className="deck-secondary" type="button" aria-disabled={busy}
@@ -127,6 +96,7 @@ function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveR
                 archiveResult({ conversationId: row.conversationId, resultKey: row.archiveResultKey }, event.currentTarget);
             }}>Archive</button>
         </div>
+        <RowMetadata row={row} />
         <p>{row.result?.markedDoneAt ? 'Marked done by you.' : row.result?.sentence}</p>
         {row.attention && <AttentionDetails attention={row.attention} />}
         <AttentionThread row={row} busy={busy} open={openThread} />
@@ -154,14 +124,22 @@ function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveR
     {rows.map(row => {
       const rechecking = row.recheck?.status === 'queued' || row.recheck?.status === 'working';
       return <li key={row.conversationId}>
-        <div className="deck-row-title"><strong><bdi>{subjectOf(row)}</bdi></strong>{row.attention && <AttentionBadge />}</div>
+        <RowArea row={row} />
+        <div className="deck-row-title">
+          {row.card ? <button className="deck-card-trigger" type="button" disabled={busy} data-conversation={row.conversationId}
+            onClick={event => showReview(row, event.currentTarget)}><bdi>{subjectOf(row)}</bdi></button> :
+            <strong><bdi>{subjectOf(row)}</bdi></strong>}
+          {row.attention && <AttentionBadge />}
+        </div>
+        <RowMetadata row={row} />
+        {row.emailCount > 1 && <p className="deck-muted deck-small">{row.emailCount} emails</p>}
         {tab === 'preparing' && !rechecking && preparationLabels[row.status] && <p className="deck-muted">{preparationLabels[row.status]}</p>}
         {tab === 'preparing' && row.notice && <p className="deck-notice" role="status">{row.notice}</p>}
         {row.attention && <AttentionDetails attention={row.attention} />}
         <AttentionThread row={row} busy={busy} open={openThread} />
         {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}
         {tab === 'applying' && <ApplyingPlan row={row} />}
-        <ConversationLinks row={row} />
+        {tab !== 'now' && <ConversationLinks row={row} />}
         {(row.recheckKey || rechecking || row.markDoneKey) && <div className="deck-row-actions">
           {(row.recheckKey || rechecking) && <button className="deck-primary" type="button" aria-disabled={busy || rechecking}
             onClick={event => { if (!busy && !rechecking && row.recheckKey) recheck(row, event.currentTarget); }}>Recheck</button>}
@@ -174,237 +152,262 @@ function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveR
   </ul>;
 }
 
-function ReviewPanel() {
+const boardRoute = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const modalKey = (sessionId: string) => 'inbox-zero:review:' + sessionId;
+
+function ReviewPanel({ subPath }: PluginNavPanelProps) {
   const rpc = useRpc<typeof deckRpc>();
   const navigate = useBbNavigate();
+  const pathBoard = subPath && boardRoute.test(subPath) ? subPath : undefined;
+  const [screen, setScreen] = useState<'list' | 'add' | 'board'>(pathBoard ? 'board' : 'list');
   const [state, setState] = useState<State>();
+  const latest = useRef<State | undefined>(undefined);
+  const [list, setList] = useState<Mailboxes>();
   const [catalog, setCatalog] = useState<Catalog>();
   const [mailbox, setMailbox] = useState('');
-  const [request, setRequest] = useState<string>();
+  const [request, setRequest] = useState(false);
   const [error, setError] = useState('');
   const [readError, setReadError] = useState(false);
-  const [folderError, setFolderError] = useState(false);
-  // BB can remount the panel when its layout changes; keep the chosen tab for this browser session.
-  const [tab, setTabState] = useState<Tab>(() => {
-    const saved = sessionStorage.getItem(tabKey);
-    return tabs.find(([id]) => id === saved)?.[0] ?? (saved === 'results' ? 'applying' : 'now');
-  });
-  const setTab = (value: Tab) => { sessionStorage.setItem(tabKey, value); setTabState(value); };
-  const requests = useRef(new Map<string, string>());
+  const [review, setReview] = useState<Row>();
+  const [outgoing, setOutgoing] = useState<Row>();
   const running = useRef(false);
-  const checkedClear = useRef(false);
+  const selection = useRef<string | undefined>(pathBoard);
+  const requests = useRef(new Map<string, string>());
+  const dialog = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const tablist = useRef<HTMLDivElement>(null);
-  const removedButton = useRef<HTMLButtonElement | null>(null);
+  const board = useRef<HTMLDivElement>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const returningTo = useRef<string | undefined>(undefined);
+  const closing = useRef(false);
   const session = state?.session;
-  const current = session?.conversations.find(row => row.conversationId === session.current);
-  const busy = Boolean(request);
-  const preparing = session?.activity.includes('screening') || session?.activity.includes('preparing');
-  const laneCounts = { up_next: 0, preparing: 0, now: 0, applying: 0, done: 0 };
-  const attentionCounts = { ...laneCounts };
-  for (const { lane, attention } of session?.conversations ?? []) {
-    if (!lane) continue;
-    laneCounts[lane]++;
-    if (attention) attentionCounts[lane]++;
-  }
-  if (session) laneCounts.done += automaticEntries(session).length;
+  const visibleReview = outgoing ?? (review && (session?.conversations.find(row => row.conversationId === review.conversationId) ??
+    { ...review, card: undefined }));
+  const available = catalog?.folders.filter(folder => !list?.mailboxes.some(row => row.enabled &&
+    row.mailbox.accountId === catalog.accountId && row.mailbox.mailboxId === folder.id)) ?? [];
 
   function accept(next: State) {
-    setState(previous => !previous || next.revision >= previous.revision ? next : previous);
+    if (next.session?.id !== selection.current) return;
+    if (latest.current?.session?.id === next.session?.id && next.revision < latest.current!.revision) return;
+    latest.current = next;
+    setState(next);
   }
-  async function perform(activity: string, work: () => Promise<State>, failure: string | ((error: unknown) => string)) {
-    if (running.current) return false;
+  async function perform<T>(work: () => Promise<T>, failure: string | ((error: unknown) => string)): Promise<T | undefined> {
+    if (running.current) return;
     running.current = true;
-    setRequest(activity);
+    setRequest(true);
     setError('');
-    try { accept(await work()); return true; }
-    catch (error) { setError(typeof failure === 'string' ? failure : failure(error)); return false; }
-    finally { running.current = false; setRequest(undefined); }
+    try { return await work(); }
+    catch (error) { setError(typeof failure === 'string' ? failure : failure(error)); }
+    finally { running.current = false; setRequest(false); }
   }
-  async function loadFolders() {
-    setFolderError(false);
-    try {
-      const next = await rpc.call('deckFolders', null);
-      setCatalog(next);
-      setMailbox(previous => next.folders.some(row => row.id === previous) ? previous
-        : (next.folders.find(row => row.path.split('/').at(-1) === 'Screener') ?? next.folders.find(row => row.inbox) ?? next.folders[0])?.id ?? '');
-    } catch { setFolderError(true); }
-  }
-
+  useLayoutEffect(() => {
+    selection.current = pathBoard;
+    setScreen(pathBoard ? 'board' : 'list');
+    setReview(undefined);
+  }, [pathBoard]);
+  useLayoutEffect(() => { heading.current?.focus(); }, [screen, session?.id]);
+  useLayoutEffect(() => {
+    if (!visibleReview && closing.current) {
+      closing.current = false;
+      const trigger = returnFocus.current?.isConnected ? returnFocus.current : returningTo.current ?
+        board.current?.querySelector<HTMLButtonElement>(`button[data-conversation="${CSS.escape(returningTo.current)}"]`) : null;
+      (trigger ?? heading.current)?.focus();
+    }
+  }, [Boolean(visibleReview)]);
   useEffect(() => {
     let mounted = true;
     let reading = false;
     async function refresh() {
-      if (reading || !mounted || document.hidden) return;
+      if (!mounted || reading || document.hidden) return;
       reading = true;
+      const id = selection.current;
       try {
-        const value = await rpc.call('deckRead', null);
-        if (!mounted) return;
-        setReadError(false);
-        accept(value);
-        // Opening Review after its mailbox was clear checks for new mail.
-        if (!checkedClear.current) {
-          checkedClear.current = true;
-          if (value.session?.phase === 'clear') void perform('Checking for new mail…', () => rpc.call('deckStart', value.session!.mailbox),
-            'Could not check for new mail. Check the Fastmail connection.');
+        if (screen === 'board' && id) {
+          const value = await rpc.call('deckRead', { sessionId: id });
+          if (mounted) {
+            const firstRead = latest.current?.session?.id !== id;
+            accept(value);
+            if (firstRead) {
+              const pending = sessionStorage.getItem(modalKey(id));
+              const row = value.session?.conversations.find(row => row.conversationId === pending && row.card);
+              if (row) setReview(row);
+              else if (pending) sessionStorage.removeItem(modalKey(id));
+            }
+          }
+        } else {
+          const value = await rpc.call('deckMailboxes', null);
+          if (mounted) setList(value);
         }
+        if (mounted) setReadError(false);
       } catch { if (mounted) setReadError(true); }
       finally { reading = false; }
     }
     void refresh();
-    const timer = window.setInterval(refresh, 1200);
+    const timer = window.setInterval(refresh, 1500);
     document.addEventListener('visibilitychange', refresh);
-    return () => {
-      mounted = false;
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', refresh);
-    };
-  }, [rpc]);
-  useEffect(() => { if (state && !catalog) void loadFolders(); }, [Boolean(state), rpc]);
-  useEffect(() => { if (session && catalog) setMailbox(session.mailbox.mailboxId); }, [session?.mailbox.mailboxId, Boolean(catalog)]);
-  useEffect(() => { if (current && tab === 'now' && document.activeElement === document.body) heading.current?.focus(); }, [current?.conversationId]);
-  useEffect(() => {
-    if (removedButton.current && !removedButton.current.isConnected) {
-      removedButton.current = null;
-      if (document.activeElement === document.body) tablist.current?.querySelector<HTMLButtonElement>('[aria-selected=true]')?.focus();
-    }
-  }, [state, tab]);
+    return () => { mounted = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
+  }, [rpc, screen, pathBoard]);
 
-  function choose() {
-    if (!catalog || !mailbox) return;
-    void perform(session ? 'Changing mailbox…' : 'Starting review…', () => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: mailbox }),
-      'Could not change the mailbox. Check the Fastmail connection and try again.').then(ok => { if (ok) setTab('now'); });
+  function goto(next: typeof screen) {
+    setError('');
+    setReadError(false);
+    setScreen(next);
+    if (next === 'list' && pathBoard) navigate.toPluginPanel('inbox-zero');
   }
-  function approve(row: Row, fingerprint: string, archive: boolean) {
-    if (!session) return;
-    const key = JSON.stringify([session.id, row.conversationId, fingerprint]);
+  async function addScreen() {
+    goto('add');
+    setCatalog(undefined);
+    setMailbox('');
+    const value = await perform(() => rpc.call('deckFolders', null), 'Could not load Fastmail mailboxes. Check the connection and try again.');
+    if (value) setCatalog(value);
+  }
+  async function openBoard(work: () => Promise<State>) {
+    const value = await perform(work, 'Could not open this Mailbox. Check the Fastmail connection and try again.');
+    if (!value?.session) return;
+    selection.current = value.session.id;
+    accept(value);
+    goto('board');
+    navigate.toPluginPanel('inbox-zero', { subPath: value.session.id });
+  }
+  function close() {
+    closing.current = true;
+    returningTo.current = review?.conversationId;
+    setError('');
+    setReview(undefined);
+    setOutgoing(undefined);
+    if (session) sessionStorage.removeItem(modalKey(session.id));
+  }
+  async function approve(row: Row, fingerprint: string, archive: boolean) {
+    if (!session || !dialog.current || running.current) return;
+    const scope = { sessionId: session.id, conversationId: row.conversationId };
+    const key = JSON.stringify([scope, fingerprint]);
     const requestId = requests.current.get(key) ?? crypto.randomUUID();
     requests.current.set(key, requestId);
-    void perform('Sending your approval…', () => rpc.call('deckApprove', {
-      sessionId: session.id, conversationId: row.conversationId, requestId, fingerprint, archive,
-    }), error => error instanceof Error && error.message.includes('The plan changed, look again.') ?
-      'The plan changed, look again.' : error instanceof Error && error.message.includes('The plan is unavailable.') ?
-        'Plan unavailable. Check Checklist in the BB conversation.' :
-        'Your approval could not be confirmed. Check Applying before trying again.').then(ok => {
-      if (ok) requests.current.delete(key);
-    });
+    await perform(async () => {
+      const value = await rpc.call('deckApprove', { ...scope, requestId, fingerprint, archive });
+      requests.current.delete(key);
+      setOutgoing(row);
+      accept(value);
+      const box = dialog.current;
+      if (box && typeof box.animate === 'function' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        const distance = window.innerWidth - box.getBoundingClientRect().left + 20;
+        await box.animate([{ transform: 'translateX(0)', opacity: 1 },
+          { transform: `translateX(${distance}px)`, opacity: 0 }], { duration: 240, easing: 'ease-in' }).finished.catch(() => {});
+      }
+      const next = latest.current?.session?.conversations.find(candidate =>
+        candidate.conversationId !== row.conversationId && candidate.lane === 'now' && candidate.card && !candidate.refresh);
+      if (next) {
+        returnFocus.current = null;
+        sessionStorage.setItem(modalKey(session.id), next.conversationId);
+        setReview(next);
+        setOutgoing(undefined);
+      } else close();
+    }, error => error instanceof Error && error.message.includes('The plan changed') ?
+      'The plan changed. Review the current steps before approving.' :
+      'Approval could not be confirmed. Check Applying before trying again.');
   }
-
   function openThread(row: Row) {
     if (!session) return;
-    void perform(row.attention?.thread.state === 'start' ? 'Starting a thread…' : 'Opening the thread…', async () => {
+    void perform(async () => {
       const result = await rpc.call('deckOpenThread', { sessionId: session.id, conversationId: row.conversationId });
-      if (result.threadId) navigate.toThread(result.threadId);
-      else setError('BB has not confirmed the new thread yet. Try again in a moment. Review opens that thread once it appears.');
-      return result.view;
-    }, 'Could not open a thread for this conversation. Try again.');
+      accept(result.view);
+      if (!result.threadId) throw new Error('Thread unavailable');
+      navigate.toThread(result.threadId);
+    }, 'Could not open the BB thread. Try again.');
   }
 
-  const line = session ? statusLine(session, current) : undefined;
-  const text = request ?? line?.text ?? (!state && !readError ? 'Loading review…' : undefined);
-  const working = Boolean(request) || Boolean(line?.working) || (!state && !readError);
-  const changed = session && mailbox && mailbox !== session.mailbox.mailboxId;
-  const folderName = (id: string) => catalog?.folders.find(row => row.id === id)?.path ?? 'the selected mailbox';
-
-  return <main className="deck">
-    {readError && <p className="deck-error" role="alert">Could not read Review. The panel will try again.</p>}
-    {error && <p className="deck-error" role="alert">{error}</p>}
-    {state && <form className="deck-controls deck-mailbox" onSubmit={event => { event.preventDefault(); choose(); }}>
-      <label>Mailbox
-        <select value={mailbox} disabled={!catalog?.folders.length || busy} onChange={event => setMailbox(event.target.value)}>
-          {!catalog && <option value="">{folderError ? 'Unavailable' : 'Loading…'}</option>}
-          {catalog?.folders.map(item => <option value={item.id} key={item.id}>{item.path}</option>)}
-        </select>
-      </label>
-      {(!session || changed) && <button className="deck-primary" type="submit" disabled={!mailbox || busy}>
-        {session ? 'Switch to ' + folderName(mailbox) : 'Start review'}</button>}
-      {folderError && <button type="button" onClick={() => void loadFolders()}>Retry</button>}
-      {changed && <p className="deck-muted deck-small deck-wide">Switching ends the {session.folder} review after any change in progress finishes.</p>}
-      {!session && catalog && <p className="deck-muted deck-small deck-wide">Review queues conversations oldest first and shows the first ready plan. Standing rules archive clear matches.</p>}
-    </form>}
-    {folderError && <p className="deck-error" role="alert">Could not load Fastmail mailboxes. Check the Fastmail connection.</p>}
-    {catalog && !catalog.folders.length && <p>No Fastmail mailboxes are available for review.</p>}
-    {session && <>
-      <div className="deck-tabs" role="tablist" aria-label="Review board" ref={tablist} onKeyDown={event => {
-        const index = tabs.findIndex(([id]) => id === tab);
-        const destination = {
-          ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length,
-          Home: 0, End: tabs.length - 1,
-        }[event.key];
-        if (destination === undefined) return;
+  return <main className="deck" data-screen={screen}>
+    <div className="deck-top deck-controls">
+      {screen !== 'list' && <button type="button" disabled={request} onClick={() => goto('list')}>‹ Mailboxes</button>}
+      {screen !== 'add' && <button type="button" className={screen === 'list' ? 'deck-primary' : undefined}
+        disabled={request} onClick={() => void addScreen()}><Icon name="Plus" aria-hidden="true" /> Add mailbox</button>}
+    </div>
+    {readError && <p className="deck-error" role="alert">Could not read Inbox Zero. BB will try again.</p>}
+    {error && !visibleReview && <p className="deck-error" role="alert">{error}</p>}
+    {screen === 'list' && <section className="deck-list">
+      <h2 ref={heading} tabIndex={-1}>Mailboxes</h2>
+      {list ? <MailboxList list={list} busy={request} open={sessionId => void openBoard(() => rpc.call('deckSelect', { sessionId }))} /> :
+        !readError && <p className="deck-muted" role="status">Loading mailboxes…</p>}
+    </section>}
+    {screen === 'add' && <section className="deck-list">
+      <h2 ref={heading} tabIndex={-1}>Add mailbox</h2>
+      {catalog && !available.length && <p>There are no additional Fastmail mailboxes available.</p>}
+      {catalog && available.length > 0 && <form className="deck-form" onSubmit={event => {
         event.preventDefault();
-        const id = tabs[destination][0];
-        setTab(id);
-        tablist.current?.querySelector<HTMLButtonElement>('#deck-tab-' + id)?.focus();
+        if (mailbox && list) void openBoard(() => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: mailbox }));
       }}>
-        {tabs.map(([id, label]) => {
-          const count = laneCounts[id];
-          const needsYou = attentionCounts[id];
-          const showSpinner = id === 'preparing' && preparing;
-          const name = `${label} ${count}${needsYou ? `, Needs you ${needsYou}` : ''}${showSpinner ? ', preparation in progress' : ''}`;
-          return <button key={id} type="button" role="tab" id={'deck-tab-' + id} aria-selected={tab === id}
-            aria-label={name} aria-controls="deck-panel" tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)}>
-            {label}
-            <span className="deck-count" aria-hidden="true">{count}</span>
-            {needsYou > 0 && <span className="deck-count deck-count-attention" aria-hidden="true">{needsYou}</span>}
-            {showSpinner && <span className="deck-spinner" aria-hidden="true" />}
-          </button>;
-        })}
+        <div className="deck-field"><label htmlFor="deck-mailbox-picker">Mailbox</label>
+          <select id="deck-mailbox-picker" required value={mailbox} onChange={event => setMailbox(event.target.value)} disabled={request || !list}>
+            <option value="">Choose a Fastmail mailbox</option>
+            {available.map(row => <option key={row.id} value={row.id}>{row.path}</option>)}
+          </select>
+        </div>
+        <p className="deck-muted">Review prepares existing and incoming mail and applies clear matches to your apply-mode standing rules.</p>
+        <div className="deck-controls"><button type="submit" className="deck-primary" disabled={request || !mailbox || !list}>Add mailbox</button>
+          <button type="button" disabled={request} onClick={() => goto('list')}>Cancel</button></div>
+      </form>}
+      {!catalog && (request ? <p role="status">Loading Fastmail mailboxes…</p> :
+        <button type="button" className="deck-secondary" onClick={() => void addScreen()}>Retry</button>)}
+    </section>}
+    {screen === 'board' && session && <>
+      <header className="deck-board-header"><h2 ref={heading} tabIndex={-1}><bdi>{session.folder}</bdi></h2>
+        {session.parentThreadId && <UrlLink href={'/threads/' + encodeURIComponent(session.parentThreadId)}>Review threads</UrlLink>}
+      </header>
+      {session.discovery === 'retrying' && <p className="deck-error" role="status">Could not check for email. Inbox Zero is retrying.</p>}
+      {session.discovery === 'loading' && <p className="deck-muted" role="status">Checking for email…</p>}
+      {session.cleanup.issue && <p className="deck-muted">{session.cleanup.issue}</p>}
+      <div ref={board} className="deck-board" role="region" aria-label="Review board" tabIndex={0}>
+        {stages.map(([tab, label]) => <section key={tab} className="deck-lane" data-stage={tab} aria-labelledby={'deck-lane-' + tab}>
+          <h3 id={'deck-lane-' + tab}><span className="deck-stage-dot" data-stage={tab} />{label}
+            <span className="deck-lane-count">{session.emailCounts?.[tab] ?? 0}</span></h3>
+          <BoardRows session={session} tab={tab} busy={request || readError}
+            showReview={(row, button) => {
+              returnFocus.current = button;
+              sessionStorage.setItem(modalKey(session.id), row.conversationId);
+              setError('');
+              setReview(row);
+            }}
+            openThread={openThread}
+            recheck={(row, button) => {
+              void perform(async () => {
+                const result = await rpc.call('deckRecheck', { sessionId: session.id, conversationId: row.conversationId, recheckKey: row.recheckKey! });
+                accept(result.view);
+                if (!button.isConnected || document.activeElement === document.body) heading.current?.focus();
+              }, 'Could not confirm the recheck. Check the card for its current status.');
+            }}
+            archiveResult={reference => {
+              void perform(async () => {
+                const result = await rpc.call('deckArchiveResult', { sessionId: session.id, ...reference });
+                accept(result.view);
+                if (result.outcome === 'busy') setError('The BB thread is busy. Try again when it finishes.');
+                if (result.outcome === 'dependent') setError('Resolve dependent threads or queued messages before archiving the result.');
+                if (result.outcome === 'unconfirmed') setError('BB could not confirm the archive. Check Done before trying again.');
+                if (result.outcome === 'archived') heading.current?.focus();
+              }, 'Could not confirm the result archive. Check Done before trying again.');
+            }}
+            markDone={row => {
+              void perform(async () => {
+                const result = await rpc.call('deckMarkDone', { sessionId: session.id, conversationId: row.conversationId, resultKey: row.markDoneKey! });
+                accept(result.view);
+                heading.current?.focus();
+              }, 'Could not confirm the change. Check Done before trying again.');
+            }} />
+        </section>)}
       </div>
-      <div className="deck-review-progress">
-        <Progress session={session} />
-        {session.parentThreadId && <UrlLink className="deck-parent" href={'/threads/' + encodeURIComponent(session.parentThreadId)}>Review threads</UrlLink>}
-      </div>
+      {visibleReview && <ReviewDialog row={visibleReview}
+        stage={stages.find(([id]) => id === visibleReview.lane)?.[1] ?? 'Review'}
+        dialog={dialog} busy={request} error={error}
+        close={close} open={() => openThread(visibleReview)} approve={(fingerprint, archive) => void approve(visibleReview, fingerprint, archive)}
+        refresh={() => {
+          if (!visibleReview.revision) return;
+          void perform(async () => accept(await rpc.call('deckRefresh', {
+            sessionId: session.id, conversationId: visibleReview.conversationId, revision: visibleReview.revision!,
+          })), 'Could not confirm the refresh request. Check the card and try again.');
+        }}
+        read={emailId => rpc.call('deckEmail', {
+          sessionId: session.id, conversationId: visibleReview.conversationId, revision: visibleReview.revision!, emailId,
+        })} />}
     </>}
-    {text && <p className="deck-activity" role="status">{working && <span className="deck-spinner" aria-hidden="true" />}<span>{text}</span></p>}
-    {session && <div id="deck-panel" role="tabpanel" aria-labelledby={'deck-tab-' + tab} tabIndex={0}>
-      {tab !== 'now' ? <BoardRows session={session} tab={tab} busy={busy || readError || session.phase === 'switching'}
-        openThread={openThread}
-        recheck={(row, button) => {
-          if (document.activeElement === button) removedButton.current = button;
-          void perform('Requesting a recheck…', async () => {
-            const result = await rpc.call('deckRecheck', { sessionId: session.id, conversationId: row.conversationId, recheckKey: row.recheckKey! });
-            return result.view;
-          }, 'Could not confirm the recheck request. Check the card for its current status.');
-        }}
-        archiveResult={(reference, button) => {
-          if (document.activeElement === button) removedButton.current = button;
-          void perform('emailId' in reference ? 'Removing the result…' : 'Archiving the result…', async () => {
-            const result = await rpc.call('deckArchiveResult', { sessionId: session.id, ...reference });
-            if (result.outcome === 'busy') setError('The BB conversation is busy. Try Archive again when it finishes.');
-            if (result.outcome === 'dependent') setError('The BB conversation has dependent threads or queued messages. Resolve those before trying Archive again.');
-            if (result.outcome === 'unconfirmed') setError('BB could not confirm the conversation archive. The entry is still in Done.');
-            if (result.outcome !== 'archived') removedButton.current = null;
-            return result.view;
-          }, 'Could not confirm the result archive. Check Done before trying again.');
-        }}
-        markDone={(row, button) => {
-          if (document.activeElement === button) removedButton.current = button;
-          void perform('Marking the conversation done…', async () => {
-            const result = await rpc.call('deckMarkDone', { sessionId: session.id, conversationId: row.conversationId, resultKey: row.markDoneKey! });
-            return result.view;
-          }, 'Could not confirm that you marked this conversation done. Check Done before trying again.');
-        }} /> : current?.card && current.mail && current.revision ? <>
-        <section aria-label="Current email" className="deck-conversation deck-card">
-          <div className="deck-row-title">
-            <h2 ref={heading} tabIndex={-1}><bdi>{subjectOf(current)}</bdi></h2>
-            {current.attention && <AttentionBadge />}
-          </div>
-          {current.attention && current.refresh?.status !== 'failed' && <AttentionDetails attention={current.attention} />}
-          <AttentionThread row={current} busy={busy || readError || session.phase === 'switching'} open={openThread} />
-          {current.notice && <p className="deck-notice" role="status">{current.notice}</p>}
-          <ReviewCard key={session.id + '/' + current.conversationId} row={{ ...current, card: current.card, mail: current.mail, revision: current.revision }}
-            busy={busy || readError} open={() => openThread(current)}
-            approve={(fingerprint, archive) => approve(current, fingerprint, archive)}
-            skip={() => void perform('Skipping…', () => rpc.call('deckSkip', { sessionId: session.id, conversationId: current.conversationId }),
-              'Could not skip this email. Try again.')}
-            refresh={() => void perform('Refreshing context…', () => rpc.call('deckRefresh', {
-              sessionId: session.id, conversationId: current.conversationId, revision: current.revision!,
-            }), 'The refresh request could not be confirmed. Check the card and try Refresh context again.')} />
-        </section>
-        {current.threadId && <ConversationChat key={current.threadId} threadId={current.threadId} />}
-      </> : <p className="deck-muted">No decision is ready.</p>}
-    </div>}
   </main>;
 }
 

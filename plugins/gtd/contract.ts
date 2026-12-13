@@ -3,6 +3,7 @@ export { actionTextLimit, type ActionStatus } from './domain/action.ts';
 import { areaMailStatus, correspondenceLink, correspondenceStatus, linkLimit, projectCorrespondence, returnDate } from './core/correspondence.ts';
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { reviewReferenceRpc } from './review-reference-contract.ts';
 import { relationshipChanges } from './core/relationships.ts';
 import { avatarLookup, avatarResults, avatarSave, avatarSaved, bioDraftResult, bioSave, bioSaved, peopleList, peopleListInput, peopleResolved, peopleResolveInput, personPage, personPortrait, personReference, personRelationships } from './person-contract.ts';
 import { actionContexts, contextColor, contextName } from './core/contexts.ts';
@@ -270,6 +271,7 @@ export const rpcContract = defineRpcContract({
     output: z.record(z.string(), z.object({ project: z.unknown().optional(), area: z.unknown().optional() })),
     tags: ({ threadIds }) => threadIds.map(id => `thread-link:${id}`),
   },
+  readReviewReferences: reviewReferenceRpc,
   // The threads of a Project or Area, from GTD's record; until GTD has imported the links BB held, that it waits.
   readLinkedThreads: { input: linkedThreadsInput, output: z.union([linkedThreadList, z.object({ waiting: z.literal('thread_links') }).strict()]),
     tags: () => ['thread-links'] },

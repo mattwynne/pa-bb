@@ -8,6 +8,9 @@ import type { Gtd } from './compose.ts';
 import type { ActionSurface } from './actions.ts';
 import { answerTool, plainText, type Handlers } from './answers.ts';
 import { refusedWhileStopping, shuttingDown } from '../core/model.ts';
+import { projectAreaIds } from '../core/model.ts';
+import { panelHref, recordDestination } from '../app-routes.ts';
+import { reviewReferenceRpc } from '../review-reference-contract.ts';
 
 const notRecorded = 'GTD has not recorded its thread links yet.';
 /** A link request that names both a Project and an Area, or neither. */
@@ -127,6 +130,29 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
   return { suggestions, rpc: {
       associate: (input, context) => links.associate(input, context.experimental_signal),
       readThreadLinks: ({ threadIds }) => links.read(threadIds),
+      async readReviewReferences({ rows }, context) {
+        if (context.experimental_caller.kind !== 'plugin' || context.experimental_caller.pluginId !== 'inbox-zero') return {};
+        const linked = await links.read(rows.map(row => row.threadId));
+        const output: z.output<typeof reviewReferenceRpc.output> = {};
+        for (const row of rows) {
+          const projectRef = reference.safeParse(linked[row.threadId]?.project).data ?? row.project;
+          const areaRef = reference.safeParse(linked[row.threadId]?.area).data ?? row.area;
+          const project = projectRef && localProject(projectRef)?.project;
+          const candidates = [
+            ...(areaRef ? [areaRef] : []),
+            ...(project && projectRef ? projectAreaIds(project).map(id => ({ source: projectRef.source, id })) : []),
+          ];
+          const areas = new Map<string, { title: string; href: string }>();
+          for (const candidate of candidates) {
+            const area = localArea(candidate)?.area;
+            if (area) areas.set(area.id, { title: area.title, href: panelHref(recordDestination('areas', candidate.source, area.id)) });
+          }
+          output[row.threadId] = { areas: [...areas.values()],
+            ...(project && projectRef ? { project: { title: project.title,
+              href: panelHref(recordDestination('projects', projectRef.source, project.id)) } } : {}) };
+        }
+        return output;
+      },
       readLinkedThreads: input => gtd.threadLinks.imported() ? listLinked(input) : { waiting: 'thread_links' as const },
       readThreadSuggestion: (input, context) => links.readSuggestion(input.threadId, context.experimental_signal),
       decideThreadSuggestion: (input, context) => links.decideSuggestion(input, context.experimental_signal),

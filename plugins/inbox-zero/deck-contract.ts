@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { reviewReference, reviewReferences } from './review-reference-contract.ts';
 
 export const mailId = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const id = z.uuid();
@@ -14,9 +15,10 @@ export const progress = z.object({
 }).refine(({ done, total, active }) => done <= total && (!active || done < total));
 export const keyedProgress = z.record(z.string(), progress);
 export const planReady = z.strictObject({
-  brief: z.string().trim().min(1).max(1100),
+  brief: z.string().trim().min(1).max(4000),
   excerpt: z.string().trim().min(1).max(600).optional(),
   archive: z.boolean().default(true),
+  project: reviewReference.optional(), area: reviewReference.optional(),
   refreshId: id.optional(),
   recheckKey: fingerprint.optional(),
 });
@@ -30,7 +32,6 @@ export type OwnerAction = z.output<typeof ownerAction>;
 export const catalog = z.object({ accountId: mailId, folders: z.array(z.object({
   id: mailId, path: z.string().min(1).max(512), inbox: z.boolean(),
 })).max(2048) });
-/** The only Review setting. Changing it ends the current review and starts the new one. */
 export const mailbox = z.strictObject({ accountId: mailId, mailboxId: mailId });
 const url = z.string().max(2048).refine(value => {
   try {
@@ -60,9 +61,23 @@ const result = z.object({
   standingAction: standingAction.optional(),
   markedDoneAt: z.number().int().positive().optional(),
 });
+export const lanes = ['up_next', 'preparing', 'now', 'applying', 'done'] as const;
+export const laneCounts = z.object(Object.fromEntries(lanes.map(lane => [lane, z.number().int().nonnegative()])) as
+  Record<typeof lanes[number], z.ZodNumber>);
+const pipeline = z.object({
+  id, mailbox, folder: z.string(), enabled: z.boolean(), counts: laneCounts, total: z.number().int().nonnegative(),
+  discovery: z.enum(['loading', 'retrying', 'verified']),
+});
+export const mailboxList = z.object({ selected: id.nullable(), mailboxes: z.array(pipeline) });
+export const mailboxSelection = z.strictObject({ sessionId: id });
+export const skim = z.object({ sender: z.email().nullable(), receivedAt: message.shape.receivedAt });
+export const emailDetail = message.extend({
+  sender: z.email().nullable(), text: z.string(), partial: z.literal(true).optional(),
+  attachments: z.array(z.object({ name: z.string().nullable() })).optional(),
+});
 const row = z.object({
   conversationId: mailId, subject: z.string().max(400), status: conversationStatus,
-  lane: z.enum(['up_next', 'preparing', 'now', 'applying', 'done']).nullable(),
+  lane: z.enum(lanes).nullable(),
   work: z.enum(['queued', 'running', 'archive']).optional(),
   attention: z.object({ reason: z.string(), nextStep: z.string(), thread: attentionThread }).optional(),
   chatArchive: z.enum(['checking', 'busy', 'dependent', 'unconfirmed', 'archived']).optional(),
@@ -72,7 +87,8 @@ const row = z.object({
   recheckKey: z.hash('sha256').optional(),
   recheck: z.object({ status: recheckStatus }).optional(),
   archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
-  mail: mailCard.optional(), sourceUrl: url.optional(), revision: id.optional(),
+  mail: mailCard.optional(), skim: skim.optional(), sourceUrl: url.optional(), revision: id.optional(),
+  gtd: reviewReferences.optional(),
   card: z.object({ brief: z.string(), excerpt: z.string().optional(), archive: z.boolean(),
     otherMessages: z.array(message).optional(),
     plan: z.discriminatedUnion('state', [
@@ -102,6 +118,7 @@ const view = z.object({
   session: z.object({
     id, mailbox, folder: z.string(),
     phase: z.enum(['active', 'switching', 'clear']),
+    emailCounts: laneCounts.optional(),
     parentThreadId: z.string().optional(),
     current: mailId.nullable(),
     attentionCount: z.number().int().nonnegative(),
@@ -143,8 +160,11 @@ const resultKey = z.hash('sha256');
 const resultArchiveOutput = z.object({ view, outcome: z.enum(['archived', 'busy', 'dependent', 'unconfirmed']) });
 export const deckRpc = {
   deckFolders: { input: z.null(), output: catalog },
-  deckRead: { input: z.null(), output: view },
+  deckMailboxes: { input: z.null(), output: mailboxList },
+  deckSelect: { input: mailboxSelection, output: view },
+  deckRead: { input: mailboxSelection.nullable(), output: view },
   deckStart: { input: mailbox, output: view },
+  deckEmail: { input: refresh.extend({ emailId: mailId }), output: emailDetail },
   deckApprove: { input: approval, output: view },
   deckSkip: { input: skip, output: view },
   deckRefresh: { input: refresh, output: view },

@@ -462,7 +462,7 @@ test('registration retires a saved 006 review without replay and preserves legac
   }, async () => null);
   try {
     const context = { experimental_caller: { kind: 'client' } };
-    assert.deepEqual(await rpc.deckRead(null, context), { revision: 3, session: null });
+    assert.deepEqual(await rpc.deckRead(null, context), { revision: 0, session: null });
     assert.ok(tools.has('inbox_review_approve') && deckRpc.deckApprove);
     assert.equal(tools.has('inbox_review_submit'), false);
     const read = async input => JSON.parse(await tools.get('inbox_review_history').execute(input, {}));

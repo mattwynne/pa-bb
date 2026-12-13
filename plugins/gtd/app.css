@@ -16,32 +16,6 @@
   box-shadow: 0 -4px 12px var(--gtd-firework-color);
 }
 
-.gtd-composer-record {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  box-sizing: border-box;
-  min-width: 0;
-  max-width: 100%;
-  min-height: 24px;
-  padding: 4px 8px;
-  border-radius: 4px;
-  color: var(--muted-foreground);
-  font-size: 12px;
-}
-.gtd-composer-record > svg { width: 14px; height: 14px; flex: none; }
-.gtd-composer-record > a {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  border-radius: 2px;
-  color: var(--foreground);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-.gtd-composer-record > a:hover { background: var(--state-hover, var(--accent)); }
-.gtd-composer-record > a:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
 .gtd-thread-suggestion { flex-wrap: wrap; white-space: normal; }
 .gtd-thread-suggestion > span { min-width: 0; overflow-wrap: anywhere; }
 .gtd-suggestion-actions { display: flex; gap: 4px; }

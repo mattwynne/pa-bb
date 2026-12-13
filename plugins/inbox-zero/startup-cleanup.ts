@@ -335,6 +335,9 @@ export function startupCleanup(ports: {
           failure(emailId, 'rule_result', action + '_rule_mismatch');
           continue;
         }
+        // Preview matches still participate in screening and conflict checks.
+        // Only an apply-mode rule authorizes an automatic mailbox change.
+        if (rule.mode !== 'apply') continue;
         try {
           const result = await apply(target, loaded!.config, candidate, rule, action, signal);
           if (result.logFailed) failure(emailId, 'log_outcome', 'save_unconfirmed', 'uncertain');

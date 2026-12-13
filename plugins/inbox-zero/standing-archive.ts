@@ -24,7 +24,7 @@ type Mail = <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPl
 type Scope = z.infer<typeof standingScope>;
 
 export function standingCleanup(db: ReturnType<BbPluginApi['storage']['database']>, mail: Mail,
-  owns: (accountId: string, conversationId: string, emailId: string, mailboxIds?: string[]) => boolean, reviewMail = mail) {
+  owns: (accountId: string, conversationId: string, emailId: string, mailboxIds?: string[], except?: string) => boolean, reviewMail = mail) {
   const query = db.prepare('SELECT body FROM standing_archive_v1 WHERE email_id = ?');
   const save = db.prepare('INSERT INTO standing_archive_v1 VALUES (?, ?) ON CONFLICT(email_id) DO UPDATE SET body = excluded.body');
   function previous(emailId: string, includeLegacy = true): Receipt | undefined {
@@ -78,6 +78,7 @@ export function standingCleanup(db: ReturnType<BbPluginApi['storage']['database'
   async function move(input: StandingMove, review?: {
     accountId: string; mailboxId: string; conversationId: string; identity: string; threadVersion: string; mailboxIds: string[];
     journal: { vaultId: string; path: string };
+    sessionId?: string;
   }) {
     const prior = previous(input.emailId);
     if (prior) {
@@ -96,6 +97,8 @@ export function standingCleanup(db: ReturnType<BbPluginApi['storage']['database'
           observed.identity !== review.identity || observed.expectedMailboxIds.length !== 1 ||
           observed.expectedMailboxIds[0] !== review.mailboxId ||
           JSON.stringify(observed.mailboxIds) !== JSON.stringify(review.mailboxIds)) return { status: 'changed' };
+      if (input.action === 'trash' && owns(observed.accountId, conversationId, observed.emailId, affected, review.sessionId))
+        return { status: 'review_owned' };
     } else if (owns(observed.accountId, conversationId, observed.emailId, affected)) return { status: 'review_owned' };
     // A queued legacy receipt has not started. Check it against fresh evidence before dispatch.
     if (prior && JSON.stringify(prior.plan) !== JSON.stringify(observed)) return { status: 'changed' };

@@ -30,6 +30,7 @@ function fixture(t, { state, sessionId, checklist } = {}) {
           if (pluginId === 'checklist' && method === 'checklist_get') return { todos: checklist, pinned: true };
           if (pluginId === 'checklist' && method === 'checklist_progress')
             return Object.fromEntries(args.keys.map(key => [key, { total: checklist.length, done: checklist.filter(todo => todo.status === 'completed').length }]));
+          if (pluginId === 'gtd' && method === 'readReviewReferences') return {};
           throw new Error('SYNTHETIC_PRIVATE_PAYLOAD');
         } },
         threads: {
@@ -45,9 +46,12 @@ function fixture(t, { state, sessionId, checklist } = {}) {
       log: { warn(message) { warnings.push(message); } }, onDispose(fn) { dispose = fn; },
     }, async () => null);
   }
+  if (state) {
+    db.exec('CREATE TABLE decision_deck_v1 (id INTEGER PRIMARY KEY, body TEXT NOT NULL);');
+    db.prepare('INSERT INTO decision_deck_v1 VALUES (1, ?)').run(JSON.stringify(state));
+  }
   start();
   t.after(async () => { await dispose(); db.close(); });
-  if (state) db.prepare('INSERT INTO decision_deck_v1 VALUES (1, ?)').run(JSON.stringify(state));
   return { db, warnings, calls, thread, context: metadata => configure({ pluginMetadata: metadata }),
     async restart() { await dispose(); start(); },
     async tool(name, input, threadId = 'synthetic-manual') {
@@ -209,5 +213,5 @@ test('Review approval and the shared decision commit together before the approve
   assert.equal(settled.status, 'done');
   assert.equal(settled.execution.archiveState, 'not_run');
   assert.equal(settled.execution.progress.done, venue.length);
-  assert.ok(f.calls.every(call => call.pluginId === 'checklist'));
+  assert.ok(f.calls.every(call => ['checklist', 'gtd'].includes(call.pluginId)));
 });

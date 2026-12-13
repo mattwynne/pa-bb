@@ -16,7 +16,7 @@ const rule = { text, hash, headings: ['When it matches', 'What to do'].map(title
     'match-to': 'owner@example.test', 'match-attachment-extension': 'pdf' } };
 
 function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', prior = '', malformed = false, custom = false,
-  action = 'archive', mode = 'preview',
+  action = 'archive', mode = 'apply',
   changed = false, recipients = [{ email: 'OWNER@example.test' }], attachments = [{ name: 'Pitch.PDF' }],
   recovered, membership, mailboxes = [custom ? 'screener' : 'inbox'], empty = false, partial = false, failure, decisions, outcomeSave = save } = {}) {
   const review = custom ? { ...target, mailboxId: 'screener', folder: 'Inbox/Screener', inbox: false } : target;
@@ -84,7 +84,7 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
   } };
 }
 
-test('interactive preview rule applies only after confirmed pending save and a fresh exact read', async () => {
+test('interactive apply rule applies only after confirmed pending save and a fresh exact read', async () => {
   const f = fixture({ prior: '- Mpitch · preview only' });
   assert.deepEqual((await f.run()).flatMap(step => step.archived ?? []), [
     { emailId: 'Mpitch', action: 'archive', subject: 'Pitch', ruleTitle: 'Pitches' },
@@ -92,7 +92,7 @@ test('interactive preview rule applies only after confirmed pending save and a f
   assert.deepEqual(f.events, ['metadata', 'mail', 'screen', 'pending', 'mail', 'archive', 'outcome']);
 });
 
-for (const [action, mode] of [['archive', 'apply'], ['trash', 'apply'], ['trash', 'preview']]) {
+for (const [action, mode] of [['archive', 'apply'], ['trash', 'apply']]) {
   test('Review dispatches a confirmed Screener-only ' + action + ' under a rule in ' + mode + ' mode', async () => {
     const f = fixture({ custom: true, action, mode });
     assert.deepEqual((await f.run()).flatMap(step => step.archived ?? []), [
@@ -100,6 +100,15 @@ for (const [action, mode] of [['archive', 'apply'], ['trash', 'apply'], ['trash'
     ]);
     assert.deepEqual(f.events, ['metadata', 'mail', 'screen', 'pending', 'mail', action, 'outcome']);
     assert.ok(f.journal().includes(action + ' result · confirmed'));
+  });
+}
+
+for (const action of ['archive', 'trash']) {
+  test('a clear preview ' + action + ' match stays available for review without a provider change', async () => {
+    const f = fixture({ mode: 'preview', action });
+    assert.deepEqual((await f.run()).flatMap(step => step.archived ?? []), []);
+    assert.deepEqual(f.events, ['metadata', 'mail', 'screen']);
+    assert.equal(f.journal(), '');
   });
 }
 

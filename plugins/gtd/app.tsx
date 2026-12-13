@@ -1,3 +1,4 @@
+import { RecordReference } from './record-reference.tsx';
 import { noteOperationId } from './core/operation-id.ts';
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -6,7 +7,7 @@ import { rpcContract, reference, projectName, type linkedThreadList, type projec
 import type { z } from 'zod';
 import { projectAreaIds, type Area, type Project, type ProjectSnapshot } from './core/model.ts';
 import { projectAreas } from './core/area-presentation.ts';
-import { areasIndex, obsidianNoteHref, panelHref, readRoute, recordDestination, unassignedArea, type PanelPath } from './app-routes.ts';
+import { areasIndex, hrefDestination, obsidianNoteHref, panelHref, readRoute, recordDestination, unassignedArea, type PanelPath } from './app-routes.ts';
 import { ContextPill, useContexts } from './context-controls.tsx';
 import { ActionText } from './action-text.tsx';
 import { useActionPeople } from './action-people.ts';
@@ -470,15 +471,10 @@ function ComposerRecordSummary({ input, kind }: { input: ExperimentalThreadConte
   const areas = projectAreas(inventory.areas, project);
   const name = record.id.replace(/\/$/, '').split('/').at(-1);
   const title = project?.title ?? ((record.id.endsWith('/') ? name : name?.replace(/\.md$/, '')) || record.id);
-  return <span className="gtd-composer-record">
-    <Icon name="ListTodo" aria-hidden="true" />
-    {areas.map((area, index) => <React.Fragment key={area.id}>
-      {index > 0 && <span aria-hidden="true">·</span>}
-      <PanelLink destination={recordDestination('areas', record.source, area.id)} title={area.title}>{area.title}</PanelLink>
-    </React.Fragment>)}
-    {areas.length > 0 && <span aria-hidden="true">/</span>}
-    <PanelLink destination={recordDestination(record.panel, record.source, record.id)} title={title}>{title}</PanelLink>
-  </span>;
+  const references = areas.map(area => ({ title: area.title, href: panelHref(recordDestination('areas', record.source, area.id)) }));
+  const main = { title, href: panelHref(recordDestination(record.panel, record.source, record.id)) };
+  return <RecordReference areas={references} main={main} renderLink={({ title, href }) =>
+    <PanelLink destination={hrefDestination(href)!} title={title}>{title}</PanelLink>} />;
 }
 
 function useThreadSuggestion(threadId: string) {
