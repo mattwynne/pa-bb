@@ -4,6 +4,7 @@ import type { z } from 'zod';
 import { standingResultSentence, type deckRpc } from './deck-contract.ts';
 import { ConversationChat, PlanSteps, ReviewCard, type Row } from './review-card.tsx';
 import { HistoryPanel } from './history-panel.tsx';
+import { ReviewModelSettings } from './review-model-settings.tsx';
 import './history.css';
 import './deck.css';
 
@@ -413,6 +414,8 @@ function NavigationIcon({ className, children }: { className?: string; children:
 }
 
 export default definePluginApp(app => {
+  app.slots.settingsSection({ id: 'review-model', title: 'Review model',
+    description: 'Used when Inbox Zero creates a new Review thread.', component: ReviewModelSettings });
   const reviewIcon = 'inbox-zero/review';
   const historyIcon = 'inbox-zero/history';
   app.experimental_icons.register({ name: reviewIcon, component: ({ className }) => <NavigationIcon className={className}>

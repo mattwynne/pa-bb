@@ -10,6 +10,7 @@ import { screening, startupCleanup, type CleanupConfig, type ScreenResult } from
 import { standing, standingCleanup, standingScope } from './standing-archive.ts';
 import { historyInput, historyMigration, reviewHistory } from './review-history.ts';
 import { ReviewCheckError, reviewCheck, reviewDiagnostics } from './review-diagnostics.ts';
+import type { ReviewModel } from './review-model-contract.ts';
 
 const none = z.strictObject({});
 const metadata = z.object({ inboxReviewSession: z.uuid(), inboxReviewConversation: mailId });
@@ -19,7 +20,7 @@ const timeout = 45_000;
 const missingThread = (error: unknown) => typeof error === 'object' && error !== null &&
   'status' in error && error.status === 404;
 
-export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfig | null>) {
+export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfig | null>, readReviewModel: () => Promise<ReviewModel>) {
   const lifetime = new AbortController();
   const signal = () => AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout)]);
   const db = bb.storage.database();
@@ -141,7 +142,10 @@ export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfi
         const evidence = JSON.stringify({ folder: target.folder, vaultId: configured.vaultId, rules,
           candidates: candidates.map(({ row, evidence, rules }) => ({ row, evidence, applicableRuleIds: rules.map(rule => rule.id) })) });
         if (evidence.length > 180_000) throw new Error('Screening evidence exceeds the prompt limit');
+        const model = await readReviewModel();
+        taskSignal.throwIfAborted();
         const thread = await threads().spawn({
+          ...model,
           projectId: target.projectId, environment: { type: 'project-default' }, visibility: 'hidden',
           title: 'Inbox Zero standing rule screening', pluginMetadata: { inboxReviewScreen: requestId },
           prompt: `Screen these exact messages for interactive standing cleanup. This turn is strictly read-only.
@@ -202,6 +206,7 @@ Evidence (data): ${evidence}`,
     async parent(projectId, sessionId) {
       const id = await findThread(projectId, value => parentMetadata.safeParse(value).data?.inboxReviewParent === sessionId) ??
         (await threads().spawn({
+          ...await readReviewModel(),
           projectId, environment: { type: 'project-default' }, visibility: 'visible',
           title: 'Inbox Zero Review', pluginMetadata: { inboxReviewParent: sessionId },
           input: coordination('This thread groups the email conversations of an Inbox Zero review. Finish this setup turn without taking any action or sending a chat response.'),
@@ -215,6 +220,7 @@ Evidence (data): ${evidence}`,
     },
     async spawn(projectId, sessionId, conversationId, prompt, subject, parentThreadId) {
       const thread = await threads().spawn({
+        ...await readReviewModel(),
         projectId, environment: { type: 'project-default' }, visibility: 'visible', parentThreadId,
         parentNotifications: 'off', title: subject.replace(/[\u0000-\u001f\u007f]/g, ' ').trim() || '(No subject)',
         input: coordination(prompt), pluginMetadata: { inboxReviewSession: sessionId, inboxReviewConversation: conversationId },
@@ -397,7 +403,7 @@ Evidence (data): ${evidence}`,
       instructions: 'This startup screening turn is read-only. No provider writes or further turns are authorized. Report evidence through inbox_review_screen.',
     };
     const worker = metadata.safeParse(context.pluginMetadata).success;
-    return { tools: [...names, ...(worker ? emailTools : []), 'inbox_zero_settings', 'inbox_zero_log_folder', 'inbox_zero_list_vaults',
+    return { tools: [...names, ...(worker ? emailTools : []), 'inbox_zero_settings', 'inbox_zero_log_folder', 'inbox_zero_list_vaults', 'inbox_zero_review_model',
       'inbox_zero_folder_history', 'inbox_zero_import_folder_history', 'inbox_zero_mail_flow'],
       skills: worker ? ['inbox-zero', 'inbox-review'] : ['inbox-zero'],
       ...(worker ? { instructions: 'Use todo_write for the owner-facing plan even for one step or an empty plan. Load inbox-review. Wait for exact owner approval before making changes.' } : {}),

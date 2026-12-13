@@ -78,6 +78,14 @@
   background: var(--background); color: var(--foreground); font: inherit; cursor: pointer; }
 .deck-secondary:not([aria-disabled="true"]):hover { background: var(--accent); }
 .deck-row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.inbox-review-model { display: grid; justify-items: start; gap: 8px; font-size: .875rem; }
+.inbox-review-model__controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.inbox-review-model__controls > .deck-primary {
+  min-height: 32px; padding: 3px 10px; border-radius: 6px; font: inherit;
+  background: var(--primary); color: var(--primary-foreground);
+}
+.inbox-review-model button:disabled { opacity: .55; }
+.inbox-review-model button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .deck-row-links { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: .875rem; }
 .deck-row-links:empty { display: none; }
 .deck-badge { font-size: .8125rem; border-radius: 999px; padding: 1px 8px; background: var(--muted); color: var(--muted-foreground); white-space: nowrap; }

@@ -26,6 +26,8 @@ const movedSubject = 'Venue deposit receipt';
 const repliedSubject = 'Workshop catering update';
 const standingSubjects = { archive: 'Workshop digest', trash: 'Unsolicited promotion' };
 const standingRules = { archive: 'Workshop digests', trash: 'Promotions' };
+const fallbackModel = 'claude-fable-5-2';
+const chosenModel = 'synthetic-alternate';
 const revised = [venue[0], 'Add the deposit call and reply reminder to Spring workshop venue.', venue[2]];
 const argument = name => process.argv[process.argv.indexOf(name) + 1];
 
@@ -87,7 +89,9 @@ async function agent() {
       if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: {} };
       if (method === 'session/new') {
         bridge = params.mcpServers.find(server => server.name === 'bb-bridge');
-        result = { sessionId: randomUUID() };
+        result = { sessionId: randomUUID(), models: { currentModelId: fallbackModel,
+          availableModels: [{ modelId: fallbackModel, name: 'Synthetic Fable 5.2' },
+            { modelId: chosenModel, name: 'Synthetic alternate' }] } };
       }
       if (method === 'session/prompt') {
         const prompt = params.prompt.map(block => block.text ?? '').join('\n');
@@ -170,6 +174,8 @@ async function renderedReview() {
   const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? await mkdtemp(join(tmpdir(), 'inbox-review-evidence-'));
   const base = 'http://127.0.0.1:' + port;
   const home = join(root, 'home');
+  const bin = join(root, 'bin');
+  const codexStarts = join(root, 'codex-starts.jsonl');
   const effects = join(root, 'effects.jsonl');
   const journal = join(root, 'journal.md');
   const prepare = join(root, 'prepare');
@@ -178,8 +184,11 @@ async function renderedReview() {
   const moved = join(root, 'moved');
   const replied = join(root, 'replied');
   const requeued = join(root, 'requeued');
-  await Promise.all([mkdir(home), mkdir(artifacts, { recursive: true })]);
-  const env = { PATH: '/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
+  await Promise.all([mkdir(home), mkdir(bin), mkdir(artifacts, { recursive: true })]);
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  await writeFile(join(bin, 'codex'), '#!/bin/sh\nexec ' + [process.execPath,
+    fileURLToPath(new URL('./review-codex.mjs', import.meta.url)), codexStarts].map(quote).join(' ') + ' "$@"\n', { mode: 0o700 });
+  const env = { PATH: bin + ':/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
     ...(process.env.npm_config_cache ? { npm_config_cache: process.env.npm_config_cache } : {}), BB_SERVER_PORT: String(port),
     BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
   const cli = async (...args) => (await promisify(execFile)(process.execPath, [join(bb, 'host-daemon/dist/bb'), ...args],
@@ -215,7 +224,8 @@ const rows = [...Object.entries(${JSON.stringify(standingSubjects)}).map(([actio
   { emailId: 'Mprevious', conversationId: 'Tprevious', subject: 'Existing venue correspondence' },
   { emailId: 'Mnews', conversationId: 'Tnews', subject: ${JSON.stringify(otherSubject)} },
   { emailId: 'Mmoved', conversationId: 'Tmoved', subject: ${JSON.stringify(movedSubject)} },
-  { emailId: 'Mupdate', conversationId: 'Tupdate', subject: ${JSON.stringify(repliedSubject)} }];
+  { emailId: 'Mupdate', conversationId: 'Tupdate', subject: ${JSON.stringify(repliedSubject)} },
+  { emailId: 'Mmodel', conversationId: 'Tmodel', subject: 'Model check message' }];
 const sourceRow = id => rows.find(row => row.emailId === id);
 const archived = new Set();
 const trashed = new Set();
@@ -229,14 +239,16 @@ const members = id => drafted && id === 'Mvenue' ? [id, 'Mdraft'] :
 const time = '2026-03-01T17:00:00Z';
 const original = emailId => ({ id: emailId, subject: sourceRow(emailId)?.subject ?? 'Re: Venue', receivedAt: time,
   url: 'https://app.fastmail.com/mail/Archive/' + (sourceRow(emailId)?.conversationId ?? 'Tvenue') + '.' + emailId + '?u=12345678' });
-const source = ({ emailId }) => ({ accountId, emailId, mailboxIds: [emailId === 'Mprevious' ? 'sent' : trashed.has(emailId) ? 'trash' : archived.has(emailId) ? 'archive' : 'screener'],
+const source = ({ emailId }) => ({ accountId, emailId, mailboxIds: [emailId === 'Mmodel' ? 'model-check' : emailId === 'Mprevious' ? 'sent' : trashed.has(emailId) ? 'trash' : archived.has(emailId) ? 'archive' : 'screener'],
   identity: hash(emailId), version: hash(members(emailId)) });
 const standingMetadata = ({ emailId }) => ({ sender: (emailId === 'M-trash' ? 'trash' : emailId === 'M-archive' ? 'archive' : 'regular') + '@example.test',
   standingMetadata: { to: [], attachments: [] } });
 const handlers = {
-  inboxZeroFolders: () => ({ accountId, folders: [{ id: 'screener', path: 'Screener', inbox: false }, { id: 'empty', path: 'Empty folder', inbox: false }] }),
+  inboxZeroFolders: () => ({ accountId, folders: [{ id: 'screener', path: 'Screener', inbox: false },
+    { id: 'empty', path: 'Empty folder', inbox: false }, { id: 'model-check', path: 'Model check', inbox: false }] }),
   inboxZeroReviewPage: ({ mailboxId }) => {
-    const eligible = mailboxId === 'empty' ? [] : rows.filter(row => !gone(row.emailId));
+    const eligible = mailboxId === 'empty' ? [] : rows.filter(row => !gone(row.emailId) &&
+      (row.emailId === 'Mmodel') === (mailboxId === 'model-check'));
     return { status: 'page', state: 'fixed', total: eligible.length, rows: eligible };
   },
   inboxZeroReviewConversation: ({ conversationId }) => ({ rows: rows.filter(row => row.conversationId === conversationId && !gone(row.emailId)) }),
@@ -389,7 +401,43 @@ export default bb => {
       const result = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckRead', '--json'));
       return (result.result ?? result).session;
     };
-    await page.goto(base + '/plugins/inbox-zero/inbox-zero');
+    const modelRead = async () => {
+      const result = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'reviewModelRead', '--json'));
+      return result.result ?? result;
+    };
+    const threadModel = async id => {
+      const events = JSON.parse(await cli('thread', 'log', id, '--limit', '20', '--json'));
+      return events.find(event => event.type === 'client/turn/requested')?.data.execution.model;
+    };
+    const configuration = base + '/settings/plugins/inbox-zero';
+    const reviewPage = base + '/plugins/inbox-zero/inbox-zero';
+    const modelSettings = page.locator('.inbox-review-model');
+    const saveModel = modelSettings.getByRole('button', { name: 'Save model' });
+    const picker = modelSettings.getByRole('button', { name: 'Provider, model and reasoning' });
+    const solPicker = picker.filter({ hasText: /6\.2.Sol/i });
+    await page.goto(configuration);
+    await page.getByText('Obsidian vault', { exact: true }).waitFor();
+    await solPicker.waitFor();
+    assert.ok(await saveModel.isDisabled());
+    assert.deepEqual(await modelRead(), { providerId: 'codex', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
+    await page.screenshot({ path: join(artifacts, 'review-model-desktop.png') });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await solPicker.waitFor();
+    assert.ok(await modelSettings.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await page.screenshot({ path: join(artifacts, 'review-model-narrow.png') });
+    const modelReadRoute = '**/api/v1/plugins/inbox-zero/rpc/reviewModelRead';
+    await page.route(modelReadRoute, route => route.fulfill({ status: 503 }), { times: 1 });
+    await page.reload();
+    await modelSettings.getByRole('alert').filter({ hasText: 'Could not load the review model.' }).waitFor();
+    await modelSettings.getByRole('button', { name: 'Reload setting' }).click();
+    await solPicker.waitFor();
+    await page.setViewportSize({ width: 1280, height: 960 });
+    const personal = JSON.parse(await cli('project', 'list', '--include-personal', '--json')).find(project => project.kind === 'personal');
+    const baseline = JSON.parse(await cli('thread', 'spawn', '--project', personal.id, '--prompt', 'Synthetic host default', '--json'));
+    assert.equal(baseline.providerId, 'acp-inbox-review');
+    assert.equal(await threadModel(baseline.id), fallbackModel);
+    await page.goto(reviewPage);
     const startButton = deck.getByRole('button', { name: 'Start review' });
     await startButton.waitFor();
     await page.waitForFunction(() => document.querySelector('.deck select')?.value === 'screener');
@@ -398,6 +446,37 @@ export default bb => {
     await startButton.click();
     await deck.getByText(/Empty folder is clear/).waitFor();
     await screenshot('empty');
+    await deck.getByLabel('Mailbox').selectOption('model-check');
+    await deck.getByRole('button', { name: 'Switch to Model check' }).click();
+    await waitFor(async () => (await board()).conversations.some(row => row.conversationId === 'Tmodel' && row.threadId),
+      'The default-model conversation was not spawned');
+    const original = (await board()).parentThreadId;
+    const originalConversation = (await board()).conversations.find(row => row.conversationId === 'Tmodel').threadId;
+    await waitFor(async () => (await readFile(codexStarts, 'utf8').catch(() => '')).includes('"model":"gpt-6.2-sol"'),
+      'The new review should launch the default Codex model');
+    assert.equal(JSON.parse(await cli('thread', 'show', original, '--json')).thread.providerId, 'codex');
+    assert.equal(await threadModel(original), 'gpt-6.2-sol');
+    assert.equal(await threadModel(originalConversation), 'gpt-6.2-sol');
+    await page.goto(configuration);
+    await solPicker.focus();
+    assert.ok(await solPicker.evaluate(node => node.matches(':focus-visible')));
+    await page.keyboard.press('Enter');
+    await page.getByTitle('Synthetic review', { exact: true }).click();
+    await page.getByText('Synthetic alternate', { exact: true }).click();
+    await saveModel.click();
+    await modelSettings.getByRole('status').filter({ hasText: 'Review model saved.' }).waitFor();
+    await page.reload();
+    await picker.filter({ hasText: 'Synthetic alternate' }).waitFor();
+    assert.equal((await modelRead()).model, chosenModel);
+    await cli('thread', 'archive', originalConversation, '--json');
+    const openInput = join(root, 'reopen.json');
+    await writeFile(openInput, JSON.stringify({ sessionId: (await board()).id, conversationId: 'Tmodel' }));
+    const reopened = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckOpenThread', '--input-file', openInput, '--json'));
+    assert.equal((reopened.result ?? reopened).threadId, originalConversation);
+    assert.equal(JSON.parse(await cli('thread', 'show', originalConversation, '--json')).thread.archivedAt, null);
+    await page.goto(reviewPage);
+    await page.waitForFunction(() => document.querySelector('.deck select')?.value === 'model-check');
+    assert.equal((await board()).parentThreadId, original);
     await deck.getByLabel('Mailbox').selectOption('screener');
     await deck.getByRole('button', { name: 'Switch to Screener' }).click();
     await deck.getByText(/1 auto-archived · 1 auto-trashed/).waitFor();
@@ -405,6 +484,9 @@ export default bb => {
     await panel.getByText('Archived by Workshop digests.', { exact: true }).waitFor();
     await panel.getByText('Trashed by Promotions.', { exact: true }).waitFor();
     const standing = await board();
+    const screeningThread = JSON.parse(await cli('thread', 'list', '--include-hidden', '--json'))
+      .find(thread => thread.title === 'Inbox Zero standing rule screening');
+    assert.equal(await threadModel(screeningThread.id), chosenModel);
     assert.equal(standing.conversations.filter(row => row.result?.standingAction && !row.threadId).length, 2);
     assert.match(await readFile(journal, 'utf8'), /trash result · confirmed/);
     await screenshot('standing-results');
@@ -438,6 +520,8 @@ export default bb => {
     await screenshot('now');
 
     const threadId = (await board()).conversations.find(row => row.conversationId === 'Tvenue').threadId;
+    assert.equal(await threadModel((await board()).parentThreadId), chosenModel);
+    assert.equal(await threadModel(threadId), chosenModel);
     const chat = await browser.newPage();
     await chat.goto(base + '/threads/' + threadId);
     const banner = chat.getByRole('button', { name: /0\/3 Checklist/ });

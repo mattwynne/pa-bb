@@ -14,6 +14,7 @@ async function settingsHarness(discover = () => ({
   let fail = false;
   let descriptors;
   const tools = {};
+  const rpc = {};
   const warnings = [];
   const ensureAvailable = () => {
     if (fail) throw new Error('synthetic-private-provider-content');
@@ -21,7 +22,7 @@ async function settingsHarness(discover = () => ({
   const database = new DatabaseSync(':memory:');
   database.exec(reviewMigration);
   await inboxZero({
-    rpc: { register() {} },
+    rpc: { register(_, handlers) { Object.assign(rpc, handlers); } },
     cli: { register() {} },
     events: { on() {} },
     storage: { kv: { async get(key) { return kv.get(key); }, async set(key, value) { kv.set(key, value); } }, database: () => database, migrate: (db, [first, ...newMigrations]) => {
@@ -30,7 +31,12 @@ async function settingsHarness(discover = () => ({
     } },
     onDispose() {},
     background: { schedule() {} },
-    sdk: { plugins: { async callRpc({ pluginId, method, input, outputSchema }) {
+    sdk: {
+      providers: { async models({ providerId }) {
+        if (providerId === 'broken') throw new Error('synthetic-private-catalog');
+        return { models: providerId === 'other' ? [{ id: 'alternate' }] : [], selectedOnlyModels: [], modelLoadError: null };
+      } },
+      plugins: { async callRpc({ pluginId, method, input, outputSchema }) {
       if (method === 'status') return outputSchema.parse({ vaults: [] });
       assert.deepEqual({ pluginId, method, input }, { pluginId: 'obsidian', method: 'vaultLocations', input: null });
       return outputSchema.parse(discover());
@@ -63,10 +69,33 @@ async function settingsHarness(discover = () => ({
     log: { warn(message) { warnings.push(message); } },
   });
   return {
-    tools, descriptors, warnings, values: () => current,
+    tools, rpc, descriptors, warnings, values: () => current,
     fail() { fail = true; },
   };
 }
+
+test('review model is independent of existing folder settings and is shared by Settings and agents', async () => {
+  const savedFolders = { vault: 'vault-a', rulesPath: 'Rules', logPath: 'Logs' };
+  const kv = new Map([['vault-picker-upgrade-v1', { vaultId: '__none__' }]]);
+  const { rpc, tools, warnings } = await settingsHarness(undefined, savedFolders, kv);
+  const ctx = { experimental_caller: { kind: 'client' } };
+  const tool = tools.inbox_zero_review_model;
+  const choice = { providerId: 'other', model: 'alternate', reasoningLevel: 'medium' };
+  assert.deepEqual(JSON.parse(await tool.execute({})), { providerId: 'codex', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
+  assert.deepEqual(await rpc.reviewModelSave(choice, ctx), choice);
+  assert.deepEqual(JSON.parse(await tool.execute({})), choice);
+  const unavailable = await tool.execute({ choice: { ...choice, providerId: 'broken' } });
+  assert.equal(unavailable.isError, true);
+  assert.doesNotMatch(JSON.stringify(unavailable), /synthetic-private/);
+  assert.deepEqual(warnings, ['Inbox Zero review model catalog unavailable']);
+  const unknownModel = await tool.execute({ choice: { ...choice, model: 'missing' } });
+  assert.equal(unknownModel.isError, true);
+  assert.match(unknownModel.content[0].text, /does not offer/);
+  const restarted = await settingsHarness(undefined, savedFolders, kv);
+  assert.deepEqual(await restarted.rpc.reviewModelRead(null, ctx), choice);
+  assert.deepEqual(JSON.parse(await restarted.tools.inbox_zero_settings.execute({})),
+    { vaultId: 'vault-a', rulesFolder: 'Rules', logFolder: 'Logs' });
+});
 
 test('settings and agent use the same vault-relative path validation', async () => {
   const { tools, descriptors } = await settingsHarness();

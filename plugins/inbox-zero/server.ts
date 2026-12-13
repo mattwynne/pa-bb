@@ -3,6 +3,7 @@ import { registerFolderHistory } from './history.ts';
 import { registerCompletion } from './completion.ts';
 import { registerMailFlow } from './flow.ts';
 import { registerDeck } from './deck-registration.ts';
+import { registerReviewModel } from './review-model.ts';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { migrateFolders, noVault, previousSettings, refreshAfterStartup, upgradeKey, type Folders } from './vault-upgrade.ts';
@@ -105,10 +106,11 @@ export default async function inboxZero(bb: BbPluginApi) {
       : scope?.root && value ? scope.root + '/' + value : value;
     return { selection, scope, rulesFolder: path(current.rulesPath ?? ''), logFolder: path(current.logPath ?? '') };
   }
+  const readReviewModel = registerReviewModel(bb);
   registerDeck(bb, async () => {
     const { scope, rulesFolder, logFolder } = destinations(await settings.get());
     return scope && rulesFolder && logFolder ? { vaultId: scope.vaultId, rulesFolder, logFolder } : null;
-  });
+  }, readReviewModel);
   const history = registerFolderHistory(bb);
   const completion = registerCompletion(bb, history);
   registerMailFlow(bb, history.sources, completion);
