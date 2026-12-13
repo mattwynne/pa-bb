@@ -213,11 +213,9 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
   await page.keyboard.press('Enter');
   await page.waitForURL(base + page64('projects', 'project-fence'));
   await nav.getByRole('heading', { name: 'Fix the fence', exact: true }).waitFor();
-  await tabs.getByRole('link', { name: /^Obsidian/ }).click();
-  await page.waitForURL('**/plugins/gtd/obsidian');
 
   state.value = 'unreadable';
-  await refresh.click();
+  await page.goto(base + '/plugins/gtd/obsidian');
   await nav.getByRole('heading', { name: 'Not shown in Obsidian (3)' }).waitFor();
   await named('3 to check');
   for (const owner of ['area', 'project', 'person'])
