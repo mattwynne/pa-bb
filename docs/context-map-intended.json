@@ -8,7 +8,7 @@
     { "id": "pdf", "x": 345, "y": 66, "rx": 98, "ry": 34, "label": "Direct PDF" },
     { "id": "filing", "x": 226, "y": 188, "rx": 92, "ry": 39, "label": "Filing", "lines": ["One filing rule"], "outline": "thick" },
     { "id": "index", "x": 115, "y": 356, "rx": 98, "ry": 39, "label": "Document index", "lines": ["Future"] },
-    { "id": "storage", "x": 389, "y": 356, "rx": 115, "ry": 44, "label": "Filing destination", "lines": ["Drive or Obsidian vault"] },
+    { "id": "storage", "x": 389, "y": 356, "rx": 115, "ry": 56, "label": "Filing destination", "lines": ["Google Drive for files", "Obsidian vault for notes"] },
     { "id": "gtd", "x": 705, "y": 66, "rx": 98, "ry": 33, "label": "GTD Projects", "outline": "thick" },
     { "id": "people", "x": 705, "y": 238, "rx": 151, "ry": 39, "label": "People and Relationships", "lines": ["Person profile"], "outline": "thick" },
     { "id": "notes", "x": 705, "y": 356, "rx": 118, "ry": 40, "label": "Obsidian", "lines": ["People notes"] }

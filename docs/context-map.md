@@ -26,6 +26,8 @@ BB owns agent threads, their conversation history, and their lifecycle. It suppo
 - **GTD and Obsidian.** The vault keeps the notes. Documented GTD-owned records, such as project and Action state, have views in Obsidian. [GTD note views](../plugins/gtd/docs/design-heuristics.md)
 - **People and roles.** People notes own the profiles. GTD displays a copy with fields such as name, organisation, bio, and photo. GTD owns the role associations for its Projects and Areas. A Project or Area's Relationships section links to People profiles. From a Person, GTD can look up the Projects and Areas that record a role for them. [GTD role associations](../plugins/gtd/README.md#people-and-roles) · [Profile copies and navigation](../plugins/gtd/README.md#people-bios-and-photos) · [Reverse lookup contract](../plugins/gtd/server/people.ts)
 
+With the optional Google Workspace connector enabled and a Drive account connected, PA can upload a requested document to a Google Drive folder the account can write to. [Google Drive file uploads](../plugins/google-workspace/README.md#using-it)
+
 ## Agreed GTD usage
 
 GTD supports assigning Actions to an Area or project and tagging them with ordinary Contexts. The agreed convention uses **Decision** as a Context for open Actions that need judgment, for example in the Finance Area. Record a clear payment obligation as an Action to pay and an undecided renewal as an Action to decide. A lasting Decision record serves a different purpose, described below. [GTD Contexts and Actions](../plugins/gtd/README.md#actions)
@@ -34,11 +36,11 @@ GTD supports assigning Actions to an Area or project and tagging them with ordin
 
 Thick outlines mark the PA models in this design. Dashed arrows point toward the context or system supplying the information or operation.
 
-![Intended design. Email intake and a directly supplied PDF use one Filing rule. Filing saves to a filing destination outside its model, such as a storage provider or Obsidian vault. A future index looks up links and metadata. GTD Projects open Person profiles, which look up active and completed Projects and draw on Obsidian People notes.](context-map-intended.svg)
+![Intended design. Email intake and a directly supplied PDF use one Filing rule. Filing saves files to Google Drive or transcript notes to an Obsidian vault. A future index looks up links and metadata. GTD Projects open Person profiles, which look up active and completed Projects and draw on Obsidian People notes.](context-map-intended.svg)
 
 ### Filing and Reference
 
-A Filing rule says which material to keep for Reference, where to keep it, and in what form. The same rule can save an electricity bill as an original PDF in a Utilities folder whether it arrives by email or is supplied directly. PA owns the rule. The filing destination is outside Filing's model. A provider such as Google Drive, iCloud Drive, or OneDrive holds the file, or an Obsidian vault holds a transcript saved as a note. Adapters handle identity, saving, and confirmation.
+A Filing rule says which material to keep for Reference, where to keep it, and in what form. The same rule can save an electricity bill as an original PDF in a Utilities folder whether it arrives by email or is supplied directly. PA owns the rule. The filing destination is outside Filing's model. The sketch shows Google Drive for files and an Obsidian vault for transcript notes. Other file destinations could include iCloud Drive or OneDrive. Adapters handle identity, saving, and confirmation.
 
 Archiving the email after saving its attachment is a mailbox decision. Filing covers the save itself. Monitoring or responding to later Google Drive moves is outside this scope. A future document index could search links and metadata across storage accounts. MsgVault offers a precedent for finding material across accounts, using archived copies of messages today. Searchable Obsidian reference notes are a baseline for looking up past actions and decisions. [MsgVault search](../plugins/msgvault/README.md) · [Obsidian note tools](../plugins/obsidian/README.md#tools)
 
