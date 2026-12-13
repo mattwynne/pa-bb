@@ -27,6 +27,7 @@ Three columns are added to `gtd_project_journal` at start-up, the way earlier co
 
 - `linked` is GTD's record of the Project's linked threads. Of them, `archived` were archived by this Done, `already` were archived in BB when Done read them, and `leftOpen` were left for the calling agent. A linked thread BB no longer had, or that left BB's open threads while Done listed them, is in none of these, and no sentence speaks of it.
 - `unconfirmed` is written only when the archive ended without confirming: a time limit, an error or the caller giving up.
+- Repeating a Done request still archives any remaining eligible threads while the Project is Done. Only the operation that made the Project Done can write the journal outcome. If shutdown left the outcome empty, a repeat leaves it empty.
 - **The route is true for every caller.** The only caller of the `changeProject` RPC in this repository is GTD's own app (`app.tsx`, the Project page's and an Area row's "Mark as done"). Inbox Zero calls no GTD method (its `callRpc` calls go to fastmail, checklist and obsidian). BB tells a plugin only whether a call came from a client or another plugin, so a client call (GTD's pages, `bb plugin rpc call gtd changeProject`, an HTTP call) is recorded `gtd`, and its words "Marked Done in GTD" are true of all of them. Another plugin's call is recorded NULL and shows no reason.
 - **The IDs of the threads a Done archived** were asked for at checkpoint 1, for a later slice that would show them, and withdrawn the same day on the owner's answer: not recorded.
 
@@ -67,7 +68,7 @@ Done three ways over the same linked threads, in the stand-in BB (`test/done-thr
 | **The calling thread is a child of a linked thread** | both archived | left | **the parent left; the others archived** | — |
 | The calling thread not linked | — | running ones left | every linked thread archived | — |
 
-The tool still lists BB's open threads to find what an archive would reach, so its calls are not the page's even where the outcome is.
+The tool lists BB's open threads and follows the calling thread's parent, lifecycle owner and hidden fork source. It reads any missing ancestors by ID because BB can reach an open caller through an archived thread.
 
 What GTD shows (`test/done-reasons.test.ts`):
 

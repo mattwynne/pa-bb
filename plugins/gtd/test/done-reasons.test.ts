@@ -35,7 +35,7 @@ async function setup(t: TestContext, threads: Given[] = []) {
     /** Mark as done on the Project's page: GTD's own app calls its RPC as a client. */
     page: (change: 'done' | 'reopen' = 'done') => installation.host.harness.behavior.callRpc('changeProject', { source, id, change: { kind: change } }),
     /** The agent's tool, called from thread 'operator'. */
-    tool: (status: string) => installation.tool('gtd_change_project', { source, id, status }),
+    tool: (status: string, requestId?: string) => installation.tool('gtd_change_project', { source, id, status, requestId }),
     /** The note moved into the Done folder, and GTD's looks a minute apart. */
     async drag(to = 'Done') {
       const from = [...installation.notes.keys()].find(path => path.endsWith('/Paint the fence.md'))!;
@@ -122,6 +122,20 @@ test('some linked threads already archived: counted as BB showed them when Done 
   assert.equal((await w.listed()).done.words, `Marked Done in GTD on ${at}. 1 linked thread was archived; 2 were already archived. ${reopenWords}`);
 });
 
+test('a linked child unarchived during Done and rearchived with its parent counts once', async t => {
+  const w = await setup(t, [{ id: 'thr_parent', linked: true },
+    { id: 'thr_child', parentThreadId: 'thr_parent', archived: true, linked: true }]);
+  w.host.onList = page => {
+    if (page.some(thread => thread.id === 'thr_child')) {
+      w.host.onList = undefined;
+      queueMicrotask(() => { w.host.threads.get('thr_child')!.archived = false; });
+    }
+    return page;
+  };
+  await w.page();
+  assert.deepEqual((await w.listed()).done.threads, { linked: 2, archived: 2, already: 0, leftOpen: 0 });
+});
+
 test('every linked thread already archived, or gone from BB: no thread is counted that Done did not see', async t => {
   const w = await setup(t, [{ id: 'thr_old', archived: true, linked: true }, { id: 'thr_gone', linked: true }]);
   // Deleted in BB after GTD's last refresh of its record.
@@ -155,16 +169,27 @@ test('read while the archive is still running: the route alone, no thread senten
   assert.equal((await w.listed()).done.words, `Marked Done in GTD on ${at}. 1 linked thread was archived. ${reopenWords}`);
 });
 
-test('GTD stops for a reload before the archive ends: the Done keeps its route, says nothing of its threads, and a reload keeps that', async t => {
+test('replaying Done after shutdown archives remaining threads without filling the original journal row', async t => {
   const w = await setup(t, [{ id: 'thr_one', linked: true }]);
-  const release = w.host.stall('threads.archive');
+  const requestId = '77777777-7777-4777-8777-777777777777';
+  // Stop before BB receives the archive, so the replay still has a thread to archive.
+  const release = w.host.stall((method, args) => method === 'threads.list' && args.archived === false);
   t.after(release);
-  void w.page().catch(() => {});
-  while (!w.host.waiting.includes('threads.archive')) await new Promise(resolve => setTimeout(resolve, 5));
+  const original = w.tool('done', requestId);
+  while (!w.host.waiting.includes('threads.list')) await new Promise(resolve => setTimeout(resolve, 5));
   await w.installation.restart();
   await w.installation.ready;
-  assert.deepEqual(w.recorded(), { route: 'gtd', thread_id: null, threads: null });
-  assert.equal((await w.listed()).done.words, `Marked Done in GTD on ${at}.`);
+  await original;
+  release();
+  const record = { route: 'agent', thread_id: 'operator', threads: null };
+  assert.deepEqual(w.recorded(), record);
+  assert.deepEqual(w.host.archived(), []);
+  w.clock.now += 60_000;
+  const replay = await w.tool('done', requestId) as { threadsArchived: number };
+  assert.equal(replay.threadsArchived, 1);
+  assert.deepEqual(w.host.archived(), ['thr_one']);
+  assert.deepEqual(w.recorded(), record);
+  assert.equal((await w.listed()).done.words, `Marked Done on ${at} by an agent in a thread.`);
 });
 
 test('a reload between the Done and the read keeps the reason', async t => {

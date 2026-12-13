@@ -134,6 +134,7 @@
     "threads.list {\"archived\":false,\"offset\":0,\"includeHidden\":true,\"limit\":100}",
     "threads.list {\"archived\":false,\"offset\":19,\"includeHidden\":true,\"limit\":100}",
     "threads.list {\"offset\":0,\"threadIds\":[\"thr_one\",\"thr_child\",\"thr_area\",\"thr_free\",\"thr_suggested\",\"thread-<id5>\",\"thread-<id6>\",\"thread-<id7>\",\"thread-<id4>\",\"thread-<id8>\",\"thread-<id9>\",\"thread-<id3>\",\"thread-<id2>\",\"thread-<id10>\",\"thread-<id11>\",\"thread-<id12>\",\"thread-<id13>\",\"thread-<id1>\",\"thr_his\"],\"includeHidden\":true,\"limit\":19}",
+    "threads.list {\"offset\":0,\"threadIds\":[\"thr_caller\"],\"includeHidden\":true,\"limit\":1}",
     "threads.list {\"offset\":0,\"threadIds\":[\"thread-<id1>\"],\"includeHidden\":true,\"limit\":1}",
     "threads.archive {\"threadId\":\"thread-<id1>\"}",
     "threads.list {\"offset\":0,\"threadIds\":[\"thread-<id2>\"],\"includeHidden\":true,\"limit\":1}",

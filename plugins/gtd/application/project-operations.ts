@@ -82,13 +82,12 @@ export function projectOperations(ports: ProjectPorts) {
         return { state: 'blocked' } as const;
       }
     });
-  /** Apply one change to a catalog Project. Deferral has its own operation. */
-  async function apply(ref: Ref & { requestId: string }, change: ProjectChange, route: StatusRoute): Promise<ProjectOutcome> {
+  /** Rename or file a catalog Project. */
+  async function renameOrFile(ref: Ref & { requestId: string }, change: Exclude<ProjectChange, { status: string }>): Promise<ProjectOutcome> {
     const record = catalog.resolve(ref);
     if (!record) return { state: 'not_found' };
     const id = record.project.id, requestId = ref.requestId;
     if ('name' in change) return projects.rename({ requestId, id, title: change.name });
-    if ('status' in change) return change.status === 'deferred' ? { state: 'invalid' } : projects.setStatus({ requestId, id, status: change.status, route });
     if (!ports.areasReady()) return { state: 'invalid' };
     const childArea = await ports.childAreas();
     // Each reference is an Area ID or a path GTD knows. A nested note GTD does not yet know becomes a child Area.
@@ -169,20 +168,28 @@ export function projectOperations(ports: ProjectPorts) {
       return writes.withWrite(async (): Promise<ProjectOutcome & { threads?: ThreadsArchived | 'unconfirmed' }> => {
         signal.throwIfAborted();
         const requestId = ref.requestId ?? ports.newId();
-        const outcome = await apply({ ...ref, requestId }, change, route);
-        if (!('status' in change) || change.status !== 'done' || !('project' in outcome)) return outcome;
-        const { id } = outcome.project;
+        if (!('status' in change)) return renameOrFile({ ...ref, requestId }, change);
+        const { status } = change;
+        if (status === 'deferred') return { state: 'invalid' };
+        const record = catalog.resolve(ref);
+        if (!record) return { state: 'not_found' };
+        const { id } = record.project;
+        // A replay can return 'applied' again. Check the receipt in the same transaction as the change.
+        const { outcome, madeDone } = catalog.store.transaction(() => {
+          const first = status === 'done' && !catalog.store.request(requestId);
+          const outcome = projects.setStatus({ requestId, id, status, route });
+          return { outcome, madeDone: first && outcome.state === 'applied' };
+        });
+        if (status !== 'done' || !('project' in outcome)) return outcome;
         // A replayed request answers what it did then: archive only a Project that is Done now.
         if (catalog.store.get(id)?.status !== 'done') return outcome;
-        try {
-          const threads = await ports.archiveThreads({ source: ref.source, id }, signal, keep);
-          catalog.doneThreads(requestId, threads.record);
-          return { ...outcome, threads };
-        } catch {
+        const threads = await ports.archiveThreads({ source: ref.source, id }, signal, keep).catch(() => {
           ports.warn('GTD project_done thread_archive_unconfirmed');
-          if (!writes.lifetime.aborted) catalog.doneThreads(requestId, { unconfirmed: true });
-          return { ...outcome, threads: 'unconfirmed' };
-        }
+          return 'unconfirmed' as const;
+        });
+        if (madeDone && !writes.lifetime.aborted)
+          catalog.doneThreads(requestId, threads === 'unconfirmed' ? { unconfirmed: true } : threads.record);
+        return { ...outcome, threads };
       });
     },
     /** Defer a Project to a local calendar date. Without a source, the catalog's. */

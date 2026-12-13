@@ -88,7 +88,7 @@ test('a linked thread mid-turn and an idle one: the page, the tool and the drag 
   const pageCalls = [byId(...ids), byId('thr_idle'), 'archive thr_idle', byId('thr_running'), 'archive thr_running', byId(...ids)];
   assert.deepEqual(await done(t, 'page', threads), { status: 'done', answer: page, archived: ids, logs: [], calls: pageCalls });
   assert.deepEqual(await done(t, 'tool', threads), { status: 'done', answer: tool(2), archived: ids, logs: [],
-    calls: [byId(...ids), ...openListing('thr_running', 'thr_idle'), ...pageCalls.slice(1)] });
+    calls: [byId(...ids), ...openListing('thr_running', 'thr_idle'), byId('operator'), ...pageCalls.slice(1)] });
   // Then the look's own reads of GTD's record, by ID, one on each pass.
   assert.deepEqual(await done(t, 'drag', threads), { status: 'done', answer: undefined, archived: ids, logs: [dragLine(2), taken],
     calls: [...pageCalls, ...minuteReads(ids, 3)] });

@@ -71,7 +71,8 @@ test('Done archives an open linked thread, skips an archived one, and leaves Are
   d.threads.threads.get('thr_open')!.archived = false;
   const agent = await agentDoneCall(d, fence);
   assert.deepEqual(agent, { answer: agentDone(fence.id, { threadsArchived: 1, callerThreadLeftOpen: false }),
-    logs: [], archived: ['thr_archived', 'thr_open'], calls: [calls[0], ...openListing('thr_open', 'thr_area', 'thr_area_by_path', 'thr_gate'), ...calls.slice(1)] });
+    logs: [], archived: ['thr_archived', 'thr_open'], calls: [calls[0], ...openListing('thr_open', 'thr_area', 'thr_area_by_path', 'thr_gate'),
+      byId('thr_caller'), ...calls.slice(1)] });
   noWalk(agent.calls);
 });
 
@@ -192,7 +193,8 @@ test('a thread archived elsewhere while Done runs is answered as archived', asyn
   };
   assert.deepEqual(await agentDoneCall(d, fence), { answer: agentDone(fence.id, { threadsArchived: 0, callerThreadLeftOpen: false }),
     logs: [], archived: ['thr_elsewhere'],
-    calls: [byId('thr_elsewhere'), ...openListing('thr_elsewhere'), byId('thr_elsewhere'), 'archive thr_elsewhere', 'get thr_elsewhere', byId('thr_elsewhere')] });
+    calls: [byId('thr_elsewhere'), ...openListing('thr_elsewhere'), byId('thr_caller'), byId('thr_elsewhere'),
+      'archive thr_elsewhere', 'get thr_elsewhere', byId('thr_elsewhere')] });
   // Archived before Done reached it: nothing to archive.
   d.threads.onList = undefined;
   await d.rpc('changeProject', { ...fence, change: { kind: 'reopen' } });

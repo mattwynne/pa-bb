@@ -84,6 +84,7 @@ export type ArchivePorts = {
   stillLinked(threadId: string): boolean;
   lock: PerThread;
 };
+const archiveEvidenceLimit = 20_000;
 /**
  * BB's open threads, hidden ones included, for what archiving a linked thread would reach. BB lists them by offset, so a thread
  * that leaves the open threads while the listing runs can move a later thread onto a page already read. The listing is
@@ -94,7 +95,7 @@ async function openThreads(bb: BbPluginApi, signal: AbortSignal) {
     const open: Awaited<ReturnType<typeof bb.sdk.threads.list>> = [];
     for (let offset = 0; ; ) {
       signal.throwIfAborted();
-      if (offset >= 20000) throw new Error('Incomplete thread listing.');
+      if (offset >= archiveEvidenceLimit) throw new Error('Incomplete thread listing.');
       const page = await withinBb(bb.log, 'threads.list', bbLimits.read, signal, limited =>
         bb.sdk.threads.list({ archived: false, includeHidden: true, offset, limit: 100, signal: limited }));
       if (!page.length) break;
@@ -103,7 +104,7 @@ async function openThreads(bb: BbPluginApi, signal: AbortSignal) {
       offset += page.length;
     }
     const still = await threadsById(bb.sdk, bb.log, open.map(t => t.id), signal);
-    if (open.every(t => still.get(t.id)?.archivedAt == null && still.has(t.id))) return open;
+    if (open.every(t => still.get(t.id)?.archivedAt == null && still.has(t.id))) return still;
   }
   throw new Error('Incomplete thread listing.');
 }
@@ -122,16 +123,27 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
     // What archiving a thread reaches is read from BB's open threads, as BB archives them: no BB call lists a thread's
     // hidden lifecycle dependents by ID.
     const open = await openThreads(bb, signal);
-    const under = (id: string): typeof open => [open.find(t => t.id === id)!, ...open.filter(t => t.parentThreadId === id
-      || t.lifecycleOwnerThreadId === id || t.visibility === 'hidden' && t.sourceThreadId === id).flatMap(t => under(t.id))];
+    // BB's cascade also follows archived intermediates. Walk up from the caller and read any missing ancestors by ID.
+    const protectedIds = new Set<string>();
+    const pending = ids.some(id => open.has(id)) ? [keep] : [];
+    while (pending.length) {
+      const id = pending.pop()!;
+      if (protectedIds.has(id)) continue;
+      if (protectedIds.size >= archiveEvidenceLimit) throw new Error('Incomplete caller ancestry.');
+      protectedIds.add(id);
+      const thread = open.get(id) ?? (await threadsById(bb.sdk, bb.log, [id], signal)).get(id);
+      if (thread?.parentThreadId) pending.push(thread.parentThreadId);
+      if (thread?.lifecycleOwnerThreadId) pending.push(thread.lifecycleOwnerThreadId);
+      if (thread?.visibility === 'hidden' && thread.sourceThreadId) pending.push(thread.sourceThreadId);
+    }
     for (const id of ids) {
-      if (!open.some(t => t.id === id)) {
+      if (!open.has(id)) {
         // Open when Done read it, but not in the complete listing after: archived or deleted in between. What its archive
         // would reach is not known, so Done leaves it alone, and does not count it as left open.
         if (current.get(id) && current.get(id)!.archivedAt == null) left.set(id, 'unlisted');
         continue;
       }
-      if (under(id).some(t => t.id === keep)) left.set(id, 'caller');
+      if (protectedIds.has(id)) left.set(id, 'caller');
     }
   }
   const archived = new Set<string>();
@@ -155,11 +167,11 @@ export async function archiveConversations(bb: BbPluginApi, ports: ArchivePorts,
   const remaining = [...new Set(ports.linked().threads.map(ref => ref.threadId))].filter(id => !left.has(id));
   if ([...(await threadsById(bb.sdk, bb.log, remaining, signal)).values()].some(thread => thread.archivedAt == null))
     throw new Error('Thread archive incomplete.');
-  const leftOpen = [...left.values()].filter(reason => reason === 'caller').length;
+  const leftOpen = ids.filter(id => !archived.has(id) && left.get(id) === 'caller').length;
   return { archived: archived.size, callerLeftOpen: leftOpen > 0,
     // `linked` is GTD's record; a thread BB no longer had is in none of the other counts.
     record: { linked: ids.length, archived: ids.filter(id => archived.has(id)).length, leftOpen,
-      already: ids.filter(id => current.get(id) && current.get(id)!.archivedAt != null).length } };
+      already: ids.filter(id => !archived.has(id) && left.get(id) !== 'caller' && current.get(id)?.archivedAt != null).length } };
 }
 
 /** Which child Area a nested note in a known top-level Area becomes: one gtd_browse_area_targets offers from GTD's copy of the Areas folder. */

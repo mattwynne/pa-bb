@@ -199,12 +199,21 @@ export async function renderedInStep({ page, base, width, artifacts, nav, state,
     { unconfirmed: true }, null]) await nav.getByText(doneFromNoteWords(threads), { exact: true }).waitFor();
   const fence = nav.getByRole('link', { name: 'Fix the fence', exact: true });
   assert.equal(await fence.getAttribute('href'), page64('projects', 'project-fence'));
+  // Start from the refresh control and reach the Project through the rendered view's tab order.
+  await refresh.focus();
+  for (let i = 0; i < 40 && !(await fence.evaluate(el => el.matches(':focus'))); i++) await page.keyboard.press('Tab');
+  assert.equal(await fence.evaluate(el => el.matches(':focus-visible')), true, 'The Done Project link is reached by Tab');
+  assert.notEqual(await fence.evaluate(el => getComputedStyle(el).outlineStyle), 'none');
   // After the edits GTD replaced.
   assert.ok(await nav.getByRole('heading', { name: 'Edits GTD replaced (1)' }).evaluate((replaced, done) =>
     !!(replaced.compareDocumentPosition(done) & Node.DOCUMENT_POSITION_FOLLOWING), await nav.getByRole('heading', { name: 'Projects marked Done from Obsidian (4)' }).elementHandle()));
   console.log(`in-step ${width}: done from notes as read: ${JSON.stringify(await nav.locator('#gtd-in-step-done').locator('..').innerText())}`);
   await fits();
   await capture('done-from-notes');
+  await page.keyboard.press('Enter');
+  await page.waitForURL(base + page64('projects', 'project-fence'));
+  await tabs.getByRole('link', { name: /^Obsidian/ }).click();
+  await page.waitForURL('**/plugins/gtd/obsidian');
 
   state.value = 'unreadable';
   await refresh.click();
