@@ -6,7 +6,12 @@ import { createConnection } from '../connection.ts';
 
 const token = 'synthetic-token-and-private-account-data';
 const signal = new AbortController().signal;
-const scheduledWrites = ['ynab_update_scheduled_transaction', 'ynab_delete_scheduled_transaction', 'ynab_create_scheduled_transaction'];
+const localWrites = [
+  'ynab_update_scheduled_transaction',
+  'ynab_delete_scheduled_transaction',
+  'ynab_create_scheduled_transaction',
+  'ynab_update_category_target_amount',
+];
 
 function fixture(rejectRead = false) {
   const logs: string[] = [];
@@ -25,16 +30,16 @@ test('the pinned community package discovers read and write tools according to c
     const read = JSON.parse(await connection.list()).map((tool: { name: string }) => tool.name);
     assert.ok(read.includes('ynab_list_plans'));
     assert.ok(!read.includes('ynab_create_transaction'));
-    assert.ok(!read.some((name: string) => scheduledWrites.includes(name)));
+    assert.ok(!read.some((name: string) => localWrites.includes(name)));
     await assert.rejects(connection.call('ynab_create_transaction', {}, signal), /unavailable/);
     connection.configure({ token, allowWrites: true });
     const catalog = JSON.parse(await connection.list()) as { name: string; description: string; inputSchema: { properties: Record<string, unknown> }; annotations: { readOnlyHint: boolean } }[];
     const write = catalog.map(tool => tool.name);
     assert.ok(write.includes('ynab_create_transaction'));
     assert.ok(!write.includes('ynab_suggest_categories'));
-    // The pinned package lists scheduled transactions but cannot change them; BB adds those tools once each.
+    // The pinned package lists schedules and categories. BB supplies the local writes.
     assert.ok(write.includes('ynab_list_scheduled_transactions'));
-    for (const name of scheduledWrites) {
+    for (const name of localWrites) {
       const tool = catalog.filter(entry => entry.name === name);
       assert.equal(tool.length, 1);
       assert.match(tool[0]!.description, /changes the user’s YNAB plan/);

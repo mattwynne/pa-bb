@@ -2,7 +2,9 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { Client, ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { createApi, descriptor, Failure, parseInput, readBack, scheduledTools, type Fetch, type LocalTool } from './scheduled.ts';
+import { createApi, descriptor, Failure, parseInput, type Fetch, type LocalTool } from './local-tool.ts';
+import { scheduledTools } from './scheduled.ts';
+import { updateTargetAmount } from './target.ts';
 
 const require = createRequire(import.meta.url);
 const timeout = 20_000;
@@ -53,7 +55,7 @@ export function createConnection(
   transport: typeof startTransport = startTransport,
   local: { tools?: LocalTool[]; fetch?: Fetch } = {},
 ) {
-  const localTools = new Map((local.tools ?? scheduledTools).map(tool => [tool.name, tool]));
+  const localTools = new Map((local.tools ?? [...scheduledTools, updateTargetAmount]).map(tool => [tool.name, tool]));
   const http: Fetch = local.fetch ?? ((url, init) => fetch(url, init));
   let configuration = initial;
   let lifetime = new AbortController();
@@ -112,12 +114,12 @@ export function createConnection(
       try {
         if (!token) throw new Failure('unconfigured', 'Add a YNAB personal access token in the plugin’s BB settings.');
         if (!allowWrites) throw new Failure('tool_unavailable', 'This tool is unavailable in the current YNAB configuration. Refresh the tool list.');
-        const result = await tool.execute(parseInput(tool, args), createApi(token, operation, http));
+        const result = await tool.execute(parseInput(tool, args), createApi(token, operation, http, tool.readBack));
         return boundedOutput({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] }, token);
       } catch (error) {
         const failure = error instanceof Failure ? error : undefined;
         log(`YNAB ${tool.stage} ${failure?.category ?? 'unknown'}${failure?.status ? ` http_${failure.status}` : ''}`);
-        if (!failure) throw new Error(`YNAB did not confirm the result. ${readBack}`);
+        if (!failure) throw new Error(`YNAB did not confirm the result. ${tool.readBack}`);
         if (token && failure.message.includes(token)) throw new Error('YNAB returned a response that BB could not display safely. Check your plan before retrying a change.');
         throw new Error(failure.message);
       }

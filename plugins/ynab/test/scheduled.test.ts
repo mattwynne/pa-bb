@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createConnection } from '../connection.ts';
-import type { Fetch } from '../scheduled.ts';
+import { api, connect, result, token } from './rest-fixture.ts';
 
-// Synthetic plan data only. The HTTP layer is mocked; nothing reaches YNAB.
-const token = 'synthetic-token-and-private-account-data';
 const plan = 'plan-1';
 const signal = new AbortController().signal;
 const schedulePath = `/v1/plans/${plan}/scheduled_transactions/sched-1`;
@@ -43,26 +40,6 @@ const categories = {
   ],
 };
 
-type Reply = { status?: number; body?: unknown } | Error;
-type Sent = { method: string; path: string; body?: unknown; authorization?: string };
-
-/** A mocked YNAB REST API. Unrouted requests fail the test. */
-function api(routes: Record<string, Reply | ((body: unknown) => Reply)>) {
-  const sent: Sent[] = [];
-  const fetch: Fetch = async (url, init) => {
-    const { pathname } = new URL(url);
-    const method = init.method ?? 'GET';
-    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
-    sent.push({ method, path: pathname, body, authorization: new Headers(init.headers).get('authorization') ?? undefined });
-    const route = routes[`${method} ${pathname}`];
-    assert.ok(route, `unexpected request ${method} ${pathname}`);
-    const reply = typeof route === 'function' ? route(body) : route;
-    if (reply instanceof Error) throw reply;
-    return new Response(reply.body === undefined ? 'not json' : JSON.stringify(reply.body), { status: reply.status ?? 200 });
-  };
-  return { fetch, sent, writes: () => sent.filter(request => request.method !== 'GET') };
-}
-
 const settings = { [`GET /v1/plans/${plan}/settings`]: { body: { data: { settings: { currency_format: { decimal_digits: 2 } } } } } };
 const reads = {
   ...settings,
@@ -74,19 +51,6 @@ const echoPut = (body: unknown) => {
   const saved = (body as { scheduled_transaction: Record<string, unknown> }).scheduled_transaction;
   return { body: { data: { scheduled_transaction: { ...current, ...saved, date_next: saved.date } } } };
 };
-
-function connect(fetch: Fetch, allowWrites = true) {
-  const logs: string[] = [];
-  const connection = createConnection({ token, allowWrites }, entry => logs.push(entry), () => {
-    throw new Error('The community server is not used by scheduled transaction tools.');
-  }, { fetch });
-  return { connection, logs };
-}
-
-function result(output: string) {
-  const parsed = JSON.parse(output) as { content: { text: string }[] };
-  return JSON.parse(parsed.content[0]!.text);
-}
 
 test('updates only the amount, converting dollars with negative cents to milliunits', async () => {
   const mock = api({ ...reads, [`PUT ${schedulePath}`]: echoPut });

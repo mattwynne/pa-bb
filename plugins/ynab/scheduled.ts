@@ -1,79 +1,13 @@
 import { z } from 'zod';
 import { resolveName } from 'ynab-mcp-server/dist/tools/match.js';
 import { toDollars, toMilliunits } from 'ynab-mcp-server/dist/tools/money.js';
+import { define, Failure, segment, type LocalTool, type Request } from './local-tool.ts';
 
 // Scheduled-transaction writes that the pinned community server does not provide.
 // They call YNAB's REST API directly, with the same token and the same write switch.
 
-const baseUrl = 'https://api.ynab.com/v1';
-const detailLimit = 500;
 const defaultDecimalDigits = 2;
-export const readBack = 'Read the schedule back with ynab_list_scheduled_transactions before retrying.';
-
-export class Failure extends Error {
-  readonly category: string;
-  readonly status?: number;
-
-  constructor(category: string, message: string, status?: number) {
-    super(message);
-    this.category = category;
-    if (Number.isInteger(status) && status! >= 100 && status! <= 599) this.status = status;
-  }
-}
-
-export type Fetch = (url: string, init: RequestInit) => Promise<Response>;
-type Method = 'GET' | 'PUT' | 'POST' | 'DELETE';
-
-function providerDetail(payload: unknown) {
-  const error = typeof payload === 'object' && payload && 'error' in payload ? payload.error : undefined;
-  const fields = typeof error === 'object' && error ? error as Record<string, unknown> : {};
-  const text = typeof fields.detail === 'string' ? fields.detail : typeof fields.name === 'string' ? fields.name : '';
-  return text.replace(/\s+/g, ' ').trim().slice(0, detailLimit);
-}
-
-export function createApi(token: string, signal: AbortSignal, fetchImpl: Fetch) {
-  return async function request(method: Method, path: string, body?: unknown): Promise<Record<string, unknown>> {
-    const write = method !== 'GET';
-    const unconfirmed = (status?: number) => new Failure('write_unconfirmed', `YNAB did not confirm the change. ${readBack}`, status);
-    let response: Response;
-    try {
-      signal.throwIfAborted();
-      response = await fetchImpl(`${baseUrl}${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-        },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal,
-      });
-    } catch {
-      if (write) throw unconfirmed();
-      throw new Failure('read_unreachable', 'BB could not reach YNAB. No change was made.');
-    }
-    let payload: unknown;
-    try { payload = await response.json(); }
-    catch { payload = undefined; }
-    if (!response.ok) {
-      const { status } = response;
-      const detail = providerDetail(payload);
-      const reason = detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`;
-      if (write && status >= 500) {
-        throw new Failure('write_unconfirmed', `YNAB returned an error (${reason}). The change may or may not have been applied. ${readBack}`, status);
-      }
-      throw new Failure('provider_rejected', `YNAB rejected the ${write ? 'change' : 'read'} (${reason}). No change was made.`, status);
-    }
-    const data = typeof payload === 'object' && payload && 'data' in payload ? payload.data : undefined;
-    if (typeof data !== 'object' || !data) {
-      if (write) throw unconfirmed(response.status);
-      throw new Failure('unexpected_response', 'YNAB returned an unexpected response. No change was made.');
-    }
-    return data as Record<string, unknown>;
-  };
-}
-
-type Request = ReturnType<typeof createApi>;
+const readBack = 'Read the schedule back with ynab_list_scheduled_transactions before retrying.';
 
 type Schedule = {
   id: string;
@@ -122,8 +56,6 @@ function shape(value: Schedule, decimalDigits: number) {
     transfer_account_id: value.transfer_account_id,
   };
 }
-
-const segment = (value: string) => encodeURIComponent(value);
 
 async function decimalDigits(request: Request, planId: string) {
   try {
@@ -212,29 +144,12 @@ const deleteInput = z.object({ ...plan, scheduledTransactionId }).strict();
 
 const changeFields = ['accountId', 'date', 'amount', 'frequency', 'payeeId', 'payeeName', 'categoryId', 'categoryName', 'memo', 'flagColor'] as const;
 
-type Annotations = { destructiveHint: boolean; idempotentHint: boolean };
-export type LocalTool = {
-  name: string;
-  title: string;
-  description: string;
-  stage: string;
-  input: z.ZodObject;
-  annotations: Annotations;
-  execute(input: unknown, request: Request): Promise<unknown>;
-};
-
-function define<S extends z.ZodObject>(tool: Omit<LocalTool, 'input' | 'execute'> & {
-  input: S;
-  execute(input: z.infer<S>, request: Request): Promise<unknown>;
-}): LocalTool {
-  return tool as LocalTool;
-}
-
 export const scheduledTools: LocalTool[] = [
   define({
     name: 'ynab_update_scheduled_transaction',
     title: 'Update Scheduled Transaction',
     stage: 'scheduled_update',
+    readBack,
     description: `Changes a scheduled transaction. Give only the fields to change; the rest stay as they are. Amounts are in dollars. Returns the updated schedule in the ynab_list_scheduled_transactions shape, with its previous values. Split schedules cannot be changed here. ${writeWarning}`,
     input: updateInput,
     annotations: { destructiveHint: false, idempotentHint: true },
@@ -279,6 +194,7 @@ export const scheduledTools: LocalTool[] = [
     name: 'ynab_delete_scheduled_transaction',
     title: 'Delete Scheduled Transaction',
     stage: 'scheduled_delete',
+    readBack,
     description: `Deletes a scheduled transaction, such as a duplicate or one that is no longer needed. Transactions it already entered stay in the plan. Returns the deleted schedule in the ynab_list_scheduled_transactions shape. ${writeWarning}`,
     input: deleteInput,
     annotations: { destructiveHint: true, idempotentHint: true },
@@ -294,6 +210,7 @@ export const scheduledTools: LocalTool[] = [
     name: 'ynab_create_scheduled_transaction',
     title: 'Create Scheduled Transaction',
     stage: 'scheduled_create',
+    readBack,
     description: `Creates a scheduled transaction. Amounts are in dollars. Split schedules are not supported. Returns the new schedule in the ynab_list_scheduled_transactions shape. Retrying an uncertain create can make a duplicate. ${writeWarning}`,
     input: createInput,
     annotations: { destructiveHint: false, idempotentHint: false },
@@ -324,22 +241,3 @@ export const scheduledTools: LocalTool[] = [
     },
   }),
 ];
-
-/** The catalog entry, in the same form as the community server's tools. */
-export function descriptor(tool: LocalTool) {
-  return {
-    name: tool.name,
-    title: tool.title,
-    description: tool.description,
-    inputSchema: z.toJSONSchema(tool.input, { io: 'input' }),
-    annotations: { title: tool.title, readOnlyHint: false, ...tool.annotations, openWorldHint: true },
-  };
-}
-
-/** Validates agent arguments. Null optional values count as omitted, as in the community server. */
-export function parseInput(tool: LocalTool, args: Record<string, unknown>) {
-  const present = Object.fromEntries(Object.entries(args).filter(([, value]) => value !== null));
-  const parsed = tool.input.safeParse(present);
-  if (!parsed.success) throw new Failure('invalid_arguments', `Invalid arguments. No change was made.\n${z.prettifyError(parsed.error)}`);
-  return parsed.data;
-}

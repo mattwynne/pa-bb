@@ -22,6 +22,10 @@ An update changes only the fields you give. YNAB's update replaces the whole sch
 
 When YNAB rejects a change, the tool returns YNAB's reason and confirms that nothing changed. If YNAB doesn't confirm a write, read the schedule back with `ynab_list_scheduled_transactions` before trying again.
 
+## Change a category target amount
+
+With **Allow changes to YNAB plans** on, use `ynab_update_category_target_amount` with the exact plan ID, category ID, and a positive amount in the plan's currency. It updates an existing target through [YNAB's category endpoint](https://api.ynab.com/v1#tag/categories/PATCH/plans/%7Bplan_id%7D/categories/%7Bcategory_id%7D). Monthly assignments use the separate `ynab_update_category_budget` tool. Use YNAB's Edit Target screen for Target Balance by Date targets. If the update is uncertain, check the amount with `ynab_list_categories` before retrying.
+
 ## Review imported transactions
 
 In a BB conversation, ask YNAB to categorize transactions or clear the approval queue. The [transaction review skill](skills/ynab-transaction-review/SKILL.md) uses the plan's approved history, applies supported categories and approvals when requested, and asks about ambiguous transactions. Connected notes and receipts are optional.
