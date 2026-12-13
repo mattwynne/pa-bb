@@ -34,6 +34,31 @@ test('ready empty plan has its own approval, then archives only after the thread
   assert.deepEqual(f.writes, ['Mvenue']);
 });
 
+test('a reference filing step for a Done project needs approval and completion before Fastmail archives', async t => {
+  const f = fixture(t);
+  const filing = 'Save “Spring workshop venue” as archived correspondence on the Done project “Book the spring workshop venue”.';
+  await f.prepare();
+  await f.ready([filing], { brief: 'Keep the venue confirmation on the completed booking project.', archive: true });
+  await f.tick();
+  assert.equal(f.email().status, 'ready');
+  assert.deepEqual(f.email().card.plan.todos, [{ content: filing, status: 'pending' }]);
+  assert.deepEqual(f.writes, []);
+
+  await f.deck.approve(f.decision());
+  await f.until(() => f.sends.some(text => text.includes('Approved plan (data)')));
+  const approved = f.sends.find(text => text.includes('Approved plan (data)'));
+  assert.deepEqual(JSON.parse(/^Approved plan \(data\): (.+)$/m.exec(approved)[1]), { steps: [filing], archive: true });
+
+  f.host.busy = false;
+  await f.until(() => f.email().attention?.reason.includes('idle with unfinished steps'));
+  assert.deepEqual(f.writes, []);
+
+  f.steps([filing], 'completed');
+  await f.until(() => f.email().status === 'done');
+  assert.equal(f.email().result.archiveState, 'confirmed');
+  assert.deepEqual(f.writes, ['Mvenue']);
+});
+
 test('board approval refuses a stale plan or different archive choice', async t => {
   const f = fixture(t);
   await f.prepare();
