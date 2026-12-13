@@ -34,26 +34,42 @@ test('ready empty plan has its own approval, then archives only after the thread
   assert.deepEqual(f.writes, ['Mvenue']);
 });
 
-test('a reference filing step for a Done project needs approval and completion before Fastmail archives', async t => {
+for (const [scenario, steps] of [
+  ['Done project reference', [
+    'Link this review thread to the Done project “Book the spring workshop venue”.',
+    'Save “Spring workshop venue” as archived correspondence on “Book the spring workshop venue”.',
+  ]],
+  ['Active project correspondence', [
+    'Link this review thread to the Active project “Run the spring workshop”.',
+    'Save “Spring workshop venue” as active correspondence on “Run the spring workshop”.',
+  ]],
+  ['one-off with an Area', [
+    'Link this review thread to the Events Area.',
+  ]],
+  ['new project in an Area', [
+    'Create “Book the spring workshop venue” in the Events Area.',
+    'Link this review thread to “Book the spring workshop venue”.',
+    'Save “Spring workshop venue” as active correspondence on “Book the spring workshop venue”.',
+  ]],
+]) test(`${scenario} needs approval and completion before Fastmail archives`, async t => {
   const f = fixture(t);
-  const filing = 'Save “Spring workshop venue” as archived correspondence on the Done project “Book the spring workshop venue”.';
   await f.prepare();
-  await f.ready([filing], { brief: 'Keep the venue confirmation on the completed booking project.', archive: true });
+  await f.ready(steps, { brief: 'Keep the venue email with the related work.', archive: true });
   await f.tick();
   assert.equal(f.email().status, 'ready');
-  assert.deepEqual(f.email().card.plan.todos, [{ content: filing, status: 'pending' }]);
+  assert.deepEqual(f.email().card.plan.todos, steps.map(content => ({ content, status: 'pending' })));
   assert.deepEqual(f.writes, []);
 
   await f.deck.approve(f.decision());
   await f.until(() => f.sends.some(text => text.includes('Approved plan (data)')));
   const approved = f.sends.find(text => text.includes('Approved plan (data)'));
-  assert.deepEqual(JSON.parse(/^Approved plan \(data\): (.+)$/m.exec(approved)[1]), { steps: [filing], archive: true });
+  assert.deepEqual(JSON.parse(/^Approved plan \(data\): (.+)$/m.exec(approved)[1]), { steps, archive: true });
 
   f.host.busy = false;
   await f.until(() => f.email().attention?.reason.includes('idle with unfinished steps'));
   assert.deepEqual(f.writes, []);
 
-  f.steps([filing], 'completed');
+  f.steps(steps, 'completed');
   await f.until(() => f.email().status === 'done');
   assert.equal(f.email().result.archiveState, 'confirmed');
   assert.deepEqual(f.writes, ['Mvenue']);
