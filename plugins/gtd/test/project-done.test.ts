@@ -99,7 +99,7 @@ test('an agent\'s Done leaves open the calling thread and what its archive would
     ['the caller is a grandchild', [{ id: 'thr_top', project: true }, { id: 'thr_mid', parentThreadId: 'thr_top' }, { ...caller, parentThreadId: 'thr_mid' }], [0, true], []],
     ['an archived hidden fork still connects the caller to a linked source', [{ id: 'thr_source', project: true },
       { id: 'thr_fork', sourceThreadId: 'thr_source', visibility: 'hidden', archived: true },
-      { ...caller, lifecycleOwnerThreadId: 'thr_fork' }, { id: 'thr_other', project: true }], [1, true], ['thr_fork', 'thr_other']],
+      { ...caller, parentThreadId: 'thr_fork' }, { id: 'thr_other', project: true }], [1, true], ['thr_fork', 'thr_other']],
     ['a linked thread owns the caller\'s lifecycle', [{ id: 'thr_owner', project: true }, { ...caller, lifecycleOwnerThreadId: 'thr_owner' }], [0, true], []],
     ['the caller is a hidden fork', [{ id: 'thr_source', project: true }, { ...caller, sourceThreadId: 'thr_source', visibility: 'hidden' }], [0, true], []],
     // A visible fork is not archived with its source.
