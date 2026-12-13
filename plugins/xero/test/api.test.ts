@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PDFDocument } from 'pdf-lib';
 import { createApi, requestSchema, ApiResultError, ApiRequestError } from '../api.ts';
 import { catalog, API_NAMES, listOperations, describeOperation, readSchema } from '../catalog.ts';
 import { diagnostic, feedback } from '../diagnostic.ts';
+import { extractPdfText } from '../evidence-pdf.ts';
 import { TENANT, INVOICE, ACCOUNT, KEY, tokens, world } from './support.ts';
 function apiWorld() {
   const w = world(); w.seed(); const downloads: { bytes: Buffer; mime: string; name: string }[] = [];
@@ -74,6 +76,40 @@ test('PDF alias, binary downloads and JSON downloads preserve bytes without retu
   assert.deepEqual(w.downloads[0]!.bytes, bytes); assert.ok('download' in result && result.download); assert.doesNotMatch(JSON.stringify(result), /original|base64/);
   w.setHandler(() => Response.json({ Invoices: [{ InvoiceID: INVOICE }] }));
   await w.request({ tenantId: TENANT, path: '/Invoices', downloadName: 'invoices.json' }); assert.equal(w.downloads[1]!.name, 'invoices.json');
+});
+test('sales invoice review can see conflicting PDF payment instructions despite correct USD metadata', async () => {
+  const w = apiWorld();
+  const invoice = { InvoiceID: INVOICE, Type: 'ACCREC', InvoiceNumber: 'EXAMPLE-1', CurrencyCode: 'USD', Total: 100, BrandingThemeID: ACCOUNT };
+  const theme = { BrandingThemeID: ACCOUNT, Name: 'Synthetic review theme' };
+  const agreed = 'Pay USD by wire transfer';
+
+  // The same invoice and theme metadata accompany each rendering.
+  for (const paymentSection of ['Pay CAD by domestic transfer', 'Pay USD by domestic transfer', agreed]) {
+    const pdf = await PDFDocument.create();
+    pdf.addPage().drawText(`Invoice EXAMPLE-1 – Total USD 100\nPayment instructions\n${paymentSection}`, { x: 54, y: 720 });
+    const bytes = Buffer.from(await pdf.save());
+    w.setHandler((url, init) => {
+      assert.equal(init.method, 'GET');
+      if (url.pathname.endsWith(`/BrandingThemes/${ACCOUNT}`)) return Response.json({ BrandingThemes: [theme] });
+      assert.ok(url.pathname.endsWith(`/Invoices/${INVOICE}`));
+      const accept = (init.headers as Record<string, string>).Accept;
+      return accept === 'application/pdf' ? new Response(bytes, { headers: { 'content-type': accept } }) : Response.json({ Invoices: [invoice] });
+    });
+    const parameters = { InvoiceID: INVOICE };
+    const record = await w.request({ tenantId: TENANT, operationId: 'getInvoice', parameters });
+    assert.ok('data' in record);
+    assert.deepEqual(record.data, { Invoices: [invoice] });
+    const branding = await w.request({ tenantId: TENANT, operationId: 'getBrandingTheme', parameters: { BrandingThemeID: invoice.BrandingThemeID } });
+    assert.ok('data' in branding);
+    assert.deepEqual(branding.data, { BrandingThemes: [theme] });
+    await w.request({ tenantId: TENANT, operationId: 'getInvoiceAsPdf', parameters, downloadName: 'invoice-review.pdf' });
+    const review = await extractPdfText(w.downloads.at(-1)!.bytes);
+    assert.equal(review.truncated, false);
+    const text = review.pages[0]!.text.replace(/\s+/g, ' ');
+    assert.match(text, /Total USD 100/);
+    assert.ok(text.includes(`Payment instructions ${paymentSection}`));
+    assert.equal(text.includes(`Payment instructions ${agreed}`), paymentSection === agreed);
+  }
 });
 test('multipart and binary uploads preserve original bytes and provider encoding without extension restrictions', async () => {
   const w = apiWorld(), root = await mkdtemp(join(tmpdir(), 'xero-upload-')), path = join(root, 'original.docx'), bytes = Buffer.from([0, 255, 128, 7]);
