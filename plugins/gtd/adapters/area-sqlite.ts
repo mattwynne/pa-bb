@@ -20,10 +20,6 @@ const listedArea = (row: Row, failure = row.failure): Area => ({ id: row.id, tit
 type StandardRow = { area_id: string; text: string; revision: number; baseline: string; version: string | null; pending: number; failure: string | null };
 const standardOf = (row: StandardRow): AreaStandard => ({ text: row.text, revision: row.revision, baseline: row.baseline,
   version: row.version, pending: row.pending === 1, failure: row.failure });
-export function readAreaStandard(db: Db, id: string) {
-  const row = db.prepare<[string], StandardRow>('SELECT * FROM gtd_area_standards WHERE area_id = ?').get(id);
-  return row && standardOf(row);
-}
 
 /** Why a landing note waits for the owner in Obsidian: nothing GTD does alone changes it. */
 const landingHolds = ['conflict', 'destination_occupied', 'duplicate_id', 'folder_missing'].map(reason => `'${reason}'`).join(', ');
@@ -52,10 +48,13 @@ export function sqliteAreaStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> =
   // An Area with a note has its companion folder once GTD has made it or found it there, and GTD never makes it again.
   // Why GTD could not make it is kept apart from the note's own hold, so a waiting folder holds nothing else up.
   const columns = new Set(db.prepare<[], { name: string }>('PRAGMA table_info(gtd_areas)').all().map(column => column.name));
+  // A restored pre-cutover database must use the bridge before GTD can serve it.
+  if (db.prepare('SELECT 1 FROM gtd_areas WHERE parent_id IS NOT NULL LIMIT 1').get())
+    throw new Error('GTD requires a flat Area catalog.');
   if (!columns.has('companion')) db.exec('ALTER TABLE gtd_areas ADD COLUMN companion INTEGER NOT NULL DEFAULT 0');
   if (!columns.has('companion_failure')) db.exec('ALTER TABLE gtd_areas ADD COLUMN companion_failure TEXT');
   // A top-level Area that is only a folder waits for the projection until GTD has made its landing note.
-  db.prepare('UPDATE gtd_areas SET pending = 1 WHERE folder = 1 AND parent_id IS NULL AND pending = 0').run();
+  db.prepare('UPDATE gtd_areas SET pending = 1 WHERE folder = 1 AND pending = 0').run();
   const standardsImported = () => !!db.prepare('SELECT 1 FROM gtd_area_standards_catalog WHERE slot = 1').get();
   const record = (id: string) => db.prepare<[string], Row>('SELECT * FROM gtd_areas WHERE id = ?').get(id);
   const rows = () => db.prepare<[], Row>('SELECT * FROM gtd_areas ORDER BY id').all();
@@ -66,7 +65,7 @@ export function sqliteAreaStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> =
     return ownerOf(path) === id;
   };
   const insert = (area: AreaState, generation: string, path: string, pending: number) => db.prepare(`INSERT INTO gtd_areas
-    (id, generation, title, parent_id, folder, path, revision, pending) VALUES (?, ?, ?, NULL, ?, ?, 1, ?)`)
+    (id, generation, title, folder, path, revision, pending) VALUES (?, ?, ?, ?, ?, 1, ?)`)
     .run(area.id, generation, area.title, Number(area.folder), path, pending);
   const imported = () => !!db.prepare('SELECT 1 FROM gtd_area_catalog WHERE slot = 1').get();
   /** A stable ID, then any path an Area has held. */
@@ -96,7 +95,10 @@ export function sqliteAreaStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> =
       db.prepare(`INSERT INTO gtd_area_journal (request_id, area_id, command, before_value, after_value, at) VALUES (?, ?, ?, ?, ?, ?)`)
         .run(requestId, areaId, command, before && JSON.stringify(before), JSON.stringify(after), Date.now());
     },
-    standard: id => readAreaStandard(db, id),
+    standard(id) {
+      const row = db.prepare<[string], StandardRow>('SELECT * FROM gtd_area_standards WHERE area_id = ?').get(id);
+      return row && standardOf(row);
+    },
     putStandard(id, value) {
       db.prepare('INSERT OR REPLACE INTO gtd_area_standards VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(id, value.text, value.revision, value.baseline, value.version, Number(value.pending), value.failure);

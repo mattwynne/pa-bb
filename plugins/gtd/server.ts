@@ -1,5 +1,4 @@
-import { cliCommand, defineCli, type BbPluginApi } from '@get-bb/plugin-sdk';
-import { areaCleanupAttempts, AreaFlatteningHold } from './adapters/flatten-areas.ts';
+import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { rpcContract, reference } from './contract.ts';
 import { compose, type Dependencies } from './server/compose.ts';
 import { personSurface } from './server/people.ts';
@@ -36,17 +35,7 @@ const personalProjectGuidance = [
 export async function plugin(bb: BbPluginApi, dependencies?: Dependencies, reactivationClock = Date.now) {
   // Cycle: flow and the one-time import read the actions module, built after them; both call it only once running.
   const gtd = await compose(bb, dependencies, reactivationClock, {
-    readActions: (target, signal) => actions.readActions(target, signal) }).catch(error => {
-    if (!(error instanceof AreaFlatteningHold)) throw error;
-    bb.cli.register(defineCli({ name: 'gtd', summary: 'GTD is waiting for the Area upgrade', commands: {
-      'catalog status': cliCommand({ summary: 'Show what is holding the Area upgrade', async run() {
-        return { exitCode: 2, stdout: JSON.stringify({ areaMigration: { state: 'held', reason: error.reason, areaId: error.areaId,
-          cleanupOperations: areaCleanupAttempts(bb.storage.database()), message: error.message } }) };
-      } }),
-    } }));
-    return null;
-  });
-  if (!gtd) return;
+    readActions: (target, signal) => actions.readActions(target, signal) });
   const { guarded, view } = gtd;
   // Built in the order their schedules, events and shutdown steps register.
   const people = personSurface(view, gtd);

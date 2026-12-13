@@ -210,7 +210,7 @@ When(/^the owner renames the Area note "([^"]+)" to "([^"]+)" in Obsidian, which
 When(/^GTD reads (.+) before the other$/, async function (this: NoteWorld, first: string) {
   // The minute's job projects before its TODO audit: an Area marked for projection is moved back before the Project note
   // is read. Otherwise the audit reads the Project note in the pass that finds the Area note gone.
-  if (first === 'the Area note') db(this).prepare("UPDATE gtd_areas SET pending = 1 WHERE parent_id IS NULL AND title = 'Kitchen'").run();
+  if (first === 'the Area note') db(this).prepare("UPDATE gtd_areas SET pending = 1 WHERE title = 'Kitchen'").run();
   await this.installation!.host.harness.behavior.runSchedule('production-action-delivery');
 });
 

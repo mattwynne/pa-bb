@@ -165,3 +165,22 @@ test('before the import, and before the Areas are imported, both resolvers answe
   assert.equal(await waiting.rpc('resolveAreaReference', { source, id: 'Areas/Home.md' }), null);
   assert.equal(await waiting.rpc('resolveAreaReference', { source, id: 'Areas/Garden.md' }), null);
 });
+
+test('earlier Area links still open the surviving Area and only current Areas accept filings', async t => {
+  const d = await doors(i => {
+    i.notes.set('Areas/Garden.md', '## TODO\n');
+    i.notes.set('Areas/Garden/Seed notes.md', '# Supporting prose\n');
+    i.project('Projects/Prepare the beds.md');
+  });
+  t.after(() => d.dispose());
+  const [garden] = (await d.tool('gtd_list_areas', {})).areas;
+  const [project] = (await d.tool('gtd_list_projects', { status: 'all' })).projects;
+  const db = d.installation.host.bb.storage.database();
+  const record = db.prepare('INSERT INTO gtd_retired_area_refs (ref, parent_id) VALUES (?, ?)');
+  for (const earlier of ['area-00000000-0000-4000-8000-000000000001', 'Areas/Garden/Seed notes.md']) {
+    record.run(earlier, garden.id);
+    assert.equal(await d.rpc('resolveAreaReference', { source, id: earlier }), garden.id);
+    assert.equal((await d.tool('gtd_change_project', { source, id: project.id, areaPaths: [earlier] })).state, 'invalid');
+  }
+  assert.deepEqual((await d.tool('gtd_list_areas', {})).areas, [garden]);
+});

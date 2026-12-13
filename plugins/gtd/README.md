@@ -21,19 +21,17 @@ A project requires a Markdown landing note directly under Projects or an immedia
 
 The immediate status folders are `Active`, `Deferred`, `Someday`, `Done`, and `Completed` (case-insensitive). Both Done and Completed give the project Done status. A landing note directly under Projects is Active. The filename without `.md` supplies the project name. GTD gives each project a stable ID that stays the same when its note moves or is renamed.
 
-Areas use immediate Markdown notes and folders. The filename without `.md`, or the folder name for a folder-only Area, supplies the display name. A note and folder with the same name form one Area whose ID is the note path. Empty and attachment-only folders remain eligible. Nested notes can be Area targets without appearing as separate Areas in the index. Project landing notes with invalid YAML make the project inventory partial.
+Areas use immediate Markdown notes and folders. The filename without `.md`, or the folder name for a folder-only Area, supplies the display name. A note and folder with the same name form one Area. Empty and attachment-only folders remain eligible. Project landing notes with invalid YAML make the project inventory partial.
 
 ## Areas saved in GTD
 
 GTD saves each Area in SQLite with a stable `area-<uuid>` ID and its title. Area Actions share the Project Action store. On the first start after the Project import, GTD imports every Area in one transaction and writes nothing to the vault. Each note path, including the `.md` form of a folder-only Area, remains an alias, so old links still open the Area. If any Area's TODO section cannot be read exactly, the whole Area import waits and retries. The panel and `bb gtd catalog check` name the category.
 
-Obsidian is a one-way view of Areas, as it is of Projects. GTD never creates an Area note; one that has gone keeps its Actions and reports `note_missing`. A folder-only Area has no note, so Obsidian does not show its Actions. `bb gtd ownership status --area <path>` reports an Area's TODO delivery; GTD reconciles it when its every-minute rotation reaches the Area.
+GTD projects each Area's Actions to its Obsidian landing note. For a folder-only Area, projection first creates a landing note alongside the folder. If an existing landing note goes missing, GTD keeps the Actions and reports `note_missing`. `bb gtd ownership status --area <path>` reports an Area's TODO delivery. GTD reconciles it when its every-minute rotation reaches the Area.
 
 ## Move one project or change its Areas
 
 Use `gtd_change_project` with the exact source and project ID. Pass a status or the complete list of Area IDs in `areaPaths`. Use `gtd_list_areas` or `bb gtd areas --json` for the available Areas. Use an empty list to clear the assignments. Notes inside Area folders are supporting material.
-
-[Upgrading an existing Area catalog](docs/area-upgrade.md) describes the startup checks, backup, verification, and recovery.
 
 GTD saves the change at once and the project keeps its ID. Obsidian then catches up: GTD moves the landing note and any same-name support folder to the selected status folder, or updates its `area` property. Reuse a `requestId` to repeat a request safely. See the [GTD skill](skills/gtd-projects/SKILL.md#change-one-projects-area-or-status).
 

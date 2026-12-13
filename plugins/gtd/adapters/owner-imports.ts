@@ -89,10 +89,8 @@ export function ownerImports({ catalog, areas, registry, access, snapshot, listi
         if (owner) found.add(pathKey(owner.path));
         await add(area.title, area.id, owner, aliases);
       }
-      // Older Project catalogs can still hold the paths they imported before the Area catalog existed.
-      const enclosing = (ref: string) => candidates.find(({ path }) => ref.startsWith(stem(path) + '/'))?.area.id;
       for (const ref of new Set(catalog.store.list().flatMap(project => project.areaIds))) {
-        if (!listed.areas.some(({ id }) => ref === id || ref === stem(id) + '.md' || ref.startsWith(stem(id) + '/')))
+        if (!listed.areas.some(({ id }) => ref === id || ref === stem(id) + '.md'))
           problems.push({ title: posix.basename(ref, '.md'), reason: 'area_outside_areas' });
       }
       // Every Area whose Actions GTD holds must be found, so none of them is left behind.
@@ -114,7 +112,7 @@ export function ownerImports({ catalog, areas, registry, access, snapshot, listi
         else activate({ binding: { ...scopeOf(selected), path, kind: 'area', areaId: area.id, ...(undeclared ? { undeclared: true as const } : {}),
           fingerprint: access }, note, values, identityRevision: '' }, generation);
         return { area, path, aliases, generation };
-      }), toId => catalog.rewriteAreas(path => toId(path) ?? enclosing(path)));
+      }), toId => catalog.rewriteAreas(toId));
       return { state: 'imported' as const, ...imported };
     } catch (error) {
       if (signal.aborted) return { state: 'waiting' as const, reason: 'cancelled' };

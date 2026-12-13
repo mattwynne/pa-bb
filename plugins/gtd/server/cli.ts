@@ -1,4 +1,3 @@
-import { areaFlatteningSummary } from '../adapters/flatten-areas.ts';
 import { actionCommands } from '../core/action-tools.ts';
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { connectedVaults } from '../adapters/obsidian.ts';
@@ -52,10 +51,7 @@ export function gtdCli(guarded: BbPluginApi, gtd: Gtd, { list, listAreas, runPre
   } as const;
   return defineCli({ name: 'gtd', summary: 'Manage personal GTD projects, areas, and actions', commands: {
     'catalog status': cliCommand({ summary: 'Show whether GTD serves Projects from its own catalog and what Obsidian has not yet caught up on',
-      async run() {
-        const areaMigration = areaFlatteningSummary(guarded.storage.database());
-        return { exitCode: 0, stdout: JSON.stringify({ ...catalogOps.status(), areaMigration }) };
-      },
+      async run() { return { exitCode: 0, stdout: JSON.stringify(catalogOps.status()) }; },
     }),
     'catalog check': cliCommand({ summary: 'List Projects whose notes differ from what GTD would project, before or after the import. Reads only.',
       async run() { return { exitCode: 0, stdout: JSON.stringify(await catalogOps.check()) }; },

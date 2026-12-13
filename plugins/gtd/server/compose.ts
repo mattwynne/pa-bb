@@ -8,7 +8,6 @@ import { areaNames } from '../adapters/obsidian.ts';
 import { obsidianVault } from '../adapters/project-obsidian.ts';
 import { pacificCalendar } from '../core/project-changes.ts';
 import { sqliteAreaStore } from '../adapters/area-sqlite.ts';
-import { flattenAreas, AreaFlatteningHold } from '../adapters/flatten-areas.ts';
 import { sqlitePeopleStore } from '../adapters/people-sqlite.ts';
 import { peopleCommands, peopleProfiles } from '../application/people.ts';
 import { pathKey } from '../core/path-key.ts';
@@ -62,14 +61,6 @@ export type Late = { readActions(target: ActionTarget, signal: AbortSignal): Pro
 export async function compose(bb: BbPluginApi, dependencies: Dependencies | undefined, reactivationClock: () => number, late: Late) {
   const db = bb.storage.database();
   const { settings, choices } = await gtdSettings(bb);
-  try {
-    const migrated = await flattenAreas(db, bb.sdk, () => settings.get(), reactivationClock, AbortSignal.timeout(120_000));
-    if (migrated) bb.log.info(`GTD catalog stage=area_flattening outcome=applied areas=${migrated.areas} notes=${migrated.notes}`);
-  } catch (error) {
-    const problem = error instanceof AreaFlatteningHold ? error : new AreaFlatteningHold('unavailable');
-    bb.log.warn(`GTD catalog stage=area_flattening outcome=waiting reason=${problem.reason}`);
-    throw problem;
-  }
   // When each scheduled job last ran, for `catalog status` and the in-step view.
   const jobs = checks(sqliteCheckStore(db), reactivationClock);
   const writes = writeAdmission();
