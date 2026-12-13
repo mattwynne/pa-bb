@@ -146,8 +146,8 @@ export function threadLinkOperations(ports: ThreadLinkPorts) {
     return null;
   }
   return {
-    /** Link a thread to the target GTD suggested, unless an explicit change came first or the suggestion no longer holds. */
-    autoLink: (threadId: string, target: Target, signal: AbortSignal, eligible: () => Promise<boolean>) => changeLink(threadId, async () => {
+    /** Link on verified turn evidence unless an explicit change came first or the evidence no longer holds. */
+    autoLink: (threadId: string, target: Target, signal: AbortSignal, eligible: () => Promise<boolean>, activeOnly = true) => changeLink(threadId, async () => {
       if (explicitLinkChanges.has(threadId) || signal.aborted) return;
       try {
         await associate(threadId, target, signal, async () => {
@@ -155,7 +155,7 @@ export function threadLinkOperations(ports: ThreadLinkPorts) {
           signal.throwIfAborted();
           suggestions().suppress(threadId);
           return true;
-        }, true);
+        }, activeOnly);
       } catch { /* The association logs unconfirmed results. */ }
     }, true),
     /** Link a thread to a Project or an Area, or remove its link with `project` null. A manual change supersedes any suggestion. */

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { Installation } from '../features/support/installation.ts';
 import { chooseSuggestion, earlyPrompts, type ProposeThreadLink } from '../core/thread-suggestions.ts';
 import { chooseProjectEmoji } from '../core/project-emoji.ts';
+import { noteOperationId } from '../core/operation-id.ts';
 
 type Event = Parameters<typeof earlyPrompts>[0][number];
 type Request = Extract<Event, { type: 'client/turn/requested' }>;
@@ -63,6 +65,7 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1', extra
   const classifications: Parameters<ProposeThreadLink>[] = [];
   // Suggestions read the Projects and Areas imported from the synthetic vault.
   const dependencies = {
+    chooseEmoji: async () => '🌱',
     proposeThreadLink: answer ? (...args: Parameters<ProposeThreadLink>) => { classifications.push(args); return answer(...args); } : undefined,
   };
   const installation = new Installation({ dependencies, sdk: {
@@ -81,6 +84,11 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1', extra
       experimental_listPluginMetadata: async () => ({ threads: [{ threadId, metadata }] }),
       events: { list: async ({ types, order, limit, afterSeq }: { types?: string[]; order: string; limit: string; afterSeq?: string }) => {
         if (historyFailure) throw new Error('PRIVATE-HISTORY-FAILURE');
+        if (order === 'desc') {
+          assert.deepEqual(types, ['turn/started', 'item/completed', 'turn/completed']);
+          assert.equal(limit, '100');
+          return replyEvents.filter(event => types!.includes(event.type)).sort((a, b) => b.seq - a.seq).slice(0, Number(limit));
+        }
         assert.equal(order, 'asc');
         if (types?.includes('client/turn/requested')) {
           assert.deepEqual(types, ['client/turn/requested']);
@@ -148,6 +156,12 @@ async function fixture(answer: ProposeThreadLink | null = async () => '1', extra
     beforeLinkCheck: (callback: () => Promise<void>) => { beforeLinkCheck = callback; },
     /** Runs as each link write reaches BB, before BB stores it. */
     beforeLinkWrite: (callback: typeof beforeLinkWrite) => { beforeLinkWrite = callback; },
+    async create(tool = 'gtd_create_project_in_area', input: object = { source: 'vault', id: areaRef.id, name: 'Garden Weekend' }) {
+      const value = await harness.behavior.callAgentTool(tool, input, { threadId, projectId: thread.projectId });
+      assert.ok(typeof value !== 'string' && !value.isError, JSON.stringify(value));
+      const result = (value.content[0] as { text: string }).text;
+      return { type: 'toolCall', id: randomUUID(), tool, server: 'bb', status: 'completed', result } as const;
+    },
     action: async (target = ref, operation: 'add' | 'edit' | 'delete' = 'add') => {
       const tool = `gtd_${operation}_action`;
       const { version } = await harness.behavior.callRpc('readNoteActions', target) as { version: string };
@@ -212,6 +226,91 @@ test('new thread evaluates at two, deduplicates, and links only after explicit a
 
 const coachingTarget = { ...ref, id: coaching.id };
 const coachingPrompts = ['Can you find my notes from the session with Elena?', 'Let’s turn the notes into actions for my GTD project.'];
+
+test('all four assistant project creation tools can link a late Personal turn', async () => {
+  for (const tool of ['gtd_create_project_in_area', 'gtd_create_project', 'gtd_create_project_note', 'gtd_create_project_from_action']) {
+    const current = await fixture();
+    try {
+      current.requests.splice(0, current.requests.length,
+        ...Array.from({ length: 40 }, (_, i) => request(i * 10 + 1, 'Hello again')));
+      await current.created();
+      await current.idle();
+      const input = tool === 'gtd_create_project_in_area' ? { source: 'vault', id: current.areaRef.id, name: 'Garden Weekend' }
+        : tool === 'gtd_create_project_note' ? { source: 'vault', id: 'Projects/Garden Weekend.md', text: '', operationId: randomUUID() }
+          : tool === 'gtd_create_project_from_action' ? { ...current.areaRef, line: 1, name: 'Garden Weekend',
+            version: (await current.harness.behavior.callRpc('readNoteActions', current.areaRef) as { version: string }).version }
+            : { source: 'vault', name: 'Garden Weekend' };
+      const prompt = request(501, 'Create my Garden Weekend project.');
+      current.requests.push(prompt);
+      await current.active();
+      const reply = await current.create(tool, input);
+      const { state, id } = JSON.parse(reply.result);
+      assert.equal(state, tool === 'gtd_create_project_from_action' ? 'converted' : 'created');
+      assert.equal(current.linkWrites(), 0);
+      const project = { source: 'vault', id };
+      const items: Item[] = [reply];
+      if (tool === 'gtd_create_project_in_area') items.push(await current.action({ ...project, kind: 'project' }));
+      current.replyEvents.push(...turn(prompt, items));
+      await current.idle(); await current.idle();
+      assert.deepEqual(await current.harness.behavior.callRpc('readThreadLinks', { threadIds: [threadId] }), { [threadId]: { project } });
+      const linked = await current.harness.behavior.callRpc('readLinkedThreads', { ...project, kind: 'project' }) as { threadId: string }[];
+      assert.deepEqual(linked.map(thread => thread.threadId), [threadId]);
+      assert.ok(current.harness.experimental_rpcInvalidations.some(tags => tags?.includes(`thread-link:${threadId}`)));
+      assert.equal(current.linkWrites(), 1);
+      diagnostics(current, []);
+    } finally { await current.harness.lifecycle.dispose(); }
+  }
+});
+
+test('project creation needs one fresh, confirmed target in the latest successful Personal turn', async () => {
+  for (const scenario of ['replay', 'replay in latest turn', 'failed save', 'multiple projects', 'conflicting action', 'missing tool reply', 'old turn',
+    'failed turn', 'interrupted turn', 'coding thread', 'linked Area', 'manual unlink', 'history unavailable'] as const) {
+    const f = await fixture();
+    try {
+      const input = { source: 'vault', name: 'Garden Weekend', operationId: noteOperationId() };
+      const first = request(101, 'Create my Garden Weekend project.');
+      const second = request(201, 'Continue with the garden.');
+      if (scenario === 'replay') assert.equal(JSON.parse((await f.create('gtd_create_project', input)).result).state, 'created');
+      if (scenario === 'coding thread') f.setThread({ projectId: 'coding' });
+      if (scenario === 'linked Area') f.link({ area: { source: 'vault', id: f.areaRef.id } });
+      if (scenario === 'manual unlink') await f.harness.behavior.callRpc('associate', { threadId, project: null });
+      await f.active();
+      const reply = await f.create('gtd_create_project', scenario === 'failed save' ? { ...input, source: 'wrong-vault' } : input);
+      assert.equal(JSON.parse(reply.result).state, scenario === 'failed save' ? 'blocked' : 'created');
+      const items: Item[] = scenario === 'missing tool reply' ? [assistant('Project saved.')] : [reply];
+      if (scenario === 'multiple projects') items.push(await f.create('gtd_create_project', { ...input, name: 'Garden tools', operationId: noteOperationId() }));
+      if (scenario === 'conflicting action') items.push(await f.action(coachingTarget));
+      f.replyEvents.push(...turn(first, items, {
+        status: scenario === 'failed turn' ? 'failed' : scenario === 'interrupted turn' ? 'interrupted' : 'completed',
+      }));
+      if (scenario === 'old turn') f.replyEvents.push(...turn(second, [assistant('All set.')]));
+      if (scenario === 'replay in latest turn') {
+        const replay = await f.create('gtd_create_project', input);
+        assert.equal(replay.result, reply.result);
+        f.replyEvents.push(...turn(second, [replay]));
+      }
+      if (scenario === 'history unavailable') f.failHistory();
+      await f.idle();
+      assert.equal(f.linkWrites(), scenario === 'manual unlink' ? 1 : 0, scenario);
+      assert.deepEqual(f.recorded(), scenario === 'linked Area' ? [f.areaRef] : [], scenario);
+      diagnostics(f, scenario === 'history unavailable' ? [`stage=auto_link category=unknown thread_id=${threadId}`] : []);
+    } finally { await f.harness.lifecycle.dispose(); }
+  }
+});
+
+test('an identical tool retry in the same turn still links the sole Project created in that turn', async () => {
+  const f = await fixture();
+  try {
+    const input = { source: 'vault', name: 'Garden Weekend', operationId: noteOperationId() };
+    await f.active();
+    const created = await f.create('gtd_create_project', input);
+    const replay = await f.create('gtd_create_project', input);
+    assert.equal(replay.result, created.result);
+    f.replyEvents.push(...turn(request(101, 'Create my Garden Weekend project.'), [created, replay]));
+    await f.idle();
+    assert.deepEqual(f.recorded(), [{ source: 'vault', kind: 'project', id: JSON.parse(created.result).id }]);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
 
 async function startCoaching(f: Awaited<ReturnType<typeof fixture>>) {
   const first = request(1, coachingPrompts[0]!);
@@ -346,7 +445,7 @@ test('a new confirmed action can link while an older fallback classifier is stil
 });
 
 test('manual links, unlinks and dismissals win during automatic revalidation', async () => {
-  for (const decision of ['link', 'unlink', 'dismiss'] as const) {
+  for (const evidence of ['action', 'creation']) for (const decision of ['link', 'unlink', 'dismiss'] as const) {
     let began!: () => void, finish!: () => void;
     const started = new Promise<void>(resolve => { began = resolve; });
     const wait = new Promise<void>(resolve => { finish = resolve; });
@@ -358,7 +457,7 @@ test('manual links, unlinks and dismissals win during automatic revalidation', a
       const third = request(40, 'Please add the follow-up action.');
       f.requests.push(third);
       await f.active();
-      f.replyEvents.push(...turn(third, [await f.action(coachingTarget)]));
+      f.replyEvents.push(...turn(third, [evidence === 'creation' ? await f.create() : await f.action(coachingTarget)]));
       f.beforeLinkCheck(async () => { began(); await wait; });
       const linking = f.idle();
       await started;

@@ -14,22 +14,48 @@ type Candidate = ThreadTarget & { title: string };
 type AssistantReply = { promptCount: number; text: string };
 type ClassifierCandidate = { number: number; title: string; kind: ThreadTarget['kind']; mentionedInAssistantReply?: true };
 type Row = { attempted: number; target: string | null };
-type ActionEvidence = {
+type CreationReceipt = { target: ThreadTarget; tool: string; result: string };
+type CreationEvidence = { receipt?: CreationReceipt; replies: Map<string, number>; pending: number; blocked: boolean };
+type TurnEvidence = {
   projectId: string; target?: ThreadTarget; receipts: Map<string, string>; pending: number; blocked: boolean; consumed: boolean;
+  creation?: CreationEvidence;
 };
 type AutoAssociate = (threadId: string, target: ThreadTarget, signal: AbortSignal,
-  beforeWrite: () => Promise<boolean>) => Promise<void>;
+  beforeWrite: () => Promise<boolean>, activeOnly?: boolean) => Promise<void>;
+export type TrackProjectCreation = <T extends { state: string }>(context: PluginAgentToolContext, tool: string, source: string,
+  run: (onCreated: (id: string) => void) => Promise<T>) => Promise<T>;
 export type ProposeThreadLink = (prompts: string[], candidates: ClassifierCandidate[], signal: AbortSignal) => Promise<string>;
 const eventLimit = 32;
 const replyEventLimit = 100;
 const promptLimit = 1200;
 const replyLimit = 6000;
 const promptWindow = 3;
-const actionReceiptLimit = 32;
+const turnReceiptLimit = 32;
 
 const isEligible = (t: Thread) => t.visibility === 'visible' && t.parentThreadId === null &&
   t.lifecycleOwnerThreadId === null && t.sourceThreadId === null && t.originKind === null && t.originPluginId === null &&
   t.archivedAt === null && t.deletedAt === null;
+const sameTarget = (a: ThreadTarget, b: ThreadTarget) => a.kind === b.kind && a.source === b.source && a.id === b.id;
+const replyKey = (tool: string, result: string) => `${tool}\n${result}`;
+
+/** The newest top-level turn must have finished successfully with the exact native tool reply GTD observed. */
+function completedCreation(events: Event[], receipt: CreationReceipt, replies: number) {
+  const start = events.find(event => event.type === 'turn/started' && !event.data.parentToolCallId);
+  if (!start || start.scope.kind !== 'turn') return false;
+  const { turnId } = start.scope;
+  const turn = events.filter(event => event.scope.kind === 'turn' && event.scope.turnId === turnId && event.seq > start.seq);
+  const completed = turn.find(event => event.type === 'turn/completed');
+  if (completed?.type !== 'turn/completed' || completed.data.status !== 'completed') return false;
+  const matchingCalls = new Set<string>();
+  for (const event of turn) {
+    if (event.type !== 'item/completed' || event.seq >= completed.seq) continue;
+    const { item } = event.data;
+    if (item.type === 'toolCall' && item.server === 'bb' && !item.parentToolCallId && item.status === 'completed' &&
+        !item.error && !item.truncation && item.tool === receipt.tool && item.result === receipt.result) matchingCalls.add(item.id);
+  }
+  // A replay can have the same reply. The latest turn must account for every matching invocation seen while active.
+  return matchingCalls.size === replies;
+}
 
 export function earlyPrompts(events: Event[]) {
   const prompts: string[] = [];
@@ -189,7 +215,7 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
   )`);
   const lifetime = new AbortController();
   const running = new Map<string, { again: boolean; promise?: Promise<void> }>();
-  const actionEvidence = new Map<string, ActionEvidence>();
+  const turnEvidence = new Map<string, TurnEvidence>();
   const autoLinks = new Set<Promise<boolean>>();
   const row = (threadId: string) => db.prepare('SELECT attempted, target FROM thread_suggestions WHERE thread_id = ?').get(threadId) as Row | undefined;
   const publish = (threadId: string) => bb.rpc.experimental_invalidate([`thread-suggestion:${threadId}`]);
@@ -199,18 +225,23 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
   };
   function suppress(threadId: string) {
     // 4 closes evaluation and invalidates an in-flight reservation at either prompt count.
-    const result = db.prepare('UPDATE thread_suggestions SET attempted = 4, target = NULL WHERE thread_id = ? AND (attempted < 4 OR target IS NOT NULL)').run(threadId);
+    // Record an explicit choice even for threads that predate suggestion enrollment.
+    const result = db.prepare(`INSERT INTO thread_suggestions (thread_id, attempted) VALUES (?, 4)
+      ON CONFLICT(thread_id) DO UPDATE SET attempted = 4, target = NULL WHERE attempted < 4 OR target IS NOT NULL`).run(threadId);
     if (result.changes) publish(threadId);
   }
   function suppressFromEvent(threadId: string) {
-    actionEvidence.delete(threadId);
+    turnEvidence.delete(threadId);
     if (lifetime.signal.aborted) return;
     try { suppress(threadId); } catch { diagnose('removal', 'unknown', threadId); }
   }
   function excludePluginDispatch(threadId: string) {
     if (lifetime.signal.aborted) return;
     // A previously shown card can still be decided, but the new turn is not user evidence.
-    try { db.prepare('UPDATE thread_suggestions SET attempted = 4 WHERE thread_id = ? AND attempted < 4').run(threadId); }
+    try {
+      db.prepare(`INSERT INTO thread_suggestions (thread_id, attempted) VALUES (?, 4)
+        ON CONFLICT(thread_id) DO UPDATE SET attempted = 4 WHERE attempted < 4`).run(threadId);
+    }
     catch { diagnose('provenance', 'unknown', threadId); }
   }
 
@@ -232,23 +263,35 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
     limited => bb.sdk.threads.events.list({ threadId, afterSeq: String(firstSeq),
       types: ['turn/started', 'turn/input/accepted', 'item/completed', 'turn/completed'], order: 'asc', limit: String(replyEventLimit), signal: limited }));
 
-  async function autoLink(thread: Thread, evidence: ActionEvidence) {
+  async function autoLink(thread: Thread, evidence: TurnEvidence) {
     const { id: threadId } = thread;
-    const { target, receipts } = evidence;
-    if (target?.kind !== 'project' || evidence.blocked || evidence.pending || !receipts.size) return false;
+    const { creation, receipts } = evidence;
+    const created = creation?.receipt;
+    const target = created?.target ?? evidence.target;
+    if (target?.kind !== 'project' || evidence.blocked || evidence.pending) return false;
+    if (creation && (!created || creation.blocked || creation.pending || evidence.target && !sameTarget(target, evidence.target))) return false;
+    if (!creation && !receipts.size) return false;
     const deadline = AbortSignal.timeout(30_000);
     const signal = AbortSignal.any([lifetime.signal, deadline]);
-    const eligible = () => actionEvidence.get(threadId) === evidence && (row(threadId)?.attempted ?? 4) < 4;
+    const eligible = () => turnEvidence.get(threadId) === evidence && (row(threadId)?.attempted ?? (created ? 0 : 4)) < 4;
     try {
-      if (!eligible()) return false;
-      const requests = await readRequests(threadId, signal);
-      const { firstSeq, promptCounts } = earlyPrompts(requests);
-      if (firstSeq === undefined || requests.length >= eventLimit) return false;
-      const events = await readTurns(threadId, firstSeq, signal);
-      if (events.length >= replyEventLimit) return false;
-      const { latest } = turnHistory(events, promptCounts, receipts);
-      if (!latest?.completedSeq || latest.promptCount < 1 || latest.promptCount > promptWindow ||
-          latest.matched.size !== receipts.size || requests.at(-1)!.seq > latest.completedSeq) return false;
+      if (!eligible() || (created && linked(threadId) !== false)) return false;
+      if (created) {
+        const events = await withinBb(bb.log, 'threads.events.list', bbLimits.read, signal, limited =>
+          bb.sdk.threads.events.list({ threadId, types: ['turn/started', 'item/completed', 'turn/completed'],
+            order: 'desc', limit: String(replyEventLimit), signal: limited }));
+        const replies = creation?.replies.get(replyKey(created.tool, created.result));
+        if (!replies || !completedCreation(events, created, replies)) return false;
+      } else {
+        const requests = await readRequests(threadId, signal);
+        const { firstSeq, promptCounts } = earlyPrompts(requests);
+        if (firstSeq === undefined || requests.length >= eventLimit) return false;
+        const events = await readTurns(threadId, firstSeq, signal);
+        if (events.length >= replyEventLimit) return false;
+        const { latest } = turnHistory(events, promptCounts, receipts);
+        if (!latest?.completedSeq || latest.promptCount < 1 || latest.promptCount > promptWindow ||
+            latest.matched.size !== receipts.size || requests.at(-1)!.seq > latest.completedSeq) return false;
+      }
       await associate(threadId, target, signal, async () => {
         if (!eligible()) return false;
         const personal = (await withinBb(bb.log, 'projects.list', bbLimits.read, signal, limited =>
@@ -259,7 +302,7 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
         if (!isEligible(current) || current.status !== 'idle' || current.projectId !== evidence.projectId ||
             linked(threadId) !== false) return false;
         return eligible();
-      });
+      }, !created);
     } catch (error) {
       // A read at its limit here has written its own line. One inside the association's check is answered as the association's
       // own failure, with its line and this one, as any other failure there is.
@@ -339,14 +382,14 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
   bb.events.on('thread.active', ({ thread }) => {
     if (!isEligible(thread) || lifetime.signal.aborted) return;
     try {
-      if ((row(thread.id)?.attempted ?? 4) < 4) actionEvidence.set(thread.id, {
+      if ((row(thread.id)?.attempted ?? 0) < 4) turnEvidence.set(thread.id, {
         projectId: thread.projectId, receipts: new Map(), pending: 0, blocked: false, consumed: false,
       });
     } catch { diagnose('enrollment', 'unknown', thread.id); }
   });
   bb.events.on('thread.idle', async ({ thread }) => {
     if (lifetime.signal.aborted) return;
-    const evidence = actionEvidence.get(thread.id);
+    const evidence = turnEvidence.get(thread.id);
     if (evidence?.consumed) return;
     if (evidence) {
       evidence.consumed = true;
@@ -355,7 +398,7 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
       try { if (await link || lifetime.signal.aborted) return; }
       finally {
         autoLinks.delete(link);
-        if (actionEvidence.get(thread.id) === evidence) actionEvidence.delete(thread.id);
+        if (turnEvidence.get(thread.id) === evidence) turnEvidence.delete(thread.id);
       }
     }
     const pending = running.get(thread.id);
@@ -370,12 +413,12 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
     })().finally(() => running.delete(thread.id));
     return task.promise;
   });
-  bb.events.on('thread.failed', ({ thread }) => { actionEvidence.delete(thread.id); });
+  bb.events.on('thread.failed', ({ thread }) => { turnEvidence.delete(thread.id); });
   for (const event of ['thread.archived', 'experimental_thread.parentChanged'] as const) {
     bb.events.on(event, ({ thread }) => suppressFromEvent(thread.id));
   }
   bb.events.on('thread.deleted', ({ thread }) => {
-    actionEvidence.delete(thread.id);
+    turnEvidence.delete(thread.id);
     if (lifetime.signal.aborted) return;
     try {
       if (db.prepare('DELETE FROM thread_suggestions WHERE thread_id = ?').run(thread.id).changes) publish(thread.id);
@@ -395,18 +438,45 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
   }
   bb.onDispose(async () => {
     lifetime.abort();
-    actionEvidence.clear();
+    turnEvidence.clear();
     await Promise.allSettled([...autoLinks, ...Array.from(running.values(), task => task.promise)]);
   });
 
   return {
     suppress,
+    async trackCreation<T extends { state: string }>(context: PluginAgentToolContext, tool: string, source: string,
+      run: (onCreated: (id: string) => void) => Promise<T>) {
+      const evidence = turnEvidence.get(context.threadId);
+      if (!evidence || evidence.consumed || context.projectId !== evidence.projectId) return run(() => {});
+      const creation: CreationEvidence = evidence.creation ??= { replies: new Map(), pending: 0, blocked: false };
+      creation.pending++;
+      let id: string | undefined;
+      let confirmed = false;
+      try {
+        const result = await run(created => { id = created; });
+        confirmed = !context.signal.aborted && (result.state === 'created' || result.state === 'converted');
+        if (confirmed) {
+          const reply = JSON.stringify(result);
+          const key = replyKey(tool, reply);
+          if (creation.replies.size >= turnReceiptLimit && !creation.replies.has(key)) creation.blocked = true;
+          else creation.replies.set(key, (creation.replies.get(key) ?? 0) + 1);
+          if (id) {
+            const target = { kind: 'project', source, id } as const;
+            if (creation.receipt && !sameTarget(creation.receipt.target, target)) creation.blocked = true;
+            else creation.receipt = { target, tool, result: reply };
+          }
+        }
+        return result;
+      } finally {
+        creation.pending--;
+        if (!confirmed) creation.blocked = true;
+      }
+    },
     observeAction(context: PluginAgentToolContext, tool: string, target?: ThreadTarget) {
-      const evidence = actionEvidence.get(context.threadId);
+      const evidence = turnEvidence.get(context.threadId);
       if (!evidence || evidence.consumed || evidence.blocked) return;
       const previous = evidence.target;
-      if (!target || context.projectId !== evidence.projectId || previous &&
-          (previous.kind !== target.kind || previous.source !== target.source || previous.id !== target.id)) {
+      if (!target || context.projectId !== evidence.projectId || previous && !sameTarget(previous, target)) {
         evidence.blocked = true;
         return;
       }
@@ -414,7 +484,7 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
       evidence.pending++;
       return (confirmedReceipt?: string, uncertain = false) => {
         evidence.pending--;
-        if (uncertain || context.signal.aborted || evidence.receipts.size >= actionReceiptLimit) evidence.blocked = true;
+        if (uncertain || context.signal.aborted || evidence.receipts.size >= turnReceiptLimit) evidence.blocked = true;
         else if (confirmedReceipt) evidence.receipts.set(confirmedReceipt, tool);
       };
     },

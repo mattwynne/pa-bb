@@ -63,8 +63,11 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
     `Start a personal BB thread working on the selected action only when explicitly requested and mark the action in progress. ${versionedTarget} Use a fresh request UUID and retain it for verification. Report any actionStatusWarning alongside the confirmed thread.`, actions.startThread);
   registerActionWorkflow('gtd_suggest_action_project_name', rpcContract.suggestActionProjectName.input,
     `Suggest a project name from a selected action. ${versionedTarget} No note is changed.`, actions.suggestProjectName);
-  registerActionWorkflow('gtd_create_project_from_action', rpcContract.createProjectFromAction.input,
-    `When explicitly requested, create a project in the action's Area and remove the original action after verifying project creation. ${versionedTarget} Supply the intended project name. Omit operationId to generate a UUIDv7. If the reply is lost, list the actions and projects before retrying.`, actions.convertToProject);
+  const convert = 'gtd_create_project_from_action';
+  answerTool(guarded, { name: convert, parameters: rpcContract.createProjectFromAction.input,
+    description: `When explicitly requested, create a project in the action's Area and remove the original action after verifying project creation. ${versionedTarget} Supply the intended project name. Omit operationId to generate a UUIDv7. If the reply is lost, list the actions and projects before retrying.` },
+    (input, context) => suggestions.trackCreation(context, convert, input.source, onCreated => actions.convertToProject(input, context.signal, onCreated)),
+    plainText('Action workflow did not complete. Check the current state before retrying.'));
   registerActionWorkflow('gtd_restore_converted_action', rpcContract.undoActionProjectRemoval.input,
     'When explicitly requested, restore an action removed by conversion using its returned, short-lived undo token. Restoring the action keeps the new project. Omit operationId to generate a UUIDv7. If the reply is lost, list the actions before retrying.', actions.restoreConverted,
     // The undo windows live in this run of GTD only: refused while it stops, the undo cannot be made afterwards.

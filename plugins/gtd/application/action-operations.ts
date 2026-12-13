@@ -104,7 +104,8 @@ export function actionOperations<C extends ActionChangeInput>(ports: ActionPorts
       }
     },
     /** Make an Action a Project and remove it from its list, with a 60-second undo. */
-    convertToProject: (input: Target & { line: number; version: string; name: string; operationId?: string }, signal: AbortSignal) =>
+    convertToProject: (input: Target & { line: number; version: string; name: string; operationId?: string }, signal: AbortSignal,
+      onCreated?: (id: string) => void) =>
       withWrite(async () => {
         try {
           if (!ports.imported(input.kind)) return { state: 'blocked' } as const;
@@ -117,8 +118,10 @@ export function actionOperations<C extends ActionChangeInput>(ports: ActionPorts
           if (prepared.state !== 'ready') return { state: prepared.state };
           const listed = ports.text.list(view.text);
           const index = listed.findIndex(action => action.line === input.line);
+          let fresh = false;
           const outcome = ports.convert({ requestId: input.operationId ?? ports.newOperationId(),
-            ...(input.kind === 'project' ? { projectId: ownerId } : { areaId: ownerId }), actionId: view.ids[index], title: input.name });
+            ...(input.kind === 'project' ? { projectId: ownerId } : { areaId: ownerId }), actionId: view.ids[index], title: input.name },
+            () => { fresh = true; });
           if (outcome.state === 'exists') return { state: 'exists' } as const;
           if (outcome.state !== 'applied' && outcome.state !== 'unchanged') return { state: 'blocked' } as const;
           const undoToken = ports.newToken();
@@ -127,6 +130,7 @@ export function actionOperations<C extends ActionChangeInput>(ports: ActionPorts
           removals.set(undoToken, { target: { kind: input.kind, source: input.source, id: ownerId },
             text: listed[index].text, expiresAt: ports.now() + 60_000 });
           if (outcome.state === 'applied') await ports.prefixEmoji(outcome.project.id, signal);
+          if (fresh) onCreated?.(outcome.project.id);
           return { state: 'converted', id: outcome.project.id, undoToken } as const;
         } catch (error) {
           ports.diagnose('action_project_create', safeError(error, signal).code);

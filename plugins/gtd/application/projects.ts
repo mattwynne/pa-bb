@@ -40,16 +40,21 @@ export type ProjectRules = { title(title: string): boolean; date(date: string): 
 
 export function projectCommands(store: ProjectStore, actions: ProjectActions, rules: ProjectRules, newId: () => string,
   committed: (projectId: string) => void = () => {}) {
-  function run(requestId: string, fingerprint: unknown[], apply: () => ProjectOutcome) {
+  function run(requestId: string, fingerprint: unknown[], apply: () => ProjectOutcome, onCreated?: () => void) {
     const key = JSON.stringify(fingerprint);
+    let fresh = false;
     const outcome = store.transaction(() => {
       const prior = store.request(requestId);
       if (prior) return prior.fingerprint === key ? prior.outcome : { state: 'conflict' } as const;
       const result = apply();
       store.recordRequest(requestId, key, result);
+      fresh = true;
       return result;
     });
-    if (outcome.state === 'applied') committed(outcome.project.id);
+    if (outcome.state === 'applied') {
+      committed(outcome.project.id);
+      if (fresh) onCreated?.();
+    }
     return outcome;
   }
   function titleProblem(title: string, except?: string): ProjectOutcome | undefined {
@@ -84,14 +89,14 @@ export function projectCommands(store: ProjectStore, actions: ProjectActions, ru
   const validAreas = (areaIds: readonly string[]) => areaIds.length <= 8 && areaIds.every(id => !!id);
 
   return {
-    create({ requestId, title, areaIds = [] }: { requestId: string; title: string; areaIds?: string[] }) {
+    create({ requestId, title, areaIds = [] }: { requestId: string; title: string; areaIds?: string[] }, onCreated?: () => void) {
       const name = title.trim();
       return run(requestId, ['create', name, areaIds], () =>
-        validAreas(areaIds) ? insert(requestId, 'create', name, areas(areaIds)) : { state: 'invalid' });
+        validAreas(areaIds) ? insert(requestId, 'create', name, areas(areaIds)) : { state: 'invalid' }, onCreated);
     },
     /** Create a Project from an open Project Action, in the same Areas, and remove the Action. */
     convertAction({ requestId, projectId, areaId, actionId, title }: { requestId: string; projectId?: string; areaId?: string;
-      actionId: string; title?: string }) {
+      actionId: string; title?: string }, onCreated?: () => void) {
       try {
         return run(requestId, areaId ? ['convert_area', areaId, actionId, title] : ['convert', projectId, actionId, title], () => {
           // An Area's Action becomes a Project in that Area; a Project's, a Project in the same Areas.
@@ -103,7 +108,7 @@ export function projectCommands(store: ProjectStore, actions: ProjectActions, ru
           // Keep the Action when the new Project cannot be created.
           if (outcome.state !== 'applied') throw new ConversionRefused(outcome);
           return outcome;
-        });
+        }, onCreated);
       } catch (error) {
         if (error instanceof ConversionRefused) return error.outcome;
         throw error;

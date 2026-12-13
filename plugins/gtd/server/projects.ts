@@ -11,8 +11,9 @@ import { createLocalProjectInput, createProjectNoteInput, reference } from '../c
 import { areaListInput, areaPageSchema, listInput, pageSchema, refusedWhileStopping, safeError, shuttingDown } from '../core/model.ts';
 import type { Gtd } from './compose.ts';
 import { answerTool, plainText, safeRefusal, ToolRefusal, type Handlers } from './answers.ts';
+import type { TrackProjectCreation } from '../core/thread-suggestions.ts';
 
-export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
+export function projectSurface(guarded: BbPluginApi, gtd: Gtd, trackCreation: TrackProjectCreation) {
   const { settings, writes, diagnose, catalog, areaCatalog, listings, ready, localArea, projects, areaCmds, configured, invalidate, schedule, imports, projectList, areas, dependencies, reactivationClock } = gtd;
   const ports: ProjectPorts = { catalog, projects, areaCommands: areaCmds, area: localArea, areasReady: ready.areas, noteTitle, writes,
     async childAreas() {
@@ -117,22 +118,25 @@ export function projectSurface(guarded: BbPluginApi, gtd: Gtd) {
   const sameOperation = (operationId: string) => `Try again once GTD is running, with the same operation ID ${operationId}.`;
   const notRenamed = ['the Project was not renamed', 'List the project again once GTD is running before any repeat.'] as const;
   /** The create tools answer the operation ID they used, generating one when the caller gives none. */
-  const created = async (operationId: string | undefined, create: (operationId: string) => Promise<object>) => {
+  const created = async <T extends object>(operationId: string | undefined, create: (operationId: string) => Promise<T>) => {
     const id = operationId ?? noteOperationId();
     return { ...await unlessStopping(() => create(id), 'no Project was created', sameOperation(id)), operationId: id };
   };
-  answerTool(guarded, { name: 'gtd_create_project_in_area',
+  const createInArea = 'gtd_create_project_in_area', create = 'gtd_create_project', createNote = 'gtd_create_project_note';
+  answerTool(guarded, { name: createInArea,
     parameters: createLocalProjectInput.omit({ areaId: true }).extend({ id: reference.shape.id, operationId: z.uuidv7().optional() }),
     description: 'On request, create a project with the given name in one exact Area from GTD inventory. Use the Area source and ID. If local delivery is uncertain, check the same operation before trying again.' },
-    (input, context) => created(input.operationId, operationId => operations.create({ ...input, areaId: input.id, operationId }, context.signal)));
-  answerTool(guarded, { name: 'gtd_create_project', parameters: createLocalProjectInput.omit({ areaId: true }).extend({ operationId: z.uuidv7().optional() }),
+    (input, context) => trackCreation(context, createInArea, input.source, onCreated => created(input.operationId, operationId =>
+      operations.create({ ...input, areaId: input.id, operationId }, context.signal, onCreated))));
+  answerTool(guarded, { name: create, parameters: createLocalProjectInput.omit({ areaId: true }).extend({ operationId: z.uuidv7().optional() }),
     description: 'On request, create an active unassigned Project in the local GTD catalog. Use the exact source from gtd_list_projects. Retain the operation ID for an identical retry. The Project is ready for tasks in GTD.' },
-    (input, context) => created(input.operationId, operationId => operations.create({ ...input, operationId }, context.signal)));
+    (input, context) => trackCreation(context, create, input.source, onCreated => created(input.operationId, operationId =>
+      operations.create({ ...input, operationId }, context.signal, onCreated))));
   answerTool(guarded, {
-    name: 'gtd_create_project_note', parameters: createProjectNoteInput,
+    name: createNote, parameters: createProjectNoteInput,
     description: 'When requested, create a GTD project landing note via Obsidian and automatically prefix its title with an emoji after a confirmed save. Supply the configured vault source, proposed project path, initial Markdown and fresh save UUID. Return the final project ID. Inspect the save or move receipt after uncertainty.' },
-    (input, context) => unlessStopping(() => operations.createFromNote(input, context.signal), 'no Project was created from the note',
-      sameOperation(input.operationId)));
+    (input, context) => trackCreation(context, createNote, input.source, onCreated => unlessStopping(
+      () => operations.createFromNote(input, context.signal, onCreated), 'no Project was created from the note', sameOperation(input.operationId))));
   answerTool(guarded, {
     name: 'gtd_prefix_project_emoji', parameters: reference,
     description: 'On request, prefix one GTD project title with one model-selected emoji via the supported project rename. Use the exact source and ID from GTD inventory. Already-prefixed titles are skipped. On uncertainty list the project again before any repeat.' },

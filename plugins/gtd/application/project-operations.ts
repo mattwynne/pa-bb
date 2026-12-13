@@ -57,12 +57,14 @@ export function projectOperations(ports: ProjectPorts) {
     }
   }
   /** Create a Project in GTD's catalog, optionally with the body for its first note and the path its caller asked for. */
-  async function createInCatalog(input: { requestId: string; title: string; areaIds: string[]; body?: string; path?: string }, signal: AbortSignal) {
+  async function createInCatalog(input: { requestId: string; title: string; areaIds: string[]; body?: string; path?: string },
+    signal: AbortSignal, onCreated?: (id: string) => void) {
     signal.throwIfAborted();
+    let fresh = false;
     const outcome = catalog.store.transaction(() => {
       // A path that already refers to another Project is in use, unless this is a retry of the same request.
       if (input.path && catalog.aliasOwner(input.path) && !catalog.store.request(input.requestId)) return { state: 'exists' } as const;
-      const result = projects.create(input);
+      const result = projects.create(input, () => { fresh = true; });
       if (result.state !== 'applied' && result.state !== 'unchanged') return result;
       if (result.state === 'applied' && input.body !== undefined) catalog.setBody(result.project.id, input.body);
       // The requested path stays a reference to the new Project, as Inbox Zero's proposed path does.
@@ -72,6 +74,7 @@ export function projectOperations(ports: ProjectPorts) {
     if (outcome.state === 'exists') return { state: 'exists' } as const;
     if (outcome.state !== 'applied' && outcome.state !== 'unchanged') return { state: 'blocked' } as const;
     if (outcome.state === 'applied') await prefixEmoji(outcome.project.id, signal);
+    if (fresh) onCreated?.(outcome.project.id);
     return { state: 'created' as const, id: outcome.project.id };
   }
   const creating = (signal: AbortSignal, create: () => Promise<{ state: 'created'; id: string } | { state: 'exists' | 'blocked' }>) =>
@@ -140,20 +143,20 @@ export function projectOperations(ports: ProjectPorts) {
       return { state: 'prefixed' as const, results };
     },
     /** Create an active Project, in one Area or none. */
-    create: (input: { source: string; areaId?: string; name: string; operationId: string }, signal: AbortSignal) =>
+    create: (input: { source: string; areaId?: string; name: string; operationId: string }, signal: AbortSignal, onCreated?: (id: string) => void) =>
       // Before the import there is nowhere to create it: refuse at once rather than wait for write admission.
       !catalog.scope() ? Promise.resolve({ state: 'blocked' } as const) : creating(signal, async () => {
       const local = catalog.scope();
       if (!local || input.source !== local.source) return { state: 'blocked' } as const;
       const area = input.areaId ? ports.area({ source: input.source, id: input.areaId }) : undefined;
       if (input.areaId && (!ports.areasReady() || !area)) return { state: 'blocked' } as const;
-      return createInCatalog({ requestId: input.operationId, title: input.name, areaIds: area ? [area.area.id] : [] }, signal);
+      return createInCatalog({ requestId: input.operationId, title: input.name, areaIds: area ? [area.area.id] : [] }, signal, onCreated);
     }),
     /** Create a Project from the note its caller proposes: the note's name, body and path. */
-    createFromNote: (input: Ref & { text: string; operationId: string }, signal: AbortSignal) => creating(signal, async () => {
+    createFromNote: (input: Ref & { text: string; operationId: string }, signal: AbortSignal, onCreated?: (id: string) => void) => creating(signal, async () => {
       const title = ports.noteTitle(input.id);
       if (input.source !== catalog.scope()?.source || title === undefined) return { state: 'blocked' } as const;
-      return createInCatalog({ requestId: input.operationId, title, areaIds: [], body: input.text, path: input.id }, signal);
+      return createInCatalog({ requestId: input.operationId, title, areaIds: [], body: input.text, path: input.id }, signal, onCreated);
     }),
     /**
      * Rename, file or change the status of a Project, recording who changed a status (`route`). When it is Done, archive
