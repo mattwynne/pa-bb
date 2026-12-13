@@ -74,6 +74,7 @@ export const classification: Record<string, Entry> = {
   'rpc:createProject': changes(fx => ({ source: fx.source, name: 'Offline project', operationId: randomUUID() })),
   'rpc:associate': needs('bb', THREAD, fx => ({ threadId: thread, project: project(fx) })),
   'rpc:readThreadLinks': needs('bb', THREAD, () => ({ threadIds: [thread] })),
+  'rpc:readReviewReferences': shows(fx => ({ rows: [{ threadId: thread, project: project(fx), area: area(fx) }] })),
   'rpc:readLinkedThreads': shows(fx => ({ kind: 'project', ...project(fx) })),
   'rpc:readThreadSuggestion': needs('bb', 'reads the thread to suggest a Project', () => ({ threadId: thread })),
   'rpc:decideThreadSuggestion': needs('bb', THREAD, fx => ({ threadId: thread, target: { kind: 'project', ...project(fx) }, decision: 'dismiss' })),
