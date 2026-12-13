@@ -14,7 +14,7 @@ import { promisify } from 'node:util';
 import { renderedHistory } from './rendered-history.mjs';
 import { renderedHistoryLoading } from './rendered-history-loading.mjs';
 import { renderedHistoryTouch } from './rendered-history-touch.mjs';
-import { reviewAdvice, reviewViewportAndReturn, reviewQueue } from './rendered-review-interactions.mjs';
+import { boardContainment, reviewAdvice, reviewViewportAndReturn, reviewQueue } from './rendered-review-interactions.mjs';
 import { venue } from './plan-fixture.mjs';
 
 const script = fileURLToPath(import.meta.url);
@@ -650,6 +650,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await currentCard.getByText('Venue layout.pdf', { exact: true }).waitFor();
     await page.screenshot({ path: join(artifacts, 'read-email-narrow.png') });
     const readySession = await board();
+    await boardContainment({ browser, url: page.url(), session: readySession, artifacts });
     await reviewViewportAndReturn({ page, modal, session: readySession, artifacts });
     await reviewQueue({ browser, url: page.url(), session: readySession, artifacts });
     await page.setViewportSize({ width: 1280, height: 960 });

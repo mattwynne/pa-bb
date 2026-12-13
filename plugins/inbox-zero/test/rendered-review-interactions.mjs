@@ -1,6 +1,118 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 
+export async function boardContainment({ browser, url, session, artifacts }) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 880 } });
+  page.setDefaultTimeout(12000);
+  try {
+    const template = session.conversations.find(row => row.conversationId === 'Tvenue');
+    const token = 'LongSyntheticIdentifier'.repeat(7);
+    const subject = 'Synthetic venue dossier ' + token;
+    const step = 'Check ' + token + ' before filing the paperwork.';
+    const gtd = {
+      areas: [
+        { title: 'Synthetic workshop area ' + token, href: '/plugins/gtd/areas/area_fixture' },
+        { title: 'Synthetic facilities area ' + token, href: '/plugins/gtd/areas/area_facilities' },
+        { title: 'Synthetic planning area ' + token, href: '/plugins/gtd/areas/area_planning' },
+      ],
+      project: { title: 'Synthetic venue project ' + token, href: '/plugins/gtd/projects/project_fixture' },
+    };
+    const moreAreas = Array.from({ length: 6 }, (_, i) =>
+      ({ title: `Synthetic area ${i + 4} ${token}`, href: `/plugins/gtd/areas/area_fixture_${i + 4}` }));
+    const stages = [['up_next', 'found'], ['preparing', 'preparing'], ['now', 'ready'], ['applying', 'applying'], ['done', 'done']];
+    const conversations = stages.map(([lane, status]) => ({
+      ...template, conversationId: 'Tlong-' + lane, lane, status, subject,
+      gtd: lane === 'preparing' ? { ...gtd, areas: [...gtd.areas, ...moreAreas] } : gtd,
+      mail: { ...template.mail, sender: 'coordinator'.repeat(5) + '@workshopnotifications.example' },
+      card: lane === 'now' ? { ...template.card,
+        plan: { ...template.card.plan, todos: [{ content: step, status: 'pending' }] } } : undefined,
+      planChange: lane === 'applying' ? { approved: [step], current: ['Recheck ' + token] } : undefined,
+    }));
+    await page.route(/\/rpc\/deck(?:Read|Select)$/, route => route.fulfill({
+      json: { ok: true, result: { revision: 1000, session: { ...session, conversations } } },
+    }));
+    await page.goto(new URL('.', url).href);
+    await page.getByRole('button', { name: session.folder, exact: true }).click();
+    const board = page.getByRole('region', { name: 'Review board' });
+    const ready = board.locator('.deck-ready-card');
+    await ready.waitFor();
+    for (const width of [390, 800, 1440]) {
+      await page.setViewportSize({ width, height: 880 });
+      await ready.waitFor();
+      const layout = await board.evaluate(node => {
+        const lanes = [...node.querySelectorAll('.deck-lane')];
+        const deck = node.closest('.deck');
+        const ready = node.querySelector('.deck-ready-card');
+        const preview = ready.querySelector('.deck-plan-preview');
+        const wraps = element => {
+          const text = document.createRange();
+          text.selectNodeContents(element);
+          return text.getClientRects().length > 1;
+        };
+        const overflow = [];
+        const within = (inner, outer) => inner.left >= outer.left - 1 && inner.right <= outer.right + 1 &&
+          inner.top >= outer.top - 1 && inner.bottom <= outer.bottom + 1;
+        for (const lane of lanes) {
+          const laneBounds = lane.getBoundingClientRect();
+          for (const card of lane.querySelectorAll('.deck-results > li')) {
+            const bounds = card.getBoundingClientRect();
+            if (!within(bounds, laneBounds)) overflow.push([lane.dataset.stage, 'card',
+              { width: bounds.width, height: bounds.height }, { width: laneBounds.width, height: laneBounds.height }]);
+            for (const child of card.querySelectorAll(':scope > *, .deck-row-title > *, .deck-row-title bdi, .deck-meta > *, ' +
+              '.gtd-composer-record > a, .deck-result-head > *, .deck-row-actions > *, .deck-plan-comparison > *, .deck-plan-steps li')) {
+              if (!child.getClientRects().length) continue;
+              const rect = child.getBoundingClientRect();
+              if (!within(rect, bounds)) overflow.push([lane.dataset.stage, child.tagName, child.className, rect.width, bounds.width]);
+            }
+          }
+        }
+        return {
+          order: lanes.map(lane => lane.dataset.stage), overflow,
+          boardOverflow: node.scrollWidth - node.clientWidth, pageOverflow: deck.scrollWidth - deck.clientWidth,
+          documentOverflow: document.documentElement.scrollWidth - innerWidth,
+          subjectWraps: wraps(ready.querySelector('.deck-row-title bdi')),
+          senderWraps: wraps(ready.querySelector('.deck-meta > bdi')),
+          previewOverflow: preview.scrollWidth - preview.clientWidth,
+        };
+      });
+      await ready.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: join(artifacts, `board-long-cards-${width}.png`) });
+      assert.deepEqual(layout.order, stages.map(([lane]) => lane));
+      assert.deepEqual(layout.overflow, [], `Card or content crosses its lane at ${width} CSS px`);
+      assert.ok(layout.subjectWraps && layout.senderWraps && layout.previewOverflow <= 1);
+      assert.ok(layout.pageOverflow <= 1 && layout.documentOverflow <= 1, `Page scrolls horizontally at ${width} CSS px`);
+      assert.equal(layout.boardOverflow > 1, width < 1440);
+      await board.evaluate(node => { node.scrollLeft = node.scrollWidth; });
+      await page.waitForFunction(() => {
+        const board = document.querySelector('.deck-board');
+        const bounds = board.getBoundingClientRect();
+        const last = board.querySelector('[data-stage=done].deck-lane').getBoundingClientRect();
+        return last.left >= bounds.left - 1 && last.right <= bounds.right + 1;
+      });
+    }
+
+    const link = ready.getByRole('link', { name: gtd.areas[1].title, exact: true });
+    assert.equal(await ready.getByRole('link').count(), 4);
+    assert.ok(await link.evaluate(node => node.clientWidth > 0 && node.scrollWidth > node.clientWidth &&
+      getComputedStyle(node).textOverflow === 'ellipsis'));
+    await link.click();
+    await page.waitForURL(url => url.pathname === gtd.areas[1].href);
+    await page.goBack();
+    await ready.waitFor();
+    const trigger = ready.getByRole('button', { name: subject, exact: true });
+    await link.focus();
+    await page.keyboard.press('Tab');
+    await ready.getByRole('link', { name: gtd.areas[2].title, exact: true }).and(page.locator(':focus-visible')).waitFor();
+    const preview = await ready.locator('.deck-plan-preview').boundingBox();
+    await page.mouse.click(preview.x + 8, preview.y + 8);
+    await page.getByRole('dialog').getByRole('heading', { name: subject, exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await trigger.and(page.locator(':focus')).waitFor();
+  } finally {
+    await page.close();
+  }
+}
+
 export async function reviewAdvice({ page, modal, artifacts }) {
   const advice = modal.locator('.deck-advice');
   const surfaces = new Set();
