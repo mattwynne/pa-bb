@@ -247,8 +247,19 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
   const lookup = (session: Session, id: string) => session.conversations.find(item => item.conversationId === id);
   const queue = (session: Session) => session.conversations.filter(isOpen);
-  const windowOf = (session: Session) => queue(session)
-    .filter(item => !session.permanent || item.status !== 'ready').slice(0, 1 + lookAhead);
+  function windowOf(session: Session) {
+    const open = queue(session);
+    const limit = 1 + lookAhead;
+    if (!session.permanent) return open.slice(0, limit);
+    // Existing cards occupy slots wherever they appear in the queue.
+    let available = limit - open.filter(item => item.status !== 'found').length;
+    return open.filter(item => {
+      if (item.status !== 'found') return true;
+      if (available <= 0) return false;
+      available--;
+      return true;
+    });
+  }
   function eligible(session: Session, item: Conversation) {
     if (item.coveredBy || item.status !== 'ready' || !item.selected) return false;
     if (session.permanent) return true;
@@ -1842,7 +1853,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (ports.cleanup && rules?.sessionId !== session.id) loadRules(session);
       else screenAhead(session);
       const window = windowOf(session);
-      const undecided = queue(session).find(item => !item.selected);
+      const undecided = window.find(item => !item.selected);
       for (const item of window) {
         if (item.status !== 'preparing' || item.prep !== 'pending' || pendingRecheck(item) || launches.has(item.conversationId)) continue;
         if (!item.selected && item !== undecided) continue;
