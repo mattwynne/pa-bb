@@ -307,6 +307,10 @@ export function noteEdits(ports: NoteEditPorts) {
   // A note GTD has seen in the Done folder once, and when: it marks the Project Done only on a later look, a minute on
   // (Plan 060). Kept in memory, so the first look after GTD starts never marks a Project Done.
   const doneSeen = new Map<string, { path: string; at: number }>();
+  function forgetDoneLook(id: string) {
+    // A move still in Done must be sent to the projector for a fresh first look once the duplicate is gone.
+    if (doneSeen.delete(id)) placed.delete(id);
+  }
   /**
    * A note listed under a name, or in a folder, GTD did not write or take in is sent to the projector, which decides on
    * the note itself. A note listed under GTD's own name, or in its own status's folder, never looked at before, is
@@ -320,7 +324,11 @@ export function noteEdits(ports: NoteEditPorts) {
     ports.transaction(() => {
       for (const [id, paths] of listed) {
         const project = ports.project(id);
-        if (!project || paths.length !== 1) continue;
+        if (!project) continue;
+        if (paths.length !== 1) {
+          if (paths.filter(path => place(path) !== null).length > 1) forgetDoneLook(id);
+          continue;
+        }
         let send = false;
         const name = noteName(paths[0]!), text = JSON.stringify(name), baseline = fields.get(id, 'name');
         if (text === baseline.note || text === baseline.held) named.delete(id);
@@ -416,6 +424,7 @@ export function noteEdits(ports: NoteEditPorts) {
     },
     /** The projector's side: which fields it may write, and the baseline once it has. */
     projection: {
+      forgetDoneLook,
       mark: () => fields.sequence(),
       /**
        * Of the fields the projector would change, those it may: a field the note still means as GTD last wrote or took

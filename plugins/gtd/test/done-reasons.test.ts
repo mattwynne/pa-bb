@@ -108,6 +108,39 @@ test('a Done from Obsidian leaves the seven-day list when he reopens the Project
   assert.deepEqual([(await w.inStep()).doneFromNotes, (await w.listed()).done, w.host.archived()], [[], undefined, ['thr_one']]);
 });
 
+test('a duplicate Project note restarts the wait before a move into Done can archive linked threads', async t => {
+  const w = await setup(t, [{ id: 'thr_one', linked: true }]);
+  const { notes } = w.installation;
+  const active = 'Projects/Active/Paint the fence.md';
+  const done = 'Projects/Done/Paint the fence.md';
+  const note = notes.get(active)!;
+  const state = async () => [(await w.listed()).status, w.host.archived()];
+
+  notes.delete(active);
+  notes.set(done, note);
+  await w.look();
+  assert.deepEqual(await state(), ['active', []], 'first look in Done');
+
+  notes.set(active, note);
+  w.clock.now = start + 60_000;
+  await w.look();
+  assert.deepEqual(await state(), ['active', []], 'duplicate at the second look');
+  w.clock.now = start + 120_000;
+  await w.look();
+  assert.deepEqual(await state(), ['active', []], 'duplicate still present after another minute');
+
+  notes.delete(active);
+  await w.look();
+  assert.deepEqual(await state(), ['active', []], 'first look after the duplicate disappeared');
+  w.clock.now = start + 179_999;
+  await w.look();
+  assert.deepEqual(await state(), ['active', []], 'the new minute has not elapsed');
+  w.clock.now = start + 180_000;
+  await w.look();
+  assert.deepEqual(await state(), ['done', ['thr_one']]);
+  assert.equal((await w.listed()).done.route, 'note');
+});
+
 test('a Project with no linked threads', async t => {
   const w = await setup(t);
   await w.drag();

@@ -142,11 +142,11 @@ One independent read-only review (Claude Code, Opus) of the diff, the code it to
 - **The skill's next sentence** still sends an agent to the page's **Archive linked threads** button, and says nothing of an unconfirmed archive or a thread missing from BB's open list. Left, as the skill's correction was to change only the one sentence; raised with the lead.
 - **A thread archived mid-turn** was described loosely: corrected to 30 to 40 seconds, a single stop request, terminals closed and environment retirement.
 - **What still protects him from an old copy:** the folder-renamed guard is not one, and the iCloud fresh-mirror case and plan 060's known gaps were missing. Corrected.
-- **A duplicate does not forget the first look:** left, under Found and left, since changing it would change when a move counts.
+- **A duplicate did not forget the first look:** left in Plan 076 and fixed in the follow-up below.
 - **A stored reopen memory** stays until the status is next written: unread, and now said so.
 
 ## Found and left
 
 - **The agent's tool still leaves other threads' running turns open,** not only its own thread and what its archive would reach. That is more than protecting the calling agent. Asked on 2026-12-12, the owner answered "I think all of the threads for the projects should get archived", and asked that GTD record why a Project was marked Done and tell him; both are the next slice's work. **12 December 2026:** done by [plan 077](077-gtd-an-agents-done-archives-running-threads-and-gtd-says-why.md).
-- **A look that finds two notes with the Project's ID does not forget the first look.** Done alone at one look, a duplicate at the next, the newer copy deleted: the look after that marks Done without a fresh minute alone in Done. This predates the plan; before, only a deliberate drag could reach it, and now a reopened Project can too. Changing it would change when a move into Done counts, which this plan does not.
+- **Fixed in a follow-up.** When the scheduled note listing or the projector finds two notes with the Project's ID, GTD forgets the first look in Done. After the duplicate disappears, the next qualifying look starts a fresh minute. GTD can mark the Project Done and archive its linked threads on a later qualifying look after that wait. The regression starts with one note in Done, keeps a duplicate through two looks, then checks the Project status and linked thread before and after the fresh minute.
 - Plan 075's list of what protects him from an old copy still says a note back in Done after a reopen is held; this plan replaces that line.

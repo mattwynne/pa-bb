@@ -412,7 +412,10 @@ export function obsidianProjection(vault: ProjectVault, layout: Layout, owners: 
       return parsed && parsed !== 'invalid';
     });
     const matches = projectNotes.filter(note => note.properties.id === project.id);
-    if (matches.length > 1) throw new ProjectionHold('duplicate_id');
+    if (matches.length > 1) {
+      edits?.forgetDoneLook(project.id);
+      throw new ProjectionHold('duplicate_id');
+    }
     let current = lastPath && notes.get(lastPath)?.properties.id === project.id ? lastPath : matches[0]?.path;
     // A projected note that cannot be found is held, never recreated beside a moved original.
     if (!current && lastPath) throw new ProjectionHold('note_missing');
