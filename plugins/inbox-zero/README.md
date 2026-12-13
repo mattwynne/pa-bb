@@ -17,6 +17,8 @@ A different mailbox starts a new review after active approved work settles. Reop
 
 Agents use `inbox_review_read` for plans, progress, attention and the two fingerprints for each ready plan. Use `inbox_review_approve` with the matching fingerprint and explicit owner consent. Board operations also have agent tools for choosing a mailbox, skipping, refreshing, opening a thread, rechecking, marking done and archiving a result.
 
+The [scam email reference](skills/inbox-zero/references/recognizing-scam-email.md) covers common impersonation patterns, how to check them independently, and when Review proposes Trash or asks for verification.
+
 ### Review history
 
 Use `inbox_review_history` without a session ID to discover sessions, and pass `nextBefore` as `before` for additional pages. With an exact `sessionId`, events are ordered and `nextAfter` continues the read. The history includes plan readiness, revisions, approval, changes after approval, progress, owner stops and archive outcomes. Older recorded row events remain readable. Use the email thread for details and treat missing historical events as gaps in coverage.
