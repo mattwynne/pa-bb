@@ -34,14 +34,16 @@ const chosenModel = 'synthetic-alternate';
 const revised = [venue[0], 'Add the deposit call and reply reminder to Spring workshop venue.', venue[2]];
 const argument = name => process.argv[process.argv.indexOf(name) + 1];
 
-async function waitFor(check, label) {
-  for (let attempt = 0; attempt < 150; attempt++) {
+async function waitFor(check, label, timeout = 30000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
     if (await check()) return;
     await delay(200);
   }
   assert.fail(label);
 }
-const waitForFile = path => waitFor(() => readFile(path).then(() => true, () => false), 'Missing synthetic release file');
+// Browser screenshots and provider-bridge startup can delay the harness on a busy host.
+const waitForFile = path => waitFor(() => readFile(path).then(() => true, () => false), 'Missing synthetic release file', 120000);
 
 async function tool(bridge, name, args) {
   const child = spawn(bridge.command, bridge.args, { env: { ...process.env,
@@ -741,6 +743,11 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await modal.waitFor({ state: 'hidden' });
     await panel.getByText(/1 of 3 steps complete/).waitFor();
     await screenshot('applying');
+    if (process.argv.includes('--interactions')) {
+      assert.deepEqual(errors, []);
+      console.log('Rendered Inbox Zero interactions passed. Screenshots: ' + artifacts);
+      return;
+    }
     await writeFile(drift, '');
     await panel.getByText('Plan changed since approval').waitFor();
     await panel.getByText(venue[1], { exact: true }).waitFor();
@@ -787,11 +794,11 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
     await screenshot('done');
 
-    if (!process.argv.includes('--interactions')) await checkConversationUpdate();
+    await checkConversationUpdate();
     assert.deepEqual(errors, []);
     const logs = await cli('plugin', 'logs', 'inbox-zero', '-n', '40');
     assert.match(logs, /stage=plan_drift reason=changed/);
-    if (!process.argv.includes('--interactions')) assert.match(logs, /stage=plan_requeue reason=new_mail/);
+    assert.match(logs, /stage=plan_requeue reason=new_mail/);
     assert.doesNotMatch(logs, /Sam Example|sam@example.com/);
     assert.match(logs, /stage=plan_read reason=unavailable/);
     assert.doesNotMatch(logs, /dana@example.com|Spring workshop venue|Can you confirm/);
