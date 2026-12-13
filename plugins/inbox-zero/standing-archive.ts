@@ -1,12 +1,13 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { mailId } from './deck-contract.ts';
+import { mailId, standingAction } from './deck-contract.ts';
 import { evidence } from './review-mail.ts';
 
 export const standingScope = z.strictObject({
   emailId: mailId, paths: z.array(z.string().min(1).max(512)).min(1).max(25),
 });
 export const standing = standingScope.extend({ operationId: z.uuid() });
+export type StandingMove = z.infer<typeof standing> & { action: z.infer<typeof standingAction> };
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const plan = z.object({
   accountId: mailId, emailId: mailId, mailboxIds: z.array(mailId).max(128),
@@ -14,7 +15,7 @@ const plan = z.object({
 });
 const outcome = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
 const receipt = z.object({
-  operationId: z.uuid(), plan, paths: standing.shape.paths,
+  operationId: z.uuid(), plan, paths: standing.shape.paths, action: standingAction.optional(),
   journal: z.object({ vaultId: z.string(), path: z.string() }).optional(),
   status: z.enum([...outcome.options, 'pending', 'queued', 'retained']),
 });
@@ -22,7 +23,7 @@ type Receipt = z.infer<typeof receipt>;
 type Mail = <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>, schema: T) => Promise<z.output<T>>;
 type Scope = z.infer<typeof standingScope>;
 
-export function standingArchive(db: ReturnType<BbPluginApi['storage']['database']>, mail: Mail,
+export function standingCleanup(db: ReturnType<BbPluginApi['storage']['database']>, mail: Mail,
   owns: (accountId: string, conversationId: string, emailId: string, mailboxIds?: string[]) => boolean, reviewMail = mail) {
   const query = db.prepare('SELECT body FROM standing_archive_v1 WHERE email_id = ?');
   const save = db.prepare('INSERT INTO standing_archive_v1 VALUES (?, ?) ON CONFLICT(email_id) DO UPDATE SET body = excluded.body');
@@ -45,11 +46,15 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
     save.run(prior.plan.emailId, JSON.stringify({ ...prior, status: 'pending' }));
     try {
       const { accountId, emailId, identity, mailboxIds, expectedMailboxIds, threadVersion } = prior.plan;
-      const status = await (prior.journal ? reviewMail : mail)('archive', {
+      const call = prior.journal ? reviewMail : mail;
+      const request = {
         accountId, emailId, identity, mailboxIds, removeMailboxIds: expectedMailboxIds, reconcile,
         ...(threadVersion ? { threadVersion } : {}),
-        archiveIfEmpty: prior.paths.length === 1 && prior.paths[0] === 'Inbox',
-      }, outcome);
+      };
+      // Existing pending receipts must verify the original Archive request.
+      const status = prior.action
+        ? await call('inboxZeroStandingMove', { ...request, action: prior.action }, outcome)
+        : await call('archive', { ...request, archiveIfEmpty: prior.paths.length === 1 && prior.paths[0] === 'Inbox' }, outcome);
       save.run(prior.plan.emailId, JSON.stringify({ ...prior, status }));
       return { status };
     } catch {
@@ -59,7 +64,7 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
   async function source(input: Scope, accountId?: string) {
     const result = await (accountId ? reviewMail : mail)('inboxZeroStandingSource',
       { emailId: input.emailId, paths: input.paths, ...(accountId ? { accountId } : {}) }, plan.extend({ conversationId: mailId }));
-    if (result.emailId !== input.emailId) throw new Error('Unexpected standing archive evidence');
+    if (result.emailId !== input.emailId) throw new Error('Unexpected standing cleanup evidence');
     return result;
   }
   async function readEvidence({ accountId, emailId, identity, mailboxIds, conversationId }: Awaited<ReturnType<typeof source>>) {
@@ -70,32 +75,34 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
       throw new Error('Standing cleanup evidence changed');
     return result;
   }
-  async function archive(input: z.infer<typeof standing>, review?: {
+  async function move(input: StandingMove, review?: {
     accountId: string; mailboxId: string; conversationId: string; identity: string; threadVersion: string; mailboxIds: string[];
     journal: { vaultId: string; path: string };
   }) {
     const prior = previous(input.emailId);
     if (prior) {
       if (prior.operationId !== input.operationId) return { status: 'already_claimed' };
-      if (JSON.stringify(prior.paths) !== JSON.stringify(input.paths)) return { status: 'scope_changed' };
+      if ((prior.action ?? 'archive') !== input.action || JSON.stringify(prior.paths) !== JSON.stringify(input.paths))
+        return { status: 'scope_changed' };
       if (review && (prior.plan.accountId !== review.accountId || prior.plan.expectedMailboxIds.length !== 1 ||
           prior.plan.expectedMailboxIds[0] !== review.mailboxId)) return { status: 'scope_changed' };
       if (prior.status === 'pending' || prior.status === 'uncertain') return dispatch(prior, true);
       if (prior.status !== 'queued') return { status: prior.status };
     }
     const { conversationId, ...observed } = await source(input, review?.accountId);
+    const affected = input.action === 'trash' ? observed.mailboxIds : observed.expectedMailboxIds;
     if (review) {
       if (observed.accountId !== review.accountId || conversationId !== review.conversationId ||
           observed.identity !== review.identity || observed.expectedMailboxIds.length !== 1 ||
           observed.expectedMailboxIds[0] !== review.mailboxId ||
           JSON.stringify(observed.mailboxIds) !== JSON.stringify(review.mailboxIds)) return { status: 'changed' };
-    } else if (owns(observed.accountId, conversationId, observed.emailId, observed.expectedMailboxIds)) return { status: 'review_owned' };
+    } else if (owns(observed.accountId, conversationId, observed.emailId, affected)) return { status: 'review_owned' };
     // A queued legacy receipt has not started. Check it against fresh evidence before dispatch.
     if (prior && JSON.stringify(prior.plan) !== JSON.stringify(observed)) return { status: 'changed' };
     let threadVersion = review?.threadVersion;
     if (!review) {
       const result = await readEvidence({ ...observed, conversationId });
-      if (owns(observed.accountId, conversationId, observed.emailId, observed.expectedMailboxIds)) return { status: 'review_owned' };
+      if (owns(observed.accountId, conversationId, observed.emailId, affected)) return { status: 'review_owned' };
       if (result.coverage.incomplete || result.coverage.total !== result.messages.length || result.messages.some(message => message.partial) ||
           result.messages.filter(message => message.id === observed.emailId).length !== 1) return { status: 'incomplete_body' };
       threadVersion = result.version;
@@ -103,7 +110,7 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
     return dispatch({ ...input, plan: { ...observed, threadVersion },
       ...(review ? { journal: review.journal } : {}), status: 'queued' }, false);
   }
-  return Object.assign(archive, {
+  return Object.assign(move, {
     async readEvidence(input: Scope) { return readEvidence(await source(input)); },
     async reviewReceipt(accountId: string, mailboxId: string, emailId: string) {
       const prior = previous(emailId, false);
@@ -111,7 +118,7 @@ export function standingArchive(db: ReturnType<BbPluginApi['storage']['database'
           prior.plan.expectedMailboxIds.length !== 1 || prior.plan.expectedMailboxIds[0] !== mailboxId) return;
       const { status } = prior.status === 'pending' || prior.status === 'uncertain'
         ? await dispatch(prior, true) : prior;
-      return { status, operationId: prior.operationId, journal: prior.journal };
+      return { status, action: prior.action ?? 'archive', operationId: prior.operationId, journal: prior.journal };
     },
   });
 }

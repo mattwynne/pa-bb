@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { standingArchive } from '../standing-archive.ts';
+import { standingCleanup } from '../standing-archive.ts';
 
 const plan = {
   accountId: 'synthetic', emailId: 'Msibling', mailboxIds: ['screener', 'inbox'], expectedMailboxIds: ['screener'],
@@ -13,7 +13,7 @@ const threadVersion = 'b'.repeat(64);
 const body = { ...plan, version: threadVersion, coverage: { total: 1, incomplete: false },
   messages: [{ id: plan.emailId, text: 'Synthetic original', url: 'https://app.fastmail.com/mail/Archive/Tfirst.Msibling',
     receivedAt: '2026-12-01T12:00:00Z', subject: 'Synthetic subject' }] };
-const input = { emailId: plan.emailId, paths: ['Screener'], operationId: randomUUID() };
+const input = { emailId: plan.emailId, paths: ['Screener'], operationId: randomUUID(), action: 'archive' };
 const createDb = () => {
   const db = new DatabaseSync(':memory:');
   db.exec('CREATE TABLE standing_archive_v1 (email_id TEXT PRIMARY KEY, body TEXT NOT NULL)');
@@ -30,24 +30,25 @@ test('standing cleanup yields for a sibling message and reconciles uncertainty w
       return schema.parse(candidate);
     }
     if (operation === 'inboxZeroEvidence') return schema.parse(body);
-    assert.equal(operation, 'archive');
+    assert.equal(operation, 'inboxZeroStandingMove');
     assert.deepEqual(value, { accountId: plan.accountId, emailId: plan.emailId, identity: plan.identity,
       mailboxIds: plan.mailboxIds, removeMailboxIds: plan.expectedMailboxIds, threadVersion,
-      archiveIfEmpty: false, reconcile: dispatches.length > 0 });
+      action: 'archive', reconcile: dispatches.length > 0 });
     dispatches.push(value);
     if (!value.reconcile) throw new Error('untrusted private provider content');
     return 'confirmed';
   };
   const owns = (account, conversation) => owned && account === plan.accountId && conversation === 'Tfirst';
   try {
-    const archive = standingArchive(db, mail, owns);
+    const archive = standingCleanup(db, mail, owns);
     assert.deepEqual(await archive(input), { status: 'review_owned' });
     assert.deepEqual(dispatches, []);
     owned = false;
     assert.deepEqual(await archive(input), { status: 'uncertain' });
-    const restarted = standingArchive(db, mail, owns);
+    const restarted = standingCleanup(db, mail, owns);
     assert.deepEqual(await restarted({ ...input, operationId: randomUUID() }), { status: 'already_claimed' });
     assert.deepEqual(await restarted({ ...input, paths: ['Inbox'] }), { status: 'scope_changed' });
+    assert.deepEqual(await restarted({ ...input, action: 'trash' }), { status: 'scope_changed' });
     assert.deepEqual(await restarted(input), { status: 'confirmed' });
     assert.deepEqual(await restarted(input), { status: 'confirmed' });
     assert.deepEqual(dispatches.map(row => row.reconcile), [false, true]);
@@ -59,7 +60,7 @@ test('standalone standing cleanup exposes an exact excerpt but withholds every p
   const excerpt = { ...body, messages: [{ ...body.messages[0], partial: true }], coverage: { total: 1, incomplete: true } };
   const calls = [];
   try {
-    const archive = standingArchive(db, async (method, _input, schema) => {
+    const archive = standingCleanup(db, async (method, _input, schema) => {
       calls.push(method);
       return schema.parse(method === 'inboxZeroStandingSource' ? candidate : excerpt);
     }, () => false);
@@ -79,7 +80,7 @@ test('pending standing cleanup receipts from the old Review store still reconcil
     } } },
   }));
   try {
-    const archive = standingArchive(db, async (operation, value) => {
+    const archive = standingCleanup(db, async (operation, value) => {
       assert.equal(operation, 'archive');
       assert.equal(value.reconcile, true);
       return 'confirmed';
@@ -100,18 +101,71 @@ test('startup binds the scope and evidence, then reconciles only its own durable
     return value.reconcile ? 'confirmed' : 'uncertain';
   };
   try {
-    const archive = standingArchive(db, mail, (_account, _conversation, _email, paths) => paths.includes('screener'));
+    const archive = standingCleanup(db, mail, (_account, _conversation, _email, paths) => paths.includes('screener'));
     assert.deepEqual(await archive(input), { status: 'review_owned' });
     assert.deepEqual(await archive(input, { ...review, mailboxId: 'inbox' }), { status: 'changed' });
     assert.deepEqual(await archive(input, { ...review, identity: 'c'.repeat(64) }), { status: 'changed' });
     assert.equal(calls.length, 0);
     assert.deepEqual(await archive(input, review), { status: 'uncertain' });
     assert.deepEqual(await archive({ ...input, operationId: randomUUID() }), { status: 'already_claimed' });
-    const restarted = standingArchive(db, mail, () => false);
+    const restarted = standingCleanup(db, mail, () => false);
     assert.equal(await restarted.reviewReceipt('synthetic', 'inbox', input.emailId), undefined);
     assert.deepEqual(await restarted.reviewReceipt('synthetic', 'screener', input.emailId),
-      { status: 'confirmed', operationId: input.operationId, journal });
+      { status: 'confirmed', action: 'archive', operationId: input.operationId, journal });
     assert.deepEqual(calls.map(({ reconcile, threadVersion: version }) => [reconcile, version]),
       [[false, threadVersion], [true, threadVersion]]);
+  } finally { db.close(); }
+});
+
+test('unattended archive dispatches a custom-only source for filing in system Archive', async () => {
+  const db = createDb();
+  const mailboxIds = ['screener'];
+  try {
+    const archive = standingCleanup(db, async (method, value, schema) => {
+      if (method === 'inboxZeroStandingSource') return schema.parse({ ...candidate, mailboxIds });
+      if (method === 'inboxZeroEvidence') return schema.parse({ ...body, mailboxIds });
+      assert.equal(method, 'inboxZeroStandingMove');
+      assert.deepEqual(value, { accountId: plan.accountId, emailId: plan.emailId, identity: plan.identity,
+        mailboxIds, removeMailboxIds: ['screener'], threadVersion, action: 'archive', reconcile: false });
+      return 'confirmed';
+    }, () => false);
+    assert.deepEqual(await archive(input), { status: 'confirmed' });
+  } finally { db.close(); }
+});
+
+test('standing Trash yields during discovery for any affected membership and reconciles with its original action', async () => {
+  const trash = { ...input, action: 'trash' };
+  const db = createDb();
+  let discoveringInbox = true;
+  let discoveryStartsDuringRead = false;
+  const dispatches = [];
+  const mail = async (method, value, schema) => {
+    if (method === 'inboxZeroStandingSource') return schema.parse(candidate);
+    if (method === 'inboxZeroEvidence') {
+      if (discoveryStartsDuringRead) discoveringInbox = true;
+      return schema.parse(body);
+    }
+    assert.equal(method, 'inboxZeroStandingMove');
+    assert.equal(value.action, 'trash');
+    dispatches.push(value.reconcile);
+    return value.reconcile ? 'confirmed' : 'uncertain';
+  };
+  const owns = (_account, _conversation, _email, mailboxIds) => discoveringInbox && mailboxIds.includes('inbox');
+  try {
+    const move = standingCleanup(db, mail, owns);
+    assert.deepEqual(await move(trash), { status: 'review_owned' });
+    discoveringInbox = false;
+    discoveryStartsDuringRead = true;
+    assert.deepEqual(await move(trash), { status: 'review_owned' });
+    assert.deepEqual(dispatches, []);
+
+    discoveringInbox = false;
+    discoveryStartsDuringRead = false;
+    assert.deepEqual(await move(trash), { status: 'uncertain' });
+    const restarted = standingCleanup(db, mail, () => true);
+    assert.deepEqual(await restarted(input), { status: 'scope_changed' });
+    assert.deepEqual(await restarted(trash), { status: 'confirmed' });
+    assert.deepEqual(await restarted(trash), { status: 'confirmed' });
+    assert.deepEqual(dispatches, [false, true]);
   } finally { db.close(); }
 });

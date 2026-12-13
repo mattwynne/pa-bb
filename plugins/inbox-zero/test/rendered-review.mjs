@@ -23,6 +23,8 @@ const subject = 'Spring workshop venue';
 const otherSubject = 'March venue newsletter';
 const movedSubject = 'Venue deposit receipt';
 const repliedSubject = 'Workshop catering update';
+const standingSubjects = { archive: 'Workshop digest', trash: 'Unsolicited promotion' };
+const standingRules = { archive: 'Workshop digests', trash: 'Promotions' };
 const revised = [venue[0], 'Add the deposit call and reply reminder to Spring workshop venue.', venue[2]];
 const argument = name => process.argv[process.argv.indexOf(name) + 1];
 
@@ -90,8 +92,16 @@ async function agent() {
         const prompt = params.prompt.map(block => block.text ?? '').join('\n');
         const assignment = /^Review assignment \(data\): (.+)$/m.exec(prompt);
         const approved = /^Approved plan \(data\): (.+)$/m.exec(prompt);
+        const screening = /^Call inbox_review_screen with requestId ([0-9a-f-]+)/m.exec(prompt);
         let text = 'Synthetic review ready.';
-        if (assignment) {
+        if (screening) {
+          const data = JSON.parse(/^Evidence \(data\): (.+)$/m.exec(prompt)[1]);
+          await json(bridge, 'inbox_review_screen', { requestId: screening[1], decisions: data.candidates.map(({ row, applicableRuleIds }) => {
+            assert.equal(applicableRuleIds.length, 1);
+            const rule = data.rules.find(rule => rule.id === applicableRuleIds[0]);
+            return { emailId: row.emailId, kind: rule.action, ruleId: rule.id };
+          }) });
+        } else if (assignment) {
           const { emailIds, refreshId, recheckKey } = JSON.parse(assignment[1]);
           const venueMail = emailIds.includes('Mvenue');
           await waitForFile(argument('--prepare'));
@@ -149,6 +159,7 @@ async function renderedReview() {
   const base = 'http://127.0.0.1:' + port;
   const home = join(root, 'home');
   const effects = join(root, 'effects.jsonl');
+  const journal = join(root, 'journal.md');
   const prepare = join(root, 'prepare');
   const drift = join(root, 'drift');
   const needsOwner = join(root, 'needs-owner');
@@ -179,20 +190,23 @@ async function renderedReview() {
     }));
     await writeFile(join(directory, 'server.js'), `
 import { z } from 'zod';
-import { appendFile } from 'node:fs/promises';
+import { appendFile, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const effect = operation => appendFile(${JSON.stringify(effects)}, JSON.stringify(operation) + '\\n');
 const accountId = ${JSON.stringify(accountId)};
-const rows = [{ emailId: 'Mvenue', conversationId: 'Tvenue', subject: ${JSON.stringify(subject)} },
+const rows = [...Object.entries(${JSON.stringify(standingSubjects)}).map(([action, subject]) =>
+    ({ emailId: 'M-' + action, conversationId: 'T-' + action, subject })),
+  { emailId: 'Mvenue', conversationId: 'Tvenue', subject: ${JSON.stringify(subject)} },
   { emailId: 'Mnews', conversationId: 'Tnews', subject: ${JSON.stringify(otherSubject)} },
   { emailId: 'Mmoved', conversationId: 'Tmoved', subject: ${JSON.stringify(movedSubject)} },
   { emailId: 'Mupdate', conversationId: 'Tupdate', subject: ${JSON.stringify(repliedSubject)} }];
 const sourceRow = id => rows.find(row => row.emailId === id);
 const archived = new Set();
+const trashed = new Set();
 // The owner moves the receipt out of the folder in Fastmail before Review archives it.
-const gone = id => archived.has(id) || id === 'Mmoved' && existsSync(${JSON.stringify(moved)});
+const gone = id => archived.has(id) || trashed.has(id) || id === 'Mmoved' && existsSync(${JSON.stringify(moved)});
 const applied = [];
 let drafted = false;
 // Someone else replies in the catering conversation after its plan is approved.
@@ -201,8 +215,10 @@ const members = id => drafted && id === 'Mvenue' ? [id, 'Mdraft'] :
 const time = '2026-03-01T17:00:00Z';
 const original = emailId => ({ id: emailId, subject: sourceRow(emailId)?.subject ?? 'Re: Venue', receivedAt: time,
   url: 'https://app.fastmail.com/mail/Archive/' + (sourceRow(emailId)?.conversationId ?? 'Tvenue') + '.' + emailId + '?u=12345678' });
-const source = ({ emailId }) => ({ accountId, emailId, mailboxIds: [archived.has(emailId) ? 'archive' : 'screener'],
+const source = ({ emailId }) => ({ accountId, emailId, mailboxIds: [trashed.has(emailId) ? 'trash' : archived.has(emailId) ? 'archive' : 'screener'],
   identity: hash(emailId), version: hash(members(emailId)) });
+const standingMetadata = ({ emailId }) => ({ sender: (emailId === 'M-trash' ? 'trash' : emailId === 'M-archive' ? 'archive' : 'regular') + '@example.test',
+  standingMetadata: { to: [], attachments: [] } });
 const handlers = {
   inboxZeroFolders: () => ({ accountId, folders: [{ id: 'screener', path: 'Screener', inbox: false }, { id: 'empty', path: 'Empty folder', inbox: false }] }),
   inboxZeroReviewPage: ({ mailboxId }) => {
@@ -217,6 +233,20 @@ const handlers = {
   readMailConversation: input => ({ ...source(input), conversationId: sourceRow(input.emailId).conversationId, memberIds: members(input.emailId) }),
   readMailEvidence: input => ({ ...source(input), messages: [{ ...original(input.emailId), text: 'Can you confirm 14 March?' }],
     coverage: { total: 1, incomplete: false }, sender: 'dana@example.com' }),
+  inboxZeroStandingMetadata: input => ({ ...source(input), ...standingMetadata(input) }),
+  inboxZeroEvidence: input => ({ ...handlers.readMailEvidence(input), ...standingMetadata(input) }),
+  inboxZeroStandingSource: input => ({ ...source(input), expectedMailboxIds: ['screener'],
+    conversationId: sourceRow(input.emailId).conversationId }),
+  inboxZeroStandingMove: async ({ emailId, action, identity, threadVersion, removeMailboxIds }) => {
+    const pending = await readFile(${JSON.stringify(journal)}, 'utf8');
+    if (!pending.includes('Fastmail message ' + String.fromCharCode(96) + emailId) ||
+      !pending.includes('execution pending · ' + action) || emailId !== 'M-' + action ||
+      identity !== hash(emailId) || threadVersion !== hash(members(emailId)) ||
+      removeMailboxIds.join() !== 'screener' || gone(emailId)) return 'changed';
+    (action === 'trash' ? trashed : archived).add(emailId);
+    await effect('standing-' + action);
+    return 'confirmed';
+  },
   inboxZeroOwnMessages: input => ({ own: drafted ? input.emailIds.filter(id => id === 'Mdraft') : [],
     others: input.emailIds.filter(id => id === 'Mupdate-reply').map(id => ({ id, sender: { email: 'sam@example.com', name: 'Sam Example' } })) }),
   syntheticVenueEffect: async ({ stage }) => {
@@ -239,6 +269,46 @@ export default bb => {
 };`);
     await cli('plugin', 'install', directory, '--yes', '--json');
   }
+  async function installObsidian() {
+    const directory = join(root, 'obsidian');
+    await mkdir(directory);
+    await symlink(join(pkg, 'node_modules'), join(directory, 'node_modules'));
+    await writeFile(journal, '# Synthetic journal\n');
+    await writeFile(join(directory, 'package.json'), JSON.stringify({ name: 'bb-plugin-obsidian', version: '0.0.1', type: 'module',
+      engines: { bb: '>=0.50.1', bbPluginSdk: '>=0.6.157 <1' },
+      bb: { name: 'Synthetic Obsidian', description: 'Standing rule fixture', branding: { icon: 'Notebook' }, server: './server.js' },
+    }));
+    await writeFile(join(directory, 'server.js'), `
+import { z } from 'zod';
+import { appendFile, readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+const hash = value => createHash('sha256').update(value).digest('hex');
+const journal = ${JSON.stringify(journal)};
+const name = '2026-03-01 Inbox Zero.md';
+const rules = Object.fromEntries(Object.entries(${JSON.stringify(standingRules)}).map(([action, title]) =>
+  ['Rules/' + title + '.md', { 'inbox-zero-rule': true, 'rule-id': action, mode: 'apply', action,
+    'match-from': action + '@example.test', 'match-mailboxes': ['Screener'] }]));
+const ruleText = '## When it matches\\nExact synthetic sender.\\n## What to do\\nApply the declared action.';
+const handlers = {
+  vaultLocations: () => ({ vaults: [{ id: 'synthetic', root: '', name: 'Test vault' }], incomplete: false }),
+  vaultInventory: () => ({ incomplete: false, folders: ['Rules'], notes: Object.entries(rules).map(([path, properties]) =>
+    ({ path, properties, malformed: false })) }),
+  listChildren: () => ({ incomplete: false, entries: [{ name, kind: 'markdown' }] }),
+  inboxZeroReadNote: async ({ path }) => path === 'Journal/' + name
+    ? readFile(journal, 'utf8').then(text => ({ text, hash: hash(text), properties: {}, headings: [] }))
+    : { text: ruleText, hash: hash(ruleText), properties: rules[path], headings: ['When it matches', 'What to do'].map(title =>
+      ({ title, depth: 2, start: ruleText.indexOf('## ' + title), end: 0 })) },
+  inboxZeroAppendDecision: async ({ operationId, expectedHash, text }) => {
+    if (hash(await readFile(journal, 'utf8')) !== expectedHash) return { operationId, outcome: 'not_saved' };
+    await appendFile(journal, text + '\\n');
+    return { operationId, outcome: 'saved_locally_pending_sync' };
+  },
+};
+export default bb => {
+  bb.rpc.register(Object.fromEntries(Object.keys(handlers).map(method => [method, { input: z.unknown(), output: z.unknown() }])), handlers);
+};`);
+    await cli('plugin', 'install', directory, '--yes', '--json');
+  }
   let browser;
   try {
     const server = start('server', 'server/dist/index.js');
@@ -249,6 +319,7 @@ export default bb => {
     start('daemon', 'dist/bb-app.js', 'host-daemon', 'join', '--server-url', base);
     await installFastmail();
     if (!historyOnly) {
+      await installObsidian();
       const target = join(root, 'checklist');
       await mkdir(target);
       for (const path of ['package.json', 'package-lock.json', 'dist', 'skills', 'server.ts', 'app.tsx', 'lib', 'components', 'tsconfig.json'])
@@ -263,6 +334,8 @@ export default bb => {
       await cp(join(pkg, path), join(inboxZero, path), { recursive: true });
     await symlink(join(pkg, 'node_modules'), join(inboxZero, 'node_modules'));
     await cli('plugin', 'install', inboxZero, '--yes', '--json');
+    if (!historyOnly) for (const [setting, value] of Object.entries({ vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' }))
+      await cli('plugin', 'config', 'inbox-zero', 'set', setting, value);
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
       args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner, '--requeued', requeued],
@@ -310,6 +383,23 @@ export default bb => {
     await screenshot('empty');
     await deck.getByLabel('Mailbox').selectOption('screener');
     await deck.getByRole('button', { name: 'Switch to Screener' }).click();
+    await deck.getByText(/1 auto-archived · 1 auto-trashed/).waitFor();
+    await tab('Done').click();
+    await panel.getByText('Archived by Workshop digests.', { exact: true }).waitFor();
+    await panel.getByText('Trashed by Promotions.', { exact: true }).waitFor();
+    const standing = await board();
+    assert.equal(standing.conversations.filter(row => row.result?.standingAction && !row.threadId).length, 2);
+    assert.match(await readFile(journal, 'utf8'), /trash result · confirmed/);
+    await screenshot('standing-results');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const dismiss = panel.getByRole('button', { name: 'Remove result for ' + standingSubjects.trash + ' from Done' });
+    await panel.getByRole('button', { name: 'Remove result for ' + standingSubjects.archive + ' from Done' }).focus();
+    await page.keyboard.press('Tab');
+    await dismiss.and(page.locator(':focus-visible')).waitFor();
+    await page.keyboard.press('Enter');
+    await panel.getByText('Trashed by Promotions.', { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal((await board()).cleanup.trashes[0].resultArchived, true);
+    await page.setViewportSize({ width: 1280, height: 960 });
     await tab('Preparing').click();
     await panel.getByText('Preparing plan').first().waitFor();
     await screenshot('preparing');
@@ -366,7 +456,8 @@ export default bb => {
     await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tvenue').status === 'done',
       'The venue plan did not reach Done');
     const actual = (await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(actual, ['project', 'action', 'draft', 'archive']);
+    assert.deepEqual(actual.filter(stage => stage.startsWith('standing-')).sort(), ['standing-archive', 'standing-trash']);
+    assert.deepEqual(actual.filter(stage => !stage.startsWith('standing-')), ['project', 'action', 'draft', 'archive']);
 
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
     await tab('Now').click();

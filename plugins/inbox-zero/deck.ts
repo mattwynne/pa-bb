@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
-import type { approval, automaticArchive, deckRpc, mailbox, OwnerAction, PlanReady, progress, recheck, refresh, skip, Todo, View } from './deck-contract.ts';
+import type { approval, automaticResult, deckRpc, mailbox, OwnerAction, PlanReady, progress, recheck, refresh, skip, Todo, View } from './deck-contract.ts';
+import { standingResultSentence } from './deck-contract.ts';
 import { approvedPrompt, preparePrompt } from './deck-prompts.ts';
 import { pageSize, relatedCandidates, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
-import type { CleanupTarget, startupCleanup } from './startup-cleanup.ts';
+import { isStandingAction, type CleanupTarget, type startupCleanup } from './startup-cleanup.ts';
 import type { MailSnapshot, MailTarget, reviewMail } from './review-mail.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 
@@ -44,8 +45,10 @@ type Conversation = {
   result?: Result; archiveThread?: true; notice?: string; detail?: string;
   chatArchive?: ArchiveOutcome | 'checking'; resultArchived?: true;
 };
-type CleanupArchive = z.infer<typeof automaticArchive> & { resultArchived?: true };
-type Cleanup = { archived: number; archives: CleanupArchive[]; ambiguous: number; blocked: number; uncertain: number; issue?: string };
+type CleanupResult = z.infer<typeof automaticResult> & { resultArchived?: true };
+type Cleanup = { archived: number; archives: CleanupResult[]; trashes?: CleanupResult[];
+  ambiguous: number; blocked: number; uncertain: number; issue?: string };
+export const cleanupResults = ({ archives, trashes }: Cleanup) => [...archives, ...(trashes ?? [])];
 type Next = { mailbox: Mailbox; folder: string; projectId: string; inbox: boolean };
 type Session = {
   version: 6; id: string; mailbox: Mailbox; folder: string; projectId: string; inbox: boolean;
@@ -290,6 +293,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       };
     });
     const { total, loadingError } = session.discovery;
+    const cleanupRows = (rows: CleanupResult[]) => rows.map(row => row.resultArchived ? row :
+      { ...row, archiveResultKey: cleanupResultKey(session.round, row.emailId) });
     return { revision, session: {
       id: session.id, mailbox: session.mailbox, folder: session.folder, phase: session.phase,
       ...(session.parentThreadId ? { parentThreadId: session.parentThreadId } : {}),
@@ -301,7 +306,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         moved: reviewable.filter(item => item.status === 'moved').length, complete: total !== null,
       },
       discovery: total !== null ? 'verified' : loadingError ? 'retrying' : 'loading',
-      activity, cleanup: session.cleanup,
+      activity, cleanup: { ...session.cleanup, archives: cleanupRows(session.cleanup.archives),
+        ...(session.cleanup.trashes ? { trashes: cleanupRows(session.cleanup.trashes) } : {}) },
       conversations,
     } };
   }
@@ -621,11 +627,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const archived = () => ({ outcome: 'archived' as const, view: view() });
     if (disposed || session.phase === 'switching') throw new DeckError('Review is changing. Open Done again.');
     if ('emailId' in input) {
-      const archive = session.cleanup.archives.find(row => row.emailId === input.emailId);
+      const archive = cleanupResults(session.cleanup).find(row => row.emailId === input.emailId);
       if (!archive || cleanupResultKey(session.round, archive.emailId) !== resultKey)
         throw new DeckError('This result changed. Open Done again.');
       if (!archive.resultArchived) update(state => {
-        state.session!.cleanup.archives.find(row => row.emailId === input.emailId)!.resultArchived = true;
+        cleanupResults(state.session!.cleanup).find(row => row.emailId === input.emailId)!.resultArchived = true;
       });
       return archived();
     }
@@ -857,24 +863,28 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         return;
       }
     }
-    if (ports.cleanup && (loaded?.rules.some(rule => rule.action === 'archive') || inspected.screened !== undefined)) {
+    if (ports.cleanup && (loaded?.rules.some(rule => isStandingAction(rule.action)) || inspected.screened !== undefined)) {
       const offset = inspected.screened ?? 0;
       const target = cleanupTarget(session, [inspected]);
       save((_current, live) => { live.screened = offset; });
       try {
-        await ports.cleanup.screen(target, loaded, signal, offset, (change, archived) => save((current, live) => {
+        await ports.cleanup.screen(target, loaded, signal, offset, (change, result) => save((current, live) => {
           const { cleanup } = current;
           cleanup.ambiguous += change.ambiguous ?? 0;
           cleanup.blocked += change.blocked ?? 0;
           cleanup.uncertain += change.uncertain ?? 0;
-          if (archived && live.emailIds.includes(archived.emailId)) {
-            applyMembership(live, live.emailIds.filter(id => id !== archived.emailId), false);
-            cleanup.archives.push(archived);
-            cleanup.archived++;
+          if (result && live.emailIds.includes(result.emailId)) {
+            applyMembership(live, live.emailIds.filter(id => id !== result.emailId), false);
+            const trashed = result.action === 'trash';
+            if (trashed) (cleanup.trashes ??= []).push(result);
+            else {
+              cleanup.archives.push(result);
+              cleanup.archived++;
+            }
             if (!live.emailIds.length) {
               live.status = 'done';
-              live.result = { status: 'done', automatic: archived.ruleTitle ?? 'Standing rule',
-                sentence: 'Archived by ' + (archived.ruleTitle ?? 'a standing rule') + '.' };
+              live.result = { status: 'done', automatic: result.ruleTitle ?? 'Standing rule', standingAction: result.action ?? 'archive',
+                sentence: standingResultSentence(result) };
             }
           }
           if (change.screened !== undefined) live.screened = change.screened;

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { planSteps, type DeckState } from './deck.ts';
+import { cleanupResults, planSteps, type DeckState } from './deck.ts';
 export const historyInput = z.strictObject({
   sessionId: z.uuid().optional(),
   after: z.number().int().nonnegative().optional(),
@@ -54,10 +54,11 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
       updateParent.run(session.parentThreadId, session.id);
     if (session.phase !== previous?.phase || session.round !== previous?.round)
       emit(session.id, 'phase', { state: session.phase });
-    const archivedCleanup = new Set(previous?.cleanup.archives.filter(row => row.resultArchived).map(row => row.emailId));
-    for (const row of session.cleanup.archives) {
+    const archivedCleanup = new Set(previous && cleanupResults(previous.cleanup).filter(row => row.resultArchived).map(row => row.emailId));
+    for (const row of cleanupResults(session.cleanup)) {
       if (row.resultArchived && !archivedCleanup.has(row.emailId))
-        emit(session.id, 'result_archived', { messageIds: [row.emailId], state: 'done', archiveState: 'confirmed' });
+        emit(session.id, 'result_archived', { messageIds: [row.emailId], state: 'done',
+          ...(row.action === 'trash' ? { operation: 'trash' } : { archiveState: 'confirmed' }) });
     }
     const prior = new Map(previous?.conversations.map(item => [item.conversationId, item]));
     for (const item of session.conversations) {

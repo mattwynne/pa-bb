@@ -3,9 +3,10 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { bodyUnavailable, mailId, type automaticArchive } from './deck-contract.ts';
+import { bodyUnavailable, mailId, standingAction, type automaticResult } from './deck-contract.ts';
 import type { Membership } from './folder-review.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
+import type { StandingMove } from './standing-archive.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const properties = z.record(z.string(), z.unknown());
@@ -20,7 +21,7 @@ const ruleProperties = z.object({
   'inbox-zero-rule': z.literal(true),
   'rule-id': z.string().max(128).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
   mode: z.enum(['preview', 'apply', 'disabled']),
-  action: z.enum(['archive', 'route', 'capture-gtd', 'file-pdf', 'create-xero-bill', 'unsubscribe']),
+  action: z.enum([...standingAction.options, 'route', 'capture-gtd', 'file-pdf', 'create-xero-bill', 'unsubscribe']),
   'match-mailboxes': z.array(z.string().min(1).max(512)).min(1).optional(),
   'match-from': z.email().optional(),
   'match-to': z.email().optional(),
@@ -43,20 +44,19 @@ type Rule = ReturnType<typeof parseRule>;
 export type CleanupConfig = { vaultId: string; rulesFolder: string; logFolder: string };
 export type CleanupCandidate = { row: Membership; evidence: Evidence; rules: Rule[] };
 export const screening = z.strictObject({ requestId: z.uuid(), decisions: z.array(z.discriminatedUnion('kind', [
-  z.strictObject({ emailId: mailId, kind: z.literal('archive'), ruleId: z.string().max(128) }),
+  z.strictObject({ emailId: mailId, kind: standingAction, ruleId: z.string().max(128) }),
   z.strictObject({ emailId: mailId, kind: z.enum(['retain', 'ambiguous', 'unavailable']) }),
 ])).max(5) });
 export type ScreenResult = z.infer<typeof screening>['decisions'];
-type AutomaticArchive = z.infer<typeof automaticArchive>;
-export type CleanupProgress = { stage: 'rules' | 'folder' | 'screening' | 'first_card' | 'done';
-  screened: number; total: number | null; archived: number; automaticArchives?: AutomaticArchive[];
-  ambiguous?: number; blocked: number; uncertain: number; issue?: string };
+type Action = z.infer<typeof standingAction>;
+type AutomaticResult = z.infer<typeof automaticResult> & { action: Action };
+export const isStandingAction = (action: Rule['action']): action is Action => action === 'archive' || action === 'trash';
 export type CleanupTarget = { sessionId: string; accountId: string; mailboxId: string; folder: string; inbox: boolean;
   projectId: string; rows: (Membership & { archived?: boolean })[] };
 type Rpc = <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>,
   schema: T, signal?: AbortSignal) => Promise<z.output<T>>;
 type Journal = { vaultId: string; path: string };
-type Apply = (target: CleanupTarget, candidate: CleanupCandidate, input: { emailId: string; paths: string[]; operationId: string }, journal: Journal) => Promise<{ status: string }>;
+type Apply = (target: CleanupTarget, candidate: CleanupCandidate, input: StandingMove, journal: Journal) => Promise<{ status: string }>;
 
 function parseRule(path: string, source: z.infer<typeof note>) {
   const filters = ruleProperties.parse(source.properties);
@@ -90,7 +90,7 @@ function logLine(emailId: string, operationId: string, detail: string) {
   return '- ' + new Date().toISOString() + ' · Fastmail message `' + emailId + '` · operation `' + operationId + '` · ' + detail;
 }
 
-function archiveReason(status: string) {
+function dispositionReason(status: string) {
   switch (status) {
     case 'already_logged': case 'already_claimed': case 'scope_changed': case 'changed':
     case 'uncertain': case 'skipped': case 'retryable': case 'permanent':
@@ -111,7 +111,7 @@ export function startupCleanup(ports: {
   screen: (target: CleanupTarget, config: CleanupConfig, candidates: CleanupCandidate[], signal: AbortSignal) => Promise<ScreenResult>;
   apply: Apply;
   recover: (target: CleanupTarget, emailId: string) => Promise<{
-    status: string; operationId: string; journal: Journal;
+    status: string; action: Action; operationId: string; journal: Journal;
   } | undefined>;
   serialize: <T>(work: () => Promise<T>) => Promise<T>;
   diagnose: Diagnose;
@@ -160,20 +160,21 @@ export function startupCleanup(ports: {
     throw new Error('Decision log save unconfirmed');
   }
 
-  async function logOutcome(address: Journal, emailId: string, operationId: string, status: string) {
+  async function logOutcome(address: Journal, emailId: string, operationId: string, action: Action, status: string) {
     try {
       const journal = await notes('inboxZeroReadNote', address, note);
       const entries = journal.text.split(/\r?\n/).filter(line => line.includes(operationId));
       if (!entries.some(line => line.includes('execution pending'))) throw new Error('Pending decision lost');
-      if (!entries.some(line => line.endsWith('archive result · ' + status)))
-        await append(address, journal.hash, logLine(emailId, operationId, 'archive result · ' + status));
+      const detail = action + ' result · ' + status;
+      if (!entries.some(line => line.endsWith(detail)))
+        await append(address, journal.hash, logLine(emailId, operationId, detail));
       return true;
     } catch {
       return false;
     }
   }
 
-  async function archive(target: CleanupTarget, config: CleanupConfig, candidate: CleanupCandidate, rule: Rule, signal: AbortSignal) {
+  async function apply(target: CleanupTarget, config: CleanupConfig, candidate: CleanupCandidate, rule: Rule, action: Action, signal: AbortSignal) {
     return ports.serialize(async () => {
       signal.throwIfAborted();
       const { emailId } = candidate.row;
@@ -204,7 +205,7 @@ export function startupCleanup(ports: {
       const operationId = randomUUID();
       const paths = [target.inbox ? 'Inbox' : target.folder];
       const pending = logLine(emailId, operationId,
-        'execution pending · archive · mailbox ' + JSON.stringify(paths[0]) + ' · rule ' + rule.id +
+        'execution pending · ' + action + ' · mailbox ' + JSON.stringify(paths[0]) + ' · rule ' + rule.id +
         ' (' + JSON.stringify(rule.path) + ') · clear interactive standing rule match · unsubscribe not attempted');
       try { await append(address, journal.hash, pending); }
       catch { throw new ReviewCheckError('log_pending', 'save_unconfirmed'); }
@@ -217,26 +218,26 @@ export function startupCleanup(ports: {
         if (!evidenceChanged && isDeepStrictEqual(freshRules?.config, config) &&
             isDeepStrictEqual(freshRules?.rules.filter(rule => applies(rule, fresh) !== false), candidate.rules)) {
           signal.throwIfAborted();
-          ({ status } = await reviewCheck('archive_apply', () => ports.apply(target, candidate, { emailId, paths, operationId }, address)));
+          ({ status } = await reviewCheck(action + '_apply', () => ports.apply(target, candidate, { emailId, paths, operationId, action }, address)));
         } else {
           status = 'changed';
-          failure = new ReviewCheckError('archive_recheck',
+          failure = new ReviewCheckError(action + '_recheck',
             evidenceChanged ? 'message_evidence_changed' : 'rule_configuration_changed');
         }
       } catch (error) {
-        failure = error instanceof ReviewCheckError ? error : new ReviewCheckError('archive_recheck', 'unavailable');
+        failure = error instanceof ReviewCheckError ? error : new ReviewCheckError(action + '_recheck', 'unavailable');
       }
-      return { status, failure, logFailed: !await logOutcome(address, emailId, operationId, status) };
+      return { status, failure, logFailed: !await logOutcome(address, emailId, operationId, action, status) };
     });
   }
 
   return { load, async screen(target: CleanupTarget, loaded: Awaited<ReturnType<typeof load>>, signal: AbortSignal,
-    offsetStart: number, report: (progress: { screened?: number; ambiguous?: number; blocked?: number; uncertain?: number }, archived?: AutomaticArchive) => void,
+    offsetStart: number, report: (progress: { screened?: number; ambiguous?: number; blocked?: number; uncertain?: number }, result?: AutomaticResult) => void,
     continueOnScreenError = false) {
     const rules = loaded?.rules ?? [];
     const hasFilters = rules.some(({ filters }) => filters['match-from'] || filters['match-to'] || filters['match-attachment-extension']);
     const applicable = (source: z.infer<typeof metadata>) => rules.map(rule => ({ rule, match: applies(rule, source) }));
-    const hasArchive = (matches: ReturnType<typeof applicable>) => matches.some(({ rule, match }) => rule.action === 'archive' && match !== false);
+    const hasAction = (matches: ReturnType<typeof applicable>) => matches.some(({ rule, match }) => isStandingAction(rule.action) && match !== false);
     const failure = (emailId: string, stage: string, reason: string, outcome: 'blocked' | 'uncertain' | 'ambiguous' = 'blocked') => {
       if (!signal.aborted) diagnose('review_cleanup_' + stage, reason, { sessionId: target.sessionId, emailId, outcome });
     };
@@ -249,15 +250,16 @@ export function startupCleanup(ports: {
       let uncertain = 0;
       const observed = await Promise.allSettled(batch.map(async row => {
         if (row.archived) return;
-        const prior = await reviewCheck('archive_recovery', () => ports.recover(target, row.emailId));
+        const prior = await reviewCheck('standing_recovery', () => ports.recover(target, row.emailId));
         if (prior) {
-          const logged = await ports.serialize(() => logOutcome(prior.journal, row.emailId, prior.operationId, prior.status));
+          const { action } = prior;
+          const logged = await ports.serialize(() => logOutcome(prior.journal, row.emailId, prior.operationId, action, prior.status));
           if (prior.status !== 'confirmed') {
             const isUncertain = !logged || prior.status === 'uncertain';
             if (isUncertain) uncertain++;
             else blocked++;
-            failure(row.emailId, logged ? 'archive_recovery' : 'log_outcome',
-              logged ? archiveReason(prior.status) : 'save_unconfirmed', isUncertain ? 'uncertain' : 'blocked');
+            failure(row.emailId, logged ? action + '_recovery' : 'log_outcome',
+              logged ? dispositionReason(prior.status) : 'save_unconfirmed', isUncertain ? 'uncertain' : 'blocked');
             return;
           }
           const membership = await reviewCheck('recovery_membership', () => mail('inboxZeroReviewMetadata', {
@@ -269,24 +271,24 @@ export function startupCleanup(ports: {
               membership.rows[0].conversationId === row.conversationId) {
             if (membership.rows[0].inFolder) throw new ReviewCheckError('recovery_membership', 'still_in_folder');
             if (!logged) failure(row.emailId, 'log_outcome', 'save_unconfirmed', 'uncertain');
-            report({ uncertain: Number(!logged) }, { emailId: row.emailId, subject: membership.rows[0].skim?.subject ?? '' });
+            report({ uncertain: Number(!logged) }, { emailId: row.emailId, subject: membership.rows[0].skim?.subject ?? '', action });
           } else throw new ReviewCheckError('recovery_membership', 'source_mismatch');
           return;
         }
-        if (!loaded || !rules.some(rule => rule.action === 'archive')) return;
+        if (!loaded || !rules.some(rule => isStandingAction(rule.action))) return;
         const { accountId } = target;
         const { emailId } = row;
         if (hasFilters) {
           const source = await reviewCheck('standing_metadata', () => mail('inboxZeroStandingMetadata', { accountId, emailId }, metadata, signal));
           checkScope('standing_metadata', target, emailId, source);
           const matches = applicable(source);
-          if (!hasArchive(matches)) return;
+          if (!hasAction(matches)) return;
           if (matches.some(entry => entry.match === null))
             throw new ReviewCheckError('rule_filters', 'metadata_incomplete');
         }
         const original = await read(target, emailId, signal, 'conversation_evidence');
         const matches = applicable(original);
-        if (!hasArchive(matches)) return;
+        if (!hasAction(matches)) return;
         if (matches.some(entry => entry.match === null))
           throw new ReviewCheckError('rule_filters', 'evidence_incomplete');
         return { row, evidence: original, rules: matches.filter(entry => entry.match).map(entry => entry.rule) };
@@ -316,7 +318,7 @@ export function startupCleanup(ports: {
         const { emailId } = candidate.row;
         const matches = decisions.filter(row => row.emailId === emailId);
         const decision = matches.length === 1 ? matches[0] : undefined;
-        if (decision?.kind !== 'archive') {
+        if (decision?.kind !== 'archive' && decision?.kind !== 'trash') {
           if (decision?.kind === 'ambiguous') {
             ambiguous++;
             failure(emailId, 'rule_result', 'ambiguous', 'ambiguous');
@@ -326,29 +328,30 @@ export function startupCleanup(ports: {
           }
           continue;
         }
-        const rule = candidate.rules.find(rule => rule.id === decision.ruleId && rule.action === 'archive');
+        const action = decision.kind;
+        const rule = candidate.rules.find(rule => rule.id === decision.ruleId && rule.action === action);
         if (!rule) {
           blocked++;
-          failure(emailId, 'rule_result', 'archive_rule_mismatch');
+          failure(emailId, 'rule_result', action + '_rule_mismatch');
           continue;
         }
         try {
-          const result = await archive(target, loaded!.config, candidate, rule, signal);
+          const result = await apply(target, loaded!.config, candidate, rule, action, signal);
           if (result.logFailed) failure(emailId, 'log_outcome', 'save_unconfirmed', 'uncertain');
-          else if (result.status !== 'confirmed') failure(emailId, result.failure?.stage ?? 'archive_apply',
-            result.failure?.reason ?? archiveReason(result.status), result.status === 'uncertain' ? 'uncertain' : 'blocked');
+          else if (result.status !== 'confirmed') failure(emailId, result.failure?.stage ?? action + '_apply',
+            result.failure?.reason ?? dispositionReason(result.status), result.status === 'uncertain' ? 'uncertain' : 'blocked');
           if (result.status === 'confirmed') {
             const message = candidate.evidence.messages.find(message => message.id === emailId)!;
             const ruleTitle = posix.basename(rule.path, '.md').trim().slice(0, 400);
             report({ uncertain: Number(result.logFailed) }, {
-              emailId, subject: message.subject.trim().slice(0, 400), ...(ruleTitle ? { ruleTitle } : {}),
+              emailId, action, subject: message.subject.trim().slice(0, 400), ...(ruleTitle ? { ruleTitle } : {}),
             });
           } else if (result.status === 'uncertain' || result.logFailed) uncertain++;
           else blocked++;
         } catch (error) {
           if (!signal.aborted) {
             blocked++;
-            failure(emailId, error instanceof ReviewCheckError ? error.stage : 'archive_apply',
+            failure(emailId, error instanceof ReviewCheckError ? error.stage : action + '_apply',
               error instanceof ReviewCheckError ? error.reason : 'unavailable');
           }
         }

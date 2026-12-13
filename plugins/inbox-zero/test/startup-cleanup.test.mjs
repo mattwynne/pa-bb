@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { startupCleanup } from '../startup-cleanup.ts';
+import { screening, startupCleanup } from '../startup-cleanup.ts';
 import { reviewDiagnostics } from '../review-diagnostics.ts';
 
 const rulePath = 'Rules/Pitches.md';
@@ -15,9 +15,12 @@ const rule = { text, hash, headings: ['When it matches', 'What to do'].map(title
   properties: { 'inbox-zero-rule': true, 'rule-id': 'pitches', mode: 'preview', action: 'archive', 'match-mailboxes': ['Inbox'],
     'match-to': 'owner@example.test', 'match-attachment-extension': 'pdf' } };
 
-function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', prior = '', malformed = false,
+function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', prior = '', malformed = false, custom = false,
+  action = 'archive', mode = 'preview',
   changed = false, recipients = [{ email: 'OWNER@example.test' }], attachments = [{ name: 'Pitch.PDF' }],
-  recovered, membership, mailboxes = ['inbox'], empty = false, partial = false, failure, decisions, outcomeSave = save } = {}) {
+  recovered, membership, mailboxes = [custom ? 'screener' : 'inbox'], empty = false, partial = false, failure, decisions, outcomeSave = save } = {}) {
+  const review = custom ? { ...target, mailboxId: 'screener', folder: 'Inbox/Screener', inbox: false } : target;
+  const ruleNote = { ...rule, properties: { ...rule.properties, action, mode, 'match-mailboxes': [review.folder] } };
   const events = [];
   const logs = [];
   let mailReads = 0;
@@ -26,9 +29,9 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
     config: async () => config,
     notes: async (method, input, schema) => {
       if (method === 'vaultInventory') return schema.parse({ folders: ['Rules'], incomplete: false,
-        notes: [{ path: rulePath, malformed, properties: rule.properties }] });
+        notes: [{ path: rulePath, malformed, properties: ruleNote.properties }] });
       if (method === 'listChildren') return schema.parse({ incomplete: false, entries: [{ name: '2026-12-04 Inbox Zero.md', kind: 'markdown' }] });
-      if (method === 'inboxZeroReadNote') return schema.parse(input.path === rulePath ? rule :
+      if (method === 'inboxZeroReadNote') return schema.parse(input.path === rulePath ? ruleNote :
         { text: journal, hash, properties: {}, headings: [] });
       if (method === 'noteEvidence') return schema.parse({ receipt: null });
       assert.equal(method, 'inboxZeroAppendDecision');
@@ -58,12 +61,14 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
       assert.equal(candidates[0].rules[0].id, 'pitches');
       events.push('screen');
       if (failure === 'screen') throw new Error('SYNTHETIC_PRIVATE_SCREENING_ERROR');
-      return decisions ?? [{ emailId: scope.emailId, kind: 'archive', ruleId: 'pitches' }];
+      return screening.parse({ requestId: target.sessionId,
+        decisions: decisions ?? [{ emailId: scope.emailId, kind: action, ruleId: 'pitches' }] }).decisions;
     },
     apply: async (_target, _candidate, input) => {
-      assert.deepEqual(input.paths, ['Inbox']);
-      assert.match(journal, new RegExp(input.operationId + '` · execution pending'));
-      events.push('archive');
+      assert.deepEqual(input.paths, [review.folder]);
+      assert.equal(input.action, action);
+      assert.ok(journal.includes(input.operationId + '` · execution pending · ' + action + ' · mailbox'));
+      events.push(action);
       return { status: archive };
     },
     recover: async () => recovered,
@@ -71,10 +76,10 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
     diagnose: reviewDiagnostics(message => logs.push(message)),
   });
   const signal = new AbortController().signal;
-  return { events, logs, async run(withoutRules = false, continueOnScreenError = false) {
-    const loaded = withoutRules ? null : await cleanup.load(target, signal);
+  return { events, logs, journal: () => journal, async run(withoutRules = false, continueOnScreenError = false) {
+    const loaded = withoutRules ? null : await cleanup.load(review, signal);
     const progress = [];
-    await cleanup.screen(target, loaded, signal, 0, (change, archived) => progress.push({ ...change, archived }), continueOnScreenError);
+    await cleanup.screen(review, loaded, signal, 0, (change, archived) => progress.push({ ...change, archived }), continueOnScreenError);
     return progress;
   } };
 }
@@ -82,9 +87,32 @@ function fixture({ save = 'saved_locally_pending_sync', archive = 'confirmed', p
 test('interactive preview rule applies only after confirmed pending save and a fresh exact read', async () => {
   const f = fixture({ prior: '- Mpitch · preview only' });
   assert.deepEqual((await f.run()).flatMap(step => step.archived ?? []), [
-    { emailId: 'Mpitch', subject: 'Pitch', ruleTitle: 'Pitches' },
+    { emailId: 'Mpitch', action: 'archive', subject: 'Pitch', ruleTitle: 'Pitches' },
   ]);
   assert.deepEqual(f.events, ['metadata', 'mail', 'screen', 'pending', 'mail', 'archive', 'outcome']);
+});
+
+for (const [action, mode] of [['archive', 'apply'], ['trash', 'apply'], ['trash', 'preview']]) {
+  test('Review dispatches a confirmed Screener-only ' + action + ' under a rule in ' + mode + ' mode', async () => {
+    const f = fixture({ custom: true, action, mode });
+    assert.deepEqual((await f.run()).flatMap(step => step.archived ?? []), [
+      { emailId: 'Mpitch', action, subject: 'Pitch', ruleTitle: 'Pitches' },
+    ]);
+    assert.deepEqual(f.events, ['metadata', 'mail', 'screen', 'pending', 'mail', action, 'outcome']);
+    assert.ok(f.journal().includes(action + ' result · confirmed'));
+  });
+}
+
+test('Review withholds disabled trash rules and rejects a decision that changes the rule action', async () => {
+  const disabled = fixture({ action: 'trash', mode: 'disabled' });
+  await disabled.run();
+  assert.deepEqual(disabled.events, []);
+  for (const [action, kind] of [['archive', 'trash'], ['trash', 'archive']]) {
+    const mismatch = fixture({ action, decisions: [{ emailId: scope.emailId, kind, ruleId: 'pitches' }] });
+    assert.equal((await mismatch.run()).at(-1).blocked, 1);
+    assert.deepEqual(mismatch.events, ['metadata', 'mail', 'screen']);
+    assert.match(mismatch.logs[0], new RegExp('reason=' + kind + '_rule_mismatch'));
+  }
 });
 
 test('rolling screening settles an unavailable evaluation for manual review with a safe diagnostic', async () => {
@@ -157,13 +185,14 @@ test('scope, missing hard-filter evidence, journal conflict, and provider uncert
 test('recovery reports the exact archived message only after membership verification', async () => {
   const operationId = '23bab7de-6aeb-471a-b239-d0a55d848c69';
   const prior = '- Mpitch · ' + operationId + ' · execution pending';
-  const recovered = { status: 'confirmed', operationId, journal: { vaultId: 'synthetic', path: 'Journal/2026-12-04 Inbox Zero.md' } };
+  const recovered = { status: 'confirmed', action: 'trash', operationId, journal: { vaultId: 'synthetic', path: 'Journal/2026-12-04 Inbox Zero.md' } };
   const membership = { emailId: 'Mpitch', conversationId: 'Tpitch', inFolder: false };
   for (const [skim, withoutRules] of [[{ subject: 'Recovered pitch' }, false], [undefined, true]]) {
     const f = fixture({ prior, recovered, membership: { ...membership, skim } });
     assert.deepEqual((await f.run(withoutRules)).flatMap(step => step.archived ?? []),
-      [{ emailId: 'Mpitch', subject: skim?.subject ?? '' }]);
+      [{ emailId: 'Mpitch', action: 'trash', subject: skim?.subject ?? '' }]);
     assert.deepEqual(f.events, ['outcome']);
+    assert.ok(f.journal().includes('trash result · confirmed'));
   }
   const f = fixture({ prior, recovered, membership: { ...membership, inFolder: true } });
   const progress = await f.run();

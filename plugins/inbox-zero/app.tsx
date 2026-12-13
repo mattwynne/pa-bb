@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, type ReactNode } from 'react';
 import { definePluginApp, UrlLink, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
-import type { deckRpc } from './deck-contract.ts';
+import { standingResultSentence, type deckRpc } from './deck-contract.ts';
 import { ConversationChat, PlanSteps, ReviewCard, type Row } from './review-card.tsx';
 import { HistoryPanel } from './history-panel.tsx';
 import './history.css';
@@ -21,6 +21,9 @@ const preparationLabels: Partial<Record<Row['status'], string>> = {
 const recheckLabels = { queued: 'Recheck queued.', working: 'Rechecking preparation…', recovered: 'Recheck complete.', failed: 'Recheck stopped.' };
 const workLabels = { queued: 'Approved and queued', running: 'Carrying out plan', archive: 'Checking and archiving' };
 const subjectOf = (row: Row) => row.subject || '(No subject)';
+const automaticEntries = (session: Session) =>
+  [...session.cleanup.archives, ...(session.cleanup.trashes ?? [])].filter(row => !row.resultArchived);
+type ResultReference = { resultKey: string } & ({ conversationId: string } | { emailId: string });
 
 /** One plain-language line for what Review is doing now. */
 function statusLine(session: Session, current: Row | undefined): { text: string; working: boolean } {
@@ -44,6 +47,7 @@ function Progress({ session }: { session: Session }) {
   const parts = [counts.total ? counts.finished + ' of ' + counts.total + (counts.complete ? '' : ' found so far')
     : counts.complete ? 'Nothing left to review' : 'Looking for email'];
   if (cleanup.archived) parts.push(cleanup.archived + ' auto-archived');
+  if (cleanup.trashes?.length) parts.push(cleanup.trashes.length + ' auto-trashed');
   if (counts.moved) parts.push(counts.moved + ' moved');
   return <div className="deck-progress-line">
     <span className="deck-muted">{parts.join(' · ')}</span>
@@ -102,12 +106,13 @@ function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveR
   openThread: (row: Row) => void;
   recheck: (row: Row, button: HTMLButtonElement) => void;
   markDone: (row: Row, button: HTMLButtonElement) => void;
-  archiveResult: (row: Row, button: HTMLButtonElement) => void;
+  archiveResult: (reference: ResultReference, button: HTMLButtonElement) => void;
 }) {
   const rows = session.conversations.filter(row => row.lane === tab);
+  const automatic = tab === 'done' ? automaticEntries(session) : [];
   const empty = { up_next: 'No queued conversations.', preparing: 'No conversations are being prepared.',
     applying: 'No approved work in progress or waiting for you.', done: 'No finished conversations.' };
-  if (!rows.length) return <p className="deck-muted">{empty[tab]}</p>;
+  if (!rows.length && !automatic.length) return <p className="deck-muted">{empty[tab]}</p>;
   if (tab === 'done') {
     return <ul className="deck-results">
       {rows.map(row => <li key={row.conversationId}>
@@ -116,7 +121,10 @@ function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveR
           <button className="deck-secondary" type="button" aria-disabled={busy}
             aria-label={'Archive result for ' + subjectOf(row)}
             title={row.threadId ? 'Archive the BB conversation and remove this row from Done' : 'Remove this row from Done'}
-            onClick={event => { if (!busy) archiveResult(row, event.currentTarget); }}>Archive</button>
+            onClick={event => {
+              if (!busy && row.archiveResultKey)
+                archiveResult({ conversationId: row.conversationId, resultKey: row.archiveResultKey }, event.currentTarget);
+            }}>Archive</button>
         </div>
         <p>{row.result?.markedDoneAt ? 'Marked done by you.' : row.result?.sentence}</p>
         {row.attention && <AttentionDetails attention={row.attention} />}
@@ -126,6 +134,18 @@ function BoardRows({ session, tab, busy, openThread, recheck, markDone, archiveR
           {row.result?.markedDoneAt && <p>{row.result.sentence}</p>}
           <ConversationLinks row={row} />
         </details>}
+      </li>)}
+      {automatic.map(row => <li key={row.emailId}>
+        <div className="deck-result-head">
+          <div className="deck-row-title"><strong><bdi>{row.subject || '(No subject)'}</bdi></strong></div>
+          {row.archiveResultKey && <button className="deck-secondary" type="button" aria-disabled={busy}
+            aria-label={'Remove result for ' + (row.subject || '(No subject)') + ' from Done'}
+            onClick={event => {
+              if (!busy && row.archiveResultKey)
+                archiveResult({ emailId: row.emailId, resultKey: row.archiveResultKey }, event.currentTarget);
+            }}>Remove from Done</button>}
+        </div>
+        <p>{standingResultSentence(row)}</p>
       </li>)}
     </ul>;
   }
@@ -186,6 +206,7 @@ function ReviewPanel() {
     laneCounts[lane]++;
     if (attention) attentionCounts[lane]++;
   }
+  if (session) laneCounts.done += automaticEntries(session).length;
 
   function accept(next: State) {
     setState(previous => !previous || next.revision >= previous.revision ? next : previous);
@@ -345,10 +366,10 @@ function ReviewPanel() {
             return result.view;
           }, 'Could not confirm the recheck request. Check the card for its current status.');
         }}
-        archiveResult={(row, button) => {
+        archiveResult={(reference, button) => {
           if (document.activeElement === button) removedButton.current = button;
-          void perform('Archiving the result…', async () => {
-            const result = await rpc.call('deckArchiveResult', { sessionId: session.id, conversationId: row.conversationId, resultKey: row.archiveResultKey! });
+          void perform('emailId' in reference ? 'Removing the result…' : 'Archiving the result…', async () => {
+            const result = await rpc.call('deckArchiveResult', { sessionId: session.id, ...reference });
             if (result.outcome === 'busy') setError('The BB conversation is busy. Try Archive again when it finishes.');
             if (result.outcome === 'dependent') setError('The BB conversation has dependent threads or queued messages. Resolve those before trying Archive again.');
             if (result.outcome === 'unconfirmed') setError('BB could not confirm the conversation archive. The entry is still in Done.');

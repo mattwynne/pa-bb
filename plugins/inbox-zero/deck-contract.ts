@@ -52,10 +52,12 @@ const attentionThread = z.discriminatedUnion('state', [
   z.object({ state: z.literal('start') }),
 ]);
 export const conversationStatus = z.enum(['found', 'screening', 'preparing', 'ready', 'applying', 'done', 'needs_you', 'blocked', 'moved']);
+export const standingAction = z.enum(['archive', 'trash']);
 const result = z.object({
   status: z.enum(['done', 'needs_you']), sentence: z.string().max(600),
   archiveState: z.enum(['confirmed', 'unconfirmed', 'partial', 'not_run', 'already_moved']).optional(),
   automatic: z.string().max(400).optional(),
+  standingAction: standingAction.optional(),
   markedDoneAt: z.number().int().positive().optional(),
 });
 const row = z.object({
@@ -86,9 +88,14 @@ const row = z.object({
   ]).optional(),
   notice: z.string().max(300).optional(), detail: z.string().max(300).optional(), result: result.optional(),
 });
-export const automaticArchive = z.object({
+export const automaticResult = z.object({
   emailId: mailId, subject: z.string().max(400), ruleTitle: z.string().max(400).optional(),
+  action: standingAction.optional(),
 });
+export function standingResultSentence({ action, ruleTitle }: z.infer<typeof automaticResult>) {
+  return (action === 'trash' ? 'Trashed by ' : 'Archived by ') + (ruleTitle ?? 'a standing rule') + '.';
+}
+const cleanupResult = automaticResult.extend({ archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional() });
 const view = z.object({
   revision: z.number(),
   session: z.object({
@@ -101,9 +108,8 @@ const view = z.object({
       automatic: z.number().int().nonnegative(), moved: z.number().int().nonnegative(), complete: z.boolean() }),
     discovery: z.enum(['loading', 'retrying', 'verified']),
     activity: z.array(z.enum(['rules', 'discovering', 'screening', 'preparing', 'applying', 'switching'])),
-    cleanup: z.object({ archives: z.array(automaticArchive.extend({
-      archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
-    })), archived: z.number().int().nonnegative(),
+    cleanup: z.object({ archives: z.array(cleanupResult), trashes: z.array(cleanupResult).optional(),
+      archived: z.number().int().nonnegative(),
       ambiguous: z.number().int().nonnegative(), blocked: z.number().int().nonnegative(),
       uncertain: z.number().int().nonnegative(), issue: z.string().optional() }),
     conversations: z.array(row),

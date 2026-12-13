@@ -210,8 +210,9 @@ test('Archive polling uses the dedicated opt-in, checks the JMAP login and reche
   }
 });
 
-async function fixture({ onlyInbox = false, mime, plain, htmlTruncated = false, changeOnHtml, oversizeBatch = false, parts } = {}) {
-  let mailboxIds = onlyInbox ? { inbox: true } : { inbox: true, work: true };
+async function fixture({ onlyInbox = false, standingAction, onlyCustom = false, mime, plain,
+  htmlTruncated = false, changeOnHtml, oversizeBatch = false, parts } = {}) {
+  let mailboxIds = onlyCustom ? { work: true } : onlyInbox ? { inbox: true } : { inbox: true, work: true };
   let keywords = { $flagged: true };
   let mode = 'ordinary';
   let writes = 0;
@@ -254,6 +255,7 @@ async function fixture({ onlyInbox = false, mime, plain, htmlTruncated = false, 
         return reply({
         list: [
           ['inbox', 'Inbox', 'inbox'], ['work', 'Paperwork', null], ['archive', 'Localized Archive', 'archive'],
+          ...(standingAction ? [['trash', 'Localized Trash', 'trash']] : []),
         ].map(([id, name, role]) => ({ id, name, role, parentId: null, myRights: { mayReadItems: true, mayAddItems: true, mayRemoveItems: true } })),
         notFound: [],
       });
@@ -320,10 +322,18 @@ async function fixture({ onlyInbox = false, mime, plain, htmlTruncated = false, 
         assert.equal(input.ifInState, state);
         if (mode === 'stale') return Response.json({ methodResponses: [['error', { type: 'stateMismatch', description: 'SYNTHETIC_PRIVATE_SERVER_ERROR' }, tag]] });
         if (mode === 'rejected') return reply({ notUpdated: { [emailId]: { type: 'forbidden', description: 'SYNTHETIC_PRIVATE_SERVER_ERROR' } } });
-        assert.deepEqual(input.update, { [emailId]: { 'mailboxIds/inbox': null, ...(onlyInbox ? { 'mailboxIds/archive': true } : {}) } });
+        const patch = standingAction === 'trash'
+          ? { 'mailboxIds/inbox': null, 'mailboxIds/work': null, 'mailboxIds/trash': true }
+          : onlyCustom ? { 'mailboxIds/work': null, 'mailboxIds/archive': true }
+            : { 'mailboxIds/inbox': null, ...(onlyInbox ? { 'mailboxIds/archive': true } : {}) };
+        assert.deepEqual(input.update, { [emailId]: patch });
+        assert.equal(input.destroy, undefined);
         dispatched = true;
-        if (mode !== 'unchanged') delete mailboxIds.inbox;
-        if (onlyInbox) mailboxIds.archive = true;
+        if (mode !== 'unchanged') for (const [key, value] of Object.entries(patch)) {
+          const id = key.slice('mailboxIds/'.length);
+          if (value === null) delete mailboxIds[id];
+          else mailboxIds[id] = value;
+        }
         if (mode === 'keyword_changed') keywords.$seen = true;
         if (mode === 'label_changed') mailboxIds = { archive: true };
         if (mode === 'sibling') threadIds.push('Mnew');
@@ -337,7 +347,7 @@ async function fixture({ onlyInbox = false, mime, plain, htmlTruncated = false, 
   });
   const call = (method, input, context = caller) => host.harness.behavior.callRpc(method, input, context);
   return { call, log, calls, bodyBatches, htmlReads, startChurn() { churn = true; }, get writes() { return writes; }, get readbacks() { return readbacks; },
-    move() { mailboxIds = { work: true }; },
+    move(box = 'work') { mailboxIds = { [box]: true }; },
     updateConversation() { threadIds = [...threadIds, 'Mnew']; },
     longConversation() { threadIds = [emailId, 'M2', 'M3', 'M4', 'M5', 'M6']; },
     setMembers(ids) { threadIds = ids; },
@@ -615,6 +625,46 @@ test('standing screening includes exact To and file names and a changed thread p
     const fresh = await f.call('inboxZeroEvidence', { accountId, emailId, standing: true });
     assert.equal(await f.call('archive', { ...input, threadVersion: fresh.version }), 'confirmed');
     assert.equal(f.writes, 1);
+  } finally { await f.close(); }
+});
+
+test('standing archive files the last custom membership in system Archive and verifies the write', async () => {
+  const f = await fixture({ onlyCustom: true, standingAction: 'archive' });
+  try {
+    const read = () => f.call('inboxZeroSourceState', { accountId, emailId });
+    const source = await f.call('inboxZeroStandingSource', { accountId, emailId, paths: ['Paperwork'] });
+    assert.deepEqual(source.expectedMailboxIds, ['work']);
+    const input = { ...archivePlan(await read()), removeMailboxIds: source.expectedMailboxIds, action: 'archive' };
+    assert.equal(await f.call('inboxZeroStandingMove', input), 'confirmed');
+    assert.equal(f.readbacks, 1);
+    assert.deepEqual((await read()).mailboxIds, ['archive']);
+    assert.equal(f.writes, 1);
+  } finally { await f.close(); }
+});
+
+for (const [mode, expected, writes] of [
+  ['ordinary', 'confirmed', 1], ['rejected', 'permanent', 1],
+  ['unavailable', 'uncertain', 1], ['already_moved', 'skipped', 0],
+]) test('standing Trash handles ' + mode + ' for the exact message', async () => {
+  const f = await fixture({ standingAction: 'trash' });
+  try {
+    const read = () => f.call('inboxZeroSourceState', { accountId, emailId });
+    const input = { ...archivePlan(await read()), removeMailboxIds: ['work'], action: 'trash' };
+    await assert.rejects(f.call('inboxZeroStandingMove', input, { experimental_caller: { kind: 'client' } }), /Only Inbox Zero/);
+    if (mode === 'already_moved') f.move('trash');
+    else f.mode(mode);
+    assert.equal(await f.call('inboxZeroStandingMove', input), expected);
+    if (mode === 'unavailable') {
+      assert.equal(f.readbacks, 3);
+      assert.ok(f.log.includes('Fastmail trash_readback http_status=503'));
+      f.mode('ordinary');
+      assert.equal(await f.call('inboxZeroStandingMove', { ...input, reconcile: true }), 'confirmed');
+    }
+    if (mode === 'rejected') assert.ok(f.log.includes('Fastmail trash_write provider_refusal'));
+    if (mode === 'ordinary') assert.equal(f.readbacks, 1);
+    assert.deepEqual((await read()).mailboxIds, mode === 'rejected' ? ['inbox', 'work'] : ['trash']);
+    assert.equal(f.writes, writes);
+    assert.doesNotMatch(f.log.join('\n'), /SYNTHETIC_PRIVATE_/);
   } finally { await f.close(); }
 });
 

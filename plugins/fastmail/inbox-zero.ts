@@ -59,6 +59,8 @@ const archivePlan = z.strictObject({
   reconcile: z.boolean().optional().describe('Only check current identity and mailbox memberships. Performs no write.'),
 });
 const archiveResult = z.enum(['confirmed', 'skipped', 'changed', 'retryable', 'permanent', 'uncertain']);
+const standingMove = archivePlan.omit({ archiveIfEmpty: true }).extend({ action: z.enum(['archive', 'trash']), threadVersion: hash });
+type StandingAction = z.infer<typeof standingMove>['action'];
 export const archiveContract = { archive: { input: archivePlan, output: archiveResult,
   experimental_description: 'Remove exact Fastmail mailbox memberships from one message based on its prior state. After an uncertain result, use reconcile for a read-only check.' } };
 const updateResult = z.object({
@@ -117,6 +119,7 @@ export const inboxZeroMailContract = {
   }) },
   inboxZeroStandingSource: { input: z.strictObject({ emailId: id, accountId: id.optional(), paths: z.array(z.string().min(1).max(512)).min(1).max(25) }),
     output: observedSource.extend({ conversationId: id, expectedMailboxIds: z.array(id).min(1).max(25) }) },
+  inboxZeroStandingMove: { input: standingMove, output: archiveResult },
 };
 type Exact = z.infer<typeof exact>;
 type ArchivePlan = z.infer<typeof archivePlan>;
@@ -510,30 +513,34 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
       if (new Set(expectedMailboxIds).size !== expectedMailboxIds.length) invalid('ambiguous_mailbox');
       return { ...exactInput, mailboxIds, version, identity, conversationId: primary.threadId, expectedMailboxIds };
     },
-    async archive(input: ArchivePlan): Promise<z.infer<typeof archiveResult>> {
+    async archive(input: ArchivePlan, standingAction?: StandingAction): Promise<z.infer<typeof archiveResult>> {
+      const action = standingAction ?? 'archive';
       let dispatched = input.reconcile === true;
       try {
         const client = await connect(input.accountId);
         const { boxes } = await client.mailboxes();
-        const { removeMailboxIds: remove, mailboxIds: before } = input;
-        const expected = before.filter(box => !remove.includes(box));
-        if (new Set(before).size !== before.length || new Set(remove).size !== remove.length ||
-            !remove.every(box => before.includes(box))) return 'permanent';
+        const { removeMailboxIds: sources, mailboxIds: before } = input;
+        if (new Set(before).size !== before.length || new Set(sources).size !== sources.length ||
+            !sources.every(id => before.includes(id))) return 'permanent';
+        const isTrash = action === 'trash';
+        const expected = isTrash ? [] : before.filter(box => !sources.includes(box));
         if (!expected.length) {
-          const archive = [...boxes.values()].find(box => box.role === 'archive');
-          if (!archive || input.archiveIfEmpty === false) return 'permanent';
-          expected.push(archive.id);
+          const destination = [...boxes.values()].find(box => box.role === action);
+          if (!destination || input.archiveIfEmpty === false) return input.reconcile && standingAction ? 'uncertain' : 'permanent';
+          expected.push(destination.id);
         }
+        const remove = before.filter(box => !expected.includes(box));
         const readMembership = (stage: string) => singleObservation(client, input, false, stage);
-        const actual = input.threadVersion && !input.reconcile ? await readConversation(client, input, true) : await readMembership('archive_preflight');
+        const actual = input.threadVersion && !input.reconcile ? await readConversation(client, input, true) : await readMembership(action + '_preflight');
         if (input.reconcile) return input.identity === actual.identity && same(expected, actual.mailboxIds) ? 'confirmed' : 'uncertain';
         if (input.threadVersion && input.threadVersion !== actual.version) return 'changed';
-        if (!remove.every(box => actual.mailboxIds.includes(box))) return 'skipped';
+        if (!sources.every(box => actual.mailboxIds.includes(box))) return 'skipped';
         if (input.identity !== actual.identity || !same(before, actual.mailboxIds)) return 'changed';
-        if (!remove.every(box => {
+        if (!sources.every(box => {
           const entry = boxes.get(box);
           return entry && reviewable(entry.role) && entry.rights.mayRemoveItems === true;
-        }) || expected.some(box => !before.includes(box) && boxes.get(box)?.rights.mayAddItems !== true)) return 'permanent';
+        }) || remove.some(box => boxes.get(box)?.rights.mayRemoveItems !== true) ||
+          expected.some(box => !before.includes(box) && boxes.get(box)?.rights.mayAddItems !== true)) return 'permanent';
         const patch = Object.fromEntries([
           ...remove.map(box => ['mailboxIds/' + box, null]),
           ...expected.filter(box => !before.includes(box)).map(box => ['mailboxIds/' + box, true]),
@@ -545,24 +552,24 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
         try {
           const result = await client.call('Email/set', {
             ifInState: actual.state, update: { [input.emailId]: patch },
-          }, 'archive_write');
+          }, action + '_write');
           const response = updateResult.safeParse(result);
           if (response.success) {
             const updated = Object.keys(response.data.updated ?? {});
             const rejected = Object.keys(response.data.notUpdated ?? {});
-            if (updated.length === 1 && updated[0] === input.emailId && !rejected.length) return 'confirmed';
-            if (rejected.length === 1 && rejected[0] === input.emailId && !updated.length) {
-              diagnose('archive_write', 'provider_refusal');
+            if (updated.length === 1 && updated[0] === input.emailId && !rejected.length) {
+              if (!standingAction) return 'confirmed';
+            } else if (rejected.length === 1 && rejected[0] === input.emailId && !updated.length) {
+              diagnose(action + '_write', 'provider_refusal');
               return 'permanent';
-            }
-          }
-          diagnose('archive_write', 'invalid_response');
+            } else diagnose(action + '_write', 'invalid_response');
+          } else diagnose(action + '_write', 'invalid_response');
         } catch (error) {
           if (error instanceof JmapLabelError && error.definitive) {
-            diagnose('archive_write', error.category);
+            diagnose(action + '_write', error.category);
             return error.category === 'stateMismatch' ? 'retryable' : 'permanent';
           }
-          diagnose('archive_write', writeDeadline.aborted ? 'timeout' : error instanceof JmapLabelError ? error.category : 'unknown');
+          diagnose(action + '_write', writeDeadline.aborted ? 'timeout' : error instanceof JmapLabelError ? error.category : 'unknown');
         }
         const deadline = AbortSignal.timeout(3_000);
         const verification = AbortSignal.any([signal, deadline]);
@@ -572,7 +579,7 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
           try {
             if (delay) await wait(delay, undefined, { signal: verification });
             verification.throwIfAborted();
-            const after = await readMembership('archive_readback');
+            const after = await readMembership(action + '_readback');
             if (after.identity !== actual.identity) { reason = 'identity_mismatch'; break; }
             if (!same(expected, after.mailboxIds)) {
               reason = remove.some(box => after.mailboxIds.includes(box)) ? 'source_membership_remains' : 'mailbox_membership_changed';
@@ -585,10 +592,10 @@ export function inboxZeroMail(token: string | undefined, fetcher: typeof fetch, 
             if (verification.aborted) break;
           }
         }
-        diagnose('archive_readback', reason);
+        diagnose(action + '_readback', reason);
         return 'uncertain';
       } catch (error) {
-        diagnose(input.reconcile ? 'archive_reconcile' : 'archive_preflight', error instanceof JmapLabelError ? error.category : 'unavailable');
+        diagnose(action + (input.reconcile ? '_reconcile' : '_preflight'), error instanceof JmapLabelError ? error.category : 'unavailable');
         return dispatched ? 'uncertain' : error instanceof JmapLabelError && error.definitive && error.category !== 'read_unstable' ? 'permanent' : 'retryable';
       }
     },

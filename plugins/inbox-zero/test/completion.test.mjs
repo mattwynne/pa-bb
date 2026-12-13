@@ -73,6 +73,17 @@ test('history can replace the same live identity only before the cutover and ret
   assert.equal(store.read('fastmail:other', selection, [selection]).completed, null);
 });
 
+test('a first completion in Trash stays counted once after a later move into Archive', t => {
+  const store = setup(t);
+  store.save(source, baseline(base));
+  store.save(source, live('base', 'trashed', base + minute, 1, [{ key: key(1), role: 'trash' }]));
+  store.save(source, live('trashed', 'restored', base + 2 * minute, 0, [], [key(1)]));
+  store.save(source, live('restored', 'archived', base + 3 * minute, 1, [{ key: key(1), role: 'archive' }]));
+  const range = { from: base, to: base + 4 * minute };
+  const { completed } = store.read(source, range, [range]);
+  assert.deepEqual([completed.count, completed.trashed, completed.archived], [1, 1, 0]);
+});
+
 test('invalid or unavailable evidence leaves prior verified windows in place and gaps unavailable', t => {
   const store = setup(t);
   const cutover = base + 30 * minute;
