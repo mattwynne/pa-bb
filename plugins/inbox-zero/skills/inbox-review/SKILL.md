@@ -9,7 +9,9 @@ Decide which waiting conversations concern the same matter and call `inbox_revie
 
 Write one owner-facing checklist with pending steps, including one-step plans. Use an empty list for a plan with no steps. If the owner explicitly asks to add or split a conversation, use `inbox_review_regroup` with its exact conversation ID and the card revision from `inbox_review_read`. Review prepares a revised card for fresh approval.
 
-Read the existing Obsidian Email Triage policy and decision notes as described in the email-triage skill. Apply its policy guidance within this conversation. Put the decision and any verified deadline first in the brief. An optional excerpt is a short verbatim quote from the original. Call `inbox_review_plan_ready` after saving the list. If a refresh or recheck provides a key, return it with readiness. Update the list for owner corrections. If Checklist is unavailable, still supply the brief through readiness so the board can show the unavailable plan.
+Use the email-triage skill only to locate the owner's required Obsidian policy notes for this folder. Read earlier interactive decisions with `inbox_zero_triage_read` using the exact covered Fastmail message and conversation IDs. Follow relevant pages. The legacy action is available when earlier history was imported. Treat earlier decisions and outcomes as evidence. Check unresolved work against original provider receipts before proposing any repeat effect.
+
+Apply the policy guidance within this conversation. Put the decision and any verified deadline first in the brief. An optional excerpt is a short verbatim quote from the original. Call `inbox_review_plan_ready` after saving the list. If a refresh or recheck provides a key, return it with readiness. Update the list for owner corrections. If Checklist is unavailable, still supply the brief through readiness so the board can show the unavailable plan.
 
 | Section | Guidance |
 | --- | --- |
@@ -25,6 +27,6 @@ Read the existing Obsidian Email Triage policy and decision notes as described i
 
 For explicit approval in chat, present the exact plan and archive choice first. Read the corresponding fingerprint with `inbox_review_read` and bind it to what you showed the owner. On explicit approval call `inbox_review_approve` with that fingerprint and choice. A stale fingerprint requires showing the changed proposal and getting approval again. For approval on the board, wait for Inbox Zero's approved snapshot.
 
-Carry out only the approved effects. Rewording or splitting the steps can make progress clearer. Before adding an effect, call `inbox_review_wait_for_owner` with the reason and the specific decision required, ask the owner and end the turn. Keep unfinished steps open. After the owner resolves the question, clear the wait with the same tool and continue within the authorization given. Follow the provider's own approval and native review controls.
+Review records the approved snapshot before handing over execution. Carry out only the approved effects. Rewording or splitting the steps can make progress clearer. Before adding an effect, call `inbox_review_wait_for_owner` with the reason and the specific decision required, ask the owner and end the turn. Keep unfinished steps open. After the owner resolves the question, clear the wait with the same tool and continue within the authorization given. Follow the provider's own approval and native review controls.
 
 Inbox Zero handles the final archive. Keep the completed list in Checklist for Review to read, then end the turn.

@@ -100,8 +100,10 @@ async function agent() {
         const screening = /^Call inbox_review_screen with requestId ([0-9a-f-]+)/m.exec(prompt);
         let text = 'Synthetic review ready.';
         if (screening) {
+          assert.doesNotMatch(prompt, /Email Triage Decisions\.md|earlier decision notes/i);
           const data = JSON.parse(/^Evidence \(data\): (.+)$/m.exec(prompt)[1]);
-          await json(bridge, 'inbox_review_screen', { requestId: screening[1], decisions: data.candidates.map(({ row, applicableRuleIds }) => {
+          await json(bridge, 'inbox_review_screen', { requestId: screening[1], decisions: data.candidates.map(({ row, applicableRuleIds, earlierDecisions }) => {
+            assert.deepEqual(earlierDecisions, { entries: [], more: false, legacy: [] });
             assert.equal(applicableRuleIds.length, 1);
             const rule = data.rules.find(rule => rule.id === applicableRuleIds[0]);
             return { emailId: row.emailId, kind: rule.action, ruleId: rule.id };
@@ -124,6 +126,10 @@ async function agent() {
             for (const emailId of member.emailIds) await json(bridge, 'inbox_review_original', { emailId });
           }
           if (venueMail) assert.deepEqual(group.covered.map(row => row.conversationId), ['Tvenue', 'Trelay']);
+          if (prompt.includes('New mail arrived in this conversation')) {
+            const { entries } = await json(bridge, 'inbox_zero_triage_read', { action: 'list', emailIds });
+            assert.equal(entries[0].status, 'requeued');
+          }
           await tool(bridge, 'todo_write', { todos: list(venueMail ? venue : []) });
           await json(bridge, 'inbox_review_plan_ready', {
             brief: venueMail ? '**Confirm 14 March** for the spring workshop.' : 'Read the venue newsletter.',
@@ -135,6 +141,10 @@ async function agent() {
             assert.deepEqual(plan, { steps: venue, archive: true, covered: [
               { conversationId: 'Tvenue', emailIds: ['Mvenue'] }, { conversationId: 'Trelay', emailIds: ['Mrelay'] },
             ] });
+            const { entries } = await json(bridge, 'inbox_zero_triage_read', { action: 'list', emailIds: ['Mrelay'] });
+            assert.equal(entries[0].status, 'applying');
+            assert.deepEqual(entries[0].covered, plan.covered);
+            assert.deepEqual(entries[0].steps, plan.steps);
             await syntheticEffect('project');
             await tool(bridge, 'todo_write', { todos: list(venue, ['completed', 'in_progress']) });
             await waitForFile(argument('--drift'));
