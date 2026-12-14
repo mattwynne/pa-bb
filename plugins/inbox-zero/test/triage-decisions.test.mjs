@@ -20,6 +20,7 @@ function fixture(t, { state, sessionId, checklist } = {}) {
   const thread = { originPluginId: 'inbox-zero', status: 'active' };
   let dispose;
   let configure;
+  let rpc;
   function start() {
     registerDeck({
       storage: { database: () => db, migrate: (database, migrations) => migrations.forEach(sql => database.exec(sql)) },
@@ -30,6 +31,10 @@ function fixture(t, { state, sessionId, checklist } = {}) {
           if (pluginId === 'checklist' && method === 'checklist_get') return { todos: checklist, pinned: true };
           if (pluginId === 'checklist' && method === 'checklist_progress')
             return Object.fromEntries(args.keys.map(key => [key, { total: checklist.length, done: checklist.filter(todo => todo.status === 'completed').length }]));
+          if (pluginId === 'fastmail' && method === 'inboxZeroReviewMetadata') return {
+            rows: args.emailIds.map(emailId => ({ emailId, conversationId: 'Tvenue', inFolder: false })),
+          };
+          if (pluginId === 'fastmail' && method === 'inboxZeroReviewConversation') return { rows: [] };
           if (pluginId === 'gtd' && method === 'readReviewReferences') return {};
           throw new Error('SYNTHETIC_PRIVATE_PAYLOAD');
         } },
@@ -41,7 +46,7 @@ function fixture(t, { state, sessionId, checklist } = {}) {
         },
       },
       pluginId: 'inbox-zero',
-      rpc: { register() {} },
+      rpc: { register(_contract, handlers) { rpc = handlers; } },
       agents: { configure(fn) { configure = fn; }, registerTool(tool) { tools.set(tool.name, tool); } },
       log: { warn(message) { warnings.push(message); } }, onDispose(fn) { dispose = fn; },
     }, async () => null);
@@ -53,6 +58,7 @@ function fixture(t, { state, sessionId, checklist } = {}) {
   start();
   t.after(async () => { await dispose(); db.close(); });
   return { db, warnings, calls, thread, context: metadata => configure({ pluginMetadata: metadata }),
+    rpc: (name, input) => rpc[name](input, { experimental_caller: { kind: 'client' } }),
     async restart() { await dispose(); start(); },
     async tool(name, input, threadId = 'synthetic-manual') {
       const tool = tools.get(name);
@@ -61,6 +67,32 @@ function fixture(t, { state, sessionId, checklist } = {}) {
     },
   };
 }
+
+test('board and agent revise the same proposal and the agent receives only the newly approved list', async t => {
+  const plan = planFixture();
+  t.after(() => plan.deck.dispose());
+  await plan.prepare();
+  await plan.ready();
+  const { sessionId, conversationId, requestId, fingerprint } = plan.decision();
+  const scope = { sessionId, conversationId };
+  const f = fixture(t, { state: plan.store.read(), sessionId, checklist: plan.control.todos });
+  const read = async () => (await f.tool('inbox_review_read', { sessionId })).session.conversations[0].card.plan;
+  const revise = input => f.tool('inbox_review_revise_plan', { ...scope, ...input }, plan.threadId);
+  const approve = fingerprint => f.tool('inbox_review_approve', { ...scope, requestId, fingerprint, archive: true }, plan.threadId);
+  await f.rpc('deckRevisePlan', { ...scope, fingerprint, change: { action: 'remove', index: 0 } });
+  assert.equal((await read()).undoIndex, 0);
+  assert.equal((await revise({ fingerprint, change: { action: 'undo' } })).isError, true);
+  const text = 'Update the deposit action with the verified date.';
+  await revise({ fingerprint: (await read()).fingerprints.archive, change: { action: 'edit', index: 0, text } });
+  assert.equal((await approve(fingerprint)).isError, true);
+  const approved = await approve((await read()).fingerprints.archive);
+  assert.equal(approved.executeInThisTurn, true);
+  assert.deepEqual(approved.steps, [text, venue[2]]);
+  assert.equal(approved.archive, true);
+  assert.match(approved.instructions, /supersedes every earlier proposal/);
+  assert.deepEqual(plan.control.todos.map(todo => todo.content), venue);
+  assert.ok(f.calls.every(call => ['checklist', 'gtd'].includes(call.pluginId)));
+});
 
 test('manual triage confirms a pending decision before effects and recovers by UUID across restart', async t => {
   const f = fixture(t);
@@ -173,12 +205,12 @@ test('Review approval and the shared decision commit together before the approve
   t.after(() => plan.deck.dispose());
   await plan.prepare();
   await plan.ready();
-  const input = plan.decision(false);
+  const input = plan.decision();
   const f = fixture(t, { state: plan.store.read(), sessionId: input.sessionId, checklist: plan.control.todos });
   const approve = value => f.tool('inbox_review_approve', value, plan.threadId);
   const decisions = () => f.tool('inbox_zero_triage_read', { action: 'list', emailIds: ['Mvenue'], accountId: 'synthetic' });
   const history = () => f.tool('inbox_review_history', { sessionId: input.sessionId });
-  assert.equal((await approve({ ...input, archive: true })).isError, true);
+  assert.equal((await approve({ ...input, archive: false })).isError, true);
   assert.deepEqual((await decisions()).entries, []);
   const priorHistory = await history();
   f.db.exec("CREATE TRIGGER simulate_failure BEFORE INSERT ON iz_triage_decisions BEGIN SELECT RAISE(ABORT, 'SYNTHETIC_PRIVATE_DB_CONTENT'); END;");
@@ -196,7 +228,7 @@ test('Review approval and the shared decision commit together before the approve
   assert.equal(entry.operationId, input.requestId);
   assert.equal(entry.status, 'applying');
   assert.equal(entry.fingerprint, input.fingerprint);
-  assert.equal(entry.archive, false);
+  assert.equal(entry.archive, true);
   assert.deepEqual(entry.steps, venue);
   assert.deepEqual(entry.covered, [{ conversationId: 'Tvenue', emailIds: ['Mvenue'] }]);
   await f.restart();
@@ -211,7 +243,7 @@ test('Review approval and the shared decision commit together before the approve
     [settled] = (await decisions()).entries;
   } while (settled.status !== 'done' && Date.now() < deadline);
   assert.equal(settled.status, 'done');
-  assert.equal(settled.execution.archiveState, 'not_run');
+  assert.equal(settled.execution.archiveState, 'already_moved');
   assert.equal(settled.execution.progress.done, venue.length);
-  assert.ok(f.calls.every(call => ['checklist', 'gtd'].includes(call.pluginId)));
+  assert.ok(f.calls.every(call => ['checklist', 'gtd', 'fastmail'].includes(call.pluginId)));
 });

@@ -14,7 +14,7 @@ import { promisify } from 'node:util';
 import { renderedHistory } from './rendered-history.mjs';
 import { renderedHistoryLoading } from './rendered-history-loading.mjs';
 import { renderedHistoryTouch } from './rendered-history-touch.mjs';
-import { boardContainment, reviewAdvice, reviewViewportAndReturn, reviewQueue } from './rendered-review-interactions.mjs';
+import { boardContainment, reviewAdvice, reviewViewportAndReturn, reviewQueue, reviewPlanEditor } from './rendered-review-interactions.mjs';
 import { venue } from './plan-fixture.mjs';
 
 const script = fileURLToPath(import.meta.url);
@@ -23,6 +23,7 @@ const accountId = 'u12345678';
 const subject = 'Spring workshop venue';
 const relatedSubject = 'Venue confirmation from the workshop coordinator';
 const otherSubject = 'March venue newsletter';
+const newsletterStep = 'Save the venue newsletter to the workshop reference folder.';
 const movedSubject = 'Venue deposit receipt';
 const repliedSubject = 'Workshop catering update';
 const refundBrief = 'You confirmed the catering refund.';
@@ -140,15 +141,19 @@ async function agent() {
             assert.deepEqual(reply.ownerReply, ownerReply);
             assert.equal(reply.text, 'The catering refund came through.');
           }
-          await tool(bridge, 'todo_write', { todos: list(venueMail ? venue : ownerReply ? [refundStep] : []) });
+          const news = emailIds.includes('Mnews');
+          await tool(bridge, 'todo_write', { todos: list(venueMail ? venue : ownerReply ? [refundStep] : news ? [newsletterStep] : []) });
           await json(bridge, 'inbox_review_plan_ready', {
             brief: venueMail ? '**Confirm 14 March** for the spring workshop.\n\nThe coordinator followed up separately. [See the venue guide](https://example.com/venue).' : ownerReply ? refundBrief :
               newMail ? 'The catering conversation has another message.' : 'Read the venue newsletter.',
-            archive: !emailIds.includes('Mnews'), ...(venueMail ? { project: { source: 'synthetic', id: 'project-fixture' } } : {}), excerpt: original.text, ...(refreshId ? { refreshId } : {}), ...(recheckKey ? { recheckKey } : {}),
+            ...(venueMail ? { project: { source: 'synthetic', id: 'project-fixture' } } : {}), excerpt: original.text, ...(refreshId ? { refreshId } : {}), ...(recheckKey ? { recheckKey } : {}),
           });
         } else if (approved) {
           const plan = JSON.parse(approved[1]);
-          if (plan.steps.length) {
+          if (prompt.includes('revised plan supersedes')) {
+            assert.deepEqual(plan, { steps: [], archive: true });
+            await tool(bridge, 'todo_write', { todos: [] });
+          } else if (plan.steps.length) {
             assert.deepEqual(plan, { steps: venue, archive: true, covered: [
               { conversationId: 'Tvenue', emailIds: ['Mvenue'] }, { conversationId: 'Trelay', emailIds: ['Mrelay'] },
             ] });
@@ -322,9 +327,10 @@ const handlers = {
     return 'Verified synthetic effect.';
   },
   archive: async ({ emailId, threadVersion, removeMailboxIds, identity }) => {
-    if (!['Mvenue', 'Mrelay'].includes(emailId) || !drafted || archived.has(emailId) || identity !== hash(emailId) ||
+    const stage = { Mvenue: 'archive', Mrelay: 'archive-related', Mnews: 'archive-news' }[emailId];
+    if (!stage || emailId !== 'Mnews' && !drafted || archived.has(emailId) || identity !== hash(emailId) ||
       threadVersion !== hash(members(emailId)) || removeMailboxIds.join() !== 'screener') return 'changed';
-    await effect(emailId === 'Mvenue' ? 'archive' : 'archive-related');
+    await effect(stage);
     archived.add(emailId);
     return 'confirmed';
   },
@@ -833,25 +839,26 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await page.goto(base + '/plugins/inbox-zero/inbox-zero');
     await openMailbox('Screener');
     await openCard(otherSubject);
-    await modal.getByText('No steps proposed.').waitFor();
-    assert.equal(await modal.locator('.deck-todos li').count(), 0);
+    await modal.getByRole('button', { name: new RegExp(newsletterStep) }).waitFor();
     await cli('plugin', 'disable', 'checklist', '--json');
     await modal.getByText(/Plan unavailable/).waitFor();
     assert.equal(await approve.getAttribute('aria-disabled'), 'true');
     await screenshot('unavailable');
     await cli('plugin', 'enable', 'checklist', '--json');
-    await modal.getByText('No steps proposed.').waitFor();
+    await reviewPlanEditor({ browser, page, modal, subject: otherSubject, step: newsletterStep, artifacts });
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await approve.click();
     await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tnews').status === 'done',
-      'The archive-off empty plan did not reach Done');
+      'The owner-revised archive-only plan did not reach Done');
+    assert.deepEqual((await readFile(effects, 'utf8')).trim().split('\n').map(line => JSON.parse(line)).slice(actual.length),
+      ['archive-news']);
     await modal.getByRole('heading', { name: movedSubject }).waitFor();
     await writeFile(moved, '');
     await modal.getByText('Archive the email from this mailbox', { exact: true }).waitFor();
     await approve.click();
     await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tmoved').status === 'done',
       'The receipt that already left the folder did not reach Done');
-    await panel.getByText('Plan complete. The email stays in the mailbox.').waitFor();
+    await panel.getByText('Archived the email.', { exact: true }).waitFor();
     await panel.getByText('Archived 2 emails.').waitFor();
     await panel.getByText('Already moved out of Screener before Inbox Zero archived it.').waitFor();
     assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);

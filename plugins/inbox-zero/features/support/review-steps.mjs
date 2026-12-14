@@ -22,10 +22,10 @@ When('I approve on the board with archive enabled', async function () {
   await this.review.deck.approve(this.review.decision());
   await this.review.until(() => this.review.sends.some(text => text.includes('Approved plan (data)')));
 });
-When('I approve in the email thread with archive disabled', async function () {
+When('I approve in the email thread', async function () {
   const f = this.review;
   f.host.busy = true;
-  const result = await f.deck.approve(f.decision(false), f.threadId);
+  const result = await f.deck.approve(f.decision(), f.threadId);
   assert.ok(result.inThread);
   assert.deepEqual(result.approved.steps, venue);
 });
@@ -60,12 +60,6 @@ Then('Applying shows both plans and does not need the owner', async function () 
   await f.until(() => f.email().planChange);
   assert.deepEqual(f.email().planChange, { approved: venue, current: this.changed });
   assert.equal(f.email().attention, undefined);
-});
-Then('the board leaves the email in the mailbox', async function () {
-  const f = this.review;
-  await f.until(() => f.email().status === 'done');
-  assert.equal(f.email().result.archiveState, 'not_run');
-  assert.deepEqual(f.writes, []);
 });
 When('a native approval is pending', function () { this.review.host.interaction = true; });
 Then('Applying asks the owner to respond in the thread', async function () {

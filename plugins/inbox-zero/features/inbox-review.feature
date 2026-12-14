@@ -15,15 +15,15 @@ Feature: Approve the email thread's Inbox Zero plan
 
   Scenario: An approved plan can be reworded in its own conversation
     Given a ready plan for the venue email
-    When I approve in the email thread with archive disabled
+    When I approve in the email thread
     And the thread rewords the deposit step while working
     Then Applying shows both plans and does not need the owner
     When the plan has finished
-    Then the board leaves the email in the mailbox
+    Then the board records an archive
 
   Scenario: A pending native approval or a new effect needs the owner
     Given a ready plan for the venue email
-    When I approve in the email thread with archive disabled
+    When I approve in the email thread
     And a native approval is pending
     Then Applying asks the owner to respond in the thread
     When the native approval has settled

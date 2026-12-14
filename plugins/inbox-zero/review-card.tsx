@@ -10,13 +10,14 @@ import { shortVancouverDate, shortVancouverTime } from './vancouver.ts';
 
 export type Row = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>['conversations'][number];
 export type Email = z.output<typeof deckRpc.deckEmail.output>;
+type PlanChange = z.input<typeof deckRpc.deckRevisePlan.input>['change'];
 export type ReviewPosition = { conversationId: string; scrollTop: number; emailOpen: boolean; emailId?: string; focusThread?: boolean };
 export const subjectOf = (row: Row) => row.subject || '(No subject)';
 
 export function approvalFor(row: Row) {
   const { card } = row;
   if (row.lane !== 'now' || row.attention || row.refresh || !row.threadId || card?.plan.state !== 'available') return;
-  return { fingerprint: card.plan.fingerprints[card.archive ? 'archive' : 'keep'], archive: card.archive };
+  return { fingerprint: card.plan.fingerprints.archive, archive: true };
 }
 
 function archiveStep(row: Row) {
@@ -28,7 +29,7 @@ export function planPreview(row: Row) {
   const { card } = row;
   if (!card || card.plan.state === 'unavailable') return 'Plan unavailable';
   return (card.plan.todos.find(todo => todo.status !== 'completed') ?? card.plan.todos[0])?.content ??
-    (card.archive ? archiveStep(row) : 'No steps proposed.');
+    archiveStep(row);
 }
 
 function fitVisualViewport(dialog: HTMLDialogElement) {
@@ -79,16 +80,42 @@ export function PlanSteps({ steps }: { steps: string[] }) {
     : <p className="deck-muted">No steps proposed.</p>;
 }
 
-export function Checklist({ todos }: { todos: Todo[] }) {
+function StepMarker({ status }: { status: Todo['status'] }) {
   const states = { pending: 'Pending', in_progress: 'In progress', completed: 'Done' };
-  return <section className="deck-checklist" aria-label="Proposed plan">
-    <h3>Proposed plan</h3>
-    <p className="deck-muted">{todos.filter(todo => todo.status === 'completed').length} of {todos.length} done</p>
-    {todos.length > 0 ? <ol className="deck-todos">{todos.map(({ content, status }, index) => <li key={index} data-status={status}>
-      <Icon name={status === 'completed' ? 'CircleCheck' : 'Circle'} aria-hidden="true" />
-      <span className="deck-sr-only">{states[status]} </span><span>{content}</span>
-    </li>)}</ol> : <p>No steps proposed.</p>}
-  </section>;
+  return <><Icon className="deck-step-marker" name={status === 'completed' ? 'CircleCheck' : 'Circle'} aria-hidden="true" />
+    <span className="deck-sr-only">{states[status]} </span></>;
+}
+
+type Draft = { index: number; fingerprint: string; value: string; original: string; origin: 'step' | 'pencil' };
+
+function StepEditor({ draft, busy, stale = false, invalid, change, finish }: {
+  draft: Draft; busy: boolean; stale?: boolean; invalid?: boolean;
+  change: (value: string) => void; finish: (save: boolean, keyboard: boolean) => void;
+}) {
+  const input = useRef<HTMLTextAreaElement>(null);
+  const errorId = useId();
+  useLayoutEffect(() => {
+    if (!stale) {
+      input.current?.focus({ preventScroll: true });
+      input.current?.select();
+    }
+  }, [stale]);
+  return <div className="deck-step-editor">
+    <div className="deck-step-field" data-value={draft.value}>
+      <textarea ref={input} rows={1} maxLength={300} value={draft.value} readOnly={busy || stale}
+        aria-label={stale ? 'Unsaved step text' : `Edit step ${draft.index + 1}`}
+        aria-invalid={invalid || undefined} aria-describedby={invalid ? errorId : undefined}
+        onChange={e => change(e.currentTarget.value)}
+        onBlur={() => { if (!stale) finish(true, false); }}
+        onKeyDown={e => {
+          if (e.nativeEvent.isComposing || !['Enter', 'Escape'].includes(e.key)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.key === 'Escape' || !stale) finish(e.key === 'Enter', true);
+        }} />
+    </div>
+    {invalid && <p className="deck-error" id={errorId} role="alert">Step cannot be empty.</p>}
+  </div>;
 }
 
 function ReadEmail({ row, read, position, restoreScroll }: {
@@ -154,15 +181,22 @@ function ReadEmail({ row, read, position, restoreScroll }: {
   </details>;
 }
 
-export function ReviewDialog({ row, stage, busy, approved, entering, resume, error, close, approve, refresh, open, read, dialog }: {
+export function ReviewDialog({ row, stage, busy, approved, entering, resume, error, close, approve, revise, refresh, open, read, dialog }: {
   row: Row; stage: string; busy: boolean; approved: boolean; entering: boolean; resume?: ReviewPosition; error: string;
   close: () => void; approve: (fingerprint: string, archive: boolean) => void; refresh: () => void;
+  revise: (fingerprint: string, change: PlanChange) => Promise<boolean>;
   open: (position: ReviewPosition) => void;
   read: (emailId: string) => Promise<Email>; dialog: React.RefObject<HTMLDialogElement | null>;
 }) {
   const title = useRef<HTMLHeadingElement>(null);
   const threadButton = useRef<HTMLButtonElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  const checklist = useRef<HTMLElement>(null);
+  const [draft, setDraft] = useState<Draft>();
+  const [invalid, setInvalid] = useState(false);
+  const [stepStatus, setStepStatus] = useState('');
+  const [focusStep, setFocusStep] = useState<string>();
+  const saving = useRef(false);
   const position = useRef<ReviewPosition>({ conversationId: row.conversationId, scrollTop: 0, emailOpen: false, ...resume });
   const pendingScroll = useRef(resume?.scrollTop);
   const titleId = useId();
@@ -175,7 +209,51 @@ export function ReviewDialog({ row, stage, busy, approved, entering, resume, err
   }, []);
   const { card } = row;
   const approval = approvalFor(row);
+  const plan = card?.plan.state === 'available' ? card.plan : undefined;
+  const stale = Boolean(draft && plan?.fingerprints.archive !== draft.fingerprint);
   const refreshing = row.refresh?.status === 'working';
+  const canEdit = Boolean(approval && !approved);
+  useLayoutEffect(() => {
+    if (busy || draft || !focusStep) return;
+    const target = checklist.current?.querySelector<HTMLElement>(focusStep);
+    setFocusStep(undefined);
+    (target ?? title.current)?.focus({ preventScroll: true });
+  }, [busy, draft, focusStep]);
+
+  function startEdit(index: number, content: string, origin: Draft['origin']) {
+    if (busy || draft || !approval) return;
+    setDraft({ index, value: content, original: content, fingerprint: approval.fingerprint, origin });
+    setInvalid(false);
+    setStepStatus('');
+  }
+
+  async function finishEdit(save: boolean, keyboard: boolean) {
+    if (!draft || busy || saving.current) return;
+    const text = draft.value.trim();
+    if (save && stale) return;
+    if (save && !text) {
+      setInvalid(true);
+      return;
+    }
+    if (save && draft.value !== draft.original && text !== draft.original) {
+      saving.current = true;
+      const saved = await revise(draft.fingerprint, { action: 'edit', index: draft.index, text });
+      saving.current = false;
+      if (!saved) return;
+      setStepStatus('Step updated.');
+    }
+    if (keyboard) setFocusStep(`[data-step="${draft.index}"] [data-focus="${draft.origin}"]`);
+    setDraft(undefined);
+    setInvalid(false);
+  }
+
+  async function changeSteps(change: PlanChange, focus: string, status: string) {
+    if (!approval || busy || draft) return;
+    if (await revise(approval.fingerprint, change)) {
+      setFocusStep(focus);
+      setStepStatus(status);
+    }
+  }
   useLayoutEffect(() => {
     const node = dialog.current;
     if (!node) return;
@@ -193,7 +271,7 @@ export function ReviewDialog({ row, stage, busy, approved, entering, resume, err
     return () => animation?.cancel();
   }, [dialog, entering]);
   return <dialog ref={dialog} className="deck-modal" aria-labelledby={titleId}
-    onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
+    onCancel={event => { event.preventDefault(); if (draft) void finishEdit(false, true); else if (!busy) close(); }}>
     <div ref={scroller} className="deck-modal-scroll" onPointerDown={() => { pendingScroll.current = undefined; }}
       onKeyDown={() => { pendingScroll.current = undefined; }}>
       <header className="deck-modal-head">
@@ -203,8 +281,8 @@ export function ReviewDialog({ row, stage, busy, approved, entering, resume, err
           <RowMetadata row={row} />
         </div>
         <div className="deck-modal-tools"><span className="deck-badge">{stage}</span>
-          <button type="button" className="deck-secondary" aria-label="Close email details" aria-disabled={busy}
-            onClick={() => { if (!busy) close(); }}><Icon name="X" aria-hidden="true" /></button>
+          <button type="button" className="deck-secondary" aria-label="Close email details" aria-disabled={busy || Boolean(draft)}
+            onClick={() => { if (!busy && !draft) close(); }}><Icon name="X" aria-hidden="true" /></button>
         </div>
       </header>
       <div className="deck-modal-content">
@@ -218,23 +296,55 @@ export function ReviewDialog({ row, stage, busy, approved, entering, resume, err
                 href ? <UrlLink href={href}>{children}</UrlLink> : <>{children}</> }}>{card.brief}</Markdown>
           </div>
           <ReadEmail key={row.revision} row={row} read={read} position={position} restoreScroll={restoreScroll} />
-          {card.plan.state === 'available' ? <Checklist todos={[...card.plan.todos,
-            ...(card.archive ? [{ content: archiveStep(row), status: 'pending' as const }] : [])]} /> :
+          {plan ? <section className="deck-checklist" ref={checklist} aria-label="Proposed plan">
+            <div className="deck-checklist-head">
+              <h3>Proposed plan</h3>
+              {canEdit && plan.undoIndex !== undefined && <button type="button" className="deck-plan-undo" data-focus="undo"
+                aria-disabled={busy || Boolean(draft)} onClick={() => void changeSteps({ action: 'undo' },
+                  `[data-step="${plan.undoIndex}"] [data-focus="step"]`, 'Step restored.')}>Undo remove</button>}
+            </div>
+            <p className="deck-muted">{plan.todos.filter(todo => todo.status === 'completed').length} of {plan.todos.length + 1} done</p>
+            <ol className="deck-todos">
+              {plan.todos.map(({ content, status }, index) => <li key={index} data-status={status} data-step={index}>
+                {draft?.index === index && !stale ? <><StepMarker status={status} />
+                  <StepEditor draft={draft} busy={busy} invalid={invalid}
+                    change={value => { setDraft({ ...draft, value }); setInvalid(false); }}
+                    finish={(save, keyboard) => void finishEdit(save, keyboard)} /></> : canEdit ? <>
+                  <button type="button" className="deck-step-trigger" data-focus="step" aria-disabled={busy || Boolean(draft)}
+                    onClick={() => startEdit(index, content, 'step')}><StepMarker status={status} /><span>{content}</span></button>
+                  <div className="deck-step-tools">
+                    <button type="button" data-focus="pencil" aria-label={`Edit step ${index + 1}`} aria-disabled={busy || Boolean(draft)}
+                      onClick={() => startEdit(index, content, 'pencil')}><Icon name="Edit" aria-hidden="true" /></button>
+                    <button type="button" aria-label={`Remove step ${index + 1}`} aria-disabled={busy || Boolean(draft)}
+                      onClick={() => void changeSteps({ action: 'remove', index }, '[data-focus="undo"]', 'Step removed.')}>
+                      <Icon name="Trash2" aria-hidden="true" /></button>
+                  </div>
+                </> : <><StepMarker status={status} /><span>{content}</span></>}
+              </li>)}
+              <li data-status="pending"><StepMarker status="pending" /><span>{archiveStep(row)}</span></li>
+            </ol>
+          </section> :
             <p className="deck-error" role="status">Plan unavailable. Check Checklist in the BB conversation.</p>}
         </>}
         {!card && <p role="status">This plan is being updated. Review it again when it is ready.</p>}
+        {draft && stale && <div className="deck-checklist">
+          <p role="alert">The plan changed. Copy your unsaved text before discarding this edit.</p>
+          <StepEditor draft={draft} busy={busy} stale change={() => {}} finish={(_, keyboard) => void finishEdit(false, keyboard)} />
+          <button type="button" className="deck-secondary" onClick={() => void finishEdit(false, true)}>Discard edit</button>
+        </div>}
+        <span className="deck-sr-only" role="status">{stepStatus}</span>
       </div>
     </div>
     <footer className="deck-modal-actions deck-controls">
-      {row.threadId && <button ref={threadButton} type="button" aria-disabled={busy} onClick={() => {
-        if (!busy) open({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
+      {row.threadId && <button ref={threadButton} type="button" aria-disabled={busy || Boolean(draft)} onClick={() => {
+        if (!busy && !draft) open({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
       }}>Open thread</button>}
-      {card && <button type="button" disabled={busy || refreshing}
-        onClick={refresh}>{refreshing ? 'Refreshing context…' : 'Refresh context'}</button>}
+      {card && <button type="button" aria-disabled={busy || refreshing || Boolean(draft)}
+        onClick={() => { if (!busy && !refreshing && !draft) refresh(); }}>{refreshing ? 'Refreshing context…' : 'Refresh context'}</button>}
       <div className="deck-controls deck-decision-actions">
-        <button type="button" aria-disabled={busy} onClick={() => { if (!busy) close(); }}>Review later</button>
-        <button type="button" className="deck-primary" aria-disabled={busy || !approval}
-          onClick={() => { if (!busy && approval) approve(approval.fingerprint, approval.archive); }}>{approved ? 'Approved' : 'Approve plan'}</button>
+        <button type="button" aria-disabled={busy || Boolean(draft)} onClick={() => { if (!busy && !draft) close(); }}>Review later</button>
+        <button type="button" className="deck-primary" aria-disabled={busy || Boolean(draft) || !approval}
+          onClick={() => { if (!busy && !draft && approval) approve(approval.fingerprint, approval.archive); }}>{approved ? 'Approved' : 'Approve plan'}</button>
       </div>
       <span className="deck-sr-only" role="status">{approved || entering ? 'Plan approved.' : ''}</span>
     </footer>

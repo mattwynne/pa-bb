@@ -17,7 +17,7 @@ export const keyedProgress = z.record(z.string(), progress);
 export const planReady = z.strictObject({
   brief: z.string().trim().min(1).max(4000),
   excerpt: z.string().trim().min(1).max(600).optional(),
-  archive: z.boolean().default(true),
+  archive: z.boolean().default(true).describe('Legacy input. Review always adds the final archive.'),
   project: reviewReference.optional(), area: reviewReference.optional(),
   refreshId: id.optional(),
   recheckKey: fingerprint.optional(),
@@ -92,7 +92,8 @@ const row = z.object({
   card: z.object({ brief: z.string(), excerpt: z.string().optional(), archive: z.boolean(),
     otherMessages: z.array(message).optional(),
     plan: z.discriminatedUnion('state', [
-      z.object({ state: z.literal('available'), todos, fingerprints: z.object({ archive: fingerprint, keep: fingerprint }) }),
+      z.object({ state: z.literal('available'), todos, fingerprints: z.object({ archive: fingerprint }),
+        undoIndex: z.number().int().min(0).max(49).optional() }),
       z.object({ state: z.literal('unavailable') }),
     ]),
   }).optional(),
@@ -138,6 +139,12 @@ export const approval = z.strictObject({
   sessionId: id, conversationId: mailId, requestId: id, fingerprint, archive: z.boolean(),
 });
 export const skip = z.strictObject({ sessionId: id, conversationId: mailId });
+const stepIndex = z.number().int().min(0).max(49);
+export const revisePlan = skip.extend({ fingerprint, change: z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('edit'), index: stepIndex, text: z.string().trim().min(1).max(300) }),
+  z.strictObject({ action: z.literal('remove'), index: stepIndex }),
+  z.strictObject({ action: z.literal('undo') }),
+]) });
 export const refresh = skip.extend({ revision: id });
 export const recheck = skip.extend({ recheckKey: z.hash('sha256') });
 const searchTerm = z.string().trim().min(1).max(256);
@@ -166,6 +173,7 @@ export const deckRpc = {
   deckStart: { input: mailbox, output: view },
   deckEmail: { input: refresh.extend({ emailId: mailId }), output: emailDetail },
   deckApprove: { input: approval, output: view },
+  deckRevisePlan: { input: revisePlan, output: view },
   deckSkip: { input: skip, output: view },
   deckRefresh: { input: refresh, output: view },
   deckRecheck: { input: recheck, output: z.object({ status: recheckStatus, view }) },

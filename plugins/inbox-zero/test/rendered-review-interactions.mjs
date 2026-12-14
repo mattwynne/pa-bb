@@ -1,6 +1,94 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 
+export async function reviewPlanEditor({ browser, page, modal, subject, step, artifacts }) {
+  const plan = modal.getByRole('region', { name: 'Proposed plan' });
+  const trigger = plan.locator('[data-focus=step]');
+  const pencil = plan.getByRole('button', { name: 'Edit step 1', exact: true });
+  const input = plan.getByRole('textbox', { name: 'Edit step 1' });
+  const archive = plan.locator('li').last();
+  const approve = modal.getByRole('button', { name: 'Approve plan' });
+  const undo = plan.getByRole('button', { name: 'Undo remove' });
+  const long = 'Check the venue seating plan and confirmation from the workshop coordinator. '.repeat(3).trim();
+  const opacity = button => button.locator('..').evaluate(el => getComputedStyle(el).opacity);
+  await trigger.waitFor();
+  await modal.getByRole('heading', { name: subject }).hover();
+  assert.equal(await opacity(pencil), '0');
+  await trigger.hover();
+  assert.equal(await opacity(pencil), '1');
+  assert.equal(await pencil.locator('svg[data-icon=Edit]').count(), 1);
+  assert.equal(await plan.getByRole('button', { name: 'Remove step 1' }).locator('svg[data-icon=Trash2]').count(), 1);
+  await trigger.click();
+  await input.and(page.locator(':focus')).waitFor();
+  assert.equal(await input.evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd)), step);
+  await input.fill(long);
+  await input.press('Enter');
+  await trigger.and(page.locator(':focus-visible')).waitFor();
+  assert.match(await trigger.innerText(), /Check the venue seating plan/);
+  await page.keyboard.press('Tab');
+  await pencil.and(page.locator(':focus-visible')).waitFor();
+  assert.equal(await opacity(pencil), '1');
+  await page.screenshot({ path: join(artifacts, 'plan-editor-keyboard.png') });
+  await page.keyboard.press('Enter');
+  await input.fill('An edit to cancel.');
+  await input.press('Escape');
+  await pencil.and(page.locator(':focus')).waitFor();
+  assert.match(await trigger.innerText(), /Check the venue seating plan/);
+  await pencil.click();
+  await input.fill('Save the revised workshop reference.');
+  await modal.getByRole('heading', { name: subject }).click();
+  await plan.getByRole('button', { name: /Save the revised workshop reference/ }).waitFor();
+  assert.equal(await archive.getByRole('button').count(), 0);
+  await page.screenshot({ path: join(artifacts, 'plan-editor-desktop.png') });
+
+  const touch = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  touch.setDefaultTimeout(15000);
+  try {
+    await touch.goto(page.url());
+    await touch.getByRole('button', { name: subject, exact: true }).tap();
+    const touchPlan = touch.getByRole('region', { name: 'Proposed plan' });
+    const touchEdit = touchPlan.getByRole('button', { name: 'Edit step 1', exact: true });
+    const touchInput = touchPlan.getByRole('textbox', { name: 'Edit step 1' });
+    assert.equal(await opacity(touchEdit), '1');
+    await touchEdit.tap();
+    await touchInput.fill(long);
+    assert.ok(await touchInput.evaluate(el => el.clientHeight > 2 * parseFloat(getComputedStyle(el).lineHeight) &&
+      el.scrollHeight - el.clientHeight <= 2 && document.documentElement.scrollWidth <= innerWidth));
+    await touch.screenshot({ path: join(artifacts, 'plan-editor-narrow.png') });
+
+    await trigger.click();
+    await input.fill('This desktop draft must survive a conflicting save.');
+    await touchInput.press('Enter');
+    const unsaved = modal.getByRole('textbox', { name: 'Unsaved step text' });
+    await unsaved.waitFor();
+    assert.equal(await unsaved.inputValue(), 'This desktop draft must survive a conflicting save.');
+    assert.equal(await approve.getAttribute('aria-disabled'), 'true');
+    await modal.getByRole('button', { name: 'Discard edit' }).click();
+    await trigger.and(page.locator(':focus')).waitFor();
+    assert.match(await trigger.innerText(), /Check the venue seating plan/);
+
+    let continueApproval;
+    const held = new Promise(resolve => { continueApproval = resolve; });
+    const staleRequest = page.waitForRequest('**/rpc/deckApprove');
+    await page.route('**/rpc/deckApprove', async route => { await held; await route.continue(); }, { times: 1 });
+    await approve.click();
+    await staleRequest;
+    try {
+      await touchPlan.getByRole('button', { name: 'Remove step 1' }).tap();
+      await touchPlan.getByText('0 of 1 done', { exact: true }).waitFor();
+    } finally { continueApproval(); }
+    await modal.getByRole('alert').filter({ hasText: 'The plan changed' }).waitFor();
+    await plan.getByText('0 of 1 done', { exact: true }).waitFor();
+    await undo.click();
+    await trigger.and(page.locator(':focus')).waitFor();
+    await plan.getByText('0 of 2 done', { exact: true }).waitFor();
+    await plan.getByRole('button', { name: 'Remove step 1' }).press('Enter');
+    await undo.and(page.locator(':focus')).waitFor();
+    await plan.getByText('0 of 1 done', { exact: true }).waitFor();
+    assert.equal(await archive.getByRole('button').count(), 0);
+  } finally { await touch.close(); }
+}
+
 export async function boardContainment({ browser, url, session, artifacts }) {
   const page = await browser.newPage({ viewport: { width: 390, height: 880 } });
   page.setDefaultTimeout(12000);
@@ -284,7 +372,7 @@ export async function reviewQueue({ browser, url, session, artifacts }) {
     const longBrief = Array.from({ length: 40 }, () => 'Follow up with the Spring workshop project.').join('\n\n');
     const rows = [
       make(1, 'Earlier plan'),
-      make(2, longSubject, { card: { ...template.card, brief: longBrief, archive: false } }),
+      make(2, longSubject, { card: { ...template.card, brief: longBrief } }),
       make(3, 'Unavailable plan', { card: { ...template.card, plan: { state: 'unavailable' } } }),
       make(4, 'Needs a decision', { card: undefined, lane: 'applying', status: 'needs_you',
         attention: { reason: 'Choose a date.', nextStep: 'Open the thread.', thread: { state: 'open', threadId: template.threadId } } }),
@@ -321,7 +409,7 @@ export async function reviewQueue({ browser, url, session, artifacts }) {
     assert.equal(await heading.evaluate(node => getComputedStyle(node).outlineStyle), 'none');
     await modal.getByText('Follow up with the Spring workshop project.').first().waitFor();
     assert.equal(await modal.getByRole('link', { name: /Spring workshop|Workshops/ }).count(), 0);
-    assert.equal(await modal.locator('.deck-todos').getByText(/Archive/).count(), 0);
+    assert.equal(await modal.locator('.deck-todos').getByText(/Archive/).count(), 1);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.reload();
     await heading.and(page.locator(':focus')).waitFor();
@@ -345,8 +433,8 @@ export async function reviewQueue({ browser, url, session, artifacts }) {
     assert.equal(await page.evaluate(() => window.reviewAnimations.length), 0);
     assert.equal(submissions[0].conversationId, 'Tfixture2');
     assert.equal(submissions[0].sessionId, session.id);
-    assert.equal(submissions[0].archive, false);
-    assert.equal(submissions[0].fingerprint, template.card.plan.fingerprints.keep);
+    assert.equal(submissions[0].archive, true);
+    assert.equal(submissions[0].fingerprint, template.card.plan.fingerprints.archive);
     await page.keyboard.press('Escape');
     assert.ok(await heading.isVisible(), 'Escape must keep the exact plan visible during approval');
     await approve.press('Enter');

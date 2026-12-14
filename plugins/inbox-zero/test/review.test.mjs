@@ -90,6 +90,96 @@ test('board approval refuses a stale plan or different archive choice', async t 
   assert.equal(f.sends.filter(text => text.includes('Approved plan (data)')).length, 0);
 });
 
+test('a saved owner edit survives refresh and only the final ordered list can complete', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready();
+  const input = f.decision();
+  const { sessionId, conversationId } = input;
+  const revise = change => f.deck.revise({ sessionId, conversationId, fingerprint: f.decision().fingerprint, change });
+  const replacement = 'Update the existing venue action with the deposit deadline.';
+  await revise({ action: 'edit', index: 1, text: replacement });
+  const beforeRemove = f.decision();
+  await revise({ action: 'remove', index: 0 });
+  await revise({ action: 'undo' });
+  assert.deepEqual(f.email().card.plan.todos.map(todo => todo.content), [venue[0], replacement, venue[2]]);
+  assert.notEqual(f.decision().fingerprint, beforeRemove.fingerprint);
+  await revise({ action: 'remove', index: 0 });
+  assert.equal(f.email().card.plan.undoIndex, 0);
+  assert.deepEqual(f.control.todos.map(todo => todo.content), venue);
+  await assert.rejects(f.deck.approve(input), /The plan changed/);
+
+  await f.restart();
+  const beforeRefresh = f.decision();
+  f.deck.refresh({ sessionId, conversationId, revision: f.email().revision });
+  await assert.rejects(revise({ action: 'remove', index: 0 }), /The plan changed/);
+  await f.until(() => f.store.read().session.conversations[0].refresh?.status === 'sent');
+  const { id: refreshId } = f.store.read().session.conversations[0].refresh;
+  await f.ready(['A newly suggested step.'], { refreshId });
+  assert.match(f.email().notice, /Your edited steps were kept/);
+  await assert.rejects(f.deck.approve(beforeRefresh), /The plan changed/);
+  assert.deepEqual(f.writes, []);
+
+  const approved = await f.deck.approve(f.decision());
+  const steps = [replacement, venue[2]];
+  assert.deepEqual(approved.approved.steps, steps);
+  await f.until(() => f.sends.some(text => text.includes('Approved plan (data)')));
+  const prompt = f.sends.find(text => text.includes('Approved plan (data)'));
+  assert.match(prompt, /revised plan supersedes every earlier proposal/);
+  assert.deepEqual(JSON.parse(/^Approved plan \(data\): (.+)$/m.exec(prompt)[1]), { steps, archive: true });
+  f.steps(venue, 'completed');
+  f.host.busy = false;
+  await f.until(() => f.email().attention);
+  assert.deepEqual(f.email().progress, { done: 0, total: 2 });
+  assert.deepEqual(f.writes, []);
+  await assert.rejects(f.deck.revise({ sessionId, conversationId, fingerprint: approved.approved.fingerprint,
+    change: { action: 'undo' } }), /The plan changed/);
+  f.steps(steps, 'completed');
+  await f.until(() => f.email().status === 'done');
+  assert.deepEqual(f.writes, ['Mvenue']);
+  assert.doesNotMatch(f.logs.join('\n'), /deadline|deposit|Spring workshop/);
+});
+
+test('removing every ordinary step still requires a new approval and checks already moved mail', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready([venue[0]]);
+  const { sessionId, conversationId, fingerprint } = f.decision();
+  const request = { sessionId, conversationId, fingerprint, change: { action: 'remove', index: 0 } };
+  await f.deck.revise(request);
+  await assert.rejects(f.deck.revise(request), /The plan changed/);
+  assert.deepEqual(f.email().card.plan.todos, []);
+  assert.equal(f.email().card.archive, true);
+  const approved = await f.deck.approve(f.decision(), f.threadId);
+  assert.deepEqual(approved.approved.steps, []);
+  f.steps([venue[0]], 'completed');
+  await f.until(() => f.email().attention);
+  assert.deepEqual(f.writes, []);
+  f.control.member = false;
+  f.steps([]);
+  await f.until(() => f.email().status === 'done');
+  assert.equal(f.email().result.archiveState, 'already_moved');
+  assert.deepEqual(f.writes, []);
+});
+
+test('a historical approval with archive off retains its receipt and outcome', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready([]);
+  const input = f.decision(false);
+  const state = f.store.read();
+  const item = state.session.conversations[0];
+  const snapshot = { requestId: input.requestId, fingerprint: input.fingerprint, archive: false,
+    steps: [], covered: [{ conversationId: input.conversationId, emailIds: item.emailIds }], dispatch: 'sent' };
+  Object.assign(item, { status: 'applying', approved: snapshot });
+  f.store.save(state);
+  await f.restart();
+  assert.deepEqual((await f.deck.approve(input, f.threadId)).approved, snapshot);
+  await f.until(() => f.email().status === 'done');
+  assert.equal(f.email().result.archiveState, 'not_run');
+  assert.deepEqual(f.writes, []);
+});
+
 test('chat approval returns the same snapshot, drift continues, and status-only edits count as progress', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
@@ -98,11 +188,11 @@ test('chat approval returns the same snapshot, drift continues, and status-only 
   const f = fixture(t, { history });
   await f.prepare();
   await f.ready();
-  const input = f.decision(false);
+  const input = f.decision();
   f.host.busy = true;
   const approved = await f.deck.approve(input, f.threadId);
   assert.equal(approved.inThread, true);
-  assert.equal(approved.approved.archive, false);
+  assert.equal(approved.approved.archive, true);
   assert.deepEqual(approved.approved.steps, venue);
   assert.equal((await f.deck.approve(input, f.threadId)).inThread, false);
   assert.equal(f.sends.filter(text => text.includes('Approved plan (data)')).length, 0);
@@ -123,14 +213,14 @@ test('chat approval returns the same snapshot, drift continues, and status-only 
   f.steps(reordered, 'completed');
   f.host.busy = false;
   await f.until(() => f.email().status === 'done');
-  assert.equal(f.email().result.archiveState, 'not_run');
+  assert.equal(f.email().result.archiveState, 'confirmed');
   assert.deepEqual(f.email().progress, { done: 3, total: 3 });
-  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.writes, ['Mvenue']);
   const events = history.read({ sessionId: input.sessionId, limit: 100 }).events;
   assert.deepEqual(events.filter(event => event.event === 'plan_changed').map(event => event.current), [changed, reordered]);
   assert.ok(events.find(event => event.event === 'plan_ready'));
-  assert.equal(events.find(event => event.event === 'plan_approved').archive, false);
-  assert.equal(events.find(event => event.event === 'archive_outcome').archiveState, 'not_run');
+  assert.equal(events.find(event => event.event === 'plan_approved').archive, true);
+  assert.equal(events.find(event => event.event === 'archive_outcome').archiveState, 'confirmed');
   assert.doesNotMatch(f.logs.join('\n'), /dana@example.com|deposit|Spring workshop venue/);
 });
 

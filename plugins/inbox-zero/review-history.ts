@@ -71,12 +71,17 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
       if (old && (old.coveredBy || !isDeepStrictEqual(old.related?.map(member => member.conversationId) ?? [],
         item.related?.map(member => member.conversationId) ?? [])))
         add('review_regrouped', { previousCoverage: old.coveredBy ? [] : coverageOf(old), previousOwner: old.coveredBy });
-      const steps = item.todos && planSteps(item.todos);
-      const previousSteps = old?.todos && planSteps(old.todos);
+      const todos = item.ownerPlan?.todos ?? item.todos;
+      const priorTodos = old?.ownerPlan?.todos ?? old?.todos;
+      const steps = todos && planSteps(todos);
+      const previousSteps = priorTodos && planSteps(priorTodos);
+      const issue = item.ownerPlan ? undefined : item.checklistIssue;
+      const previousIssue = old?.ownerPlan ? undefined : old?.checklistIssue;
       if (item.brief && !item.approved &&
-          (item.revision !== old?.revision || !isDeepStrictEqual(steps, previousSteps) || item.checklistIssue !== old?.checklistIssue))
+          (item.revision !== old?.revision || !isDeepStrictEqual(steps, previousSteps) || issue !== previousIssue))
         add(old?.brief ? 'plan_revised' : 'plan_ready', {
-          state: item.checklistIssue ?? 'available', steps, archive: item.brief.archive, previousRevision: old?.revision,
+          state: issue ?? 'available', steps, archive: true,
+          revision: item.ownerPlan?.revision ?? item.revision, previousRevision: old?.ownerPlan?.revision ?? old?.revision,
         });
       if (item.approved && item.approved.requestId !== old?.approved?.requestId)
         add('plan_approved', { fingerprint: item.approved.fingerprint, steps: item.approved.steps, archive: item.approved.archive });

@@ -4,6 +4,7 @@ import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-
 import { z } from 'zod';
 import { approval, catalog, checklist, deckRpc, groupSelection, keyedProgress, mailId, ownerAction, planReady, recheck, regroup, reviewSearch } from './deck-contract.ts';
 import { DeckError, type DeckPorts } from './deck.ts';
+import { revisedPlanInstruction } from './deck-prompts.ts';
 import { mailboxPipelines, pipelineMigration } from './pipelines.ts';
 import { reviewReferenceRpc } from './review-reference-contract.ts';
 import { conversation, page, reviewMetadata } from './folder-review.ts';
@@ -365,6 +366,7 @@ Evidence (data): ${evidence}`,
     deckStart: (input, ctx) => ui(ctx, () => start(input)),
     deckEmail: (input, ctx) => ui(ctx, () => deckFor(input).email(input)),
     deckApprove: (input, ctx) => ui(ctx, async () => (await deckFor(input).approve(input)).view),
+    deckRevisePlan: (input, ctx) => ui(ctx, () => deckFor(input).revise(input)),
     deckSkip: (input, ctx) => ui(ctx, () => deckFor(input).skip(input)),
     deckRefresh: (input, ctx) => ui(ctx, () => deckFor(input).refresh(input)),
     deckRecheck: (input, ctx) => ui(ctx, () => recheckPreparation(input)),
@@ -419,11 +421,14 @@ Evidence (data): ${evidence}`,
         throw new TriageDecisionError('The decision save could not be confirmed. Read the same operation ID before proceeding.');
       }
     });
-  tool('inbox_review_approve', 'Only after explicit owner approval of the exact displayed plan and archive choice. Use the matching fingerprint from inbox_review_read and a new request UUID. Reuse it on uncertainty. In the email thread the returned approved snapshot authorizes the steps in this turn. Elsewhere this queues the snapshot to that thread.', approval,
+  tool('inbox_review_revise_plan', 'Only on the owner’s explicit request, edit or remove one ordinary step on a Ready to review card, or undo its last removal. Read the card with inbox_review_read and use its archive fingerprint and zero-based step index. Saves the proposal only. If it changed, show the current steps before trying again.', deckRpc.deckRevisePlan.input,
+    input => deckFor(input).revise(input));
+  tool('inbox_review_approve', 'Only after explicit owner approval of the exact displayed plan including the final archive. Use the archive fingerprint from inbox_review_read, archive=true and a new request UUID. Reuse it on uncertainty. In the email thread follow the returned approved snapshot and instructions. Elsewhere this queues the snapshot to that thread.', approval,
     async (input, threadId) => {
       const result = await deckFor(input).approve(input, threadId);
       return { approved: true, executeInThisTurn: result.inThread,
-        steps: result.approved.steps, archive: result.approved.archive, covered: result.approved.covered };
+        steps: result.approved.steps, archive: result.approved.archive, covered: result.approved.covered,
+        ...(result.inThread && result.approved.revised && { instructions: revisedPlanInstruction }) };
     });
   tool('inbox_review_skip', 'Move a waiting conversation to the end of the review at the user’s request. Dismissing a card does not move it.', deckRpc.deckSkip.input, input => deckFor(input).skip(input));
   tool('inbox_review_refresh', 'At the user’s request, refresh evidence and proposals for an exact Inbox Zero card. Use its sessionId, conversationId and revision from inbox_review_read. Refresh is read-only.', deckRpc.deckRefresh.input, input => deckFor(input).refresh(input));
@@ -450,7 +455,7 @@ Evidence (data): ${evidence}`,
   async function inReview<T>(threadId: string, work: (sessionId: string, conversationId: string) => Promise<T>) {
     return work(...await identity(threadId));
   }
-  tool('inbox_review_plan_ready', 'Mark this email’s Checklist plan ready for approval. First write the ordered steps with todo_write, even for one step or an empty plan. Supply short conversational paragraphs starting with who wrote, their organization or role if verified, what happened or why they wrote, and any verified connection to a named GTD project or Area. Explain how related mail fits together and include a verified deadline when it matters. Keep proposed actions in Checklist. Supply the archive default separately and a short verbatim excerpt if helpful. Return any refresh or recheck key provided in the preparation prompt.', planReady,
+  tool('inbox_review_plan_ready', 'Mark this email’s Checklist plan ready for approval. First write the ordered ordinary steps with todo_write, even for one step or an empty plan. Inbox Zero adds the final archive. Supply short conversational paragraphs starting with who wrote, their organization or role if verified, what happened or why they wrote, and any verified connection to a named GTD project or Area. Explain how related mail fits together and include a verified deadline when it matters. Supply a short verbatim excerpt if helpful. Return any refresh or recheck key provided in the preparation prompt.', planReady,
     async (input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).ready(threadId, sessionId, conversationId, input)), true);
   tool('inbox_review_wait_for_owner', 'In the email thread, record what the owner must decide before you can continue the approved plan. Ask the owner and go idle before any new effect. Clear with an empty object after the owner resolves the question.', z.strictObject({ action: ownerAction.optional() }),
     async ({ action }, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).waitForOwner(threadId, sessionId, conversationId, action)), true);

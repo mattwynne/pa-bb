@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
-import type { approval, automaticResult, deckRpc, laneCounts, mailbox, OwnerAction, PlanReady, progress, recheck, refresh, regroup, reviewSearch, reviewSearchPage, skip, skim, Todo, View } from './deck-contract.ts';
+import type { approval, automaticResult, deckRpc, laneCounts, mailbox, OwnerAction, PlanReady, progress, recheck, refresh, regroup, reviewSearch, reviewSearchPage, revisePlan, skip, skim, Todo, View } from './deck-contract.ts';
 import { standingResultSentence } from './deck-contract.ts';
 import { approvedPrompt, preparePrompt } from './deck-prompts.ts';
 import { pageSize, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
@@ -27,6 +27,7 @@ type PreparationRecheck = { key: string } & (
 type Progress = z.output<typeof progress>;
 type Approved = {
   requestId: string; fingerprint: string; archive: boolean; steps: string[];
+  revised?: true;
   covered: ReturnType<typeof coverageOf>;
   dispatch: 'queued' | 'sending' | 'sent' | 'uncertain';
 };
@@ -42,7 +43,8 @@ type Conversation = {
   /** Prepared again because the conversation gained messages after approval. */
   newMail?: ConversationUpdate; requeues?: number;
   refresh?: ContextRefresh;
-  brief?: Pick<PlanReady, 'brief' | 'excerpt' | 'archive' | 'project' | 'area'>; revision?: string;
+  brief?: Pick<PlanReady, 'brief' | 'excerpt' | 'project' | 'area'>; revision?: string;
+  ownerPlan?: { revision: string; todos: Todo[]; removed?: { index: number; todo: Todo } };
   todos?: Todo[]; checklistIssue?: 'unavailable' | 'invalid_response'; progress?: Progress;
   approved?: Approved;
   ownerAction?: OwnerAction; attention?: OwnerAction; awaitingInteraction?: true;
@@ -166,6 +168,7 @@ function fingerprint(sessionId: string, item: Conversation, todos: Todo[], archi
   return createHash('sha256').update(JSON.stringify([
     sessionId, item.conversationId, item.revision, coverageOf(item),
     membersOf(item).map(member => member.source?.sources), planSteps(todos), archive,
+    ...(item.ownerPlan ? [item.ownerPlan.revision] : []),
   ])).digest('hex');
 }
 
@@ -328,6 +331,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         item.approved?.dispatch === 'queued' ? 'queued' : 'running' : undefined;
       const steps = item.todos && planSteps(item.todos);
       const drift = item.approved && steps && !isDeepStrictEqual(item.approved.steps, steps);
+      const proposal = item.ownerPlan?.todos ?? (item.checklistIssue ? undefined : item.todos);
       const mail = membersOf(item).find(member => member.source)?.source?.mail;
       const otherMessages = item.status === 'ready' ? membersOf(item)
         .flatMap(member => member.source?.messages ?? []).filter(message => message.id !== mail?.message.id)
@@ -342,15 +346,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           item.originalLink && item.originalLink.emailId === item.emailIds.at(-1) ? { sourceUrl: item.originalLink.url } : {}),
         ...(item.revision ? { revision: item.revision } : {}),
         ...(item.brief && item.status === 'ready' ? { card: {
-          brief: item.brief.brief, ...(item.brief.excerpt ? { excerpt: item.brief.excerpt } : {}), archive: item.brief.archive,
+          brief: item.brief.brief, ...(item.brief.excerpt ? { excerpt: item.brief.excerpt } : {}), archive: true,
           ...(otherMessages.length ? { otherMessages } : {}),
-          plan: !item.todos || item.checklistIssue ? { state: 'unavailable' as const } : {
-            state: 'available' as const, todos: item.todos,
-            fingerprints: { archive: fingerprint(session.id, item, item.todos, true), keep: fingerprint(session.id, item, item.todos, false) },
+          plan: !proposal ? { state: 'unavailable' as const } : {
+            state: 'available' as const, todos: proposal,
+            fingerprints: { archive: fingerprint(session.id, item, proposal, true) },
+            ...(item.ownerPlan?.removed && { undoIndex: item.ownerPlan.removed.index }),
           },
         } } : {}),
         ...(item.progress ? { progress: item.progress } : {}),
-        ...(item.checklistIssue ? { planUnavailable: true as const } : {}),
+        ...(item.checklistIssue && !(item.ownerPlan && item.status === 'ready') ? { planUnavailable: true as const } : {}),
         ...(drift && item.status === 'applying' ? { planChange: { approved: item.approved!.steps, current: steps } } : {}),
         ...(item.refresh ? { refresh: item.refresh.status === 'failed' ? item.refresh : { status: 'working' as const } } : {}),
         ...resultControls(item),
@@ -390,7 +395,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     item.status = 'preparing';
     item.prep = 'pending';
     item.notice = notice;
-    for (const key of ['source', 'brief', 'revision', 'todos', 'progress', 'checklistIssue', 'refresh', 'preparationId'] as const) delete item[key];
+    for (const key of ['source', 'brief', 'revision', 'todos', 'ownerPlan', 'progress', 'checklistIssue', 'refresh', 'preparationId'] as const) delete item[key];
   }
   function applyMembership(item: Conversation, emailIds: string[], countMoved = true) {
     item.startingIds ??= item.emailIds;
@@ -487,6 +492,53 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
   }
 
+  async function revise(input: z.output<typeof revisePlan>) {
+    const { sessionId, conversationId, change } = input;
+    const changed = () => {
+      ports.diagnose('plan_revision', 'fingerprint_mismatch');
+      return new DeckError('The plan changed. Review the current steps before editing.');
+    };
+    const session = live(sessionId);
+    const item = lookup(session, conversationId);
+    const editable = (session: Session, item: Conversation) => !disposed && session.phase === 'active' &&
+      eligible(session, item) && !item.refresh && (session.permanent || currentOf(session) === conversationId);
+    if (!item?.threadId || !item.brief || !editable(session, item)) throw changed();
+    if (!await ports.matches(item.threadId, sessionId, conversationId))
+      throw new DeckError('The email’s BB conversation could not be verified.');
+    const observed = item.ownerPlan ?? await readPlan(item.threadId);
+    if (!observed.todos) {
+      observeChecklist(sessionId, item, observed);
+      throw new DeckError('The plan is unavailable. Check Checklist in BB and try again.');
+    }
+    if (fingerprint(sessionId, item, observed.todos, true) !== input.fingerprint) {
+      if (!item.ownerPlan) observeChecklist(sessionId, item, observed);
+      throw changed();
+    }
+    const proposedTodos = observed.todos;
+    edit(sessionId, conversationId, (current, session) => {
+      if (!editable(session, current) || current.revision !== item.revision ||
+          fingerprint(sessionId, current, proposedTodos, true) !== input.fingerprint) throw changed();
+      const todos = [...proposedTodos];
+      let removed = current.ownerPlan?.removed;
+      if (change.action === 'undo') {
+        if (!removed) throw changed();
+        todos.splice(removed.index, 0, removed.todo);
+        removed = undefined;
+      } else {
+        const todo = todos[change.index];
+        if (!todo) throw changed();
+        if (change.action === 'remove') {
+          todos.splice(change.index, 1);
+          removed = { index: change.index, todo };
+        } else {
+          todos[change.index] = todo.content === change.text ? todo : { content: change.text, status: 'pending' };
+        }
+      }
+      current.ownerPlan = { revision: randomUUID(), todos, removed };
+    });
+    return view();
+  }
+
   async function approve(input: z.output<typeof approval>, callingThread?: string) {
     const { sessionId, conversationId, requestId, archive } = input;
     const changed = () => {
@@ -504,33 +556,36 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const sameRequest = (current: Conversation) => current.approved?.requestId === requestId &&
       current.approved.fingerprint === input.fingerprint && current.approved.archive === archive;
     if (item && sameRequest(item)) return { view: view(), approved: item.approved!, inThread: false };
-    if (session.phase !== 'active' || !item || !eligible(session, item) || !item.threadId || !item.brief ||
+    if (!archive || disposed || session.phase !== 'active' || !item || !eligible(session, item) || !item.threadId || !item.brief ||
         item.refresh) throw changed();
     const inThread = callingThread === item.threadId;
     const threadId = item.threadId;
     if (!session.permanent && !inThread && currentOf(session) !== conversationId) throw changed();
     if (!await ports.matches(threadId, sessionId, conversationId)) throw new DeckError('The email’s BB conversation could not be verified.');
-    const observed = await readPlan(threadId);
+    const observed = item.ownerPlan ?? await readPlan(threadId);
     const current = lookup(live(sessionId), conversationId);
     if (current && sameRequest(current)) return { view: view(), approved: current.approved!, inThread: false };
     if (current?.status !== 'ready' || current.coveredBy || current.revision !== item.revision ||
+        current.ownerPlan?.revision !== item.ownerPlan?.revision ||
         current.refresh) throw changed();
-    if (observed.issue) {
+    if (!observed.todos) {
       observeChecklist(sessionId, current, observed);
       throw new DeckError('The plan is unavailable. Check Checklist in BB and look again.');
     }
-    if (fingerprint(sessionId, item, observed.todos, archive) !== input.fingerprint) {
-      observeChecklist(sessionId, current, observed);
+    if (fingerprint(sessionId, current, observed.todos, archive) !== input.fingerprint) {
+      if (!item.ownerPlan) observeChecklist(sessionId, current, observed);
       throw changed();
     }
-    const approved: Approved = { requestId, fingerprint: input.fingerprint, archive, steps: planSteps(observed.todos), covered: coverageOf(item),
+    const approved: Approved = { requestId, fingerprint: input.fingerprint, archive, steps: planSteps(observed.todos), covered: coverageOf(current),
+      ...(item.ownerPlan && { revised: true as const }),
       dispatch: inThread ? 'sent' : 'queued' };
     edit(sessionId, conversationId, (live, review) => {
       if (review.phase !== 'active' || !eligible(review, live) || live.revision !== item.revision ||
           review.receipts?.[requestId] || !review.permanent && !inThread && currentOf(review) !== conversationId) throw changed();
-      savePlan(live, observed.todos);
+      savePlan(live, approved.revised ? approved.steps.map(content => ({ content, status: 'pending' })) : observed.todos);
       if (options.managed) (review.receipts ??= {})[requestId] = { conversationId, approval: { ...approved } };
       live.approved = approved;
+      delete live.ownerPlan;
       live.status = 'applying';
       delete live.refresh;
       delete live.notice;
@@ -780,7 +835,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     await bound(threadId, sessionId, conversationId);
     const before = lookup(live(sessionId), conversationId);
     const observed = await readPlan(threadId);
-    const { refreshId, recheckKey, ...brief } = input;
+    const { refreshId, recheckKey, archive: _archive, ...brief } = input;
     edit(sessionId, conversationId, (item, session) => {
       if (disposed || session.phase === 'switching' || item.coveredBy || item.threadId && item.threadId !== threadId ||
           (item.status !== 'preparing' && item.status !== 'ready') || !membersOf(item).some(member => member.source) ||
@@ -803,11 +858,15 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         delete item.refresh;
       } else if (refresh?.status === 'failed') delete item.refresh;
       if (recheck) item.recheck = { key: recheck.key, status: 'recovered' };
-      if (refresh || !isDeepStrictEqual(item.brief, brief) || item.status !== 'ready') item.revision = randomUUID();
+      if (refresh || !isDeepStrictEqual(item.brief, brief) || item.status !== 'ready' ||
+          !item.ownerPlan && !isDeepStrictEqual(item.todos && planSteps(item.todos), observed.todos && planSteps(observed.todos)))
+        item.revision = randomUUID();
       item.brief = brief;
       item.threadId = threadId;
       item.status = 'ready';
       if (item.newMail) item.notice = newMailNotice(item.newMail, false);
+      if (item.ownerPlan && (refresh || item.newMail))
+        item.notice = [item.notice, 'Your edited steps were kept. Check them against the updated context before approving.'].filter(Boolean).join(' ');
       delete item.newMail;
       delete item.detail;
       delete item.spawnUnconfirmed;
@@ -991,7 +1050,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           item.emailIds = member.emailIds;
           item.startingIds = [...new Set([...(item.startingIds ?? []), ...item.emailIds])];
           if (lead.status === 'ready') {
+            const ownerPlan = lead.ownerPlan;
             reprepare(lead, 'New email arrived. Review is updating the plan.');
+            lead.ownerPlan = ownerPlan;
             lead.requeues = (lead.requeues ?? 0) + 1;
             lead.newMail = {};
             lead.prompts = 0;
@@ -1500,16 +1561,27 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
   }
 
-  function observeChecklist(sessionId: string, item: Conversation, observation: Awaited<ReturnType<typeof readChecklist>>, keyed?: Progress) {
+  function observeChecklist(sessionId: string, item: Conversation,
+    observation: { todos?: Todo[]; issue?: Conversation['checklistIssue'] }, keyed?: Progress) {
     const current = read().session;
     const row = current?.id === sessionId ? lookup(current, item.conversationId) : undefined;
-    if (!row || row.status !== item.status || row.revision !== item.revision || row.threadId !== item.threadId ||
+    if (!row || row.ownerPlan || row.status !== item.status || row.revision !== item.revision || row.threadId !== item.threadId ||
         row.approved?.requestId !== item.approved?.requestId) return;
+    // The old Checklist may still be visible while the agent initializes the revised one.
+    if (row.approved?.revised && observation.todos && !isDeepStrictEqual(row.approved.steps, planSteps(observation.todos))) {
+      if (row.todos) ports.diagnose('plan_drift', 'changed');
+      observation = { todos: undefined };
+    }
     if (row.checklistIssue === observation.issue && isDeepStrictEqual(row.todos, observation.todos)) return;
     if (observation.issue && row.checklistIssue !== observation.issue) ports.diagnose('plan_read', observation.issue);
     if (row.approved && observation.todos && !isDeepStrictEqual(row.approved.steps, planSteps(observation.todos)) &&
         !isDeepStrictEqual(row.todos && planSteps(row.todos), planSteps(observation.todos))) ports.diagnose('plan_drift', 'changed');
-    edit(sessionId, row.conversationId, live => savePlan(live, observation.todos, observation.issue, keyed));
+    edit(sessionId, row.conversationId, live => {
+      if (live.status === 'ready' && !isDeepStrictEqual(live.todos && planSteps(live.todos),
+        observation.todos && planSteps(observation.todos))) live.revision = randomUUID();
+      savePlan(live, observation.todos, observation.issue, keyed);
+      if (live.approved?.revised && !live.progress) live.progress = { done: 0, total: live.approved.steps.length };
+    });
   }
 
   function checklistFailure(error: unknown) {
@@ -1527,7 +1599,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
 
   async function observePlans(session: Session) {
-    const rows = session.conversations.filter(item => !item.coveredBy && item.threadId && (item.status === 'ready' || item.status === 'applying'));
+    const rows = session.conversations.filter(item => !item.coveredBy && !item.ownerPlan && item.threadId &&
+      (item.status === 'ready' || item.status === 'applying'));
     // Read keyed progress in batches. Read full steps too: progress can stay identical when a step is reworded or reordered.
     for (let offset = 0; offset < rows.length; offset += 25) {
       const batch = rows.slice(offset, offset + 25);
@@ -1551,7 +1624,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   const idle = (host: ThreadState) => !host.busy && !host.pending.length && !host.interaction;
   const complete = (approved: Approved, todos: Todo[] | undefined) =>
-    Boolean(todos && (todos.length || !approved.steps.length) && todos.every(todo => todo.status === 'completed'));
+    Boolean(todos && (todos.length || !approved.steps.length) && todos.every(todo => todo.status === 'completed') &&
+      (!approved.revised || isDeepStrictEqual(approved.steps, planSteps(todos))));
   const finished = (item: Conversation, archiveState: Result['archiveState'], sentence: string) => {
     item.status = 'done';
     item.result = { status: 'done', archiveState, sentence };
@@ -1688,7 +1762,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     let outcome: Approved['dispatch'] = 'uncertain';
     try {
       if (await ports.matches(item.threadId!, session.id, item.conversationId) && await ports.reopen(item.threadId!)) {
-        await ports.send(item.threadId!, approvedPrompt(item.approved!.steps, item.approved!.archive, item.approved!.covered));
+        await ports.send(item.threadId!, approvedPrompt(item.approved!));
         outcome = 'sent';
       }
     } catch {
@@ -1888,7 +1962,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       item.threadId && !item.coveredBy && laneFor(item, undefined, true) ?
         [{ threadId: item.threadId, project: item.brief?.project, area: item.brief?.area }] : []) ?? [];
   }
-  return { view, references, start, enable, email, approve, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone, archiveResult,
+  return { view, references, start, enable, email, approve, revise, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone, archiveResult,
     ready, waitForOwner, owns, wake, searchMail, selectGroup, regroupReview, reviewOriginal,
     async dispose() {
       disposed = true;

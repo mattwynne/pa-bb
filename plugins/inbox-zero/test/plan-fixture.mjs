@@ -115,7 +115,7 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
   };
   const decision = (archive = true) => ({
     sessionId: view().id, conversationId, requestId: randomUUID(), archive,
-    fingerprint: email().card.plan.fingerprints[archive ? 'archive' : 'keep'],
+    fingerprint: email().card.plan.fingerprints.archive,
   });
   return {
     get deck() { return deck; }, prepare, ready, email, view, tick, until, steps, decision, threadId, conversationId,

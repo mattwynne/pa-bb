@@ -466,6 +466,15 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
         dialog={dialog} busy={request} approved={Boolean(outgoing)} entering={entering} error={error}
         close={() => close()} open={position => openThread(visibleReview, position)}
         approve={(fingerprint, archive) => void approve(visibleReview, fingerprint, archive)}
+        revise={async (fingerprint, change) => Boolean(await perform(async () => {
+          const value = await rpc.call('deckRevisePlan', {
+            sessionId: session.id, conversationId: visibleReview.conversationId, fingerprint, change,
+          });
+          accept(value);
+          return true;
+        }, error => error instanceof Error && error.message.includes('The plan changed') ?
+          'The plan changed. Review the current steps before editing.' :
+          'Inbox Zero could not confirm the change. Check the current plan before trying again.'))}
         refresh={() => {
           if (!visibleReview.revision) return;
           void perform(async () => accept(await rpc.call('deckRefresh', {

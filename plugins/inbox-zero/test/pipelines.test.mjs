@@ -59,7 +59,7 @@ function fixture(t, { legacy, screenerRows = emails.slice(0, 3), cleanup, discov
     for (const member of covered) {
       for (const emailId of member.emailIds) await deck.reviewOriginal(row.threadId, id, subject, emailId);
     }
-    await deck.ready(row.threadId, id, subject, { brief: 'An update.\n\nReview the project.', archive: false, recheckKey });
+    await deck.ready(row.threadId, id, subject, { brief: 'An update.\n\nReview the project.', archive: true, recheckKey });
     h.threads.get(row.threadId).busy = false;
   }
   return { get manager() { return manager; }, board, tick, until, prepare, seen, recorded, inventories, h, db,
@@ -81,8 +81,8 @@ function mailboxReview(f, sessionId) {
     },
     async approve(index) {
       const { conversationId, threadId, card } = row(index);
-      return deck.approve({ sessionId, conversationId, requestId: randomUUID(), archive: false,
-        fingerprint: card.plan.fingerprints.keep }, threadId);
+      return deck.approve({ sessionId, conversationId, requestId: randomUUID(), archive: true,
+        fingerprint: card.plan.fingerprints.archive }, threadId);
     },
   };
 }
@@ -126,7 +126,7 @@ test('ready cards hold mailbox slots and standing screening resumes when a slot 
   assert.equal(f.board(id).conversations.filter(row => row.status === 'ready').length, 6);
   assert.equal(review.row(9).status, 'found');
   assert.deepEqual(screened, queueRows(8).map(row => row.conversationId));
-  assert.deepEqual(f.h.writes, []);
+  assert.deepEqual(f.h.writes, ['Mqueue1', 'Mqueue1-reply']);
 });
 
 test('a saved overfull mailbox keeps its ready cards even when a queued row comes first', async t => {
@@ -179,8 +179,8 @@ test('exact mailbox keys, durable selection, background discovery and grouped un
 
   const row = f.board(first).conversations[0];
   const input = { sessionId: first, conversationId: 'Tlead', requestId: randomUUID(),
-    archive: false, fingerprint: row.card.plan.fingerprints.keep };
-  await assert.rejects(f.manager.get(first).approve({ ...input, archive: true }), /plan changed/);
+    archive: true, fingerprint: row.card.plan.fingerprints.archive };
+  await assert.rejects(f.manager.get(first).approve({ ...input, archive: false }), /plan changed/);
   const approval = await f.manager.get(first).approve(input, row.threadId);
   assert.equal(approval.inThread, true);
   assert.deepEqual(approval.approved.covered.map(row => row.emailIds), [['Mlead', 'Mlead2'], ['Mextra']]);
@@ -198,7 +198,7 @@ test('exact mailbox keys, durable selection, background discovery and grouped un
   await f.until(() => f.board(second).conversations.some(row => row.conversationId === 'Tnew'));
   assert.equal(f.manager.list().selected, first);
   assert.equal(f.manager.list().mailboxes.find(row => row.id === second).total, 2);
-  assert.deepEqual(f.h.writes, []);
+  assert.deepEqual(f.h.writes, ['Mlead', 'Mlead2', 'Mextra']);
 });
 
 test('legacy import retains the existing board without enabling its pending mailbox switch or starting discovery', async t => {
