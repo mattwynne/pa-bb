@@ -24,6 +24,29 @@ test('disconnect during account verification cannot commit a stale capture impor
     assert.equal((await pending).ok, false); assert.equal(w.host.bb.storage.database().prepare('SELECT COUNT(*) AS n FROM xero_bank_rec_captures').get().n, 0);
   } finally { release(); await w.close(); }
 });
+test('a confirmation from a prior login cannot disconnect or remove a snapshot after reconnect', async () => {
+  const w = await recWorld();
+  try {
+    const saved = await w.rpc('bankRecImport', { tenantId: TENANT, json: JSON.stringify(capture()) });
+    const before = (await w.rpc('status')).connectionRevision;
+    const { url } = await w.rpc('beginConnect');
+    const state = new URL(url).searchParams.get('state');
+    await w.host.harness.behavior.fetchHttp('GET', `/callback?state=${state}&code=SECRET_NEW_LOGIN`);
+    const current = await w.rpc('status');
+    assert.notEqual(current.connectionRevision, before);
+    const prior = { tenantId: TENANT, captureId: saved.capture.id, connectionRevision: before };
+    await assert.rejects(w.rpc('disconnect', { connectionRevision: before }), /connection changed/);
+    assert.equal((await w.rpc('bankRecRemove', prior)).ok, false);
+    assert.equal((await w.rpc('bankRecList', { tenantId: TENANT })).total, 1);
+    assert.equal((await w.rpc('status')).connectionRevision, current.connectionRevision);
+    assert.deepEqual(await w.rpc('disconnect', { connectionRevision: current.connectionRevision }), { disconnected: true });
+    assert.equal(w.host.bb.storage.database().prepare('SELECT COUNT(*) AS n FROM xero_bank_rec_captures').get().n, 1);
+    const logs = JSON.stringify(w.host.harness.inspection.logEntries);
+    assert.match(logs, /Xero disconnect connection_changed/);
+    assert.match(logs, /Xero bank_rec_remove connection_changed/);
+    assert.doesNotMatch(logs, /SECRET|Example organisation|Example CAD Operating/);
+  } finally { await w.close(); }
+});
 test('built BB imports only verified membership/currency, preserves duplicates/history, paginates lines and deduplicates file imports', async () => {
   const w = await recWorld();
   try {

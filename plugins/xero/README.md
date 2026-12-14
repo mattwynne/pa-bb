@@ -111,6 +111,8 @@ Client secrets use BB's protected settings. Login tokens and hashed short-lived 
 
 ## Development and verification
 
+The Settings confirmations compose the pinned [BB 0.50.1 alert-dialog recipe](https://raw.githubusercontent.com/get-bb/bb/desktop-v0.50.1/packages/plugin-registry/r/alert-dialog.json). The registry pin is in `components.json`. The five vendored files under `components/ui/` and `lib/` include `.js` extensions for NodeNext imports. BB supplies the alert dialog, class variance, and class merging at runtime. The package bundles Radix Slot.
+
 OCR uses `pdfinfo` and `pdftoppm` from `poppler-utils` for scans and Tesseract with `tesseract-ocr-eng` for recognition. Docker and Ansible provision these packages. On other installations the BB server needs the corresponding binaries on its PATH and the English model in Tesseract's system data directory. Missing dependencies return `ocr_unavailable`.
 
 OCR reads a regular file of up to 20 MiB from the current thread. It processes up to five PDF pages starting at page 1 (three by default), rasterizes each with a 2,400-pixel longest edge, and accepts images up to 4,096 pixels per edge and 12 megapixels. The OCR subprocesses share a 30-second deadline. The result reports page coverage, up to 6,000 characters, and the source format, SHA-256, OCR engine and language. Each page includes the mean Tesseract word score when available. Confirm quantities and amounts against the original regardless of the score.

@@ -3,12 +3,15 @@ import { experimental_saveFile, useRpc } from '@get-bb/plugin-sdk/app';
 import type { rpcContract } from './contract.ts';
 import type { CaptureSummary } from './bank-rec.ts';
 import { ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionGuide } from './connection-ui.tsx';
+import { SettingsConfirmation, type Confirmation } from './settings-confirmation.js';
 
-export function BankRecSettings({ organisations }: { organisations: { tenantId: string; tenantName: string }[] }) {
+export function BankRecSettings({ organisations, connectionRevision }: { organisations: { tenantId: string; tenantName: string }[]; connectionRevision: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const [tenantId, setTenant] = useState(''), [captures, setCaptures] = useState<CaptureSummary[]>([]), [page, setPage] = useState(1), [nextPage, setNextPage] = useState<number | null>(null);
   const [total, setTotal] = useState(0), [loaded, setLoaded] = useState(false), [busy, setBusy] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('');
   const current = useRef(tenantId), request = useRef(0); current.current = tenantId;
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const organisationSelect = useRef<HTMLSelectElement>(null);
   const ids = organisations.map(org => org.tenantId).join(',');
   useEffect(() => { if (tenantId && !organisations.some(org => org.tenantId === tenantId)) setTenant(''); }, [ids]);
   async function load(tenant: string, targetPage = 1) {
@@ -20,7 +23,7 @@ export function BankRecSettings({ organisations }: { organisations: { tenantId: 
       setLoaded(true); setCaptures(result.captures); setTotal(result.total); setNextPage(result.nextPage); setPage(targetPage);
     } catch { if (current.current === tenant && request.current === ticket) setError('Could not load imported snapshots. Previous captures are retained; try Refresh snapshots.'); }
   }
-  useEffect(() => { setCaptures([]); setLoaded(false); setTotal(0); setNextPage(null); setPage(1); setError(''); setNotice(''); if (tenantId) void load(tenantId); }, [tenantId]);
+  useEffect(() => { setConfirmation(null); setCaptures([]); setLoaded(false); setTotal(0); setNextPage(null); setPage(1); setError(''); setNotice(''); if (tenantId) void load(tenantId); }, [tenantId, connectionRevision]);
   async function installer() {
     const tenant = tenantId; setBusy('Preparing private installer…'); setError(''); setNotice('');
     try {
@@ -46,17 +49,22 @@ export function BankRecSettings({ organisations }: { organisations: { tenantId: 
     } catch { setError('Could not import this file. Choose the complete bookmarklet JSON download, not CSV or an installer. Existing captures are retained.'); }
     finally { setBusy(''); }
   }
-  async function remove(capture: CaptureSummary) {
-    if (!window.confirm('Remove this imported snapshot from BB? This does not change or reconcile any Xero record, or delete the original file downloaded by your browser. Other captures are retained.')) return;
-    const tenant = tenantId; setBusy('Removing local snapshot…'); setError(''); setNotice('');
-    try { const result = await rpc.call('bankRecRemove', { tenantId: tenant, captureId: capture.id }); if (!result.ok) setError(result.error); else { setNotice('Local snapshot removed. Xero and other captures are unchanged.'); await load(tenant); } }
-    catch { setError('Removal was not confirmed. Refresh snapshots before retrying.'); }
+  async function remove(tenant: string, captureId: string) {
+    if (current.current !== tenant) return;
+    setBusy('Removing local snapshot…'); setError(''); setNotice('');
+    try {
+      const result = await rpc.call('bankRecRemove', { tenantId: tenant, captureId, connectionRevision });
+      if (current.current !== tenant) return;
+      if (!result.ok) setError(result.error);
+      else { setNotice(result.removed ? 'Local snapshot removed. Xero and other captures are unchanged.' : 'This snapshot is already absent.'); await load(tenant); }
+    }
+    catch { if (current.current === tenant) setError('Removal was not confirmed. Refresh snapshots before retrying.'); }
     finally { setBusy(''); }
   }
   return <section className="pa-xero-bank-rec" aria-label="Bank reconciliation snapshots" aria-busy={Boolean(busy)}>
     <h3>Bank reconciliation snapshots</h3>
     <p>Capture visible statement lines in your normally signed-in browser, then import the JSON here. No automated login or reconciliation clicks.</p>
-    <label className="pa-xero-bank-rec__label">Organisation<select value={tenantId} disabled={Boolean(busy)} onChange={event => { current.current = event.target.value; request.current++; setCaptures([]); setLoaded(false); setTenant(event.target.value); }}>
+    <label className="pa-xero-bank-rec__label">Organisation<select ref={organisationSelect} value={tenantId} disabled={Boolean(busy)} onChange={event => { current.current = event.target.value; request.current++; setCaptures([]); setLoaded(false); setTenant(event.target.value); }}>
       <option value="">Choose organisation</option>{organisations.map(org => <option key={org.tenantId} value={org.tenantId}>{org.tenantName}</option>)}
     </select></label>
     {error && <ConnectionAlert>{error}</ConnectionAlert>}
@@ -77,10 +85,17 @@ export function BankRecSettings({ organisations }: { organisations: { tenantId: 
       {!loaded ? <ConnectionEmpty>{error ? 'Snapshot list unavailable. Try Refresh snapshots.' : 'Loading imported snapshots…'}</ConnectionEmpty> : !total ? <ConnectionEmpty>No snapshots imported for this organisation. Import the bookmarklet’s JSON to get started.</ConnectionEmpty>
         : <ul className="pa-xero-bank-rec__captures">{captures.map(capture => <li key={capture.id}><div><strong>{capture.accountName} · {capture.currency}</strong>
           <span>{capture.lineCount} visible lines · Captured {new Date(capture.capturedAt).toLocaleString()}</span><span>Imported {new Date(capture.importedAt).toLocaleString()} · Partial coverage</span></div>
-          <ConnectionButton disabled={Boolean(busy)} aria-label={`Remove capture for ${capture.accountName} captured ${capture.capturedAt}`} onClick={() => void remove(capture)}>Remove</ConnectionButton></li>)}</ul>}
+          <ConnectionButton disabled={Boolean(busy)} aria-label={`Remove capture for ${capture.accountName} captured ${capture.capturedAt}`} onClick={event => {
+            const organisation = organisations.find(org => org.tenantId === tenantId);
+            if (!organisation) return;
+            setConfirmation({ trigger: event.currentTarget, title: 'Remove local Bank Rec snapshot?', label: 'Remove',
+              description: `${organisation.tenantName} · ${capture.accountName} (${capture.currency}) · ${capture.lineCount} visible lines. Captured ${new Date(capture.capturedAt).toLocaleString()} and imported ${new Date(capture.importedAt).toLocaleString()}. This removes only this snapshot from BB. Xero records, the original download and other snapshots stay in place.`,
+              run: () => remove(organisation.tenantId, capture.id) });
+          }}>Remove</ConnectionButton></li>)}</ul>}
       <div className="pa-xero-bank-rec__actions"><ConnectionButton disabled={Boolean(busy)} onClick={() => void load(tenantId, page)}>Refresh snapshots</ConnectionButton>
         {page > 1 && <ConnectionButton disabled={Boolean(busy)} onClick={() => void load(tenantId, page - 1)}>Newer snapshots</ConnectionButton>}
         {nextPage && <ConnectionButton disabled={Boolean(busy)} onClick={() => void load(tenantId, nextPage)}>Older snapshots</ConnectionButton>}</div>
     </>}
+    {confirmation && <SettingsConfirmation confirmation={confirmation} onClose={() => setConfirmation(null)} fallback={organisationSelect} />}
   </section>;
 }

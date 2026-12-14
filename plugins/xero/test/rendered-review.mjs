@@ -37,6 +37,7 @@ export default async bb => {
 `);
 for (const file of ['package.json', 'app.tsx', 'app.css', 'contract.ts', 'connection-ui.tsx', 'connection-ui.css', 'connection.ts', 'accounting.ts', 'diagnostic.ts', 'attachment.ts', 'api.ts', 'catalog.ts', 'permissions.ts', 'file-transfer.ts', 'evidence.ts', 'evidence-pdf.ts', 'evidence-ocr.ts', 'reconciliation-policy.ts', 'policy-vaults.ts', 'bank-rec.ts', 'bank-rec-store.ts', 'bank-rec-app.tsx', 'bank-rec', 'upstream', 'skills', 'references']) await cp(join(pkg, file), join(source, file), { recursive: true });
 await cp(join(pkg, 'server.ts'), join(source, 'production.ts'));
+for (const file of ['settings-confirmation.tsx', 'components', 'lib']) await cp(join(pkg, file), join(source, file), { recursive: true });
 await symlink(join(pkg, 'node_modules'), join(source, 'node_modules'));
 await writeFile(join(source, 'server.ts'), `
 import plugin from './production.ts';
@@ -98,6 +99,12 @@ try {
   async function screen(name) {
     assert.ok(await region().evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Xero region overflows');
     if (artifacts) await region().screenshot({ path: join(artifacts, name + '.png') });
+  }
+  const focused = element => eventually(() => element.evaluate(el => document.activeElement === el), Boolean);
+  async function confirmationScreen(dialog, name) {
+    const box = await dialog.boundingBox(), viewport = page.viewportSize();
+    assert.ok(box.x >= 0 && box.x + box.width <= viewport.width && box.y >= 0 && box.y + box.height <= viewport.height, name);
+    if (artifacts) await page.screenshot({ path: join(artifacts, name + '.png') });
   }
   if (process.env.BB_REVIEW_REFERENCE_PLUGIN) {
     await cli('plugin', 'install', process.env.BB_REVIEW_REFERENCE_PLUGIN, '--yes', '--json');
@@ -287,8 +294,48 @@ try {
   await rec.getByRole('alert').filter({ hasText: 'captured currency differs' }).waitFor();
   await page.setViewportSize({ width: 390, height: 960 }); await screen('bank-rec-error-narrow');
   assert.equal(await rec.getByRole('button', { name: /^Remove capture/ }).count(), 1, 'failed import retains prior evidence');
-  page.once('dialog', dialog => dialog.dismiss()); await rec.getByRole('button', { name: /^Remove capture/ }).click(); assert.equal(await rec.getByRole('button', { name: /^Remove capture/ }).count(), 1);
-  page.once('dialog', dialog => dialog.accept()); await rec.getByRole('button', { name: /^Remove capture/ }).click(); await rec.getByText('No snapshots imported for this organisation.', { exact: false }).waitFor();
+  const captureTrigger = rec.getByRole('button', { name: /^Remove capture/ });
+  const snapshotDialog = page.getByRole('alertdialog', { name: 'Remove local Bank Rec snapshot?' });
+  const cancelRemoval = snapshotDialog.getByRole('button', { name: 'Cancel' });
+  const approveRemoval = snapshotDialog.getByRole('button', { name: 'Remove', exact: true });
+  const snapshot = (await rpc('bankRecList', { tenantId: TENANT })).captures[0];
+  const expectedRemoval = { connectionRevision: (await rpc('status')).connectionRevision, tenantId: TENANT, captureId: snapshot.id };
+  const removals = [];
+  let releaseRemoval;
+  await page.route('**/rpc/bankRecRemove', async route => {
+    const body = route.request().postDataJSON(); removals.push(body.input ?? body);
+    if (removals.length === 1) {
+      await new Promise(resolve => { releaseRemoval = resolve; });
+      await route.fulfill({ status: 500, json: { ok: false } });
+    } else await route.continue();
+  });
+  await page.setViewportSize({ width: 360, height: 720 });
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  await organisation.selectOption(TENANT);
+  await captureTrigger.click(); await focused(cancelRemoval);
+  assert.match(await snapshotDialog.innerText(), /Example organisation.*Captured/s);
+  await confirmationScreen(snapshotDialog, 'snapshot-confirmation-narrow-dark');
+  await cancelRemoval.click(); await focused(captureTrigger);
+  await captureTrigger.focus(); await page.keyboard.press('Enter'); await focused(cancelRemoval);
+  await page.keyboard.press('Shift+Tab'); await focused(approveRemoval);
+  await page.keyboard.press('Tab'); await focused(cancelRemoval);
+  await page.keyboard.press('Escape'); await focused(captureTrigger);
+  await captureTrigger.click(); await snapshotDialog.waitFor();
+  await page.locator('.pa-xero-bank-rec select').selectOption(secondTenant); await snapshotDialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(removals, []);
+  await organisation.selectOption(TENANT); await captureTrigger.click(); await approveRemoval.click();
+  await eventually(async () => typeof releaseRemoval, type => type === 'function');
+  await snapshotDialog.getByRole('button', { name: 'Working…' }).waitFor();
+  await page.keyboard.press('Enter'); await page.keyboard.press('Escape'); assert.equal(await snapshotDialog.isVisible(), true);
+  assert.deepEqual(removals, [expectedRemoval]);
+  releaseRemoval(); await rec.getByRole('alert').filter({ hasText: 'Removal was not confirmed' }).waitFor(); await focused(captureTrigger);
+  await rec.getByRole('button', { name: 'Refresh snapshots' }).click();
+  await captureTrigger.click(); await approveRemoval.click();
+  await rec.getByText('No snapshots imported for this organisation.', { exact: false }).waitFor();
+  await focused(organisation);
+  assert.deepEqual(removals, [expectedRemoval, expectedRemoval]);
+  await page.unroute('**/rpc/bankRecRemove');
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' });
   await rec.getByRole('combobox', { name: 'Organisation', exact: true }).selectOption('');
   await cli('plugin', 'config', 'xero', 'set', 'additionalScopes', 'files');
   await page.reload(); await region().getByRole('alert').filter({ hasText: 'not granted yet' }).waitFor();
@@ -321,11 +368,40 @@ try {
   assert.equal(await region().getByRole('button', { name: /^Check access/ }).count(), 0);
   assert.doesNotMatch(await region().innerText(), /Accounting read verified/);
   await screen('practice-desktop'); await page.setViewportSize({ width: 390, height: 880 }); await screen('practice-narrow');
-  let confirmed = false;
-  page.once('dialog', async dialog => { assert.match(dialog.message(), /all its organisations/); confirmed = true; await dialog.accept(); });
-  await region().getByRole('button', { name: 'Disconnect', exact: true }).click(); await region().getByRole('heading', { name: 'Get started' }).waitFor(); assert.ok(confirmed);
+  await cli('plugin', 'config', 'xero', 'set', 'enableAppStore', 'true');
+  await page.setViewportSize({ width: 1280, height: 960 }); await page.goto(url);
+  const disconnectTrigger = region().getByRole('button', { name: 'Disconnect', exact: true });
+  const disconnectDialog = page.getByRole('alertdialog', { name: 'Disconnect Xero login?' });
+  const cancelDisconnect = disconnectDialog.getByRole('button', { name: 'Cancel' });
+  const approveDisconnect = disconnectDialog.getByRole('button', { name: 'Disconnect', exact: true });
+  const disconnects = [];
+  await page.route('**/rpc/disconnect', route => {
+    const body = route.request().postDataJSON(); disconnects.push(body.input ?? body);
+    return route.continue();
+  });
+  await disconnectTrigger.focus(); await page.keyboard.press('Enter'); await focused(cancelDisconnect);
+  assert.match(await disconnectDialog.innerText(), /all its organisations and practices.*snapshots are retained.*App Store partner billing stays enabled separately/s);
+  await confirmationScreen(disconnectDialog, 'disconnect-confirmation-desktop-light');
+  await cancelDisconnect.click(); await focused(disconnectTrigger);
+  await disconnectTrigger.focus(); await page.keyboard.press('Enter'); await focused(cancelDisconnect);
+  await page.keyboard.press('Escape'); await focused(disconnectTrigger);
+  assert.deepEqual(disconnects, []);
+  const reviewed = (await rpc('status')).connectionRevision;
+  await disconnectTrigger.focus(); await page.keyboard.press('Enter'); await disconnectDialog.waitFor();
+  await rpc('beginConnect');
+  const replacement = (await rpc('status')).connectionRevision;
+  assert.notEqual(replacement, reviewed);
+  await approveDisconnect.click();
+  await region().getByRole('alert').filter({ hasText: 'connection changed' }).waitFor(); await focused(disconnectTrigger);
+  assert.equal((await rpc('status')).connected, true);
+  await disconnectTrigger.focus(); await page.keyboard.press('Enter'); await approveDisconnect.click();
+  await region().getByRole('heading', { name: 'Get started' }).waitFor(); await focused(region());
+  assert.deepEqual(disconnects, [{ connectionRevision: reviewed }, { connectionRevision: replacement }]);
   assert.equal((await rpc('status')).connected, false);
-  const logs = await cli('plugin', 'logs', 'xero', '-n', '15'); assert.match(logs, /Xero accounting_read transport/); assert.doesNotMatch(logs, /SECRET|PRIVATE_ACCOUNT/);
+  const logs = await cli('plugin', 'logs', 'xero', '-n', '15');
+  assert.match(logs, /Xero disconnect connection_changed/);
+  assert.match(logs, /Xero accounting_read transport/);
+  assert.doesNotMatch(logs, /SECRET|PRIVATE_ACCOUNT/);
   console.log('Verified real BB: named native vault picker, vault-relative note save/clear, legacy conversion, discovery outage/partial/empty recovery, validation, first-run, pending provider consent, connected, verified read, Bank Rec installer download/file import/duplicate and currency failure/local removal, empty, error/recovery and disconnect confirmation; desktop/narrow, keyboard activation, safe bounded logs. Synthetic provider only.');
 } catch (error) {
   console.error('Review artifacts and disposable data:', root);

@@ -119,17 +119,23 @@ export default async function plugin(bb: BbPluginApi, ports: { fetcher?: typeof 
     bankRecInstaller: ({ tenantId }) => bankReply('bank_rec_installer', () => bankRec.installer(tenantId, lifetime.signal)),
     bankRecImport: ({ tenantId, json }) => bankReply('bank_rec_import', () => bankRec.import(tenantId, json, lifetime.signal)),
     bankRecList: ({ tenantId, page }) => bankReply('bank_rec_list', () => bankRec.list(tenantId, undefined, page)),
-    bankRecRemove: ({ tenantId, captureId }) => bankReply('bank_rec_remove', () => bankRec.remove(tenantId, captureId)),
+    bankRecRemove: ({ tenantId, captureId, connectionRevision }) => bankReply('bank_rec_remove', () => {
+      if (connectionRevision !== undefined && connectionRevision !== connection.connectionRevision()) throw new XeroError('connection_changed', 'bank_rec_remove', 'The Xero connection changed. Refresh connections and snapshots before retrying.');
+      return bankRec.remove(tenantId, captureId);
+    }),
     async status() {
       const current = await settings.get(); let redirectUri: string | null = null;
       try { redirectUri = callbackUrl(); } catch { /* Setup reports the address prerequisite. */ }
-      return { configured: Boolean(current.clientId && current.clientSecret && redirectUri), connected: connection.connected(), redirectUri,
+      return { configured: Boolean(current.clientId && current.clientSecret && redirectUri), connected: connection.connected(), connectionRevision: connection.connectionRevision(), redirectUri,
         error: lastError, scopes: connection.scopes(), requestedScopes: requestedScopes(current.additionalScopes, current.scopeOverride),
         missingScopes: connection.connected() ? requestedScopes(current.additionalScopes, current.scopeOverride).filter(scope => !scopeGranted(scope, connection.scopes())) : [],
         appStoreEnabled, organisations: connection.list().map(t => ({ tenantId: t.tenantId, tenantName: t.tenantName, tenantType: t.tenantType, checkedAt: checks.get(t.tenantId) ?? null })) };
     },
     beginConnect: () => rpc('oauth_begin', () => connection.begin()),
-    async disconnect() { connection.disconnect(); checks.clear(); lastError = null; return { disconnected: true as const }; },
+    disconnect: input => rpc('disconnect', async () => {
+      if (input && input.connectionRevision !== connection.connectionRevision()) throw new XeroError('connection_changed', 'disconnect', 'The Xero connection changed. Check the current connection before trying again.');
+      connection.disconnect(); checks.clear(); return { disconnected: true as const };
+    }),
     refresh: () => rpc('tenant_discovery', async () => { await connection.refresh(); checks.clear(); return { refreshed: true as const }; }),
     check: ({ tenantId }) => rpc('connection_check', async () => {
       checks.delete(tenantId);

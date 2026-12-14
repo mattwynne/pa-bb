@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { XeroError } from './diagnostic.ts';
 
@@ -56,6 +56,7 @@ export function createConnection({ store, getClient, callbackUrl, fetcher = fetc
   store: Store; getClient(): Promise<Client>; callbackUrl(): string; fetcher?: typeof fetch; clock?: () => number; signal: AbortSignal;
 }) {
   let revision = 0, tail: Promise<unknown> = Promise.resolve();
+  const generation = randomUUID();
   // Xero allows five concurrent calls per organisation. Queue beyond four so parallel agent tool calls cannot burst into 429s.
   const active = new Map<string, number>(), waiting = new Map<string, (() => void)[]>();
   async function slot<T>(tenantId: string, run: () => Promise<T>, callerSignal?: AbortSignal): Promise<T> {
@@ -114,6 +115,7 @@ export function createConnection({ store, getClient, callbackUrl, fetcher = fetc
   }
   return {
     slot,
+    connectionRevision: () => store.get() ? `${generation}:${revision}` : null,
     connected: () => Boolean(store.get()),
     list: () => store.get()?.tenants ?? [],
     scopes: () => store.get()?.scopes ?? [],
