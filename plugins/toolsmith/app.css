@@ -29,13 +29,10 @@
 .toolsmith-list li:first-child { border-radius: 0.625rem 0.625rem 0 0; }
 .toolsmith-list li:last-child { border-radius: 0 0 0.625rem 0.625rem; }
 .toolsmith-list li:only-child { border-radius: 0.625rem; }
-.toolsmith-row:hover, .toolsmith-error button:hover { background: var(--accent); }
-.toolsmith-row:focus-visible, .toolsmith-error button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.toolsmith-row:hover { background: var(--accent); }
+.toolsmith-row:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .toolsmith-row > svg { flex: none; width: 1rem; height: 1rem; color: var(--muted-foreground); }
 .toolsmith-row-body { display: grid; flex: 1; gap: 0.375rem; min-width: 0; }
 .toolsmith-title { font-weight: 500; overflow-wrap: anywhere; }
 .toolsmith-plugins { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem; font-size: 0.75rem; }
 .toolsmith-plugin { padding: 0.1rem 0.4rem; border-radius: 0.375rem; background: var(--muted); color: var(--muted-foreground); overflow-wrap: anywhere; }
-.toolsmith-ready { color: var(--muted-foreground); }
-.toolsmith-error { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 1rem; }
-.toolsmith-error button { cursor: pointer; border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.625rem; }

@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import { definePluginApp, experimental_Icon as Icon, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./contract.ts";
+import { Alert, AlertDescription } from "./components/ui/alert.js";
+import { Button } from "./components/ui/button.js";
+import { DelayedLoading } from "./components/ui/delayed-loading.js";
+import { ResourceStatus } from "./components/ui/resource/atoms.js";
 import "./app.css";
 
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
@@ -26,8 +30,8 @@ function WorkSection({ title, rows, empty }: {
                   <span className="toolsmith-title">{title}</span>
                   {(plugins.length > 0 || ready || recorded === false) && <span className="toolsmith-plugins">
                     {plugins.map((plugin) => <span className="toolsmith-plugin" key={plugin}>{plugin}</span>)}
-                    {ready && <span className="toolsmith-ready">Ready to retry</span>}
-                    {recorded === false && <span className="toolsmith-ready">Completion unconfirmed</span>}
+                    {ready && <ResourceStatus tone="muted">Ready to retry</ResourceStatus>}
+                    {recorded === false && <ResourceStatus tone="warning">Completion unconfirmed</ResourceStatus>}
                   </span>}
                 </span>
                 <Icon name="ChevronRight" aria-hidden="true" />
@@ -72,11 +76,11 @@ function ToolsmithPanel() {
 
   return (
     <div className="toolsmith-panel">
-      {failed && <div className="toolsmith-error">
-        <span role="alert">{work ? "Couldn’t refresh Toolsmith threads. Showing the last loaded list." : "Couldn’t load Toolsmith threads."}</span>
-        <button type="button" onClick={() => setRetry((attempt) => attempt + 1)}>Retry</button>
-      </div>}
-      {!work && !failed && <p className="toolsmith-empty" role="status">Loading threads…</p>}
+      {failed && <Alert variant="destructive" className="mb-4 flex flex-wrap items-center gap-2">
+        <AlertDescription>{work ? "Couldn’t refresh Toolsmith threads. Showing the last loaded list." : "Couldn’t load Toolsmith threads."}</AlertDescription>
+        <Button type="button" variant="outline" size="sm" onClick={() => setRetry((attempt) => attempt + 1)}>Retry</Button>
+      </Alert>}
+      {!work && !failed && <DelayedLoading><p className="toolsmith-empty" role="status">Loading threads…</p></DelayedLoading>}
       {work && <>
         <WorkSection title="Completed" rows={work.completed} empty={work.completedPartial ? "No completed threads in the results checked." : "No unarchived completed threads."} />
         {work.completedPartial && <p className="toolsmith-empty" role="status">Some earlier handoffs may be missing.</p>}
