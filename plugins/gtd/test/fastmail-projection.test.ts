@@ -125,10 +125,11 @@ test('the loop schedules committed work immediately, queues across overlapping p
     next = { run, delay };
     return { unref() {} };
   }) as unknown as typeof setTimeout;
+  let interval: number | null = poll;
   const loop = fastmailProjectionLoop(() => {
     passes++;
     return new Promise<void>(resolve => { release = resolve; });
-  }, poll, stop.signal, assert.fail, schedule, () => { next = undefined; });
+  }, () => interval, stop.signal, assert.fail, schedule, () => { next = undefined; });
 
   const start = async (delay: number) => {
     assert.equal(next?.delay, delay);
@@ -148,10 +149,17 @@ test('the loop schedules committed work immediately, queues across overlapping p
   await start(0);
   release();
   await setImmediate();
-  await start(23_000);
+  const scheduledDelay = () => next?.delay;
+  assert.equal(scheduledDelay(), 23_000);
+  interval = 11_000;
+  loop.reschedule();
+  await start(11_000);
   release();
   await setImmediate();
   assert.equal(passes, 3);
+  interval = null;
+  loop.wake();
+  assert.equal(next, undefined);
   stop.abort();
   assert.equal(next, undefined);
   assert.equal(fastmailPollMs('nonsense'), 60_000);
@@ -196,4 +204,73 @@ test('the loaded GTD plugin queues correspondence and Project changes before the
   await saw(last => last.projects.length === 0);
   await fixture.tool('gtd_change_project', { ...project, status: 'active' });
   await saw(last => last.projects[0]?.links[0]?.active === true);
+});
+
+test('projection settings use the same verified account and persisted interval through Settings and agent tools', async t => {
+  const prior = process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT;
+  t.after(() => {
+    if (prior === undefined) delete process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT;
+    else process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT = prior;
+  });
+  delete process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT;
+  const account = { provider: 'fastmail', accountId };
+  const enable = { action: 'enable', account };
+  const disable = { action: 'disable', account };
+  const ready = { status: 'verified', accountId, username: 'owner@example.test', labels: 'ready' };
+  let verification: unknown = { status: 'token_missing' };
+  let calls = 0;
+  let passSignal: AbortSignal | undefined;
+  const fixture = await doors(undefined, { rpc(call) {
+    if (call.pluginId !== 'fastmail') return;
+    if (call.method === 'projectProjectionAccount') {
+      if (verification instanceof Error) throw verification;
+      return verification;
+    }
+    if (call.method === 'projectCorrespondenceProjection') {
+      assert.equal(call.input.accountId, accountId);
+      calls++;
+      passSignal = call.signal;
+      return { status: 'applied', observations: [] };
+    }
+  } });
+  t.after(() => fixture.dispose());
+  const status = () => fixture.rpc('correspondenceProjectionStatus', null);
+  const change = (input: unknown) => fixture.rpc('changeCorrespondenceProjection', input);
+  assert.deepEqual(await status(), {
+    enabledAccounts: [], legacyAccount: false, pollSeconds: fastmailPollMs(process.env.PA_GTD_FASTMAIL_POLL_SECONDS) / 1000,
+    fastmail: verification, lastPass: null,
+  });
+  assert.equal((await change(enable)).outcome, 'account_unavailable');
+  assert.equal(calls, 0);
+  verification = new Error('private provider output');
+  assert.equal((await status()).fastmail.status, 'unavailable');
+  assert.match(fixture.logs().join('\n'), /GTD correspondence_projection_account outcome=unavailable/);
+  verification = { ...ready, labels: 'projects_missing' };
+  assert.equal((await change(enable)).outcome, 'labels_unavailable');
+  verification = { ...ready, accountId: 'u87654321' };
+  assert.equal((await change(enable)).outcome, 'account_changed');
+  verification = ready;
+  assert.deepEqual(await fixture.tool('gtd_read_correspondence_projection', {}), await status());
+  for (const pollSeconds of [9, 3601, 15.5, '10'])
+    assert.ok((await change({ action: 'set_interval', pollSeconds })).thrown);
+  assert.deepEqual(await fixture.tool('gtd_change_correspondence_projection', { action: 'set_interval', pollSeconds: 17 }), { outcome: 'saved' });
+  assert.deepEqual(await change(enable), { outcome: 'saved' });
+  for (let count = 0; calls === 0 && count < 50; count++) await delay(10);
+  assert.ok(calls, 'enable should queue a pass with no restart or environment opt-in');
+  assert.deepEqual((await status()).enabledAccounts, [account]);
+  await fixture.installation.restart();
+  const resumed = await status();
+  assert.equal(resumed.pollSeconds, 17);
+  assert.deepEqual(resumed.enabledAccounts, [account]);
+  for (let count = 0; (calls < 2 || passSignal?.aborted) && count < 50; count++) await delay(10);
+  assert.equal(passSignal?.aborted, false);
+  verification = { status: 'unavailable' };
+  assert.deepEqual(await fixture.tool('gtd_change_correspondence_projection', disable), { outcome: 'saved' });
+  assert.equal(passSignal?.aborted, true);
+  assert.deepEqual((await status()).enabledAccounts, []);
+  // The persisted Disable takes priority even when a legacy opt-in is present at next startup.
+  process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT = accountId;
+  await fixture.installation.restart();
+  assert.equal((await status()).legacyAccount, false);
+  assert.deepEqual((await status()).enabledAccounts, []);
 });

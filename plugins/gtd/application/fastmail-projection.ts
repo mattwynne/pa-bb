@@ -1,5 +1,6 @@
 import { mailProvider } from '../domain/mail-links.ts';
 import type { Conversation, ProjectConversations, ThreadIdentity } from './correspondence.ts';
+import { projectionPollSeconds } from '../domain/projection.ts';
 
 type Mark = { at: number; ids: string[] } | null;
 type Baseline = { latest: Mark; drafts: string[] };
@@ -62,31 +63,37 @@ export function observeFastmail(projects: ActiveProject[], observations: Observa
 }
 
 export function fastmailPollMs(value: string | undefined) {
-  if (!value || !/^\d+$/.test(value)) return 60_000;
-  const seconds = Number(value);
-  return seconds >= 10 && seconds <= 3600 ? seconds * 1000 : 60_000;
+  const seconds = value && /^\d+$/.test(value) ? Number(value) : NaN;
+  const { min, max, default: fallback } = projectionPollSeconds;
+  return (seconds >= min && seconds <= max ? seconds : fallback) * 1000;
 }
 
 /** Serialize passes. A change during a pass queues the next pass independently of the poll clock. */
-export function fastmailProjectionLoop(run: () => Promise<void>, pollMs: number, signal: AbortSignal,
+export function fastmailProjectionLoop(run: () => Promise<void>, pollMs: () => number | null, signal: AbortSignal,
   failed: () => void, schedule = setTimeout, cancel = clearTimeout) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running = false;
   let pending = false;
-  const queue = (delay: number) => {
+  let immediate = false;
+  const queue = (delay: number | null) => {
     if (timer !== undefined) cancel(timer);
-    if (signal.aborted) return;
+    timer = undefined;
+    if (signal.aborted || delay === null || pollMs() === null) return;
+    immediate = delay === 0;
     timer = schedule(() => {
       timer = undefined;
       running = true;
       pending = false;
       void Promise.resolve().then(run).catch(() => { if (!signal.aborted) failed(); }).finally(() => {
         running = false;
-        queue(pending ? 0 : pollMs);
+        queue(pending ? 0 : pollMs());
       });
     }, delay);
     timer.unref?.();
   };
   signal.addEventListener('abort', () => { if (timer !== undefined) cancel(timer); }, { once: true });
-  return { wake() { if (running) pending = true; else queue(0); } };
+  return {
+    wake() { if (running) pending = true; else queue(0); },
+    reschedule() { if (!running && !(timer !== undefined && immediate)) queue(pollMs()); },
+  };
 }

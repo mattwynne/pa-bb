@@ -2,125 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import plugin from '../dist/server.js';
-import { projectCorrespondence } from '../project-projection.ts';
+import { accountId, alternate, mailboxFixture, makeEmail, url } from './project-projection-fixture.mjs';
 
-const CORE = 'urn:ietf:params:jmap:core';
-const MAIL = 'urn:ietf:params:jmap:mail';
-const accountId = 'u1234abcd';
-const url = 'https://app.fastmail.com/mail/Archive/T_fence.E_original?u=1234abcd';
-const alternate = 'https://app.fastmail.com/mail/Archive/E_original?u=1234abcd';
-const rights = { mayAddItems: true, mayRemoveItems: true, mayDelete: true, mayCreateChild: true };
-const box = (id, name, parentId = null, role = null) => ({ id, name, parentId, role, myRights: { ...rights } });
-const makeEmail = (id, memberships, keywords, day, threadId = 'T_fence') =>
-  ({ id, threadId, receivedAt: `2026-01-${day}T12:00:00Z`, keywords, mailboxIds: Object.fromEntries(memberships.map(id => [id, true])) });
-
-function mailboxFixture() {
-  const boxes = new Map([
-    box('b_projects', 'Projects'), box('b_inbox', 'Inbox', null, 'inbox'), box('b_archive', 'Archive', null, 'archive'),
-    box('b_sent', 'Sent', null, 'sent'), box('b_personal', 'Personal'), box('b_other_active', 'Active', 'b_personal'),
-    box('b_legacy', 'Old project', 'b_projects'),
-  ].map(row => [row.id, row]));
-  const emails = new Map([
-    makeEmail('E_original', ['b_inbox', 'b_personal'], { $seen: true, $flagged: true }, '01'),
-    makeEmail('E_legacy', ['b_legacy'], { $seen: true }, '02', 'T_other'),
-    makeEmail('E_shared', ['b_legacy', 'b_personal', 'b_other_active'], {}, '03', 'T_other'),
-  ].map(row => [row.id, row]));
-  const calls = [], logs = [];
-  let emailState = 1, mailboxState = 1, nextBox = 1;
-  const hooks = {};
-  const state = prefix => prefix === 'e' ? `e${emailState}` : `b${mailboxState}`;
-  const fetch = async (_endpoint, request) => {
-    if (!request.body) return Response.json({
-      apiUrl: 'https://synthetic.api.fastmail.com/jmap/api/', primaryAccounts: { [MAIL]: accountId },
-      accounts: { [accountId]: { isPersonal: true, accountCapabilities: { [MAIL]: {} } } },
-      capabilities: { [CORE]: { maxObjectsInGet: 2, maxObjectsInSet: 2 } },
-    });
-    const [[method, args, tag]] = JSON.parse(request.body).methodCalls;
-    assert.equal(args.accountId, accountId);
-    calls.push([method, args]);
-    const respond = data => Response.json({ methodResponses: [[method, { accountId, ...data }, tag]] });
-    const onMethod = hooks[method]?.(args);
-    if (onMethod) return respond(onMethod);
-    switch (method) {
-      case 'Mailbox/get':
-        return respond({ list: [...boxes.values()], notFound: [], state: state('b') });
-      case 'Thread/get': {
-        const list = args.ids.flatMap(id => {
-          const emailIds = [...emails.values()].filter(row => row.threadId === id).map(row => row.id);
-          return emailIds.length ? [{ id, emailIds }] : [];
-        });
-        return respond({ list, notFound: args.ids.filter(id => !list.some(row => row.id === id)), state: state('e') });
-      }
-      case 'Email/get':
-        assert.ok(args.ids.length <= 2);
-        return respond({ list: args.ids.flatMap(id => emails.has(id) ? [emails.get(id)] : []),
-          notFound: args.ids.filter(id => !emails.has(id)), state: state('e') });
-      case 'Email/query': {
-        const ids = [...emails.values()].filter(row => row.mailboxIds[args.filter.inMailbox]).map(row => row.id);
-        return respond({ ids: ids.slice(args.position, args.position + args.limit), total: ids.length, position: args.position, queryState: state('e') });
-      }
-      case 'Mailbox/set': {
-        assert.equal(args.ifInState, state('b'));
-        mailboxState++;
-        if (args.create) {
-          const created = {};
-          for (const [key, { name, parentId }] of Object.entries(args.create)) {
-            const id = `b_new${nextBox++}`;
-            boxes.set(id, box(id, name, parentId));
-            created[key] = { id };
-          }
-          return respond({ created });
-        }
-        assert.equal(args.onDestroyRemoveEmails, false);
-        const [id] = args.destroy;
-        if ([...emails.values()].some(row => row.mailboxIds[id]))
-          return respond({ notDestroyed: { [id]: { type: 'mailboxHasEmail' } } });
-        assert.equal(boxes.get(id).parentId, 'b_projects');
-        boxes.delete(id);
-        return respond({ destroyed: [id] });
-      }
-      case 'Email/set': {
-        assert.equal(args.ifInState, state('e'));
-        assert.deepEqual(Object.keys(args).sort(), ['accountId', 'ifInState', 'update']);
-        const updated = {};
-        for (const [id, patch] of Object.entries(args.update)) {
-          const row = emails.get(id);
-          for (const [path, value] of Object.entries(patch)) {
-            assert.match(path, /^mailboxIds\//);
-            const mailboxId = path.slice('mailboxIds/'.length);
-            if (value) row.mailboxIds[mailboxId] = true; else delete row.mailboxIds[mailboxId];
-          }
-          assert.ok(Object.keys(row.mailboxIds).length);
-          updated[id] = null;
-        }
-        emailState++;
-        return respond({ updated, newState: state('e') });
-      }
-      default: throw Error('Unexpected method');
-    }
-  };
-  return {
-    calls, logs, hooks, boxes, emails, fetch,
-    run(projects) {
-      return projectCorrespondence({ projects }, { accountId, token: 'synthetic-token', fetch,
-        signal: new AbortController().signal, diagnose: (...entry) => logs.push(entry) });
-    },
-    add(row) { emails.set(row.id, row); emailState++; },
-    memberships(id) {
-      return Object.keys(emails.get(id).mailboxIds).map(id => {
-        const label = boxes.get(id);
-        return label.parentId ? boxes.get(label.parentId).name + '/' + label.name : label.name;
-      }).sort();
-    },
-    removeProjectLabel(name) {
-      const label = [...boxes.values()].find(row => row.parentId === 'b_projects' && row.name === name);
-      boxes.delete(label.id);
-      for (const row of emails.values()) delete row.mailboxIds[label.id];
-      emailState++;
-      mailboxState++;
-    },
-  };
-}
 const project = (title, active, address = url, identity) => ({ title, links: [{ url: address, active, identity }] });
 
 test('reference and snoozed are projected, Active uses OR, Done removes the child, and restore and rename rebuild it', async () => {
@@ -177,20 +60,37 @@ test('mail arriving during cleanup survives a refused delete and a later pass sa
   assert.deepEqual(f.logs, [['projection_cleanup', 'set_refused']]);
 });
 
-test('the installed capability is private, refuses other callers, and is off unless the account is opted in', async () => {
-  const prior = process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT;
-  delete process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT;
+test('projection RPCs are private and account status verifies only JMAP session and mailbox metadata', async () => {
+  const fixture = mailboxFixture();
   const host = createFakePluginHost({ pluginId: 'fastmail' });
   try {
-    let requested = false;
-    await plugin(host.bb, undefined, async () => { requested = true; throw Error('Unexpected provider call'); });
-    const method = 'projectCorrespondenceProjection';
-    await assert.rejects(host.harness.behavior.callRpc(method, { projects: [] }, { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } }), /Only GTD/);
-    assert.deepEqual(await host.harness.behavior.callRpc(method, { projects: [] }, { experimental_caller: { kind: 'plugin', pluginId: 'gtd' } }),
-      { status: 'off', observations: [] });
-    assert.equal(requested, false);
+    await plugin(host.bb, undefined, fixture.fetch);
+    const caller = { experimental_caller: { kind: 'plugin', pluginId: 'gtd' } };
+    const other = { experimental_caller: { kind: 'plugin', pluginId: 'inbox-zero' } };
+    const call = (method, input, context = caller) => host.harness.behavior.callRpc(method, input, context);
+    const account = () => call('projectProjectionAccount', null);
+    await assert.rejects(call('projectCorrespondenceProjection', { accountId, projects: [] }, other), /Only GTD/);
+    await assert.rejects(call('projectProjectionAccount', null, other), /Only GTD/);
+    assert.deepEqual(await account(), { status: 'token_missing' });
+    assert.deepEqual(fixture.calls, []);
+    await host.harness.behavior.setSettings({ jmapApiToken: 'synthetic-token' });
+    assert.deepEqual(await account(), { status: 'verified', accountId, username: 'verified@example.test', labels: 'ready' });
+    assert.deepEqual(fixture.calls.map(([method]) => method), ['Mailbox/get']);
+    fixture.boxes.delete('b_projects');
+    assert.equal((await account()).labels, 'projects_missing');
+    fixture.hooks['Mailbox/get'] = () => { throw new Error('secret in provider exception'); };
+    assert.equal((await account()).labels, 'unavailable');
+    fixture.hooks.session = () => new Response('private provider text', { status: 401 });
+    assert.deepEqual(await account(), { status: 'unavailable' });
+    const log = host.harness.inspection.logEntries.map(entry => entry.message).join('\n');
+    assert.match(log, /Fastmail projection_account_check http_status=401/);
+    assert.doesNotMatch(log, /private provider text|secret in provider exception|synthetic-token|verified@example/);
+    delete fixture.hooks.session;
+    fixture.calls.length = 0;
+    assert.deepEqual(await call('projectCorrespondenceProjection', { accountId: 'u00000000', projects: [] }),
+      { status: 'unavailable', observations: [] });
+    assert.deepEqual(fixture.calls, [], 'account mismatch must stop before mailbox requests');
   } finally {
-    if (prior !== undefined) process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT = prior;
     await host.harness.lifecycle.dispose();
   }
 });

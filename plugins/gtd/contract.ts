@@ -4,6 +4,7 @@ import { areaMailStatus, correspondenceLink, correspondenceStatus, projectCorres
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { reviewReferenceRpc } from './review-reference-contract.ts';
+import { projectionRpc } from './projection-contract.ts';
 import { relationshipChanges } from './core/relationships.ts';
 import { avatarLookup, avatarResults, avatarSave, avatarSaved, bioDraftResult, bioSave, bioSaved, peopleList, peopleListInput, peopleResolved, peopleResolveInput, personPage, personPortrait, personReference, personRelationships } from './person-contract.ts';
 import { actionContexts, contextColor, contextName } from './core/contexts.ts';
@@ -194,6 +195,7 @@ export const inStepView = z.object({
 }).strict();
 
 export const rpcContract = defineRpcContract({
+  ...projectionRpc,
   // Until GTD has copied the People profiles, which part of the one-time import is waiting.
   readPerson: { input: personReference, output: z.union([personPage, z.object({ waiting: importWaiting }).strict()]) },
   readPersonPortrait: { input: personReference, output: personPortrait.nullable() },

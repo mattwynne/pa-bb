@@ -14,9 +14,20 @@ In an enabled Fastmail account, the existing top-level **Projects** label contai
 
 A GTD change queues reconciliation immediately. The separate mailbox poll discovers new mail. The first complete read establishes a durable baseline without reopening historical references. A later incoming or sent reply returns the link to Active on eligible Projects, even if the reply has already been read. The baseline uses Fastmail's message-store order and IDs at the newest timestamp. A known draft that moves to Sent can also trigger reopening. Inbox and unread status are independent of these changes.
 
-### Deployment
+### Set up Fastmail projection
 
-The projection is off by default. For an authorized rollout, set `PA_GTD_FASTMAIL_PROJECTION_ACCOUNT` in the BB server environment to the verified primary personal JMAP account ID for the intended Fastmail installation. The existing JMAP token must have mail access and the account must have a top-level **Projects** label. The account ID is separate from the MCP sending identity. The optional `PA_GTD_FASTMAIL_POLL_SECONDS` accepts 10 through 3600 seconds and defaults to 60. Restart BB with those environment settings in effect. Remove the account setting and restart to stop reconciliation.
+Projection starts off. In **Settings → Plugins → GTD [Experimental] → Correspondence projection**:
+
+1. Check the primary personal Fastmail account. If GTD needs a token, follow the [Fastmail JMAP setup guide](../../fastmail/docs/jmap-labels.md) and save the token under **Settings → Plugins → Fastmail → Configuration**. Use the existing token if it already has mail access.
+2. In Fastmail, ensure that account has a top-level **Projects** label. Return to GTD Settings and choose **Refresh status**.
+3. Verify the shown account, review the managed-label scope, and choose **Enable projection**. The account comes from the authenticated JMAP session. If the JMAP token later points to another account, GTD stops applying to it until you disable the old binding and enable the newly verified account.
+4. To change how often GTD checks the mailbox, save a **Mailbox polling interval** between 10 and 3600 seconds. The default is 60 seconds. **Disable** stops reconciliation and leaves the existing labels, messages, and saved correspondence in place. A request already sent to Fastmail may finish.
+
+The settings take effect in the running plugin and persist across plugin reloads and BB restarts. Agents use `gtd_read_correspondence_projection` and `gtd_change_correspondence_projection` with the same checks.
+
+#### Existing environment configuration
+
+The legacy server variables remain optional fallbacks. Until the first saved Enable or Disable, a valid `PA_GTD_FASTMAIL_PROJECTION_ACCOUNT` supplies the enabled account, subject to the same JMAP account check on each pass. A saved Enable binds the selected account. A saved Disable overrides the environment opt-in across restarts. The saved polling interval takes precedence over `PA_GTD_FASTMAIL_POLL_SECONDS`. With neither a saved interval nor a valid environment interval, GTD uses 60 seconds.
 
 Enabling makes **Active** and the direct children under **Projects** managed views. An unmatched legacy child is eligible for cleanup. Fastmail first removes managed memberships with conditional, read-back-verified message updates, using system Archive when a message would otherwise have no mailbox. It then deletes only an empty managed child with the provider's message removal option disabled. Partial reads and provider mismatches hold cleanup until a later pass. The integration uses a private GTD-only Fastmail RPC and the existing JMAP permissions. [JMAP mailbox deletion semantics](https://www.rfc-editor.org/rfc/rfc8621.html#section-2.5)
 

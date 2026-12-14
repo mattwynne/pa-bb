@@ -18,6 +18,7 @@ const agentTools = [
   'gtd_list_relationships', 'gtd_update_relationships', 'gtd_list_actions', 'gtd_add_action', 'gtd_edit_action', 'gtd_delete_action',
   'gtd_list_correspondence', 'gtd_open_correspondence', 'gtd_archive_correspondence', 'gtd_add_correspondence',
   'gtd_snooze_correspondence', 'gtd_unsnooze_correspondence', 'gtd_refresh_correspondence', 'gtd_defer_project',
+  'gtd_read_correspondence_projection', 'gtd_change_correspondence_projection',
   'gtd_change_project', 'gtd_rename_area', 'gtd_list_contexts', 'gtd_browse_actions', 'gtd_resolve_detail_link',
   'gtd_start_area_relationship_review', 'gtd_start_action_thread', 'gtd_suggest_action_project_name', 'gtd_create_project_from_action',
   'gtd_restore_converted_action', 'gtd_create_project_in_area', 'gtd_create_project', 'gtd_create_project_note',
@@ -66,7 +67,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: Dependencies, react
     return { tools: [...agentTools], skills: ['gtd-projects', 'gtd-review-relationships', 'gtd-review-waiting-for'], instructions: instructions.join(' ') };
   });
   gtd.schedule.start();
-  gtd.fastmailProjection?.wake();
+  gtd.fastmailProjection.wake();
   guarded.cli.register(gtdCli(view, gtd, projects, actions, inventory));
 }
 export default plugin;

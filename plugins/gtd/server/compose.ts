@@ -1,5 +1,6 @@
 import { fastmailProjectionResult } from '../core/fastmail-projection.ts';
-import { fastmailPollMs, fastmailProjectionLoop, fastmailProjectionProjects, observeFastmail } from '../application/fastmail-projection.ts';
+import { fastmailProjectionLoop, fastmailProjectionProjects, observeFastmail } from '../application/fastmail-projection.ts';
+import { projectionSettings } from './projection-settings.ts';
 import { projectRules } from '../core/project-rules.ts';
 import { sqliteConversationStore } from '../adapters/conversation-sqlite.ts';
 import { projectConversations } from '../application/correspondence.ts';
@@ -87,7 +88,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const peoplePaths = { isPerson: (path: string) => isPersonNotePath(path, peopleFolder()), key: pathKey };
   // Cycle: every command below wakes the projection, and the projection (sync) is built from these commands.
   const wakeProjection = () => sync.wakeProjection();
-  const wakeCorrespondence = () => { wakeProjection(); fastmailProjection?.wake(); };
+  const wakeCorrespondence = () => { wakeProjection(); fastmailProjection.wake(); };
   const people = peopleCommands(peopleCatalog.store, peoplePaths, () => 'person-' + randomUUID(), wakeProjection);
   // What GTD shows about each person is its copy of their profile; showing a person never reads Obsidian.
   const profiles = peopleProfiles(peopleCatalog.store, people, Date.now, path => unreadable.unreadable('person', path));
@@ -141,27 +142,33 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     (id, recorded) => unreadable.reason('area', areaCatalog.pathOf(id), recorded));
   const conversations = showingReason(projectConversations(conversationCatalog.store, value => createHash('sha256').update(value).digest('hex'),
     wakeCorrespondence), (id, recorded) => unreadable.reason('project', catalog.notePath(id), recorded));
-  const projectionAccount = process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT;
+  const mailSettings = projectionSettings(bb, db, writes);
   const activeMail = (accountId: string) => fastmailProjectionProjects(catalog.store.list(), conversationCatalog.store.list, accountId);
-  const fastmailProjection = projectionAccount && /^u[0-9a-f]{8}$/.test(projectionAccount)
-    ? fastmailProjectionLoop(async () => {
-      if (!ready.conversations() || writes.closing()) return;
-      const before = activeMail(projectionAccount);
-      const projects = before.map(({ title, links }) => ({ title, links: links.map(({ url, identity, state }) =>
-        ({ url, ...(identity && { identity }), active: state === 'active' })) }));
-      const result = await bb.sdk.plugins.callRpc({
-        pluginId: 'fastmail', method: 'projectCorrespondenceProjection', input: { projects }, outputSchema: fastmailProjectionResult,
-        signal: AbortSignal.any([writes.lifetime, AbortSignal.timeout(120_000)]),
-      });
-      if (!result.observations.length || writes.closing()) return;
-      await writes.withWrite(async () => conversationCatalog.store.transaction(() => {
-        // A response from a stale GTD snapshot must not consume the arrival.
-        const current = activeMail(projectionAccount);
-        if (JSON.stringify(before) !== JSON.stringify(current)) return;
-        observeFastmail(current, result.observations, conversationCatalog, conversations, projectionAccount, randomUUID);
-      }));
-    }, fastmailPollMs(process.env.PA_GTD_FASTMAIL_POLL_SECONDS), writes.lifetime,
-    () => bb.log.warn('GTD fastmail_projection outcome=unavailable')) : undefined;
+  const fastmailProjection = fastmailProjectionLoop(async () => {
+    const projectionAccount = mailSettings.account();
+    if (!projectionAccount || !ready.conversations() || writes.closing()) return;
+    const binding = mailSettings.signal();
+    const before = activeMail(projectionAccount);
+    const projects = before.map(({ title, links }) => ({ title, links: links.map(({ url, identity, state }) =>
+      ({ url, ...(identity && { identity }), active: state === 'active' })) }));
+    const result = await bb.sdk.plugins.callRpc({
+      pluginId: 'fastmail', method: 'projectCorrespondenceProjection', input: { accountId: projectionAccount, projects },
+      outputSchema: fastmailProjectionResult,
+      signal: AbortSignal.any([binding, writes.lifetime, AbortSignal.timeout(120_000)]),
+    }).catch(error => { if (!binding.aborted) throw error; });
+    if (!result || binding.aborted || writes.closing()) return;
+    mailSettings.record(result.status === 'off' ? 'unavailable' : result.status);
+    if (!result.observations.length) return;
+    await writes.withWrite(async () => conversationCatalog.store.transaction(() => {
+      // A response from a stale GTD snapshot must not consume the arrival.
+      const current = activeMail(projectionAccount);
+      if (binding.aborted || JSON.stringify(before) !== JSON.stringify(current)) return;
+      observeFastmail(current, result.observations, conversationCatalog, conversations, projectionAccount, randomUUID);
+    }));
+  }, mailSettings.pollMs, writes.lifetime, () => {
+    if (mailSettings.account()) mailSettings.record('unavailable');
+    bb.log.warn('GTD fastmail_projection outcome=unavailable');
+  });
   // Whether GTD and Obsidian agree, from GTD's own records and copies.
   const recordPanel = { project: 'projects', area: 'areas', person: 'people' } as const;
   const inStepView = inStep({ store: sqliteInStepStore(db), jobs, clock: reactivationClock, imported: () => ready.imports() === 7,
@@ -212,7 +219,7 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
   const sync = obsidianSync({ log: bb.log, projectionSdk, run: jobs.run, writes, sources, ready, catalog, areaCatalog, peopleCatalog,
     conversationCatalog, production, standards, conversations, profiles, listings, unreadable, inStepView, edits: edits.projection });
   const imports = oneTimeImports({ log: bb.log, db, projectionSdk, settings, writes, sources, ready, sync, peopleFolder, catalog, areaCatalog,
-    peopleCatalog, conversationCatalog, production, profiles, standards, conversations, threadRecord, correspondenceImported: () => fastmailProjection?.wake() });
+    peopleCatalog, conversationCatalog, production, profiles, standards, conversations, threadRecord, correspondenceImported: () => fastmailProjection.wake() });
   const schedule = jobSchedule(view, jobs, { writes, imports, ready, sync, production, threadRecord });
   const flowScope = ({ backend, vaultId, projectsFolder, areasFolder }: Config) =>
     createHash('sha256').update(JSON.stringify([backend, vaultId, projectsFolder, areasFolder])).digest('hex');
@@ -261,6 +268,6 @@ export async function compose(bb: BbPluginApi, dependencies: Dependencies | unde
     projectList.stop();
     areas.stop();
   });
-  return { fastmailProjection, jobs, linked, linkedList, threadLinks, threadStarts, threadLock, threadBb, threadRecord, changedLinks, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock, doneFromNote, unreadable };
+  return { fastmailProjection, mailSettings, jobs, linked, linkedList, threadLinks, threadStarts, threadLock, threadBb, threadRecord, changedLinks, settings, choices, writes, diagnose, catalog, areaCatalog, peopleCatalog, conversationCatalog, listings, ready, localProject, localArea, peopleFolder, people, profiles, production, projects, areaCmds, standards, conversations, inStepView, guarded, tools, view, configured, backendFor, invalidate, schedule, sync, imports, select, readCatalogAreas, selectAreas, projectList, areas, dependencies, reactivationClock, doneFromNote, unreadable };
 }
 export type Gtd = Awaited<ReturnType<typeof compose>>;

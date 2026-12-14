@@ -29,6 +29,7 @@ import { FilterControls, FilterOption } from './filter-controls.tsx';
 import { obsidianNoteActions, RowActions, type RowAction } from './row-actions.tsx';
 import { celebrateProject, ProjectFireworks } from './project-fireworks.tsx';
 import { doneThreadLink } from './domain/hold-words.ts';
+import { ProjectionSettings } from './projection-settings.tsx';
 import './app.css';
 const key = (source: string, id: string) => JSON.stringify([source, id]);
 let inventoryRevision = 0;
@@ -1001,6 +1002,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
   </section>;
 }
 export default definePluginApp(app => {
+  app.slots.settingsSection({ id: 'correspondence-projection', title: 'Correspondence projection', component: ProjectionSettings });
   app.slots.pendingInteraction({ id: 'person-bio', component: BioInteraction });
   app.slots.experimental_appOverlay?.({ id: 'project-fireworks', component: ProjectFireworks });
   app.slots.navPanel({ id: 'projects', path: 'areas', title: 'GTD', icon: 'ListTodo',

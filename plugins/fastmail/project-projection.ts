@@ -10,8 +10,17 @@ const link = z.object({
   url: z.string().max(2048), identity: threadIdentity.optional(), active: z.boolean(),
 }).strict();
 export const projectProjectionContract = {
+  projectProjectionAccount: {
+    input: z.null(),
+    output: z.discriminatedUnion('status', [
+      z.object({ status: z.literal('verified'), accountId: account, username: z.email().max(320).optional(),
+        labels: z.enum(['ready', 'projects_missing', 'unavailable']) }),
+      z.object({ status: z.enum(['token_missing', 'unavailable']) }),
+    ]),
+  },
   projectCorrespondenceProjection: {
-    input: z.object({ projects: z.array(z.object({ title: z.string().min(1).max(240), links: z.array(link).min(1) }).strict()) }).strict(),
+    input: z.object({ accountId: account,
+      projects: z.array(z.object({ title: z.string().min(1).max(240), links: z.array(link).min(1) }).strict()) }).strict(),
     output: z.object({
       status: z.enum(['off', 'applied', 'incomplete', 'unavailable']),
       observations: z.array(z.object({
@@ -145,6 +154,34 @@ function named(boxes: Iterable<Mailbox>, name: string, parentId: string | null) 
   return matches[0];
 }
 
+/** Discover the authenticated mailbox and check the label prerequisite without reading any messages. */
+export async function projectProjectionAccount(token: string | undefined, options: {
+  fetch?: typeof fetch; signal: AbortSignal; diagnose: (stage: string, category: string) => void;
+}): Promise<z.infer<typeof projectProjectionContract.projectProjectionAccount.output>> {
+  if (!token) return { status: 'token_missing' };
+  const diagnose = (error: unknown, stage: string) => {
+    if (!options.signal.aborted) options.diagnose(stage, error instanceof EmailUrlError ? error.category :
+      error instanceof z.ZodError ? 'invalid_response' : 'unknown');
+  };
+  try {
+    const client = await openPrimaryMail(token, { ...options, ensureCurrent: () => options.signal.throwIfAborted() });
+    const identity = { status: 'verified' as const, accountId: client.accountId, username: client.username };
+    try {
+      const { rows } = await mailboxes(client);
+      const parent = named(rows.values(), 'Projects', null);
+      named(rows.values(), 'Active', null);
+      return { ...identity, labels: parent ? 'ready' : 'projects_missing' };
+    } catch (error) {
+      options.signal.throwIfAborted();
+      diagnose(error, 'projection_label_check');
+      return { ...identity, labels: 'unavailable' };
+    }
+  } catch (error) {
+    diagnose(error, 'projection_account_check');
+    return { status: 'unavailable' };
+  }
+}
+
 function messageEvidence(ids: string[], emails: Map<string, Email>, sentMailbox: string | undefined) {
   let newest: NonNullable<Result['observations'][number]['latest']> | null = null;
   const drafts: string[] = [], sent: string[] = [];
@@ -169,14 +206,14 @@ function right(box: Mailbox | undefined, permission: string) {
 
 /** Reconcile only the managed paths in one explicitly enabled primary personal account. */
 export async function projectCorrespondence(input: Input, options: {
-  accountId: string; token: string | undefined; fetch?: typeof fetch; signal: AbortSignal;
+  token: string | undefined; fetch?: typeof fetch; signal: AbortSignal;
   diagnose: (stage: string, category: string) => void; onBackoff?: (header: string | null) => void;
 }): Promise<Result> {
   const observations: Result['observations'] = [];
   let stage = 'projection_session';
   try {
     const client = await openPrimaryMail(options.token, { ...options, timeoutMs: 90_000, ensureCurrent: () => options.signal.throwIfAborted() });
-    if (client.accountId !== options.accountId) fail(stage, 'account_mismatch');
+    if (client.accountId !== input.accountId) fail(stage, 'account_mismatch');
     const reader = projectionReader(client);
     stage = 'projection_snapshot';
     const initial = await mailboxes(client);

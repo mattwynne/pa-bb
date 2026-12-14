@@ -1,4 +1,4 @@
-import { projectCorrespondence, projectProjectionContract } from './project-projection.ts';
+import { projectCorrespondence, projectProjectionAccount, projectProjectionContract } from './project-projection.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
@@ -525,21 +525,33 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       }
     },
   }, { experimental_discoverable: false });
-  const projectionAccount = process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT;
   let projecting = false;
   let projectionRetryAt = 0;
+  function projectionSignal(context: sdk.ExperimentalPluginRpcHandlerContext) {
+    if (context.experimental_caller?.kind !== 'plugin' || context.experimental_caller.pluginId !== 'gtd')
+      throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can access its Fastmail projection.' });
+    return AbortSignal.any([context.experimental_signal ?? lifetime.signal, lifetime.signal, configuration.signal]);
+  }
   bb.rpc.register(projectProjectionContract, {
+    async projectProjectionAccount(_input, context) {
+      const signal = AbortSignal.any([projectionSignal(context), AbortSignal.timeout(15_000)]);
+      try {
+        const { jmapApiToken } = await settings.get();
+        signal.throwIfAborted();
+        return await projectProjectionAccount(jmapApiToken, { fetch: jmapFetch, signal, diagnose });
+      } catch {
+        if (!signal.aborted) diagnose('projection_account_check', 'unknown');
+        return { status: 'unavailable' as const };
+      }
+    },
     async projectCorrespondenceProjection(input, context) {
-      if (context.experimental_caller?.kind !== 'plugin' || context.experimental_caller.pluginId !== 'gtd')
-        throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can reconcile its Fastmail projection.' });
-      if (!projectionAccount || !/^u[0-9a-f]{8}$/.test(projectionAccount)) return { status: 'off' as const, observations: [] };
+      const signal = projectionSignal(context);
       if (projecting || projectionRetryAt > Date.now()) return { status: 'unavailable' as const, observations: [] };
       projecting = true;
-      const signal = AbortSignal.any([context.experimental_signal ?? lifetime.signal, lifetime.signal, configuration.signal]);
       try {
         return await trackMailWrite(async () => {
           const { jmapApiToken: token } = await settings.get();
-          return projectCorrespondence(input, { accountId: projectionAccount, token, fetch: jmapFetch, signal, diagnose,
+          return projectCorrespondence(input, { token, fetch: jmapFetch, signal, diagnose,
             onBackoff(header) {
               const now = Date.now();
               const delay = header && /^\d+$/.test(header) ? Number(header) * 1000 : header ? Date.parse(header) - now : NaN;

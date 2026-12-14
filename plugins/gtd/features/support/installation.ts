@@ -5,7 +5,7 @@ import { plugin } from '../../server.ts';
 import { answer, type PersonWrite, type StandInVault } from './obsidian-stand-in.ts';
 import { StandInLimit } from './obsidian-stand-in-notes.ts';
 
-type Call = { pluginId: string; method: string; input: any };
+type Call = { pluginId: string; method: string; input: any; signal?: AbortSignal };
 /** Every form of note any installation's stand-in was asked about and does not model, until a scenario's end takes them. */
 export const standInLimitsMet: string[] = [];
 // Under node's test runner, such a form fails the test that met it, as it fails a scenario (Plan 071).

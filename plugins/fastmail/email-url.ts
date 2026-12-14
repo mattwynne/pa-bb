@@ -150,7 +150,8 @@ export async function openPrimaryMail(token: string | undefined, options: ReadOp
   const api = endpoint(session.apiUrl);
   const maxObjects = session.capabilities?.[CORE]?.maxObjectsInGet;
   const maxSet = session.capabilities?.[CORE]?.maxObjectsInSet;
-  return { accountId, userId, signal,
+  const username = z.email().max(320).safeParse(session.username);
+  return { accountId, userId, signal, username: username.success ? username.data : undefined,
     maxObjectsInSet: Number.isSafeInteger(maxSet) && maxSet > 0 ? maxSet as number : 1,
     maxObjectsInGet: Number.isSafeInteger(maxObjects) && maxObjects > 0 ? maxObjects as number : 100,
     async call(method: string, args: Json, stage: string) {
