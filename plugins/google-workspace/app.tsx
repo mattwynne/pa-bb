@@ -8,24 +8,9 @@ import './app.css';
 type Status = { configured: boolean; redirectUri: string | null; ready: boolean; error: string | null; accounts: { subject: string; email: string }[] };
 const GUIDE = 'https://github.com/mattwynne/pa-bb/blob/main/plugins/google-workspace/README.md';
 
-async function copyRedirectUri(text: string) {
-  // Workspace supports BB 0.45, whose app SDK does not export the host writer.
-  if (typeof appSdk.experimental_copyToClipboard === 'function') {
-    return appSdk.experimental_copyToClipboard({ text });
-  }
-  try {
-    if (!navigator.clipboard) return false;
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function WorkspaceSettings() {
   const rpc = appSdk.useRpc<typeof rpcContract>();
   const [status, setStatus] = useState<Status | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false), [copied, setCopied] = useState(false);
-  const [copying, setCopying] = useState(false);
   async function load() {
     try { setStatus(await rpc.call('status', null)); setError(''); }
     catch { setError('Could not load Google Workspace settings. Try again.'); }
@@ -52,17 +37,19 @@ export function WorkspaceSettings() {
     finally { setBusy(false); }
   }
   async function copyCallback(text: string) {
-    setCopying(true);
-    setCopied(false);
-    setError('');
-    const copied = await copyRedirectUri(text);
-    setCopying(false);
-    setCopied(copied);
-    if (!copied) setError('Could not copy. Select and copy the callback URL instead.');
+    setBusy(true); setCopied(false); setError('');
+    // BB 0.45 has no host clipboard export.
+    const copy = appSdk.experimental_copyToClipboard;
+    const succeeded = copy
+      ? await copy({ text })
+      : (await navigator.clipboard?.writeText(text).then(() => true, () => false)) ?? false;
+    setCopied(succeeded);
+    if (!succeeded) setError('Could not copy. Select and copy the callback URL instead.');
+    setBusy(false);
   }
   const redirectUri = status?.redirectUri;
   const callback = <div className="pa-workspace__callback"><code>{redirectUri || 'Configure an HTTPS BB_APP_URL first.'}</code>
-    {redirectUri && <ConnectionButton disabled={copying} aria-live="polite" onClick={() => void copyCallback(redirectUri)}>{copying ? 'Copying…' : copied ? 'Copied' : 'Copy'}</ConnectionButton>}</div>;
+    {redirectUri && <ConnectionButton disabled={busy} aria-live="polite" onClick={() => void copyCallback(redirectUri)}>{copied ? 'Copied' : 'Copy'}</ConnectionButton>}</div>;
   return <section className="pa-workspace" aria-label="Google Workspace connections" aria-busy={busy}>
     <ConnectionHeading title={status?.accounts.length ? 'Connected accounts' : 'Get started'}
       description={!status?.accounts.length ? 'Drive, Docs, Sheets, Calendar and Gmail through one Google connection.' : undefined}
