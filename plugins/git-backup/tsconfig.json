@@ -3,6 +3,7 @@
     "target": "ES2023",
     "jsx": "react-jsx",
     "module": "NodeNext",
+    "paths": { "@/*": ["./*"] },
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
