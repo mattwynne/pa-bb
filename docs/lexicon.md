@@ -10,33 +10,32 @@ This lexicon records PA for BB terminology. Entries identified as agreed retain 
 
 # BB
 
-**Host platform used today.** BB owns agent Threads, their history and lifecycle, and pending interactions with the owner. Inbox Zero can prepare and carry out a Review in a BB Thread. A GTD Project or Area can link to a BB Thread while continuing to own the work tracked in GTD.
+**Host platform used today.** BB owns agent Threads, their history and lifecycle, and pending interactions with the owner. Inbox Zero can prepare and carry out a Topic's Plan in a BB Thread. A GTD Project or Area can link to a BB Thread while continuing to own the work tracked in GTD.
 
 - A **BB Thread** is a conversation with an agent in BB, with its own history and lifecycle. BB calls it a **Thread**.
 - A **BB Project** groups Threads and can give them a working context, such as a code checkout.
 - A **Thread Question** is a pending interaction on a BB Thread that asks the owner for a response.
 - An **Attention indicator** is the BB signal beside a Thread that draws the owner's attention to activity or a pending interaction.
-- A **Checklist** is the ordered list of steps and progress shown in a BB Thread, which Inbox Zero can use to present and track its Review Plan.
+- A **Checklist** is the ordered list of steps and progress shown in a BB Thread.
 
 # Inbox Zero
 
-**Observed PA context.** Inbox Zero owns the work of preparing email for review and applying review decisions. The mail provider owns the mailboxes, messages, and mailbox membership. GTD owns the follow-up Actions that come out of review. Mailbox, Pipeline, and Topic are agreed terms in this context.
+**Observed PA context.** Inbox Zero owns capturing email into GTD. For each Topic it prepares a Plan and carries out the effects the owner approves. The mail provider owns the mailboxes, messages, and mailbox membership. GTD owns the Actions captured from a Plan. Mailbox, Pipeline, and Topic are agreed terms in this context.
 
 - A **Mailbox** is a provider-managed collection of email that an Inbox Zero Pipeline can act on.
 - A **Pipeline** continuously picks up and processes email in a specific Mailbox. Inbox Zero calls it a **Mailbox** in the UI and uses the provider’s mailbox name to identify it.
-- A **Topic** is one or more whole email conversations that Inbox Zero reviews together as a single matter. All emails in a conversation belong to the same Topic.
-- A **Review** is the work of clarifying what incoming email calls for, preparing a Plan, and following through on the approved steps.
-- A **Plan** is the ordered set of proposed effects for the email covered by a Review.
-- An **Approval** is the owner's go-ahead for the displayed Plan and the exact emails it covers.
+- A **Topic** is one or more whole email conversations that Inbox Zero captures together as a single matter, with one Plan and one Approval. All emails in a conversation belong to the same Topic.
+- A **Plan** is what Inbox Zero proposes for a Topic: ordered steps, such as capturing a follow-up Action in GTD or filing an attachment, an archive choice, and the exact emails it covers. Its steps appear in the BB Checklist.
+- An **Approval** is the owner's go-ahead for a Topic's displayed Plan.
 - An **Email handling rule** is a standing instruction about what to do with mail matching stated conditions, such as archiving it or moving it to Trash.
 
 ## Open Questions
 
-- What evidence should let Inbox Zero group several provider Conversations into a Topic, and when should it ask for review? Each provider Conversation stays whole.
+- What evidence should let Inbox Zero group several provider Conversations into a Topic, and when should it ask the owner to confirm the grouping? Each provider Conversation stays whole.
 
 # GTD
 
-**Observed PA context.** GTD owns Areas, Projects, Actions, and a person's involvement in particular work. A Review can finish when its approved follow-up is captured while the resulting GTD Action stays open. In the intended design, GTD can link its work to People and Communities and use the time supplied by Calendar when an Action explicitly follows a meeting.
+**Observed PA context.** GTD owns Areas, Projects, Actions, and a person's involvement in particular work. A Topic can be done once its approved follow-up is captured in GTD, while the resulting Action stays open. In the intended design, GTD can link its work to People and Communities and use the time supplied by Calendar when an Action explicitly follows a meeting.
 
 GTD owns the links between Projects and Correspondence Threads, along with each Project’s correspondence state. The external service owns the conversation and its messages.
 
@@ -47,7 +46,7 @@ GTD owns the links between Projects and Correspondence Threads, along with each 
 - A **Waiting For** is a follow-up you track while someone else owes an answer or outcome.
 - A **Context** is a label you can use to find Actions that fit the situation you are in.
 - **Decision** is the Context for an open Action where you still have a choice to make, such as deciding whether to renew a subscription.
-- **Capture** is getting something that has your attention into a trusted place.
+- **Capture** is getting something that has your attention into GTD, the trusted system. Email waiting in a provider Mailbox has not been captured yet.
 - **Clarify** is deciding what something you captured means and whether it calls for any work.
 - **Organize** is putting the result of Clarifying where you can find it or act on it.
 - **Reference** is material you keep to look up later, such as a saved bill or meeting transcript.
@@ -65,7 +64,7 @@ Correspondence Thread is the agreed term for the external exchange. GTD saves li
 
 # Provider Email
 
-**External model used today.** The live provider supplies message identity, Conversation membership, Mailbox membership, and read state. MsgVault retains searchable archived copies. Inbox Zero can group whole provider Conversations into a Topic for review. A Fastmail or Gmail Conversation can serve as a Correspondence Thread for a GTD Project.
+**External model used today.** The live provider supplies message identity, Conversation membership, Mailbox membership, and read state. MsgVault retains searchable archived copies. Inbox Zero can group whole provider Conversations into a Topic. A Fastmail or Gmail Conversation can serve as a Correspondence Thread for a GTD Project.
 
 - An **Email message** is one email identified in a provider account.
 - A **Conversation** is the group of email messages the provider associates as one thread within an account.
@@ -115,7 +114,7 @@ Placement of the Decision record remains an [open question](#open-questions-on-c
 
 # Correspondence
 
-**Intended PA context.** Correspondence supplies source evidence across channels such as email and messaging. The source service owns its original messages and its email Conversations. Inbox Zero owns the Topic that groups whole Conversations for review. GTD owns a Project's saved link and its state, and the external exchange it points to is a Correspondence Thread in GTD's language.
+**Intended PA context.** Correspondence supplies source evidence across channels such as email and messaging. The source service owns its original messages and its email Conversations. Inbox Zero owns the Topic that groups whole Conversations into one matter. GTD owns a Project's saved link and its state, and the external exchange it points to is a Correspondence Thread in GTD's language.
 
 - **Correspondence** is an exchange with people through one or more communication channels that the PA can refer to as evidence.
 - A **Channel** is a medium or service through which people exchange messages, such as email or chat.
