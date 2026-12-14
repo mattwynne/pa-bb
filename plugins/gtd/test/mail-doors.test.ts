@@ -51,7 +51,7 @@ const quote = fm('quote'), invoice = gm('invoice'), older = fm('older'), old = f
 const fenceNote = '## TODO\n\n## Active conversations\n\n' + `- [Quote](<${quote}>)\n- [Invoice](<${invoice}>)\n- [Web](<${web}>)\n\n` +
   '## Archived conversations\n\n' + `- [Older order](<${older}>)\n- [Old order](<${old}>)\n\n` +
   '## Snoozed conversations\n\n' + `- [Booking](<${booking}> "2027-02-01")\n- [Survey](<${survey}> "2027-01-15")\n`;
-/** 38 active and 2 snoozed (Active is full), and 1 archived. */
+/** 38 active and 2 snoozed, and 1 archived. */
 const full = Array.from({ length: 38 }, (_, n) => fm('full-' + n));
 const fullNote = '## TODO\n\n## Active conversations\n\n' + full.map((url, n) => `- [Full ${n}](<${url}>)\n`).join('') +
   '\n## Archived conversations\n\n' + `- [Full archived](<${fm('full-archived')}>)\n\n` +
@@ -106,7 +106,6 @@ const refusals = {
   notListed: 'List the project correspondence again and select the saved conversation ID.',
   unknown: 'Check the project reference with gtd_list_projects.',
   snoozed: 'Unsnooze this conversation before archiving it.',
-  full: 'Nothing changed: Active is full. A project keeps at most 40 active and snoozed conversations together; archive one to make room.',
   conflict: 'Nothing changed: this operationId was used for a different change. Use a fresh operationId.',
   notRead: 'GTD has not finished importing the conversations from Obsidian. Try again shortly; bb gtd catalog status shows why.',
 };
@@ -288,19 +287,19 @@ test('addCorrespondence and the add tool answer each outcome, to the panel, to I
   assert.deepEqual(await answer(d, d.plugin('addCorrespondence', { ...P, url: lost, title: 'Lost', operationId: op() })),
     { answer: { code: 'mail_unverified', mailStatus: 'unavailable', nextAction: 'Check the link and the connected mailbox before adding it.' },
       logs: ['warn GTD correspondence_mail source_unavailable'] });
-  // Active is full; archived has room.
+  // The full model can add beyond the 40 rows projected into Obsidian.
   const fullOp = op();
   mail.status.set(lost, ok());
   assert.deepEqual(await d.rpc('addCorrespondence', { source, id: fullId, url: lost, title: 'Lost', operationId: fullOp }),
-    { code: 'invalid_section', nextAction: refusals.full });
-  // The refusal is the operation ID's outcome: the same request answers it again; asking for Archived under it is a conflict.
+    { state: 'added', operationId: fullOp, status: 'active', conversationId: id(lost) });
+  // The same request answers again; asking for Archived under its operation ID is a conflict.
   assert.deepEqual(await d.rpc('addCorrespondence', { source, id: fullId, url: lost, title: 'Lost', operationId: fullOp }),
-    { code: 'invalid_section', nextAction: refusals.full });
+    { state: 'added', operationId: fullOp, status: 'active', conversationId: id(lost) });
   assert.deepEqual(await d.rpc('addCorrespondence', { source, id: fullId, url: lost, title: 'Lost', status: 'archived', operationId: fullOp }),
     { state: 'not_saved', operationId: fullOp, nextAction: refusals.conflict });
   const archivedOp = op();
   assert.deepEqual(await d.rpc('addCorrespondence', { source, id: fullId, url: lost, title: 'Lost', status: 'archived', operationId: archivedOp }),
-    { state: 'added', operationId: archivedOp, status: 'archived', conversationId: id(lost) });
+    { state: 'already_linked', status: 'active', conversationId: id(lost) });
   // A Project GTD does not have.
   const unknownOp = op();
   assert.deepEqual(await answer(d, d.plugin('addCorrespondence', { source, id: 'project-nope', url: late, title: 'Late', operationId: unknownOp })),
@@ -332,8 +331,9 @@ test('addCorrespondence and the add tool answer each outcome, to the panel, to I
   assert.deepEqual(await tool({ id: fullId, url: fm('one-more'), title: 'One more', operationId: op() }), { answer: { isError: true,
     answer: { code: 'mail_unverified', mailStatus: 'not_found', nextAction: 'Check the link and the connected mailbox before adding it.' } }, logs: [] });
   mail.status.set(fm('one-more'), ok());
-  assert.deepEqual(await tool({ id: fullId, url: fm('one-more'), title: 'One more', operationId: op() }),
-    quiet({ isError: true, answer: { code: 'invalid_section', nextAction: refusals.full } }));
+  const overLimit = op();
+  assert.deepEqual(await tool({ id: fullId, url: fm('one-more'), title: 'One more', operationId: overLimit }),
+    quiet({ state: 'added', operationId: overLimit, status: 'active', conversationId: id(fm('one-more')) }));
   const changedTool = op();
   assert.deepEqual(await tool({ url: fm('one-more'), title: 'One more', operationId: changedTool, expectedHash: 'b'.repeat(64) }),
     quiet({ isError: true, answer: { state: 'not_saved', operationId: changedTool, reason: 'changed',
@@ -383,9 +383,9 @@ test('changeCorrespondenceSnooze answers each change and each reason it is block
   assert.deepEqual(await change(quote, snooze('2027-01-22'), { operationId }), quiet({ state: 'snoozed' }));
   assert.deepEqual(await change(quote, snooze('2027-01-23'), { operationId }), blocked('conflict'));
   assert.deepEqual(await change(quote, snooze('2027-01-22'), { operationId }), quiet({ state: 'snoozed' }));
-  // Active is full: an archived one cannot return; snoozed has room for 40.
+  // An archived conversation can return beyond the open note limit.
   const F = { id: fullId };
-  assert.deepEqual(await change(fm('full-archived'), unsnooze, F), blocked('full'));
+  assert.deepEqual(await change(fm('full-archived'), unsnooze, F), quiet({ state: 'unsnoozed' }));
   mail.status.set(full[0]!, ok());
   assert.deepEqual(await change(full[0]!, snooze('2027-04-01'), F), quiet({ state: 'snoozed' }));
   // A cancelled call: the provider is asked, then the caller is told, and nothing changes.

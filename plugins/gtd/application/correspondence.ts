@@ -1,8 +1,11 @@
+import { mailProvider } from '../domain/mail-links.ts';
 import { shownInNote } from '../domain/conversation-note.ts';
 
 /** A saved email conversation of a Project, in the order GTD keeps it. A snoozed one has the date it returns. */
 export type ConversationState = 'active' | 'archived' | 'snoozed';
-export type Conversation = { url: string; title: string; state: ConversationState; returnDate?: string };
+export type ThreadIdentity = { provider: string; accountId: string; threadId: string };
+export type CorrespondenceThread = { url: string; identity?: ThreadIdentity };
+export type Conversation = CorrespondenceThread & { title: string; state: ConversationState; returnDate?: string };
 /** How the note's sections stand: as GTD last wrote or read them, at which note version, and why the note waits. */
 export type ConversationSync = { revision: number; baseline: Conversation[]; version: string | null; pending: boolean; failure: string | null };
 export type ConversationOutcome =
@@ -30,14 +33,19 @@ export interface ConversationSource {
 /** `section_unreadable`, `conversations_invalid`, `conflict` (an unresolved sync conflict) or, at the import, `legacy_section`. */
 export class ConversationsUnreadable extends Error { constructor(readonly reason: string) { super(reason); } }
 
-export const LIMIT = 40;
 const READS = 8;
+export function gmailIdentity(url: string): ThreadIdentity | undefined {
+  if (mailProvider(url) !== 'gmail') return;
+  const parsed = new URL(url);
+  const accountId = parsed.searchParams.get('authuser')?.toLowerCase();
+  const match = /^#all\/([0-9a-f]{1,64})$/.exec(parsed.hash);
+  if (accountId && match) return { provider: 'gmail', accountId, threadId: match[1]! };
+}
 const empty: ConversationSync = { revision: 0, baseline: [], version: null, pending: false, failure: null };
 const states: ConversationState[] = ['active', 'archived', 'snoozed'];
 /** The conversations as the note's sections show them: each section's entries, in order. */
 export const sections = (list: Conversation[]) => states.map(state => list.filter(row => row.state === state)
   .map(({ url, title, returnDate }) => [url, title, returnDate ?? null]));
-const count = (list: Conversation[], state: ConversationState) => list.filter(row => row.state === state).length;
 /** Run `read` for each item, READS at a time. */
 async function inTurn<T>(items: T[], read: (item: T) => Promise<void>) {
   let next = 0;
@@ -76,8 +84,18 @@ export function projectConversations(store: ConversationStore, digest: (value: s
   }
   /** Move a conversation to the end of another list, as Obsidian's link writers did. */
   const move = (list: Conversation[], row: Conversation) => [...list.filter(other => other.url !== row.url), row];
-  /** Active is full: it keeps room for the snoozed ones, which return to it. Archived has no limit. */
-  const full = (list: Conversation[]) => count(list, 'active') + count(list, 'snoozed') >= LIMIT;
+  const active = ({ returnDate: _returnDate, ...row }: Conversation): Conversation => ({ ...row, state: 'active' });
+  function mergeNote(list: Conversation[], baseline: Conversation[], note: Conversation[]) {
+    // Only links the note has shown can disappear through note edits. Put hidden open links after the ones
+    // the note shows, and older archived links before them, matching the projection's selection order.
+    const shown = new Set([...baseline, ...note].map(row => row.url));
+    const hidden = list.filter(row => !shown.has(row.url));
+    const identities = new Map(list.map(row => [row.url, row.identity]));
+    return [...hidden.filter(row => row.state === 'archived'), ...note.map(row => {
+      const identity = identities.get(row.url);
+      return identity ? { ...row, identity } : row;
+    }), ...hidden.filter(row => row.state !== 'archived')];
+  }
 
   /**
    * The sections as read by a read that started from `seen`. A section showing GTD's last write or read, or its list, is
@@ -101,15 +119,12 @@ export function projectConversations(store: ConversationStore, digest: (value: s
         return was ? 'cleared' as const : 'unchanged' as const;
       }
       // GTD's own change is one the note never showed. Showing an older archived one after a take-in is not.
-      const known = new Set(before.baseline.map(row => row.url));
-      const own = JSON.stringify(sections([...list.filter(row => !known.has(row.url)), ...before.baseline])) !== JSON.stringify(sections(list));
+      const own = JSON.stringify(sections(mergeNote(list, before.baseline, before.baseline))) !== JSON.stringify(sections(list));
       if (before.pending && own) {
         put({ failure: 'conversations_edited' });
         return was === 'conversations_edited' ? 'still_held' as const : 'held' as const;
       }
-      // Only what the note showed can be taken out by it: the rest stays, oldest, and the note's lines follow.
-      const shown = new Set([...before.baseline, ...read.conversations].map(row => row.url));
-      const after = [...list.filter(row => !shown.has(row.url)), ...read.conversations];
+      const after = mergeNote(list, before.baseline, read.conversations);
       const same = JSON.stringify(sections(shownInNote(after))) === JSON.stringify(note);
       put({ baseline: read.conversations, revision: before.revision + 1, pending: !same, failure: null }, after);
       store.journal({ requestId: `observe:${id}:${read.version}`, projectId: id, command: 'conversations_observed', before: list, after });
@@ -129,34 +144,37 @@ export function projectConversations(store: ConversationStore, digest: (value: s
       });
     },
     outcome: (requestId: string) => store.transaction(() => store.request(requestId)?.outcome),
-    add({ requestId, projectId, url, title: given, state }: { requestId: string; projectId: string; url: string; title: string;
-      state: 'active' | 'archived' }) {
+    add({ requestId, projectId, url, title: given, state, identity }: { requestId: string; projectId: string; url: string; title: string;
+      state: 'active' | 'archived'; identity?: ThreadIdentity }) {
       const title = given.replace(/\s+/g, ' ').trim(); // As a note reads it back.
-      return run(requestId, ['add', projectId, url, title, state], projectId, url, 'add', (list, row) =>
-        row ? { state: 'unchanged', conversation: row } : state === 'active' && full(list) ? { state: 'full' } : [...list, { url, title, state }]);
+      const qualified = identity ?? gmailIdentity(url);
+      return run(requestId, ['add', projectId, url, title, state], projectId, url, 'add', (list, row) => {
+        const existing = row ?? (qualified && list.find(other => other.identity?.provider === qualified.provider &&
+          other.identity.accountId === qualified.accountId && other.identity.threadId === qualified.threadId));
+        return existing ? { state: 'unchanged', conversation: existing } : [...list, { url, title, state, ...(qualified && { identity: qualified }) }];
+      });
     },
     archive({ requestId, projectId, url }: { requestId: string; projectId: string; url: string }) {
       return run(requestId, ['archive', projectId, url], projectId, url, 'archive', (list, row) =>
         !row ? { state: 'not_listed' } : row.state === 'archived' ? { state: 'unchanged', conversation: row }
-          : row.state === 'snoozed' ? { state: 'snoozed' } : move(list, { url, title: row.title, state: 'archived' }));
+          : row.state === 'snoozed' ? { state: 'snoozed' } : move(list, { ...row, state: 'archived' }));
     },
     /** Snooze an active conversation, or change the date a snoozed one returns. */
     snooze({ requestId, projectId, url, returnDate }: { requestId: string; projectId: string; url: string; returnDate: string }) {
       return run(requestId, ['snooze', projectId, url, returnDate], projectId, url, 'snooze', (list, row) =>
         !row ? { state: 'not_listed' } : row.returnDate === returnDate ? { state: 'unchanged', conversation: row }
-            : row.state === 'active' && count(list, 'snoozed') >= LIMIT ? { state: 'full' }
-              : move(list, { url, title: row.title, state: 'snoozed', returnDate }));
+              : move(list, { ...row, state: 'snoozed', returnDate }));
     },
     /** Return a snoozed or archived conversation to Active. */
     unsnooze: ({ requestId, projectId, url }: { requestId: string; projectId: string; url: string }) =>
       run(requestId, ['unsnooze', projectId, url], projectId, url, 'unsnooze', (list, row) => !row ? { state: 'not_listed' }
         : row.state === 'active' ? { state: 'unchanged', conversation: row }
-          : row.state === 'archived' && full(list) ? { state: 'full' } : move(list, { url, title: row.title, state: 'active' })),
+          : move(list, active(row))),
     /** Return each conversation still snoozed until the date that was due to Active, in one transaction. */
     returnDue(projectId: string, rows: { url: string; returnDate: string }[]) {
       return store.transaction(() => rows.filter(({ url, returnDate }) =>
         run(`return:${projectId}:${url}:${current(projectId).revision}`, ['return', projectId, url, returnDate], projectId, url, 'unsnooze',
-          (list, row) => row?.state === 'snoozed' && row.returnDate === returnDate ? move(list, { url, title: row.title, state: 'active' })
+          (list, row) => row?.state === 'snoozed' && row.returnDate === returnDate ? move(list, active(row))
             : { state: 'not_listed' }).state === 'applied').map(row => row.url));
     },
     /** Take in the sections of each note whose version, as the audit read it, changed. A note that cannot be read keeps GTD's list. */
@@ -210,7 +228,8 @@ export function projectConversations(store: ConversationStore, digest: (value: s
       });
       if (problems.length) return { state: 'waiting', reason: 'correspondence', problems };
       write(() => { for (const { id, conversations, version } of read)
-        store.save(id, conversations, { ...empty, baseline: conversations, version }); });
+        store.save(id, conversations, { ...empty, baseline: conversations, version,
+          pending: shownInNote(conversations).length !== conversations.length }); });
       return { state: 'imported', conversations: read.reduce((total, row) => total + row.conversations.length, 0) };
     },
     /** The note shows `written` for this revision. A later change stays pending. */

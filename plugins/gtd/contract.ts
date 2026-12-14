@@ -1,6 +1,6 @@
 import { actionStatuses, actionTextCharacters, actionTextLimit, openActionStatuses } from './domain/action.ts';
 export { actionTextLimit, type ActionStatus } from './domain/action.ts';
-import { areaMailStatus, correspondenceLink, correspondenceStatus, linkLimit, projectCorrespondence, returnDate } from './core/correspondence.ts';
+import { areaMailStatus, correspondenceLink, correspondenceStatus, projectCorrespondence, returnDate } from './core/correspondence.ts';
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { reviewReferenceRpc } from './review-reference-contract.ts';
@@ -57,7 +57,7 @@ export const correspondenceChangeResult = z.discriminatedUnion('state', [
 export const correspondenceRefresh = z.object({
   correspondence: projectCorrespondence,
   mail: correspondenceStatus,
-  returned: z.array(correspondenceLink.extend({ reason: z.enum(['date', 'unread']) })).max(linkLimit),
+  returned: z.array(correspondenceLink.extend({ reason: z.enum(['date', 'unread']) })),
   snoozedMailIncomplete: z.boolean(),
 }).strict();
 export const createProjectInput = reference.extend({ name: projectName, operationId: z.uuid() });

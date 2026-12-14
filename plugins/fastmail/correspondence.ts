@@ -7,15 +7,16 @@ const maxMessages = 500;
 const status = z.discriminatedUnion('status', [
   z.object({ status: z.literal('ok'), unread: z.number().int().min(0).max(maxMessages),
     sender: z.string().max(320).nullable(), latestAt: z.iso.datetime().nullable(),
-    threadKey: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
+    threadKey: z.string().regex(/^[0-9a-f]{64}$/),
+    identity: z.object({ provider: z.literal('fastmail'), accountId: id, threadId: id }).strict().optional() }).strict(),
   z.object({ status: z.enum(['unsupported', 'account_missing', 'account_mismatch', 'not_found', 'incomplete', 'unavailable']) }).strict(),
 ]);
 export const fastmailCorrespondenceContract = {
-  fastmailConversationStatus: { input: z.object({ url: z.string().max(2048) }).strict(), output: status },
+  fastmailConversationStatus: { input: z.object({ url: z.string().max(2048), includeIdentity: z.boolean().optional() }).strict(), output: status },
 };
 type Status = z.infer<typeof status>;
 
-function target(url: string) {
+export function conversationTarget(url: string) {
   // Fastmail's web client treats a single conversation-route component as an
   // Email ID. A dotted component also supplies the expected Thread ID.
   const match = /^https:\/\/app\.fastmail\.com\/mail\/([^/?#\\\x00-\x20\x7f]+)\/([A-Za-z0-9_-]{1,256})(?:\.([A-Za-z0-9_-]{1,256}))?\?u=([0-9a-f]{8})$/.exec(url);
@@ -52,8 +53,8 @@ export function fastmailCorrespondence(
 ) {
   let retryAt = 0;
   let lastConfiguration: AbortSignal | undefined;
-  return async (url: string, token: string | undefined, configuration: AbortSignal, signal: AbortSignal): Promise<Status> => {
-    const address = target(url);
+  return async (url: string, token: string | undefined, configuration: AbortSignal, signal: AbortSignal, includeIdentity = false): Promise<Status> => {
+    const address = conversationTarget(url);
     if (!address) return { status: 'unsupported' };
     if (!token) return { status: 'account_missing' };
     if (lastConfiguration !== configuration) { lastConfiguration = configuration; retryAt = 0; }
@@ -130,7 +131,8 @@ export function fastmailCorrespondence(
       ensureCurrent();
       const sender = latest?.from?.[0];
       const threadKey = createHash('sha256').update(JSON.stringify(['fastmail', client.accountId, threadId])).digest('hex');
-      return { status: 'ok', unread, sender: clean(sender?.name) ?? clean(sender?.email), latestAt: latest?.receivedAt ?? null, threadKey };
+      return { status: 'ok', unread, sender: clean(sender?.name) ?? clean(sender?.email), latestAt: latest?.receivedAt ?? null, threadKey,
+        ...(includeIdentity && { identity: { provider: 'fastmail', accountId: client.accountId, threadId } }) };
     } catch (error) {
       const category = error instanceof EmailUrlError ? error.category : signal.aborted ? 'cancelled' : 'unknown';
       const stage = error instanceof EmailUrlError ? error.stage.replace(/^email_url_/, 'correspondence_') : 'correspondence_read';

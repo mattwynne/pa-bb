@@ -7,11 +7,10 @@ export { areaMailBudget, areaNoteBudget, lookupAreaCorrespondence } from '../app
 export { correspondenceDate, mailProvider } from '../domain/mail-links.ts';
 
 export const correspondenceLink = z.object({ title: z.string().min(1).max(1024), url: z.string().min(1).max(2048) }).strict();
-export const linkLimit = 40;
-export const correspondenceLinks = z.object({ links: z.array(correspondenceLink).max(linkLimit) }).strict();
+export const correspondenceLinks = z.object({ links: z.array(correspondenceLink) }).strict();
 export const returnDate = z.iso.date().refine(date => !date.startsWith('0000-')).describe('Local calendar date in YYYY-MM-DD form. Ask the user if they did not give a date.');
 export const snoozedLinks = correspondenceLinks.extend({
-  links: z.array(correspondenceLink.extend({ returnDate })).max(linkLimit),
+  links: z.array(correspondenceLink.extend({ returnDate })),
 });
 /** A Project's conversations, and why its note does not show them, if it waits. Archived has no limit. */
 export const projectCorrespondence = z.object({ active: correspondenceLinks, archived: z.object({ links: z.array(correspondenceLink) }).strict(), snoozed: snoozedLinks,
@@ -21,10 +20,12 @@ export const correspondenceSections = { active: 'Active conversations', archived
 export const mailStatus = z.discriminatedUnion('status', [
   z.object({ status: z.literal('ok'), unread: z.number().int().min(0).max(500),
     sender: z.string().max(320).nullable(), latestAt: z.iso.datetime().nullable(),
-    threadKey: z.string().regex(/^[0-9a-f]{64}$/).optional() }).strict(),
+    threadKey: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    identity: z.object({ provider: z.literal('fastmail'), accountId: z.string().regex(/^u[0-9a-f]{8}$/),
+      threadId: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/) }).strict().optional() }).strict(),
   z.object({ status: z.enum(['unsupported', 'account_missing', 'account_mismatch', 'not_found', 'incomplete', 'unavailable']) }).strict(),
 ]);
-export const correspondenceStatus = z.array(z.object({ url: correspondenceLink.shape.url, mail: mailStatus }).strict()).max(linkLimit);
+export const correspondenceStatus = z.array(z.object({ url: correspondenceLink.shape.url, mail: mailStatus }).strict());
 export type MailStatus = z.infer<typeof mailStatus>;
 
 

@@ -4,15 +4,30 @@ type Line = { title: string; url: string; returnDate?: string };
 export const bullet = ({ title, url, returnDate }: Line) => '- [' + title.replace(/[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/g, '\\$&') +
   '](<' + url.replaceAll('&', '\\&') + '>' + (returnDate ? ' "' + returnDate + '"' : '') + ')';
 
-/**
- * The conversations the note shows: every active and snoozed one, and the newest archived ones, at most 40 and within
- * 15,000 characters as GTD writes them. Obsidian reads and writes a section of at most 16,000; the rest is room for lines
- * the owner wrote a little longer. The others stay in GTD only.
- */
+export const noteThreadLimit = 40;
+const sectionBudget = 15_000;
+
+/** Keep the first open links in GTD order and the newest archived links, within the note section budgets. */
 export function shownInNote<T extends Line & { state: string }>(list: T[]): T[] {
-  const archived = list.filter(row => row.state === 'archived');
-  let from = archived.length, size = 0;
-  while (from > 0 && archived.length - from < 40 && (size += bullet(archived[from - 1]!).length + 1) <= 15_000) from--;
-  const hidden = new Set(archived.slice(0, from));
-  return list.filter(row => !hidden.has(row));
+  const open = list.filter(row => row.state !== 'archived');
+  const archived = list.filter(row => row.state === 'archived').reverse();
+  const included = new Set<T>();
+  for (const group of [open, archived]) {
+    const sizes = new Map<string, number>();
+    const exhausted = new Set<string>();
+    let count = 0;
+    for (const row of group) {
+      if (count === noteThreadLimit) break;
+      if (exhausted.has(row.state)) continue;
+      const size = (sizes.get(row.state) ?? 0) + bullet(row).length + 1;
+      if (size > sectionBudget) {
+        exhausted.add(row.state);
+        continue;
+      }
+      count++;
+      sizes.set(row.state, size);
+      included.add(row);
+    }
+  }
+  return list.filter(row => included.has(row));
 }

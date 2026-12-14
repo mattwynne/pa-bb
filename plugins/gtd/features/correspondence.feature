@@ -4,8 +4,8 @@ Feature: A Project's saved conversations are GTD's
   note's three conversation sections and nothing else. An edit made to those sections in Obsidian is taken in when the
   TODO audit next reads the note, about every 11 minutes at today's counts, while GTD's list has not changed since GTD
   last wrote or read them; when both changed, nothing is overwritten. Unread mail is looked up live and never stored.
-  Archived has no limit. The note shows the newest archived conversations that fit, oldest first; pages and tools show
-  them all, newest first. Only a line the note showed can be taken out of GTD by the note.
+  GTD keeps all saved correspondence. The note shows up to 40 open links and the newest 40 archived links that fit.
+  Only a line the note showed can be taken out of GTD by the note.
 
   Rule: Changing conversations
 
@@ -55,22 +55,17 @@ Feature: A Project's saved conversations are GTD's
       Then the change is refused as conflict
       And the conversations of "Paint the fence" are "active: Invoice; archived: Quote"
 
-    Scenario: Archiving is never refused for room, even while Active is full
+    Scenario: Archiving works with 40 open links
       Given "Paint the fence" has 39 active, 1 snoozed and 40 archived conversations
       When I add the archived conversation "One more" to "Paint the fence"
       And I archive the first active conversation
       Then the conversations of "Paint the fence" are "active: active 1..38; archived: archived 0..39, One more, active 0; snoozed: snoozed 0 until 2027-01-10"
 
-    Scenario Outline: Active keeps at most 40 conversations with the snoozed ones counted
-      Given "Paint the fence" has <active> active, <snoozed> snoozed and <archived> archived conversations
-      When I <change>
-      Then the change is refused as full
-      And the journal records no conversation change
-
-      Examples:
-        | active | snoozed | archived | change                                   |
-        | 39     | 1       | 0        | add another conversation                 |
-        | 38     | 2       | 1        | unsnooze the first archived conversation |
+    Scenario: Adding and reopening correspondence past 40 open links
+      Given "Paint the fence" has 38 active, 2 snoozed and 1 archived conversations
+      When I add another conversation
+      And I unsnooze the first archived conversation
+      Then the journal records the conversation changes "add, unsnooze"
 
     Scenario Outline: A snooze needs the mailbox to confirm no unread mail
       Given the mailbox reports <mail> for "Invoice"
@@ -198,7 +193,6 @@ Feature: A Project's saved conversations are GTD's
         | edit                                                | reason                |
         | adds the line "Call the painter" to Active          | conversations_invalid |
         | adds a second Active conversations section          | section_unreadable    |
-        | fills Active with 40 conversations and snoozes one more | conversations_invalid |
 
     Scenario: A note that comes to have an unresolved sync conflict holds the list, and an edit is taken in once it is resolved
       The TODO audit does not read a note with a sync conflict, so only a conflict that starts after its read is met here.
@@ -426,8 +420,7 @@ Feature: A Project's saved conversations are GTD's
       And the Area "Home" marks "Paint the fence" clear
       And the note for "Paint the fence" shows the archived conversations "Old 161..200"
 
-    Scenario: Active is full at 40 with the snoozed ones counted, and GTD says so
+    Scenario: GTD adds a link when all 40 open note slots are visible
       Given an installation whose Project "Paint the fence" has the conversations "active: Mail 1..39; snoozed: Later until 2027-01-10"
       When an agent adds the conversation "One more" to "Paint the fence"
-      Then the agent is told "Nothing changed: Active is full."
-      And the panel, the agent and Inbox Zero show "active: Mail 1..39; snoozed: Later until 2027-01-10" for "Paint the fence"
+      Then the panel, the agent and Inbox Zero show "active: Mail 1..39, One more; snoozed: Later until 2027-01-10" for "Paint the fence"

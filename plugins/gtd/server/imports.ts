@@ -39,7 +39,7 @@ export type Readiness = ReturnType<typeof readiness>;
 
 type ImportState<Done extends string = 'imported'> = { state: 'not_started' | 'running' | 'waiting' | Done; reason?: string;
   problems?: { title: string; reason: string }[] };
-export type ImportSources = Omit<Stores, 'threadLinks'> & { threadRecord: ThreadLinkRecord;
+export type ImportSources = Omit<Stores, 'threadLinks'> & { threadRecord: ThreadLinkRecord; correspondenceImported: () => void;
   log: BbPluginApi['log']; db: ReturnType<BbPluginApi['storage']['database']>; projectionSdk: BbPluginApi['sdk']; settings: Settings;
   writes: Writes; sources: SourceSelection; ready: Readiness; sync: ObsidianSync; peopleFolder: () => string;
   production: ReturnType<typeof projectActionOwnership>; profiles: PeopleProfiles; standards: AreaStandards; conversations: ProjectConversations;
@@ -51,7 +51,7 @@ export type ImportSources = Omit<Stores, 'threadLinks'> & { threadRecord: Thread
  * None writes to the vault or to BB.
  */
 export function oneTimeImports({ log, db, projectionSdk, settings, writes, sources, ready, sync, peopleFolder, catalog, areaCatalog,
-  peopleCatalog, conversationCatalog, production, profiles, standards, conversations, threadRecord }: ImportSources) {
+  peopleCatalog, conversationCatalog, production, profiles, standards, conversations, threadRecord, correspondenceImported }: ImportSources) {
   const { configured, invalidate } = sources;
   // GTD's own Project catalog. Until the first start imports it, GTD serves no Projects and changes nothing in the vault.
   let catalogImport: ImportState & { areasNotRead?: number; historyAliases?: { aliased: number; skipped: number } } = { state: 'not_started' };
@@ -240,6 +240,7 @@ export function oneTimeImports({ log, db, projectionSdk, settings, writes, sourc
     if (result.state === 'imported') {
       conversationImport = { state: 'imported' };
       log.info(`GTD catalog stage=conversation_import outcome=imported projects=${projects.length} conversations=${result.conversations}`);
+      correspondenceImported();
       return;
     }
     conversationImport = waited('conversation_import', 'notes', result);

@@ -1,11 +1,11 @@
 import { GtdError, refusedWhileStopping, TimeLimitReached } from '../domain/errors.ts';
 import { correspondenceDate, mailProvider } from '../domain/mail-links.ts';
-import type { Conversation, ConversationOutcome, ConversationState, ProjectConversations } from './correspondence.ts';
+import type { Conversation, ConversationOutcome, ConversationState, ProjectConversations, ThreadIdentity } from './correspondence.ts';
 
 type Reference = { source: string; id: string };
 type Link = { title: string; url: string };
 /** What a mail provider says of one conversation; GTD looks it up live and never stores it. */
-export type MailStatus = { status: 'ok'; unread: number; sender: string | null; latestAt: string | null; threadKey?: string }
+export type MailStatus = { status: 'ok'; unread: number; sender: string | null; latestAt: string | null; threadKey?: string; identity?: ThreadIdentity & { provider: 'fastmail' } }
   | { status: 'unsupported' | 'account_missing' | 'account_mismatch' | 'not_found' | 'incomplete' | 'unavailable' };
 /** A Project's conversations as the panel and Inbox Zero read them, and why its note does not show them, if it waits. */
 export type ProjectCorrespondence = { active: { links: Link[] }; archived: { links: Link[] };
@@ -39,7 +39,7 @@ export type CorrespondencePorts<P extends { id: string; status: string } = { id:
   /** The Project's ID in GTD's catalog. */
   project(input: Reference): string | undefined;
   /** A conversation's mail status from its provider. */
-  mail(url: string): Promise<MailStatus>;
+  mail(url: string, includeIdentity?: boolean): Promise<MailStatus>;
   /** Which part of the one-time import GTD waits for. */
   waiting(): { stage: 'projects' | 'areas' | 'people' | 'profiles' | 'standards' | 'correspondence'; reason: string; categories: string[] };
   /** The mail archive: a search, and the conversation link of one of its results. Each throws when the archive cannot answer. */
@@ -261,24 +261,26 @@ export function correspondenceOperations<P extends { id: string; status: string 
     const notSaved = (code: Refused | 'unknown') => ({ state: 'not_saved' as const, operationId, nextAction: refusals[code],
       ...(code === 'not_read' || code === 'unknown' ? { failure: { stage: 'project_read' as const, code: 'source_unavailable' as const } } : {}) });
     const result = (outcome: ConversationOutcome) => outcome.state === 'applied'
-      ? { state: 'added' as const, operationId, status: outcome.conversation.state, conversationId: ports.conversationId(input.url) }
-      : outcome.state === 'unchanged' ? { state: 'already_linked' as const, status: outcome.conversation.state, conversationId: ports.conversationId(input.url) }
+      ? { state: 'added' as const, operationId, status: outcome.conversation.state, conversationId: ports.conversationId(outcome.conversation.url) }
+      : outcome.state === 'unchanged' ? { state: 'already_linked' as const, status: outcome.conversation.state, conversationId: ports.conversationId(outcome.conversation.url) }
         : outcome.state === 'full' ? { code: 'invalid_section' as const, nextAction: refusals.full } : notSaved(outcome.state);
     if (!mailProvider(input.url)) return { code: 'unsupported' as const, nextAction: 'Supply a verified Fastmail or Gmail conversation URL.' };
     const current = view(input);
     if (!current) return notSaved(current === null ? 'not_read' : 'unknown');
     // A repeated operation ID is answered by the store, which compares the request, without asking the provider again.
-    const save = () => app.add({ ...request(input, input.url), title: input.title, state: input.status ?? 'active' });
+    const save = (identity?: ThreadIdentity) => app.add({
+      ...request(input, input.url), title: input.title, state: input.status ?? 'active', identity,
+    });
     if (app.outcome('conversation:' + operationId)) return result(save());
     if (input.expectedHash && input.expectedHash !== current.version) return { state: 'not_saved' as const, operationId, reason: 'changed' as const,
       nextAction: 'Review the current correspondence before approving another write.' };
     const existing = current.conversations.find(row => row.url === input.url);
     if (existing) return { state: 'already_linked' as const, status: existing.state, conversationId: ports.conversationId(existing.url) };
-    const verified = await ports.mail(input.url);
+    const verified = await ports.mail(input.url, true);
     signal.throwIfAborted();
     if (verified.status !== 'ok') return { code: 'mail_unverified' as const, mailStatus: verified.status,
       nextAction: 'Check the link and the connected mailbox before adding it.' };
-    return result(save());
+    return result(save(verified.identity));
   };
   return { view, read, open, archive, change, refresh, add, findArchived, verifyArchived, areaMailStatus };
 }

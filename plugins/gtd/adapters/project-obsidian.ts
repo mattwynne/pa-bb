@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { StandardUnreadable, type AreaState, type StandardSource } from '../application/areas.ts';
-import { ConversationsUnreadable, LIMIT, sections, type Conversation, type ConversationSource, type ConversationState } from '../application/correspondence.ts';
+import { ConversationsUnreadable, sections, type Conversation, type ConversationSource, type ConversationState } from '../application/correspondence.ts';
 import { correspondenceSections, renderSection, sectionEntries } from '../core/correspondence.ts';
 import { shownInNote } from '../domain/conversation-note.ts';
 import type { ProjectState } from '../application/projects.ts';
@@ -80,9 +80,7 @@ export async function readConversations(vault: Pick<ProjectVault, 'checkedSectio
   const entries = read.map((section, i) => sectionEntries(section!.text, conversationStates[i] === 'snoozed'));
   const conversations = entries.every(Boolean) ? entries.flatMap((rows, i) =>
     rows!.map(({ line: _line, ...row }): Conversation => ({ ...row, state: conversationStates[i]! }))) : null;
-  // Each URL once, and Active with room for the snoozed ones, which return to it.
-  const valid = conversations && new Set(conversations.map(row => row.url)).size === conversations.length &&
-    conversations.filter(row => row.state !== 'archived').length <= LIMIT;
+  const valid = conversations && new Set(conversations.map(row => row.url)).size === conversations.length;
   return { hash: read[0]!.hash, texts: read.map(section => section!.text), conversations: valid ? conversations : null };
 }
 /** The Project notes' conversation sections as the source GTD imports and takes in conversations from. */

@@ -66,6 +66,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: Dependencies, react
     return { tools: [...agentTools], skills: ['gtd-projects', 'gtd-review-relationships', 'gtd-review-waiting-for'], instructions: instructions.join(' ') };
   });
   gtd.schedule.start();
+  gtd.fastmailProjection?.wake();
   guarded.cli.register(gtdCli(view, gtd, projects, actions, inventory));
 }
 export default plugin;

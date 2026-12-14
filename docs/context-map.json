@@ -44,7 +44,7 @@
       "from": "GTD",
       "to": "Fastmail",
       "pattern": "upstream-downstream",
-      "crosses": "Verified conversation links and live correspondence metadata, including unread state."
+      "crosses": "Verified thread identity, mail metadata, and the opt-in project label projection."
     },
     {
       "from": "GTD",

@@ -6,6 +6,20 @@ For the equivalent agent workflow, use `email_search`, then pass the selected re
 
 GTD project pages link to related Fastmail and Gmail conversations and show unread messages for active conversations. GTD keeps each project's active, archived and snoozed lists and shows them without reading Obsidian. The project note's conversation sections follow GTD. The connected mailbox owns read and unread state.
 
+## Fastmail projection
+
+GTD owns each Project's links to Correspondence Threads and their Active, Archived, and Snoozed states. A thread can be linked to several Projects, each with its own state. Fastmail and Gmail supply verified, account-qualified identities for supported links. Older saved URLs remain available and can acquire identity when verified. The same model can represent a Slack workspace and thread, with Fastmail providing the polling and label integration in this iteration.
+
+In an enabled Fastmail account, the existing top-level **Projects** label contains a child named after each Active Project with eligible Fastmail correspondence. All messages in each linked thread appear under its Project, including Archived and Snoozed correspondence. The top-level **Active** label includes a thread as long as any eligible Project has that link Active. A Project that becomes Done, Deferred, or Someday loses its child label. Returning the Project to Active restores the label from GTD. The next reconciliation repairs changes to the managed labels.
+
+A GTD change queues reconciliation immediately. The separate mailbox poll discovers new mail. The first complete read establishes a durable baseline without reopening historical references. A later incoming or sent reply returns the link to Active on eligible Projects, even if the reply has already been read. The baseline uses Fastmail's message-store order and IDs at the newest timestamp. A known draft that moves to Sent can also trigger reopening. Inbox and unread status are independent of these changes.
+
+### Deployment
+
+The projection is off by default. For an authorized rollout, set `PA_GTD_FASTMAIL_PROJECTION_ACCOUNT` in the BB server environment to the verified primary personal JMAP account ID for the intended Fastmail installation. The existing JMAP token must have mail access and the account must have a top-level **Projects** label. The account ID is separate from the MCP sending identity. The optional `PA_GTD_FASTMAIL_POLL_SECONDS` accepts 10 through 3600 seconds and defaults to 60. Restart BB with those environment settings in effect. Remove the account setting and restart to stop reconciliation.
+
+Enabling makes **Active** and the direct children under **Projects** managed views. An unmatched legacy child is eligible for cleanup. Fastmail first removes managed memberships with conditional, read-back-verified message updates, using system Archive when a message would otherwise have no mailbox. It then deletes only an empty managed child with the provider's message removal option disabled. Partial reads and provider mismatches hold cleanup until a later pass. The integration uses a private GTD-only Fastmail RPC and the existing JMAP permissions. [JMAP mailbox deletion semantics](https://www.rfc-editor.org/rfc/rfc8621.html#section-2.5)
+
 ## Project note
 
 Use `## Active conversations` for current work and `## Archived conversations` for reference on the project's Obsidian landing note. Store one Markdown bullet per conversation. Use the conversation's subject as the link text and its provider's conversation URL as the destination.
@@ -23,6 +37,8 @@ Use `## Active conversations` for current work and `## Archived conversations` f
 Use the same format for Fastmail and Gmail. Preserve the list order and use the saved URL unchanged when opening a conversation. Add an existing conversation to the list once its conversation URL has been verified.
 
 GTD writes only these three sections, after each change, and keeps every line it already finds as written. It takes in an edit made in Obsidian when the TODO audit next reads the note, about every 11 minutes, if GTD's list has not changed since it last wrote or read the sections. When both changed, or a section holds something other than conversation links, GTD keeps its list, says why the note is not updated and leaves the note alone until they agree. A missing project note keeps its conversations; GTD does not create the note.
+
+GTD keeps the full correspondence record. The note shows up to 40 Active and Snoozed links together in stable GTD order, plus up to 40 of the newest Archived links, within 15,000 rendered characters per section. Only links that appeared in the note can be removed by editing it. Mailbox projection uses the full GTD list.
 
 GTD imported each project's sections once. The import waits and names the category for a project it cannot read exactly, such as an older `## Correspondence` section, until the note is fixed.
 

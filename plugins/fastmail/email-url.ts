@@ -98,11 +98,12 @@ type ReadOptions = {
   signal?: AbortSignal;
   ensureCurrent: () => void;
   onBackoff?: (retryAfter: string | null) => void;
+  timeoutMs?: number;
 };
 
 export async function openPrimaryMail(token: string | undefined, options: ReadOptions) {
   if (!token || token.length > 8192 || /[\x00-\x20\x7f]/.test(token)) return fail('email_url_config', 'token_missing_or_invalid');
-  const signal = AbortSignal.any([AbortSignal.timeout(30_000), ...(options.signal ? [options.signal] : [])]);
+  const signal = AbortSignal.any([AbortSignal.timeout(options.timeoutMs ?? 30_000), ...(options.signal ? [options.signal] : [])]);
   async function json(url: string, stage: string, payload?: Json): Promise<Json> {
     try {
       signal.throwIfAborted(); options.ensureCurrent();
@@ -148,9 +149,11 @@ export async function openPrimaryMail(token: string | undefined, options: ReadOp
   if (session.userId !== undefined && session.userId !== userId) return fail('email_url_session', 'account_selector_mismatch');
   const api = endpoint(session.apiUrl);
   const maxObjects = session.capabilities?.[CORE]?.maxObjectsInGet;
+  const maxSet = session.capabilities?.[CORE]?.maxObjectsInSet;
   return { accountId, userId, signal,
+    maxObjectsInSet: Number.isSafeInteger(maxSet) && maxSet > 0 ? maxSet as number : 1,
     maxObjectsInGet: Number.isSafeInteger(maxObjects) && maxObjects > 0 ? maxObjects as number : 100,
-    async get(method: 'Email/get' | 'Mailbox/get' | 'Thread/get', args: Json, stage: string) {
+    async call(method: string, args: Json, stage: string) {
       const result = await json(api, stage, {
         using: [CORE, MAIL], methodCalls: [[method, { ...args, accountId }, 'url']],
       });
@@ -164,6 +167,9 @@ export async function openPrimaryMail(token: string | undefined, options: ReadOp
       if (name !== method || tag !== 'url' || !object(data) || data.accountId !== accountId)
         return fail(stage, stage === 'email_url_metadata' ? 'missing_or_mismatched_message' : 'response_mismatch');
       return data;
+    },
+    get(method: 'Email/get' | 'Mailbox/get' | 'Thread/get', args: Json, stage: string) {
+      return this.call(method, args, stage);
     },
     hasAccount(id: string) { return object(session.accounts) && Object.hasOwn(session.accounts, id); },
   };

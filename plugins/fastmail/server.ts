@@ -1,3 +1,4 @@
+import { projectCorrespondence, projectProjectionContract } from './project-projection.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
@@ -506,7 +507,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
   }, { experimental_discoverable: true });
   const readConversation = fastmailCorrespondence(jmapFetch, diagnose);
   bb.rpc.register(fastmailCorrespondenceContract, {
-    async fastmailConversationStatus({ url }, context) {
+    async fastmailConversationStatus({ url, includeIdentity }, context) {
       if (context?.experimental_caller?.kind !== 'plugin' || context.experimental_caller.pluginId !== 'gtd') {
         const message = 'Only GTD can request Fastmail correspondence status.';
         if (sdk.experimental_PluginRpcRefusal) throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message });
@@ -517,11 +518,39 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
       try {
         const { jmapApiToken } = await settings.get();
         signal.throwIfAborted();
-        return await readConversation(url, jmapApiToken, configSignal, signal);
+        return await readConversation(url, jmapApiToken, configSignal, signal, includeIdentity);
       } catch {
         diagnose('correspondence_read', signal.aborted ? 'cancelled' : 'unknown');
         return { status: 'unavailable' } as const;
       }
+    },
+  }, { experimental_discoverable: false });
+  const projectionAccount = process.env.PA_GTD_FASTMAIL_PROJECTION_ACCOUNT;
+  let projecting = false;
+  let projectionRetryAt = 0;
+  bb.rpc.register(projectProjectionContract, {
+    async projectCorrespondenceProjection(input, context) {
+      if (context.experimental_caller?.kind !== 'plugin' || context.experimental_caller.pluginId !== 'gtd')
+        throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can reconcile its Fastmail projection.' });
+      if (!projectionAccount || !/^u[0-9a-f]{8}$/.test(projectionAccount)) return { status: 'off' as const, observations: [] };
+      if (projecting || projectionRetryAt > Date.now()) return { status: 'unavailable' as const, observations: [] };
+      projecting = true;
+      const signal = AbortSignal.any([context.experimental_signal ?? lifetime.signal, lifetime.signal, configuration.signal]);
+      try {
+        return await trackMailWrite(async () => {
+          const { jmapApiToken: token } = await settings.get();
+          return projectCorrespondence(input, { accountId: projectionAccount, token, fetch: jmapFetch, signal, diagnose,
+            onBackoff(header) {
+              const now = Date.now();
+              const delay = header && /^\d+$/.test(header) ? Number(header) * 1000 : header ? Date.parse(header) - now : NaN;
+              projectionRetryAt = now + (Number.isFinite(delay) ? Math.max(1000, delay) : 60_000);
+            },
+          });
+        });
+      } catch {
+        diagnose('projection_admission', signal.aborted ? 'cancelled' : 'unavailable');
+        return { status: 'unavailable' as const, observations: [] };
+      } finally { projecting = false; }
     },
   }, { experimental_discoverable: false });
   async function archiveRead<T>(context: ArchiveContext, stage: string, read: (token: string | undefined, options: {

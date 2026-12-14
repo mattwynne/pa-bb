@@ -1,5 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import type { Conversation, ConversationOutcome, ConversationStore, ConversationSync } from '../application/correspondence.ts';
+import type { Conversation, ConversationOutcome, ConversationStore, ConversationSync, ThreadIdentity } from '../application/correspondence.ts';
+import { gmailIdentity } from '../application/correspondence.ts';
 import { asRecorded, type UnreadableNotes } from '../application/unreadable-notes.ts';
 
 type Db = ReturnType<BbPluginApi['storage']['database']>;
@@ -21,6 +22,12 @@ export function sqliteConversationStore(db: Db, notes: Pick<UnreadableNotes, 're
     ) STRICT;
     CREATE TABLE IF NOT EXISTS gtd_project_conversations_catalog (slot INTEGER PRIMARY KEY CHECK(slot = 1), imported_at INTEGER NOT NULL) STRICT;
   `);
+  if (!db.prepare<[], { name: string }>('PRAGMA table_info(gtd_project_conversations)').all().some(col => col.name === 'identity'))
+    db.exec('ALTER TABLE gtd_project_conversations ADD COLUMN identity TEXT');
+  db.exec(`CREATE TABLE IF NOT EXISTS gtd_correspondence_message_baselines (
+    provider TEXT NOT NULL, account_id TEXT NOT NULL, thread_id TEXT NOT NULL, latest TEXT NOT NULL,
+    PRIMARY KEY (provider, account_id, thread_id)
+  ) STRICT`);
   const imported = () => !!db.prepare('SELECT 1 FROM gtd_project_conversations_catalog').get();
   const failures = () => db.prepare<[], { id: string; reason: string }>(
     'SELECT project_id AS id, failure AS reason FROM gtd_project_conversation_sync WHERE failure IS NOT NULL ORDER BY project_id').all();
@@ -28,17 +35,21 @@ export function sqliteConversationStore(db: Db, notes: Pick<UnreadableNotes, 're
     transaction: run => db.transaction(run).immediate(),
     imported,
     project: id => !!db.prepare('SELECT 1 FROM gtd_projects WHERE id = ?').get(id),
-    list: id => db.prepare<[string], { url: string; title: string; state: Conversation['state']; return_date: string | null }>(
-      'SELECT url, title, state, return_date FROM gtd_project_conversations WHERE project_id = ? ORDER BY position').all(id)
-      .map(row => ({ url: row.url, title: row.title, state: row.state, ...(row.return_date && { returnDate: row.return_date }) })),
+    list: id => db.prepare<[string], { url: string; title: string; state: Conversation['state']; return_date: string | null; identity: string | null }>(
+      'SELECT url, title, state, return_date, identity FROM gtd_project_conversations WHERE project_id = ? ORDER BY position').all(id)
+      .map(row => {
+        const identity = row.identity ? JSON.parse(row.identity) as ThreadIdentity : gmailIdentity(row.url);
+        return { url: row.url, title: row.title, state: row.state, ...(row.return_date && { returnDate: row.return_date }),
+          ...(identity && { identity }) };
+      }),
     sync(id) {
       const row = db.prepare<[string], SyncRow>('SELECT * FROM gtd_project_conversation_sync WHERE project_id = ?').get(id);
       return row && { revision: row.revision, baseline: JSON.parse(row.baseline), version: row.version, pending: !!row.pending, failure: row.failure };
     },
     save(id, conversations, sync: ConversationSync) {
       db.prepare('DELETE FROM gtd_project_conversations WHERE project_id = ?').run(id);
-      const insert = db.prepare('INSERT INTO gtd_project_conversations VALUES (?, ?, ?, ?, ?, ?)');
-      conversations.forEach((row, position) => insert.run(id, row.url, row.title, row.state, row.returnDate ?? null, position));
+      const insert = db.prepare('INSERT INTO gtd_project_conversations (project_id, url, title, state, return_date, position, identity) VALUES (?, ?, ?, ?, ?, ?, ?)');
+      conversations.forEach((row, position) => insert.run(id, row.url, row.title, row.state, row.returnDate ?? null, position, row.identity ? JSON.stringify(row.identity) : null));
       db.prepare('INSERT OR REPLACE INTO gtd_project_conversation_sync VALUES (?, ?, ?, ?, ?, ?)')
         .run(id, sync.revision, JSON.stringify(sync.baseline), sync.version, sync.pending ? 1 : 0, sync.failure);
     },
@@ -57,6 +68,20 @@ export function sqliteConversationStore(db: Db, notes: Pick<UnreadableNotes, 're
   };
   return {
     store, imported,
+    identify(projectId: string, url: string, identity: ThreadIdentity) {
+      db.prepare('UPDATE gtd_project_conversations SET identity = ? WHERE project_id = ? AND url = ?')
+        .run(JSON.stringify(identity), projectId, url);
+    },
+    baseline<T>(identity: ThreadIdentity): T | undefined {
+      const row = db.prepare<[string, string, string], { latest: string }>(
+        'SELECT latest FROM gtd_correspondence_message_baselines WHERE provider = ? AND account_id = ? AND thread_id = ?')
+        .get(identity.provider, identity.accountId, identity.threadId);
+      return row && JSON.parse(row.latest) as T;
+    },
+    saveBaseline(identity: ThreadIdentity, latest: unknown) {
+      db.prepare('INSERT OR REPLACE INTO gtd_correspondence_message_baselines VALUES (?, ?, ?, ?)')
+        .run(identity.provider, identity.accountId, identity.threadId, JSON.stringify(latest));
+    },
     /** Store every imported list and record the import, in one transaction, once. */
     importAll: (write: () => void) => db.transaction(() => {
       if (imported()) return;

@@ -14,7 +14,7 @@ Inbox Zero and GTD are the PA bounded contexts shown here. Dashed outlines mark 
 | Inbox Zero | GTD | Upstream / downstream | Project or Area references and captured follow-up Actions. |
 | Inbox Zero | BB | Upstream / downstream | Review threads and the plan steps and progress displayed by the Checklist extension. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail) |
 | GTD | BB | Upstream / downstream | Thread references for Projects and Areas, and requests to start work on an Action in a thread. [Thread associations](../plugins/gtd/README.md#sidebar-and-thread-associations) · [Start a thread](../plugins/gtd/README.md#actions) |
-| GTD | Fastmail | Upstream / downstream | Verified conversation links and live correspondence metadata, including unread state. |
+| GTD | Fastmail | Upstream / downstream | Verified thread identity, mail metadata, and the opt-in project label projection. |
 | GTD | Gmail | Upstream / downstream | Verified conversation links and live correspondence metadata, including unread state. |
 | GTD | MsgVault | Upstream / downstream | Archived mail search results used to find a conversation to attach. |
 | GTD | Obsidian | Upstream / downstream | People profiles from notes, and project and Action state, role associations, and saved correspondence projected into notes. |

@@ -55,7 +55,7 @@ GTD owns the links between Projects and Correspondence Threads, along with each 
 - A **Linked BB thread** is a reference from a GTD Project or Area to a Thread where the owner and the PA discuss or work on it.
 - A **Correspondence Thread** is a conversation in an external email or messaging service that GTD can link to a Project, such as a Fastmail, Gmail, or Slack thread.
 
-Correspondence Thread is the agreed term for the external exchange. Today, GTD saves verified links to Fastmail and Gmail Conversations. The Project's **Correspondence** panel shows those saved links with their Active, Archived, or Snoozed state in GTD. Archiving a saved link changes its state in the Project. [GTD project correspondence](../plugins/gtd/docs/project-email-correspondence.md)
+Correspondence Thread is the agreed term for the external exchange. GTD saves links to Fastmail and Gmail Conversations, using provider, account, and thread identity when verified. The saved URL opens the exchange. Fastmail can project the links for Active Projects into mailbox labels. The Project's **Correspondence** panel shows those saved links with their Active, Archived, or Snoozed state in GTD. Archiving a saved link changes its state in the Project. [GTD project correspondence](../plugins/gtd/docs/project-email-correspondence.md)
 
 ## Open Questions
 
