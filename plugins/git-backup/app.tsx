@@ -1,4 +1,4 @@
-import { definePluginApp, useRpc, useSdk } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, experimental_copyToClipboard, useRpc, useSdk } from '@get-bb/plugin-sdk/app';
 import { useEffect, useState } from 'react';
 import type { z } from 'zod';
 import type { rpcContract } from './contract.js';
@@ -33,6 +33,7 @@ function Settings() {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [keyCopied, setKeyCopied] = useState(false);
 
   async function act(action: () => Promise<void>) {
     setBusy(true);
@@ -65,8 +66,10 @@ function Settings() {
     setDraft(null);
     setPreview(null);
     setDirectory(null);
+    setKeyCopied(false);
   }
   const selected = vaultIndex === '' ? undefined : vaults?.vaults[Number(vaultIndex)];
+  const publicKey = draft?.publicKey;
   return <section className="pa-git-backup" aria-label="Git backups" aria-busy={busy}>
     {error && <p role="alert">{error}</p>}
     <div className="pa-git-backup-actions">
@@ -140,12 +143,17 @@ function Settings() {
           }
         })}>{authentication === 'github' ? 'Preview first snapshot' : 'Generate deploy key'}</button>
       </>}
-      {draft?.publicKey && !preview && <>
+      {draft && publicKey && !preview && <>
         <p>Add this public key to the private repository as a write-enabled deploy key. The BB host needs a trusted SSH host key for the remote.</p>
-        <label>Public deploy key<textarea readOnly rows={3} value={draft.publicKey} /></label>
+        <label>Public deploy key<textarea readOnly rows={3} value={publicKey} /></label>
         <div className="pa-git-backup-actions">
-          <button type="button" disabled={busy} onClick={() => void act(() => navigator.clipboard.writeText(draft.publicKey!))}>Copy public key</button>
+          <button type="button" disabled={busy} onClick={() => void act(async () => {
+            setKeyCopied(false);
+            if (await experimental_copyToClipboard({ text: publicKey })) setKeyCopied(true);
+            else setError('Could not copy. Select and copy the public deploy key instead.');
+          })}>Copy public key</button>
           <button type="button" className="primary" disabled={busy} onClick={() => void act(async () => setPreview(await rpc.call('preview', { id: draft.id })))}>Preview first snapshot</button>
+          <span role="status">{keyCopied ? 'Public key copied.' : ''}</span>
         </div>
       </>}
       {draft && preview && <>
