@@ -26,6 +26,7 @@
     "test": "node --experimental-transform-types --test test/*.test.ts"
   },
   "dependencies": {
+    "@radix-ui/react-slot": "1.2.4",
     "ipaddr.js": "2.5.0",
     "mailauth": "8.1.0",
     "parse5": "8.1.1",
@@ -38,9 +39,12 @@
     "@types/node": "22.20.5",
     "@types/react": "19.2.7",
     "better-sqlite3": "13.0.3",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
     "cron-parser": "5.5.0",
     "hono": "4.13.22",
     "react": "19.3.1",
+    "tailwind-merge": "^3.7.0",
     "typescript": "5.9.3"
   }
 }

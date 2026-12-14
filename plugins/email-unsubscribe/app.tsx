@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { definePluginApp, type PluginPendingInteractionProps } from '@get-bb/plugin-sdk/app';
 import { listChoiceApproval, pageReviewApproval, pageReviewPayload, pageReviewRenderer, recoveryApproval, redirectApproval } from './page-review-contract.ts';
+import { Alert } from './components/ui/alert.js';
+import { Button } from './components/ui/button.js';
 import './app.css';
 
 function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractionProps) {
@@ -49,14 +51,14 @@ function PageReviewForm({ interaction, submit, cancel }: PluginPendingInteractio
         </dl>
       </details>
       </>}
-    </> : <p role="alert">This unsubscribe review could not be displayed.</p>}
+    </> : <Alert variant="destructive">This unsubscribe review could not be displayed.</Alert>}
     <div className="unsubscribe-page-actions">
-      <button type="button" disabled={busy} onClick={() => void respond(false)}>Skip</button>
-      {review && <button type="button" className="unsubscribe-page-primary" disabled={busy}
+      <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void respond(false)}>Skip</Button>
+      {review && <Button type="button" size="sm" className="h-auto min-h-8 max-w-full whitespace-normal text-center" disabled={busy}
         onClick={() => void respond(true)}>{redirect ? 'Continue and unsubscribe'
-          : choice ? 'Unsubscribe from this list' : recovery ? 'Visit again and unsubscribe' : 'Unsubscribe'}</button>}
+          : choice ? 'Unsubscribe from this list' : recovery ? 'Visit again and unsubscribe' : 'Unsubscribe'}</Button>}
     </div>
-    {error && <p role="alert">BB couldn’t submit your choice. Check whether this review is still open before trying again.</p>}
+    {error && <Alert variant="destructive">BB couldn’t submit your choice. Check whether this review is still open before trying again.</Alert>}
   </div>;
 }
 

@@ -173,3 +173,12 @@ Provider messages and link tokens can contain personal data. Diagnostics
 give fixed failure categories and omit URLs, response bodies, and account
 details. Browser or form results describe the response received, and future
 delivery can take time to change.
+
+## Rendered review
+
+With both plugins’ dependencies installed, run
+`node plugins/inbox-zero/test/rendered-review.mjs --unsubscribe` from the
+repository root. See the [Inbox Zero harness](../inbox-zero/README.md) for the
+BB, Chromium, and Playwright setup. This case runs the production renderer
+in BB’s pending interaction with a synthetic server and needs no Checklist
+plugin or mail-provider connection.
