@@ -1,10 +1,13 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, startTransition } from 'react';
 import type { CSSProperties } from 'react';
+import { Alert } from './components/ui/alert.js';
+import { Button } from './components/ui/button.js';
+import { EmptyStatePanel } from './components/ui/empty-state.js';
 import type { Asset, PhotoIndex, PhotoMonth, PhotoScope } from './contract.ts';
 import { denseThumbnail, gridThumbnail, JournalError, photoIdentity, thumbnailQueue, unwrap } from './journal-images.ts';
 import type { PhotoRef, Rpc, ThumbnailQueue, ThumbnailRequest } from './journal-images.ts';
 import { GRID_LEVELS, anchorGrid, gridAnchor, gridBand, gridGeometry, gridLevel, gridWindow, isGathering, monthAt, monthJump,
-  nextPhotoIndex, PAGE_SIZE, pageOffsets, pinchLevel, pinchSize, savedGridLevel, saveGridLevel, zoomTransform } from './journal-model.ts';
+  indexNotice, nextPhotoIndex, PAGE_SIZE, pageOffsets, pinchLevel, pinchSize, savedGridLevel, saveGridLevel, zoomTransform } from './journal-model.ts';
 import type { Point } from './journal-model.ts';
 import type { GridGestures } from './journal-grid-gestures.ts';
 import { useGridGestures } from './journal-grid-gestures.ts';
@@ -874,6 +877,10 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle, s
   const day = dateKnown ? `${weekday.format(capture)} ${dayNumber.format(new Date(capture).getUTCDate())}`
     : activePhoto ? 'No capture date' : '';
   const issue = data?.pages.issue(total === null ? [0] : visiblePages);
+  // A regular album has its own provider count. The library, smart All Photos
+  // and Saved from depend on index coverage.
+  const indexedScope = !album || album === 'smart:all';
+  const empty = total === 0 && !issue && !partial && (!indexedScope || (!gathering && !indexNotice(index)));
   const held = pinch.current?.held;
   const indices = useMemo(() => {
     if (renderer !== 'dom') return [];
@@ -930,13 +937,15 @@ export function JournalGrid({ rpc, library, album, index, selection, onToggle, s
         </div>
       </div>
     </div>
-    {issue && <div className="pa-journal__notice" role="alert">{issue}
-      <button className="pa-journal__quiet" type="button" onClick={() => data?.pages.retry()}>Try again</button>
-    </div>}
-    {monthFailed && <div className="pa-journal__notice" role="status">Dates couldn’t be loaded.
-      <button className="pa-journal__quiet" type="button" onClick={() => setMonthRetry(value => value + 1)}>Reload dates</button>
-    </div>}
-    {total === 0 && !partial && !gathering && !issue && <p className="pa-journal__quiet-text">{savedFrom ? 'No items saved from this app.' : album ? 'There are no photos in this album yet.' : 'There are no photos in this library yet.'}</p>}
+    {issue && <Alert variant="destructive" className="pa-journal__read-notice mx-3"><span>{issue}</span>
+      <Button type="button" variant="ghost" onClick={() => data?.pages.retry()}>Try again</Button>
+    </Alert>}
+    {monthFailed && <Alert className="pa-journal__read-notice mx-3" role="status"><span>Dates couldn’t be loaded.</span>
+      <Button type="button" variant="ghost" onClick={() => setMonthRetry(value => value + 1)}>Reload dates</Button>
+    </Alert>}
+    {empty && <EmptyStatePanel className="mx-3">
+      {savedFrom ? 'No items saved from this app.' : album ? 'There are no photos in this album yet.' : 'There are no photos in this library yet.'}
+    </EmptyStatePanel>}
     <div className="pa-journal__grid-area">
       <div className="pa-journal__scroll" ref={scroller} onScroll={onScroll} data-grid-renderer={renderer}
         style={{ '--grid-scroll-scale': useGpu ? track.scale : 1 } as CSSProperties}

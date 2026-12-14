@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Alert } from './components/ui/alert.js';
+import { Button } from './components/ui/button.js';
 import type { z } from 'zod';
 import type { rpcContract } from './contract.ts';
 import type { Rpc } from './journal-images.ts';
@@ -35,12 +37,12 @@ function PreparedPhoto({ rpc, access, photo, total, disabled, onReady }: {
         if (event.currentTarget.naturalWidth > 0) { setLoaded(true); onReady(photo, true); }
       }}
       onError={() => { setFailed(true); setLoaded(false); onReady(photo, false); }} />}
-    {failed ? <div className="pa-journal__review-image-status" role="alert">
-      <p>Couldn’t load photo {photo} for review.</p>
-      <button type="button" className="pa-journal__quiet" disabled={disabled} onClick={() => setAttempt(value => value + 1)}>
+    {failed ? <Alert variant="destructive" className="pa-journal__read-notice">
+      <span>Couldn’t load photo {photo} for review.</span>
+      <Button type="button" variant="ghost" disabled={disabled} onClick={() => setAttempt(value => value + 1)}>
         Retry photo {photo}
-      </button>
-    </div> : !loaded && <p className="pa-journal__review-image-status" role="status">Loading prepared photo {photo}…</p>}
+      </Button>
+    </Alert> : !loaded && <Alert role="status">Loading prepared photo {photo}…</Alert>}
   </figure>;
 }
 

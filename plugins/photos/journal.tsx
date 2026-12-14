@@ -2,6 +2,11 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react';
 import { experimental_Icon as Icon, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
+import { Alert } from './components/ui/alert.js';
+import { Button } from './components/ui/button.js';
+import { EmptyState, EmptyStatePanel } from './components/ui/empty-state.js';
+import { Input } from './components/ui/input.js';
+import { Textarea } from './components/ui/textarea.js';
 import { JournalGrid, photoIdentity, photoLabel } from './journal-grid.tsx';
 import type { Selection } from './journal-grid.tsx';
 import { JournalError, unwrap } from './journal-images.ts';
@@ -241,12 +246,12 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
     }}>
     <header className="pa-journal__sheet-bar" {...dismiss}>
       <span className="pa-journal__grabber" aria-hidden="true" />
-      <button ref={back} className="pa-journal__quiet" type="button" aria-label={review ? 'Cancel review' : undefined}
+      <Button ref={back} variant="ghost" type="button" aria-label={review ? 'Cancel review' : undefined}
         disabled={pending ? !canCancel : sending} onClick={choosing ? closeChooser : close}>
         {choosing ? 'Back' : 'Cancel'}
-      </button>
+      </Button>
       <h2 id="pa-journal-compose-title" className="pa-journal__serif">{choosing ? 'Post to' : review ? 'Review photos' : 'New gallery'}</h2>
-      {!choosing && <button type="button" className="pa-journal__primary pa-journal__sheet-share"
+      {!choosing && <Button type="button" className="pa-journal__sheet-share h-auto whitespace-normal"
         disabled={pending ? disconnected ? false : !canApprove : sending || saving || !destination || !accountHandle}
         aria-label={disconnected || uncertain ? 'Check share status' : review ? destination?.visibility === 'public'
           ? 'Share reviewed photos publicly' : `Share reviewed photos with ${destination?.name}`
@@ -255,7 +260,7 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
         onClick={() => void share()}>
         {disconnected || uncertain ? 'Check status' : review ? destination?.visibility === 'public' ? 'Share publicly' : 'Approve & share'
           : sharing.prepareAgain ? 'Prepare again' : destination?.visibility === 'public' ? 'Share publicly' : 'Share'}
-      </button>}
+      </Button>}
     </header>
     <div ref={body} className="pa-journal__sheet-body" hidden={choosing}>
       {review && access ? <PreparedReview key={review.review} rpc={rpc} access={access} review={review} total={pending!.gallery.ids.length}
@@ -267,13 +272,13 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
       <GalleryLocations rpc={rpc} photos={draftPhotos} />
       <label className="pa-journal__field">
         <span>Title</span>
-        <input className="pa-journal__title-input" value={pending?.gallery.title ?? title} disabled={locked}
+        <Input className="pa-journal__serif h-auto py-1.5 text-[clamp(1.5rem,4vw,1.875rem)] leading-tight max-md:pointer-coarse:text-2xl" value={pending?.gallery.title ?? title} disabled={locked}
           onChange={event => setTitle(clampBytes(event.target.value, TITLE_LIMIT))} aria-describedby="pa-journal-title-left" />
         <small id="pa-journal-title-left" className="pa-journal__left" aria-live="polite">{titleLeft <= 20 ? titleLeft === 0 ? 'Title is full' : `${titleLeft} left` : ''}</small>
       </label>
       <label className="pa-journal__field">
         <span>A few words <em>(optional)</em></span>
-        <textarea className="pa-journal__words" value={pending?.gallery.words ?? words} disabled={locked} rows={3} placeholder="What was the story?"
+        <Textarea className="pa-journal__serif resize-y text-base leading-relaxed" value={pending?.gallery.words ?? words} disabled={locked} rows={3} placeholder="What was the story?"
           onChange={event => setWords(clampBytes(event.target.value, WORDS_LIMIT))} aria-describedby="pa-journal-words-left" />
         <small id="pa-journal-words-left" className="pa-journal__left" aria-live="polite">{wordsLeft <= 60 ? wordsLeft === 0 ? 'Limit reached' : `${wordsLeft} left` : ''}</small>
       </label>
@@ -282,25 +287,25 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
       </div>
     </div>
     <footer className={`pa-journal__sheet-footer${review ? ' is-review' : ''}`} hidden={choosing}>
-      {review && expired && <p className="pa-journal__note" role="alert">This review expired. Wait for its status, then choose Prepare again to review new images. Nothing will be shared automatically.</p>}
-      {review && mismatch && <p className="pa-journal__note" role="alert">The account or draft changed. Cancel this review before preparing the gallery again.</p>}
-      {review && accountUnavailable && <p className="pa-journal__note" role="alert">Couldn’t check the Grain account. Sharing is disabled until the connection recovers.</p>}
-      {note && <p className="pa-journal__note" role="alert">{note}</p>}
-      {review && decision && <p className="pa-journal__note" role="status">{decision === 'approving' || decision === 'approved'
+      {review && expired && <Alert>This review expired. Wait for its status, then choose Prepare again to review new images. Nothing will be shared automatically.</Alert>}
+      {review && mismatch && <Alert>The account or draft changed. Cancel this review before preparing the gallery again.</Alert>}
+      {review && accountUnavailable && <Alert>Couldn’t check the Grain account. Sharing is disabled until the connection recovers.</Alert>}
+      {note && <Alert>{note}</Alert>}
+      {review && decision && <Alert role="status">{decision === 'approving' || decision === 'approved'
         ? 'Starting the reviewed share…' : decision === 'cancelling' || decision === 'cancelled' ? 'Cancelling review…'
           : decision === 'approval_unknown_pending' ? 'You can try cancelling this same review. Approval won’t be retried.'
-            : 'Waiting to confirm this share’s status…'}</p>}
+            : 'Waiting to confirm this share’s status…'}</Alert>}
       {pending && (disconnected || decision === 'approval_unknown' || decision === 'cancel_unknown') &&
-        <button type="button" className="pa-journal__quiet" disabled={sharing.checkingStatus} onClick={sharing.check}>Check this share’s status</button>}
-      {sharing.checkingStatus && <p className="pa-journal__note" role="status">Checking this share’s status…</p>}
-      {sending && <p className="pa-journal__note" role="status">{progress}</p>}
+        <Button type="button" variant="outline" className="min-h-11" disabled={sharing.checkingStatus} onClick={sharing.check}>Check this share’s status</Button>}
+      {sharing.checkingStatus && <Alert role="status">Checking this share’s status…</Alert>}
+      {sending && <Alert role="status">{progress}</Alert>}
       {account && account.state !== 'signed_in' &&
         <a className="pa-journal__sign-in" href={grainSettings} target="_blank" rel="noopener noreferrer">
           {account.state === 'expired' ? 'Sign in to Grain again' : 'Sign in to Grain'}
         </a>}
-      {accountHandle && destinationError && <p className="pa-journal__note" role="alert">
-        {destinationError} <button className="pa-journal__quiet" type="button" onClick={refresh}>Try again</button>
-      </p>}
+      {accountHandle && destinationError && <Alert className="pa-journal__read-notice">
+        <span>{destinationError}</span><Button type="button" variant="ghost" onClick={refresh}>Try again</Button>
+      </Alert>}
       {accountHandle && !list && !destinationError && <p className="pa-journal__destination-detail" role="status">Loading Grain destinations…</p>}
       {(pending || uncertain || (accountHandle && list)) && <button ref={chooser} type="button" className="pa-journal__destination-picker"
         disabled={locked} aria-disabled={saving || undefined} aria-describedby={destination ? audienceId : undefined}
@@ -321,8 +326,8 @@ function Compose({ rpc, photos, title, words, setTitle, setWords, onClose, onSha
           <DestinationOption key={list.accountDid} rpc={rpc} account={list.accountDid} item={item}
             selected={destination?.id === item.id} onChoose={item => void choose(item)} />
         </li>)}
-      </ul> : <p className="pa-journal__note" role="status">{destinationError || (accountHandle
-        ? 'Loading Grain destinations…' : 'Sign in to Grain to choose where to post.')}</p>}
+      </ul> : <Alert role="status">{destinationError || (accountHandle
+        ? 'Loading Grain destinations…' : 'Sign in to Grain to choose where to post.')}</Alert>}
     </div>}
   </dialog>;
 }
@@ -344,11 +349,11 @@ function Albums({ rpc, library, parent, onOpen }: {
   const folders = new Set(albums?.filter(album => album.kind === 'folder').map(album => album.id));
   const visible = albums?.filter(album => (album.parent && folders.has(album.parent) ? album.parent : null) === parent);
   return <section className="pa-journal__album-view" aria-label="Albums">
-    {failure && <div className="pa-journal__notice" role="alert">{failure}
-      <button className="pa-journal__quiet" type="button" onClick={() => setRetry(value => value + 1)}>Try again</button>
-    </div>}
+    {failure && <Alert variant="destructive" className="pa-journal__read-notice"><span>{failure}</span>
+      <Button type="button" variant="ghost" onClick={() => setRetry(value => value + 1)}>Try again</Button>
+    </Alert>}
     {!albums && !failure && <p className="pa-journal__quiet-text" role="status">Loading albums…</p>}
-    {visible?.length === 0 && <p className="pa-journal__quiet-text">No albums here.</p>}
+    {!failure && visible?.length === 0 && <EmptyStatePanel>No albums here.</EmptyStatePanel>}
     {!!visible?.length && <ul className="pa-journal__albums">
       {visible.map(album => <li key={album.id}>
         <button type="button" className="pa-journal__album" onClick={() => onOpen(album)}>
@@ -548,7 +553,8 @@ function LibraryView({ rpc, choices, initialView }: {
       : pendingApps > 0
         ? `Checking app history for ${pendingApps.toLocaleString()} ${pendingApps === 1 ? 'item' : 'items'}. The first check takes longer for large libraries.`
         : 'Checking which apps saved your photos. The first check takes longer for large libraries.';
-  const meta = [count != null && !gathering ? `${count.toLocaleString()} ${count === 1 ? 'item' : 'items'}` : null,
+  const showCount = count != null && !gathering && (count > 0 || (!notice && (!filter || coverage === 'complete')));
+  const meta = [showCount ? `${count.toLocaleString()} ${count === 1 ? 'item' : 'items'}` : null,
     !albumsOpen && viewName, filter && `Saved from ${filter.name}`].filter(Boolean).join(' · ');
 
   function retrySavedApps() {
@@ -627,18 +633,16 @@ function LibraryView({ rpc, choices, initialView }: {
       <progress aria-labelledby="pa-journal-index-label" max={index.total || undefined}
         value={index.total ? Math.min(index.indexed, index.total) : undefined} />
     </div>}
-    {notice === 'refresh-failed' && <div className="pa-journal__refresh">
-      <span role="status">Couldn’t check for new photos.</span>
-      <button type="button" onClick={retry}>Try again</button>
-    </div>}
-    {notice === 'load-failed' && <div className="pa-journal__notice" role="alert">
-      <span>Couldn’t open your photos.</span>
-      <button type="button" className="pa-journal__quiet" onClick={retry}>Try again</button>
-    </div>}
-    {notice === 'reconnect' && <div className="pa-journal__notice" role="alert">
+    {(notice === 'refresh-failed' || notice === 'load-failed') && <Alert
+      className="pa-journal__read-notice mx-3" variant={notice === 'load-failed' ? 'destructive' : 'default'}
+      role={notice === 'refresh-failed' ? 'status' : 'alert'}>
+      <span>{notice === 'refresh-failed' ? 'Couldn’t check for new photos.' : 'Couldn’t open your photos.'}</span>
+      <Button type="button" variant="ghost" onClick={retry}>Try again</Button>
+    </Alert>}
+    {notice === 'reconnect' && <Alert variant="destructive" className="pa-journal__read-notice mx-3">
       <span>Reconnect Apple in iCloud settings.</span>
-      <a className="pa-journal__quiet" href={settingsLink}>Open iCloud settings</a>
-    </div>}
+      <Button asChild variant="outline"><a href={settingsLink}>Open iCloud settings</a></Button>
+    </Alert>}
     {albumsOpen && combined && !albumLibrary ? <div className="pa-journal__actions pa-journal__album-libraries">
       {choices.libraries.map(item => <button type="button" className="pa-journal__pill" key={item.id} onClick={() => {
         setAlbumLibrary(item);
@@ -721,15 +725,16 @@ export function JournalPanel() {
 
   const configured = status?.apple === 'shared';
   const showRecovery = !!failure || !!status && !configured || choices?.selected === null;
-  return <div className="pa-journal"><div className="pa-journal__empty">
-    <h1 className="pa-journal__serif">{showRecovery ? 'Your photos will appear here' : 'All Photos'}</h1>
-    <p role={failure ? 'alert' : 'status'}>{failure || (status?.apple === 'disconnected'
-      ? 'Connect your Apple account in iCloud settings.'
-      : status?.apple === 'unavailable' ? 'Enable or update the iCloud plugin in Settings.'
-        : choices?.selected === null ? 'No photo library was found in iCloud.' : 'Loading photos…')}</p>
-    {showRecovery && <div className="pa-journal__row">
-      <a className="pa-journal__primary" href={settingsLink}>Open iCloud settings</a>
-      <button type="button" className="pa-journal__quiet" onClick={() => setRetry(value => value + 1)}>Try again</button>
-    </div>}
+  const message = status?.apple === 'disconnected' ? 'Connect your Apple account in iCloud settings.'
+    : status?.apple === 'unavailable' ? 'Enable or update the iCloud plugin in Settings.'
+      : 'No photo library was found in iCloud.';
+  return <div className="pa-journal"><div className="pa-journal__entry">
+    {showRecovery ? <>
+      {failure ? <Alert variant="destructive">{failure}</Alert> : <EmptyState message={message} className="justify-center" />}
+      <div className="flex flex-wrap justify-center gap-2">
+        <Button asChild><a href={settingsLink}>Open iCloud settings</a></Button>
+        <Button type="button" variant="ghost" onClick={() => setRetry(value => value + 1)}>Try again</Button>
+      </div>
+    </> : <p role="status">Loading photos…</p>}
   </div></div>;
 }

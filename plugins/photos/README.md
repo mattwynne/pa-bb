@@ -70,6 +70,10 @@ After installing the pinned development dependencies in both Photos and iCloud, 
 
 Run `BB_REVIEW_BASE=http://127.0.0.1:PORT node test/rendered-original-review.mjs` against a disposable BB with this checkout's Photos plugin installed for desktop/narrow review, image loading/error/retry, cancellation, expiry, account/selection binding, public approval, lost replies, receipt reconciliation and keyboard checks. The script intercepts provider-facing RPCs, uses generated JPEGs and blocks external traffic. `BB_REVIEW_ARTIFACTS` selects an output directory outside the repository; `BB_REVIEW_CHROME` can select an installed browser when Playwright's browser is unavailable.
 
+Run `BB_REVIEW_BASE=http://127.0.0.1:PORT node test/rendered-journal-states.mjs` for filter focus, album navigation, the native month picker, a thumbnail ticket retry, and Journal loading, empty, partial and failure states. It uses the same disposable host and generated data.
+
+Journal uses the BB 0.50.1 registry's Button, Input, Alert and Empty State from the package-local connection UI. The package-local Textarea follows the same tag in `components.json`. Its utility import uses the NodeNext `.js` extension. The filter keeps its Tab transition from the last option into the grid. The release-pinned Popover and Radio Group trial stayed open after that Tab press.
+
 The Journal uses WebGL2, WebGL1 with instancing, or the HTML grid as browser capabilities permit. Its texture atlases default to a 64 MiB budget. The canvas uses a bounded backing resolution while the viewer can still load the full preview.
 
 Set `BB_REVIEW_GPU_ONLY=1` for the canvas interaction and screenshot checks, or `BB_REVIEW_PINCH_ONLY=1` for the 10,000-item performance fixture at both viewport widths and CPU rates. Set `BB_REVIEW_PINCH_BASELINE=1` when running those measurements with an earlier HTML-grid build. The report includes the ANGLE backend, frame intervals, and traced main-thread tasks. Use `BB_REVIEW_ANGLE` to test another Chromium backend and `BB_REVIEW_WEBGL1=1` to exercise the WebGL1 path.

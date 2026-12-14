@@ -14,7 +14,7 @@ const accountDid = 'did:plc:abcdefghijklmnopqrstuvwx';
 const library = 'synthetic-library';
 const destinations = [
   { kind: 'profile', id: 'profile', name: 'My public profile', visibility: 'public', unavailable: null },
-  { kind: 'group', id: 'did:web:picnic.example.test', handle: 'picnic.example.test', name: 'The picnic club', visibility: 'members', unavailable: null },
+  { kind: 'group', id: 'did:web:picnic.example.test', handle: 'picnic.example.test', name: 'The Saturday picnic and walking club', visibility: 'members', unavailable: null },
 ];
 const thumb = await sharp({ create: { width: 240, height: 160, channels: 3, background: '#527c8a' } }).png().toBuffer();
 const jpegs = await Promise.all([1, 2].map(async photo => sharp(Buffer.from(`<svg width="${photo === 1 ? 600 : 400}" height="${photo === 1 ? 400 : 600}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="${photo === 1 ? '#e7b77b' : '#729f8b'}"/><circle cx="120" cy="120" r="80" fill="#303e58"/><path d="M0 330 L600 180 L600 600 L0 600" fill="#bd6e57"/><text x="35" y="270" font-size="36" fill="#fff">Prepared photo ${photo}</text></svg>`)).jpeg().toBuffer()));
@@ -22,8 +22,10 @@ const dimensions = [[600, 400], [400, 600]];
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const reports = [];
 try {
-  for (const width of [1280, 390]) {
-    const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 900 }, reducedMotion: 'reduce', colorScheme: width === 390 ? 'dark' : 'light' });
+  for (const width of [1280, 360]) {
+    const touch = width === 360;
+    const context = await browser.newContext({ viewport: { width, height: touch ? 844 : 900 }, hasTouch: touch, isMobile: touch,
+      reducedMotion: 'reduce', colorScheme: touch ? 'dark' : 'light' });
     // No external traffic, provider sessions or live Apple/Grain access.
     await context.route('**/*', route => new URL(route.request().url()).origin === base && !/provider.*session|setup-guide/.test(route.request().url()) ? route.continue() : route.abort());
     await context.route('**/api/v1/system/config', async route => {
@@ -157,13 +159,55 @@ try {
       assert.equal(await dialog.getByPlaceholder('What was the story?').inputValue(), 'Preserved description');
     }
     await select([1, 0]); await compose();
+    const titleField = dialog.getByLabel('Title', { exact: true });
+    const wordsField = dialog.getByPlaceholder('What was the story?');
+    const audienceButton = dialog.getByRole('button', { name: /^Post to/ });
+    await titleField.focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await wordsField.evaluate(el => el === document.activeElement), true);
+    await wordsField.press('End');
+    await wordsField.pressSequentially(' with keyboard');
+    assert.equal(await wordsField.inputValue(), 'Preserved description with keyboard');
+    if (touch) {
+      // Headless Chromium has no native keyboard. Shrink the visual viewport
+      // while editing so the same handler has to keep the field and sheet visible.
+      await page.evaluate(() => {
+        Object.defineProperty(visualViewport, 'height', { configurable: true, value: 490 });
+        visualViewport.dispatchEvent(new Event('resize'));
+      });
+      assert.equal(await wordsField.evaluate(el => {
+        const body = el.closest('.pa-journal__sheet-body').getBoundingClientRect();
+        const field = el.getBoundingClientRect();
+        return el === document.activeElement && field.top >= body.top && field.bottom <= body.bottom;
+      }), true);
+      assert.ok(await dialog.evaluate(sheet => sheet.getBoundingClientRect().bottom <= 490));
+      assert.ok(await wordsField.evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 16));
+      await shot('compose-keyboard-inset');
+      await page.evaluate(() => {
+        delete visualViewport.height;
+        visualViewport.dispatchEvent(new Event('resize'));
+      });
+    }
+    await wordsField.fill('Preserved description');
+    await shot('compose-fields');
+    if (touch) await audienceButton.tap(); else await audienceButton.press('Enter');
+    const chooserBack = dialog.getByRole('button', { name: 'Back', exact: true });
+    await chooserBack.waitFor();
+    assert.equal(await chooserBack.evaluate(el => el === document.activeElement), true);
+    await shot('compose-audience');
+    await chooserBack.press('Enter');
+    assert.equal(await audienceButton.evaluate(el => el === document.activeElement), true);
+    await preserved();
+    assert.equal(starts.length, 0);
     holdPreparing = true;
     await primary().click();
     await dialog.getByText('Preparing photo 1 of 2…', { exact: true }).waitFor();
     assert.equal(await dialog.getByRole('button', { name: 'Cancel', exact: true }).isDisabled(), true);
     await shot('preparing');
     holdPreparing = false; phase = 'review'; imageGate = Promise.withResolvers();
-    await dialog.getByRole('heading', { name: 'Review these images' }).waitFor();
+    await dialog.getByRole('heading', { name: 'Review these images' }).waitFor().catch(async error => {
+      throw new Error(`Prepared review did not open after ${polls.length} polls. ${await dialog.innerText()} ${errors.join(', ')}`, { cause: error });
+    });
     await dialog.getByRole('img', { name: 'Prepared photo 1 of 2', exact: true }).waitFor();
     assert.equal(await primary().isDisabled(), true, 'RPC/metadata success does not approve an unloaded image');
     assert.equal(await dialog.getByLabel('Title', { exact: true }).isDisabled(), true);
@@ -173,6 +217,10 @@ try {
     await loaded();
     assert.equal(await primary().isEnabled(), true);
     assert.equal(await dialog.evaluate(el => el.scrollWidth > el.clientWidth), false);
+    await dialog.getByRole('button', { name: `Share reviewed photos with ${destinations[1].name}`, exact: true }).waitFor();
+    assert.equal(await audienceButton.getByText(destinations[1].name, { exact: true }).evaluate(el => (
+      el.scrollWidth <= el.clientWidth && getComputedStyle(el).whiteSpace === 'normal'
+    )), true, 'show the whole reviewed group name at narrow widths');
     const heldHashes = await dialog.locator('.pa-journal__review-photo img').evaluateAll(async images => Promise.all(images.map(async image => {
       const bytes = await (await fetch(image.src)).arrayBuffer();
       return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(byte => byte.toString(16).padStart(2, '0')).join('');
@@ -197,7 +245,7 @@ try {
     assert.equal(job.input.job, sameJob); assert.equal(polls.at(-1), sameJob);
     await shot('review-approved-uploading');
     phase = 'shared'; await dialog.waitFor({ state: 'hidden' });
-    await journal.getByText('Shared with The picnic club.', { exact: true }).waitFor();
+    await journal.getByText(`Shared with ${destinations[1].name}.`, { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.reviewUrls.created.every(url => window.reviewUrls.revoked.includes(url))), true);
 
     // Cancel, including failed cancellation, keeps the draft and makes no upload transition.
