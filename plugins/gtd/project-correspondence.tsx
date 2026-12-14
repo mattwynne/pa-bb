@@ -1,3 +1,4 @@
+import { EmptyState } from '@/components/ui/empty-state';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
@@ -214,7 +215,7 @@ export function ProjectCorrespondence({ source, id, revision }: { source: string
       {selected.links.length
         ? <div ref={rows}><ConversationRows key={filter} links={filter === 'archived' ? selected.links.slice(0, older) : selected.links}
           mail={filter === 'active' ? mail : undefined} busy={busy} saving={saving} onChange={filter === 'active' ? change : undefined} /></div>
-        : <p className="gtd-empty" role="status">No {filter} conversations.</p>}
+        : <EmptyState className="gtd-empty" role="status" message={`No ${filter} conversations.`} />}
       {filter === 'archived' && selected.links.length > older && <button className="gtd-load-more" type="button"
         onClick={() => { revealed.current = older; setOlder(older + pageSize); }}>Show older conversations ({selected.links.length - older} more)</button>}
       {!!conversations.snoozed.links.length && <details className="gtd-correspondence-snoozed">

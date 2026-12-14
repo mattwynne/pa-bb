@@ -28,3 +28,22 @@ and `npm run build`, then run the `malformed,project-actions` modes of
 [the rendered review](../test/rendered-review.mjs) at both widths in BB.
 See the [BB Plugin Guide](https://getbb.app/plugin-guide) and
 [authoring UI reference](https://github.com/get-bb/bb/blob/main/plugins/bb-guide/skills/bb-plugin-authoring/references/frontend-hooks-and-ui.md).
+
+## Forms and read states
+
+GTD also vendors `@bb/input`, `@bb/textarea`, `@bb/button`, `@bb/alert`,
+and `@bb/empty-state` from the same pin. They share the existing motion,
+pointer sizing, icon and class utilities. `class-variance-authority` stays
+in development dependencies because BB provides the runtime module. Both
+BB 0.49.0 and 0.50.1 declare that shim. The controls use local
+`data-slot` attributes so GTD's native styles leave the recipe variants
+and focus rings intact. EmptyState accepts an optional role so an existing
+polite announcement can keep its semantics.
+
+The recipes render the existing native fields and submit buttons. GTD's
+callers retain the form handlers, focus refs, and save receipts. Use the
+rendered review's `area-standard`, `action-contexts`, `person-avatar`,
+`people-directory`, `correspondence`, `empty`, `error`, `relationships`,
+and `in-step` modes to exercise the affected surfaces on disposable BB.
+`BB_REVIEW_DIRECT=1` starts panel scenarios at the GTD deep link and uses
+dark mode at the compact width. The default run exercises the host rail.

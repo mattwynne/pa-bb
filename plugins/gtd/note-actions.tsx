@@ -1,3 +1,5 @@
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { experimental_Icon as Icon, useRpc } from '@get-bb/plugin-sdk/app';
 import { toast } from 'sonner';
@@ -341,12 +343,12 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
     }} onKeyDown={event => {
       if (event.key === 'Escape' && !pending) { event.preventDefault(); closeForm(); }
     }}>
-      <input ref={input} aria-label={editTarget ? 'Edit action' : 'Action'} value={draft} onChange={event => setDraft(event.target.value)}
+      <Input className="min-w-0 text-base" ref={input} aria-label={editTarget ? 'Edit action' : 'Action'} value={draft} onChange={event => setDraft(event.target.value)}
         maxLength={actionTextLimit} readOnly={pending} />
       <ContextPicker source={source} selected={contexts} onChange={setContexts} disabled={pending} contexts={contextState} />
       <div className="gtd-edit-actions">
-        <button type="button" disabled={pending} onClick={closeForm}>Cancel</button>
-        <button type="submit" aria-disabled={!validDraft.success || !validContexts.success || !canWrite}>{pending ? 'Saving…' : editTarget ? 'Save' : 'Add'}</button>
+        <Button type="button" variant="outline" size="sm" disabled={pending} onClick={closeForm}>Cancel</Button>
+        <Button type="submit" size="sm" aria-disabled={!validDraft.success || !validContexts.success || !canWrite}>{pending ? 'Saving…' : editTarget ? 'Save' : 'Add'}</Button>
       </div>
     </form>}
     {!hasNote ? <p>Add {kind === 'area' ? 'an Area' : 'a project'} note in Obsidian to record actions.</p>

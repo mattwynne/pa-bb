@@ -1,3 +1,6 @@
+import { Button } from '@/components/ui/button';
+import { Textarea } from '@/components/ui/textarea';
+import { Alert } from '@/components/ui/alert';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import type { PluginPendingInteractionProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
@@ -53,22 +56,22 @@ export function BioForm({ draft, notSaved, onSave, onCancel }: {
     catch { setError(true); }
     finally { sending.current = false; setSaving(false); setAnswered(value => value + 1); }
   }}>
-    <label>Bio draft<textarea ref={editor} value={text} maxLength={600} rows={4} disabled={saving} readOnly={locked}
+    <label>Bio draft<Textarea className="min-w-0 resize-y text-base" ref={editor} value={text} maxLength={600} rows={4} disabled={saving} readOnly={locked}
       aria-describedby={described} onChange={event => setText(event.target.value)} /></label>
     <div>Sources<ul>{draft.sources.map((source, index) => <li key={index}>
       <a href={source.url} target="_blank" rel="noreferrer">{source.title} · {new URL(source.url).hostname}</a>
     </li>)}</ul></div>
     <div className="gtd-bio-actions">
-      {!locked && <button type="submit" ref={save} aria-describedby={described} disabled={saving || !approved}>{saving ? 'Saving…' : 'Save bio'}</button>}
-      <button type="button" disabled={saving} onClick={onCancel}>{locked ? 'Close' : 'Cancel'}</button>
+      {!locked && <Button type="submit" size="sm" ref={save} aria-describedby={described} disabled={saving || !approved}>{saving ? 'Saving…' : 'Save bio'}</Button>}
+      <Button type="button" variant="outline" size="sm" disabled={saving} onClick={onCancel}>{locked ? 'Close' : 'Cancel'}</Button>
     </div>
     <p role="status" id={words}>{!saving && notSaved ? bioSaveWords(notSaved) : ''}</p>
-    {error && <p role="alert">Could not confirm submission. Check the People note before trying again.</p>}
+    {error && <Alert variant="destructive">Could not confirm submission. Check the People note before trying again.</Alert>}
   </form>;
 }
 
 export function BioInteraction({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const form = bioReviewForm.safeParse(interaction.payload).data;
-  if (!form) return <div><p role="alert">Could not open the bio draft.</p><button type="button" onClick={() => void cancel()}>Close</button></div>;
+  if (!form) return <div><Alert variant="destructive">Could not open the bio draft.</Alert><Button type="button" variant="outline" size="sm" onClick={() => void cancel()}>Close</Button></div>;
   return <BioForm key={interaction.id} draft={form} notSaved={form.notSaved} onSave={submit} onCancel={() => void cancel()} />;
 }

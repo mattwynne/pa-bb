@@ -1,3 +1,6 @@
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { EmptyState } from '@/components/ui/empty-state';
 import { RecordReference } from './record-reference.tsx';
 import { noteOperationId } from './core/operation-id.ts';
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -549,12 +552,12 @@ function useThreadRoster(filters?: ThreadFilter[]) {
 function ThreadReadStatus({ loading, error, metadataError }: { loading: boolean; error: boolean; metadataError: boolean }) {
   return <>
     {loading && <p role="status">Loading linked threads…</p>}
-    {error && <div className="gtd-read-error">
-      <p role="alert">{metadataError ? 'Linked threads could not load.' : 'Linked threads could not load. Reload BB to try again.'}</p>
-      {metadataError && <button type="button" onClick={event => {
+    {error && <div className="mb-3 grid justify-items-start gap-2">
+      <Alert variant="destructive"><p>{metadataError ? 'Linked threads could not load.' : 'Linked threads could not load. Reload BB to try again.'}</p></Alert>
+      {metadataError && <Button type="button" variant="outline" size="sm" onClick={event => {
         event.currentTarget.closest('.gtd-nav')?.querySelector('h1')?.focus({ preventScroll: true });
         linksChanged();
-      }}>Retry linked threads</button>}
+      }}>Retry linked threads</Button>}
     </div>}
   </>;
 }
@@ -904,17 +907,17 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
           : 'Deferral date unknown'}
       </p>}
       {inventory.loading && <p role="status">Loading GTD…</p>}
-      {(inventory.error || watchError || partial) && <div className="gtd-read-error">
-        {inventory.error && <p role="alert">{inventory.error}</p>}
+      {(inventory.error || watchError || partial) && <div className="mb-3 grid justify-items-start gap-2">
+        {inventory.error && <Alert variant="destructive">{inventory.error}</Alert>}
         {watchError && !inventory.error && <p role="status">GTD could not check for vault changes.</p>}
         {partial && <p role="status">{inventory.standalone
           ? 'Some Areas could not be loaded.' : 'Some projects or Areas could not be loaded. Inventory totals are unconfirmed.'}</p>}
-        <button type="button" aria-label="Retry GTD inventory" aria-disabled={inventory.fetching} onClick={() => {
+        <Button type="button" variant="outline" size="sm" className="aria-disabled:opacity-60" aria-label="Retry GTD inventory" aria-disabled={inventory.fetching} onClick={() => {
           if (inventory.fetching) return;
           heading.current?.focus({ preventScroll: true });
           if (watchError) retryWatch.current?.();
           refreshInventory(true);
-        }}>Retry</button>
+        }}>Retry</Button>
       </div>}
       {inventory.malformedFrontmatter.length > 0 && <details className="gtd-frontmatter-errors">
         <summary>Notes with invalid frontmatter</summary>
@@ -936,7 +939,7 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
               </PanelLink>
             </li>;
           })}
-        </ul> : <p className="gtd-empty">{inventory.areasPartial ? 'No Areas in the loaded inventory.' : 'No Areas yet.'}</p>}
+        </ul> : <EmptyState className="gtd-empty" message={inventory.areasPartial ? 'No Areas in the loaded inventory.' : 'No Areas yet.'} />}
         <details className="gtd-associations" open={showAssociations} onToggle={event => setShowAssociations(event.currentTarget.open)}>
           <summary>Thread associations</summary>
           {showAssociations && <ThreadAssociations inventory={inventory} />}
@@ -968,9 +971,9 @@ function GtdPanel({ panel, subPath }: PluginNavPanelProps & { panel: PanelPath }
               {newThreadAction(item, 'project')}
               {projectMenu(item)}
             </li>;
-          })}</ul> : <p className="gtd-empty" role="status">{partial ? 'No matching projects in the loaded inventory.' :
+          })}</ul> : <EmptyState className="gtd-empty" role="status" message={partial ? 'No matching projects in the loaded inventory.' :
             !inArea.length ? (area ? 'No projects in this Area yet.' : 'No unassigned projects.') :
-              `No ${status} projects ${area ? 'in this Area' : 'without an Area'}.`}</p>}
+              `No ${status} projects ${area ? 'in this Area' : 'without an Area'}.`} />}
         </FoldableSection>
         {area && <LinkedThreads key={key(inventory.source, area.id)} kind="area" id={area.id} source={inventory.source}
           action={newThreadAction(area, 'area')} />}

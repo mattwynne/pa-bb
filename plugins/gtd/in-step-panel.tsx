@@ -1,3 +1,5 @@
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { inStepView } from './contract.ts';
@@ -33,10 +35,10 @@ export function InStepPanel() {
         </div>
       </header>
       {!view ? <p role="status" className="gtd-in-step-state">Loading…</p>
-        : view === 'error' ? <div role="alert" className="gtd-in-step-state">
+        : view === 'error' ? <Alert variant="destructive" className="gtd-in-step-state grid justify-items-start gap-2">
           <p>Could not read GTD's records, so whether GTD and Obsidian agree is unknown.</p>
-          <button type="button" onClick={refresh}>Retry</button>
-        </div> : <InStep view={view} />}
+          <Button type="button" variant="outline" size="sm" className="text-foreground" onClick={refresh}>Retry</Button>
+        </Alert> : <InStep view={view} />}
     </div>
   </section>;
 }

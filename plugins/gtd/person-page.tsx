@@ -1,3 +1,7 @@
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Alert } from '@/components/ui/alert';
+import { EmptyState } from '@/components/ui/empty-state';
 import { noteOperationId } from './core/operation-id.ts';
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
@@ -102,7 +106,7 @@ function PeopleDirectory() {
         </div>
       </header>
       {result === 'error' ? <div>
-        <p role="status">Could not load People. Check the Obsidian vault in GTD settings.</p>
+        <Alert variant="destructive" role="status">Could not load People. Check the Obsidian vault in GTD settings.</Alert>
         <button type="button" onClick={() => { setResult(undefined); refresh(value => value + 1); }}>Retry</button>
       </div> : !result ? <p role="status">Loading People…</p> : 'waiting' in result ? <div>
         <p role="status">{importWaitingMessage(result.waiting)}</p>
@@ -110,12 +114,12 @@ function PeopleDirectory() {
       </div> : <>
         {result.people.length ? <ul className="gtd-rows gtd-people-rows">
           {result.people.map(person => <li key={person.id}><PersonLink source={result.source} {...person} /></li>)}
-        </ul> : <p className="gtd-empty">{area ? 'No people linked to this Area.' : 'No People notes found.'}</p>}
+        </ul> : <EmptyState role="status" className="gtd-empty" message={area ? 'No people linked to this Area.' : 'No People notes found.'} />}
         {(offset > 0 || result.nextOffset !== null) && <div className="gtd-people-pagination">
-          <button type="button" disabled={offset === 0} onClick={() => showPage(Math.max(0, offset - 50))}>Previous</button>
-          <button type="button" disabled={result.nextOffset === null} onClick={() => {
+          <Button type="button" variant="outline" size="sm" disabled={offset === 0} onClick={() => showPage(Math.max(0, offset - 50))}>Previous</Button>
+          <Button type="button" variant="outline" size="sm" disabled={result.nextOffset === null} onClick={() => {
             if (result.nextOffset !== null) showPage(result.nextOffset);
-          }}>Next</button>
+          }}>Next</Button>
         </div>}
       </>}
     </div>
@@ -315,16 +319,16 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
     <div className="gtd-person-bio">
       {page.bio && <p>{page.bio}</p>}
       {draft ? <BioForm key={draft.draftId} draft={draft} notSaved={bioAnswer} onSave={saveBio} onCancel={closeDraft} />
-        : <button type="button" ref={draftButton} disabled={drafting || bioUnconfirmed} onClick={() => void draftBio()}>Draft bio</button>}
+        : <Button type="button" variant="outline" size="sm" ref={draftButton} disabled={drafting || bioUnconfirmed} onClick={() => void draftBio()}>Draft bio</Button>}
       {(drafting || bioStatus) && <p role="status" ref={bioStatusLine} tabIndex={-1}>{drafting ? 'Researching public sources…' : bioStatus}</p>}
     </div>
     <PersonRelationships record={record} />
     {page.noteMissing && <p role="status">This person's People note is missing. GTD shows the last copy it made.</p>}
-    {page.avatarUnavailable && <p role="status">The saved photo could not be opened. Check the attachment in Obsidian.</p>}
+    {page.avatarUnavailable && <Alert role="status">The saved photo could not be opened. Check the attachment in Obsidian.</Alert>}
     <form className="gtd-person-form" onSubmit={event => { event.preventDefault(); void search(); }}>
-      <label>Public organization or context<input value={organization ?? page.photoContext ?? page.organization ?? ''} maxLength={160}
+      <label>Public organization or context<Input className="min-w-0 text-base" value={organization ?? page.photoContext ?? page.organization ?? ''} maxLength={160}
         onChange={event => setOrganization(event.target.value)} /></label>
-      <button type="submit" disabled={!!busy}>{busy === 'lookup' ? 'Searching…' : 'Find photo'}</button>
+      <Button type="submit" size="sm" disabled={!!busy}>{busy === 'lookup' ? 'Searching…' : 'Find photo'}</Button>
     </form>
     {results && <div>
       <p role="status">{results.candidates.length ? 'Choose the photo that shows this person.' : 'No photo candidates found.'}
@@ -340,7 +344,7 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
             <span>{item.label}</span></label>
           {item.source && <Source href={item.source} candidate={item.label} />}
         </div>)}
-        <button type="button" disabled={!choice} onClick={() => { if (choice) void save({ kind: 'candidate', candidateId: choice }); }}>Save selected photo</button>
+        <Button type="button" size="sm" disabled={!choice} onClick={() => { if (choice) void save({ kind: 'candidate', candidateId: choice }); }}>Save selected photo</Button>
       </fieldset>}
     </div>}
     <div className="gtd-person-form">
@@ -351,12 +355,13 @@ function Person({ record }: { record: z.infer<typeof personReference> }) {
       }} /></label>
       {upload && <>
         <img className="gtd-person-avatar" alt="Selected image preview" src={imageUrl(upload)} />
-        <label>Photo source page (optional)<input type="url" maxLength={2048} value={uploadSource} onChange={event => setUploadSource(event.target.value)} /></label>
-        <button type="button" disabled={!!busy || unconfirmed || !!uploadSource.trim() && !parsedSource} onClick={() =>
-          void save({ kind: 'image', base64: upload.base64, ...(parsedSource ? { source: parsedSource } : {}) })}>Save image</button>
+        <label>Photo source page (optional)<Input className="min-w-0 text-base" type="url" maxLength={2048} value={uploadSource} onChange={event => setUploadSource(event.target.value)} /></label>
+        <Button type="button" size="sm" disabled={!!busy || unconfirmed || !!uploadSource.trim() && !parsedSource} onClick={() =>
+          void save({ kind: 'image', base64: upload.base64, ...(parsedSource ? { source: parsedSource } : {}) })}>Save image</Button>
       </>}
     </div>
-    {(status || busy === 'save') && <p className="gtd-person-status" role="status">{status || 'Saving photo…'}</p>}
+    {status && unconfirmed ? <Alert variant="destructive" role="status" className="gtd-person-status">{status}</Alert>
+      : (status || busy === 'save') && <p className="gtd-person-status" role="status">{status || 'Saving photo…'}</p>}
   </>;
 }
 

@@ -1,3 +1,7 @@
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Alert } from '@/components/ui/alert';
+import { EmptyState } from '@/components/ui/empty-state';
 import React, { useId, useState } from 'react';
 import { useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
@@ -54,19 +58,19 @@ export function ArchiveMailFinder({ attach, busy }: {
     <summary>Find and attach</summary>
     <form className="gtd-archive-mail-search" onSubmit={search}>
       <label htmlFor={inputId}>Search archived mail</label>
-      <input id={inputId} type="search" value={query} maxLength={1500} required onChange={event => {
+      <Input className="text-base" id={inputId} type="search" value={query} maxLength={1500} required onChange={event => {
         setQuery(event.target.value);
         setResults(undefined);
         setSelected(undefined);
         setVerification(undefined);
       }} disabled={pending || busy} />
-      <button type="submit" disabled={pending || busy || !query.trim()}>Search</button>
+      <Button type="submit" size="sm" disabled={pending || busy || !query.trim()}>Search</Button>
     </form>
     {pending && <p role="status">{selected ? 'Verifying conversation…' : 'Searching archived mail…'}</p>}
     {results?.status === 'unconfigured' && <p role="status">Choose an account to index in MsgVault settings.</p>}
-    {results?.status === 'unavailable' && <p role="status">Archive search is unavailable. Check MsgVault settings.</p>}
+    {results?.status === 'unavailable' && <Alert role="status">Archive search is unavailable. Check MsgVault settings.</Alert>}
     {results?.status === 'ok' && <>
-      {!results.matches.length && <p role="status">No matching archived messages.</p>}
+      {!results.matches.length && <EmptyState role="status" message="No matching archived messages." />}
       {results.matches.length > 1 && <p role="status">Choose the matching message and account.</p>}
       {results.partial && <p role="status">Archive coverage is incomplete.</p>}
       {results.hasMore && <p role="status">More matches are available. Narrow your search to find them.</p>}
@@ -81,11 +85,11 @@ export function ArchiveMailFinder({ attach, busy }: {
               {date && Number.isFinite(date.valueOf()) && <> · {date.toLocaleDateString(undefined, { timeZone: 'America/Vancouver' })}</>}</small>
             <div className="gtd-archive-mail-actions">
               {current?.status === 'verified'
-                ? <button type="button" disabled={pending || busy} onClick={async () => {
+                ? <Button type="button" size="sm" disabled={pending || busy} onClick={async () => {
                   if (await attach(current)) setVerification(undefined);
-                }}>Attach verified conversation</button>
-                : <button type="button" disabled={pending || busy} onClick={() => void verify(match)}
-                    aria-label={'Verify ' + (match.subject || '(no subject)') + ' in ' + match.email}>Verify</button>}
+                }}>Attach verified conversation</Button>
+                : <Button type="button" variant="outline" size="sm" disabled={pending || busy} onClick={() => void verify(match)}
+                    aria-label={'Verify ' + (match.subject || '(no subject)') + ' in ' + match.email}>Verify</Button>}
               {current && current.status !== 'verified' && <span role="status">{verificationMessage[current.status]}</span>}
             </div>
           </li>;

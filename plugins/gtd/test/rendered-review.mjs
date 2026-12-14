@@ -6,6 +6,7 @@ import * as bioPeople from '../domain/people.ts';
 import { doneWords } from '../domain/hold-words.ts';
 // Actual disposable BB host + built GTD app; all account/thread writes are synthetic.
 // Set BB_REVIEW_APP_ROOT to the installed bb-app package, BB_REVIEW_CHROME to Chrome.
+// For panel-only reviews, BB_REVIEW_DIRECT=1 starts at the GTD deep link instead of the host rail.
 import { chromium } from 'playwright';
 import { makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import assert from 'node:assert/strict';
@@ -234,7 +235,8 @@ try {
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
   for (const width of [1280, 390]) for (const mode of reviewedModes) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390,
-      colorScheme: ['project-actions', 'project-status', 'malformed'].includes(mode) && width === 390 ? 'dark' : 'light' });
+      colorScheme: width === 390 && (process.env.BB_REVIEW_DIRECT === '1'
+        || ['project-actions', 'project-status', 'malformed'].includes(mode)) ? 'dark' : 'light' });
     page.setDefaultTimeout(12000);
     if (mode === 'flow-history') {
       const errors = [];
@@ -259,6 +261,8 @@ try {
     });
     let avatarSearches = 0, bioSearches = 0;
     let directoryState = 'error', relationshipFailure = true, personWaiting = true;
+    const longPerson = { id: 'People/Ana María + Lee.md', name: 'Ana María Lee',
+      organization: 'Example Centre for Community Arts and Neighbourhood Learning with a Very Long Name' };
     const profilesWaiting = { stage: 'profiles', reason: 'profiles', categories: ['note_unreadable'] };
     const jo = { source: 'one', id: 'People/Jo Example.md' };
     if (mode === 'person-avatar' && await readFile(join(vault, avery.id), 'utf8') !== averyNote) {
@@ -458,11 +462,16 @@ try {
         if (directoryState === 'error') return readError();
         if (directoryState === 'waiting') return route.fulfill({ json: { ok: true, result: { waiting: profilesWaiting } } });
         if (input.area) assert.equal(input.area.source, 'one');
+        if (input.offset === 50) {
+          assert.equal(input.area, undefined);
+          return route.fulfill({ json: { ok: true, result: { source: 'one', nextOffset: null, people: [longPerson] } } });
+        }
         const people = directoryState === 'empty' || input.area?.id === 'Areas/Home.md' ? [] : [
           { id: avery.id, name: 'Avery Chen', organization: 'Example Robotics' },
           ...(input.area ? [] : [{ id: jo.id, name: 'Jo Example' }]),
         ];
-        return route.fulfill({ json: { ok: true, result: { source: 'one', nextOffset: null, people } } });
+        const nextOffset = directoryState === 'ready' && !input.area ? 50 : null;
+        return route.fulfill({ json: { ok: true, result: { source: 'one', nextOffset, people } } });
       }
       if (method === 'readPersonPortrait') return route.fulfill({ json: { ok: true, result: input.id === avery.id ? portrait : null } });
       if (method === 'readPerson' && mode === 'people-directory') {
@@ -491,7 +500,7 @@ try {
         assert.deepEqual(input, avery);
         const candidates = ++avatarSearches === 1 ? ['Staff profile', 'Conference profile'].map((label, index) => ({
           id: `00000000-0000-4000-8000-00000000000${index}`, provider: 'brave', label,
-          thumbnail: { mime: 'image/gif', base64: previewPhoto(index ? [122, 85, 153] : [48, 120, 104]) }, source: `https://example.org/avery/${index}`,
+          thumbnail: { mime: 'image/gif', base64: index ? previewPhoto([122, 85, 153]) : 'AA==' }, source: `https://example.org/avery/${index}`,
         })) : [];
         return route.fulfill({ json: { ok: true, result: { version: sha(averyNote ?? exampleNote), candidates, providers: {
           contacts: 'unsupported', gravatar: 'no_match', brave: candidates.length ? 'ready' : 'unavailable',
@@ -828,7 +837,8 @@ try {
       }
       return route.fulfill({ json: { ok: true, result } });
     });
-    await page.goto(base);
+    const direct = process.env.BB_REVIEW_DIRECT === '1' && !['browser-flow', 'composer-project'].includes(mode);
+    await page.goto(direct ? `${base}/plugins/gtd/areas` : base);
     const skip = page.getByRole('button', { name: 'Skip setup', exact: true });
     const entry = page.getByRole('button', { name: /^GTD(?: \(.*\))?$/ });
     const toggle = page.getByRole('button', { name: /Show sidebar|Open sidebar|Toggle sidebar/i }).first();
@@ -867,7 +877,8 @@ try {
         earlier.compareDocumentPosition(newer) & Node.DOCUMENT_POSITION_FOLLOWING, older));
       await older.dispose();
     };
-    try {
+    if (direct) await nav.waitFor();
+    else try {
       await Promise.race([skip.waitFor(), (width === 390 ? toggle : entry).waitFor()]);
       if (await skip.isVisible()) await skip.click();
       await openSidebar();
@@ -1086,6 +1097,9 @@ try {
       await save.waitFor();
       assert.equal(await save.isDisabled(), true);
       assert.equal(await profile.getByRole('link', { name: /Photo source for / }).count(), 2);
+      const unavailableThumbnail = await profile.locator('.gtd-person-candidate img').first().elementHandle();
+      await page.waitForFunction(img => img.complete && img.naturalWidth === 0, unavailableThumbnail);
+      await unavailableThumbnail.dispose();
       await profile.getByRole('radio', { name: 'Conference profile' }).press('Space');
       assert.equal(await save.isEnabled(), true);
       assert.equal(await profile.evaluate(el => el.scrollWidth > el.clientWidth), false);
@@ -1114,6 +1128,30 @@ try {
         photoSha: sha(Buffer.from(avatarBase64, 'base64')), sourceSha: sha('https://example.test/staff/avery') });
       const stored = await readFile(join(vault, avery.id), 'utf8');
       await page.screenshot({ path: join(artifacts, `person-saved-${width}.png`) });
+      let uncertainPhoto;
+      const photoSaveRoute = '**/api/v1/plugins/gtd/rpc/savePersonAvatar';
+      await page.route(photoSaveRoute, async route => {
+        assert.equal(uncertainPhoto, undefined, 'An unconfirmed photo save must issue one request');
+        uncertainPhoto = route.request().postDataJSON();
+        await route.abort();
+      });
+      const file = profile.getByLabel('Choose image file');
+      await file.setInputFiles({ name: 'review.gif', mimeType: 'image/gif', buffer: Buffer.from(avatarBase64, 'base64') });
+      const saveImage = profile.getByRole('button', { name: 'Save image', exact: true });
+      await saveImage.waitFor();
+      await file.dispatchEvent('cancel');
+      await profile.getByAltText('Selected image preview').waitFor();
+      assert.equal(uncertainPhoto, undefined);
+      await saveImage.press('Enter');
+      await profile.getByRole('status').filter({ hasText: 'Save unconfirmed. Check the People note' }).waitFor();
+      assert.ok(await saveImage.isDisabled());
+      assert.ok(await file.isDisabled());
+      assert.equal(uncertainPhoto.id, avery.id);
+      assert.equal(uncertainPhoto.expectedHash, sha(stored));
+      await profile.getByText(uncertainPhoto.operationId, { exact: false }).waitFor();
+      await profile.getByText(uncertainPhoto.attachmentOperationId, { exact: false }).waitFor();
+      await page.screenshot({ path: join(artifacts, `person-photo-unconfirmed-${width}.png`) });
+      await page.unroute(photoSaveRoute);
       const draftBio = profile.getByRole('button', { name: 'Draft bio' });
       const editor = profile.getByRole('textbox', { name: 'Bio draft' });
       const saveBio = profile.getByRole('button', { name: 'Save bio' });
@@ -1132,18 +1170,18 @@ try {
       // reader reads it, and the focus. A build that keeps his text (Plan 072) is checked; an earlier build's is recorded.
       const keeps = Object.hasOwn(bioPeople, 'bioRetryable');
       const bioWords = /^(Bio saved|The People note changed|This draft expired|Obsidian is busy|Could not|Save unconfirmed)/;
+      const bioStatus = profile.locator('.gtd-person-bio').getByRole('status').filter({ hasText: bioWords });
       const shown = async (state) => {
         const open = await editor.count() > 0;
-        const status = profile.getByRole('status').filter({ hasText: bioWords });
         const result = { state, width, open, text: open ? await editor.inputValue() : null, readOnly: open ? await editor.evaluate(el => el.readOnly) : null,
           save: await saveBio.count() > 0, close: await profile.getByRole('button', { name: 'Close' }).count() > 0,
-          status: await status.count() ? (await status.first().ariaSnapshot()).split('\n')[0].replace(/^- /, '') : null,
+          status: await bioStatus.count() ? (await bioStatus.first().ariaSnapshot()).split('\n')[0].replace(/^- /, '') : null,
           focus: await page.evaluate(() => { const el = document.activeElement; return el?.getAttribute('aria-label') ?? el?.textContent?.trim().slice(0, 40) ?? el?.tagName; }) };
         console.log(`person bio ${state} ${width}: ${JSON.stringify(result)}`);
         await page.screenshot({ path: join(artifacts, `person-bio-${state}-${width}.png`) });
         return result;
       };
-      const settledBio = () => profile.getByRole('status').filter({ hasText: bioWords }).first().waitFor();
+      const settledBio = () => bioStatus.first().waitFor();
       const edited = stored + '\nVerified synthetic edit.\n';
       await writeFile(path, edited);
       const drafted = await editor.inputValue();
@@ -1281,6 +1319,22 @@ try {
       await averyLink.focus();
       assert.ok(await averyLink.evaluate(el => el.matches(':focus-visible')));
       await page.screenshot({ path: join(artifacts, `people-index-${width}.png`) });
+      const averyHref = await averyLink.getAttribute('href');
+      const nextPage = nav.getByRole('button', { name: 'Next', exact: true });
+      const previousPage = nav.getByRole('button', { name: 'Previous', exact: true });
+      assert.ok(await previousPage.isDisabled());
+      await nextPage.press('Enter');
+      const longLink = link(/^Ana María Lee/);
+      await longLink.waitFor();
+      assert.equal(await longLink.getAttribute('href'),
+        `/plugins/gtd/people/${Buffer.from(JSON.stringify(['one', longPerson.id])).toString('base64url')}`);
+      assert.ok(await nextPage.isDisabled());
+      assert.ok(await heading('People').evaluate(node => node === document.activeElement));
+      assert.ok(await nav.evaluate(node => node.scrollWidth === node.clientWidth));
+      await page.screenshot({ path: join(artifacts, `people-continuation-${width}.png`) });
+      await previousPage.press('Enter');
+      await averyLink.waitFor();
+      assert.equal(await averyLink.getAttribute('href'), averyHref);
       const areaFilter = nav.getByLabel('Filter by area of focus');
       await areaFilter.press('Enter');
       const areaOptions = nav.getByRole('group', { name: 'Area of Focus' });
@@ -1289,6 +1343,7 @@ try {
       await areaOptions.getByRole('radio', { name: 'Learning', exact: true }).press('Space');
       await averyLink.waitFor();
       assert.equal(await link('Jo Example').count(), 0);
+      assert.equal(await nextPage.count(), 0);
       assert.equal(await areaFilter.getAttribute('data-filter-active'), 'true');
       await page.screenshot({ path: join(artifacts, `people-area-filter-${width}.png`) });
       const allAreas = areaOptions.getByRole('radio', { name: 'All Areas' });
@@ -2134,10 +2189,12 @@ try {
       await standard.getByText('Standard saved.').waitFor();
       assert.equal(standardSaves[0].id, 'Areas/Learning.md');
       assert.equal(standardSaves[0].expectedHash, 'a'.repeat(64));
-      await edit.click();
+      assert.equal(standardSaves[0].text, 'Practice daily.\n\nKeep notes.');
+      await standard.getByText('Practice daily. Keep notes.', { exact: true }).waitFor();
+      await edit.press('Enter');
       await editor.fill('Conflicting draft');
       await save.click();
-      await standard.getByRole('alert').getByText(/standard changed since you opened it/).waitFor();
+      await standard.getByRole('alert').filter({ hasText: /standard changed since you opened it/ }).waitFor();
       assert.equal(await editor.inputValue(), 'Conflicting draft');
       assert.ok(await save.isDisabled());
       await standard.getByRole('button', { name: 'Load current standard' }).click();
@@ -2146,11 +2203,11 @@ try {
       await edit.click();
       await editor.fill('## TODO');
       await save.click();
-      await standard.getByRole('alert').getByText(/This standard cannot be saved/).waitFor();
+      await standard.getByRole('alert').filter({ hasText: /This standard cannot be saved/ }).waitFor();
       assert.equal(await editor.inputValue(), '## TODO');
       await editor.fill('Unconfirmed draft');
       await save.click();
-      await standard.getByRole('alert').getByText(/save is unconfirmed/).waitFor();
+      await standard.getByRole('alert').filter({ hasText: /save is unconfirmed/ }).waitFor();
       await standard.getByText(standardSaves.at(-1).operationId, { exact: true }).waitFor();
       assert.ok(await save.isDisabled());
       await switchArea('Home');
@@ -2394,7 +2451,8 @@ try {
       let showLinks, showStatus;
       heldCorrespondence = new Promise(resolve => { showLinks = resolve; });
       heldStatus = new Promise(resolve => { showStatus = resolve; });
-      await link(title).click();
+      // The pending reads below are released after observing the loading state.
+      await link(title).press('Enter');
       const correspondence = nav.getByRole('region', { name: 'Correspondence' });
       const assertSingle = async hrefs => {
         assert.equal(await correspondence.count(), 1);

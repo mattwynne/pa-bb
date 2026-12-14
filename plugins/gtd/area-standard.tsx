@@ -1,3 +1,6 @@
+import { Button } from '@/components/ui/button';
+import { Textarea } from '@/components/ui/textarea';
+import { Alert } from '@/components/ui/alert';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { experimental_Icon as Icon, useRpc } from '@get-bb/plugin-sdk/app';
 import { rpcContract, standardTextLimit } from './contract.ts';
@@ -92,29 +95,29 @@ export function AreaStandard({ source, id, hasNote }: { source: string; id: stri
       </button>}
     </div>
     {!hasNote ? <p className="gtd-standard-hint">Add an Area note in Obsidian to set a standard.</p>
-      : readError ? <div>
-        <p role="alert">Could not load the standard.</p>
-        <button type="button" onClick={readAgain}>Try again</button>
+      : readError ? <div className="grid justify-items-start gap-2">
+        <Alert variant="destructive">Could not load the standard.</Alert>
+        <Button type="button" variant="outline" size="sm" onClick={readAgain}>Try again</Button>
       </div> : waiting ? <div>
         <p role="status">{waiting}</p>
-        <button type="button" onClick={readAgain}>Retry</button>
+        <Button type="button" variant="outline" size="sm" onClick={readAgain}>Retry</Button>
       </div> : !version ? <p role="status" className="gtd-standard-hint">Loading standard…</p>
         : editing ? <form onSubmit={event => { event.preventDefault(); void save(); }}>
-          <textarea aria-labelledby={label} ref={editor} value={draft} rows={5} maxLength={standardTextLimit} readOnly={saving}
+          <Textarea className="min-h-24 resize-y text-base" aria-labelledby={label} ref={editor} value={draft} rows={5} maxLength={standardTextLimit} readOnly={saving}
             onChange={event => setDraft(event.target.value)} />
-          {failure === 'changed' && <p role="alert">The standard changed since you opened it. Copy your draft if needed, then load the current standard.</p>}
-          {failure === 'invalid_section' && <p role="alert">This standard cannot be saved. Use lower-level headings inside it, close any code blocks, HTML blocks and comments, and leave out Standard, TODO and Relationships headings.</p>}
-          {failure === 'not_saved' && <p role="alert">The standard was not saved. Try again shortly.</p>}
-          {failure === 'uncertain' && <p role="alert">The save is unconfirmed. Load the current standard to see whether it was saved. Operation ID <code>{receipt}</code></p>}
-          <div className="gtd-edit-actions">
-            {failure === 'changed' || failure === 'uncertain' ? <button type="button" onClick={() => { closeEditor(); readAgain(); }}>Load current standard</button>
-              : <button type="button" disabled={saving} onClick={closeEditor}>Cancel</button>}
-            <button type="submit" disabled={saving || draft === version.text || failure === 'changed' || failure === 'uncertain'}>
+          {failure === 'changed' && <Alert variant="destructive">The standard changed since you opened it. Copy your draft if needed, then load the current standard.</Alert>}
+          {failure === 'invalid_section' && <Alert variant="destructive">This standard cannot be saved. Use lower-level headings inside it, close any code blocks, HTML blocks and comments, and leave out Standard, TODO and Relationships headings.</Alert>}
+          {failure === 'not_saved' && <Alert variant="destructive">The standard was not saved. Try again shortly.</Alert>}
+          {failure === 'uncertain' && <Alert variant="destructive">The save is unconfirmed. Load the current standard to see whether it was saved. Operation ID <code>{receipt}</code></Alert>}
+          <div className="gtd-edit-actions flex-wrap">
+            {failure === 'changed' || failure === 'uncertain' ? <Button type="button" variant="outline" size="sm" onClick={() => { closeEditor(); readAgain(); }}>Load current standard</Button>
+              : <Button type="button" variant="outline" size="sm" disabled={saving} onClick={closeEditor}>Cancel</Button>}
+            <Button type="submit" size="sm" disabled={saving || draft === version.text || failure === 'changed' || failure === 'uncertain'}>
               {saving ? 'Saving…' : 'Save'}
-            </button>
+            </Button>
           </div>
         </form> : version.text ? <p className="gtd-standard-text">{version.text}</p>
-          : <button type="button" className="gtd-standard-add" ref={editButton} onClick={() => openEditor('')}>Add standard</button>}
+          : <Button type="button" variant="ghost" size="sm" ref={editButton} onClick={() => openEditor('')}>Add standard</Button>}
     {version?.notUpdated && !editing && <p role="status" className="gtd-standard-hint">
       {holdWords('area', 'standard', version.notUpdated.reason)}</p>}
     {notice && <p role="status" className="gtd-standard-hint">{notice}</p>}
