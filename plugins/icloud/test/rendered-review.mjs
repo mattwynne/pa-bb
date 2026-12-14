@@ -3,22 +3,65 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
+import { expect as playwrightExpect } from 'playwright/test';
 const base = process.env.BB_REVIEW_BASE;
 if (!base) throw new Error('Set BB_REVIEW_BASE to an isolated BB instance.');
 const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? '/tmp/icloud-rendered-review';
+const expect = playwrightExpect.configure({ timeout: 15_000 });
 await mkdir(artifacts, { recursive: true });
 const browser = await chromium.launch({ headless: true, args: ['--disable-gpu'], ...(process.env.BB_REVIEW_CHROME ? { executablePath: process.env.BB_REVIEW_CHROME } : {}) });
 const mirror = { id: 'review-mirror', folder: { id: 'review-folder', name: 'Test Vault', ancestors: [] }, initialized: true, enabled: true, phase: 'ready', lastSuccess: '2026-10-10T12:00:00.000Z', failure: null, blocker: null, retryPending: false, stale: false, recovering: false, progress: null };
 const guardStop = { phase: 'failed', enabled: false, failure: 'deletion_guard', blocker: 'deletion_guard',
   local: { available: true, writeAccess: 'ready' }, lastFault: { evidence: { kind: 'command_exit', exitCode: 1, deletionGuard: { side: 'cloud', missing: 4, previous: 6 } } } };
-const freshMirrorViews = ['deletion-guard', 'deletion-guard-lost-reply', 'legacy-retry'];
+const freshMirrorViews = ['deletion-guard', 'deletion-guard-lost-reply', 'deletion-guard-failed', 'deletion-guard-changed', 'deletion-guard-local', 'legacy-retry'];
+const confirmationViews = ['paused', 'disconnect', ...freshMirrorViews, 'reconnected-resume', 'critical', 'initial-block'];
+
+async function openConfirmation(page, trigger, title, description) {
+  await trigger.focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('alertdialog', { name: title });
+  await expect(dialog).toHaveAccessibleDescription(description);
+  const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+  await expect(cancel).toBeFocused();
+  // The portal is scoped and only the dialog is reachable while it is open.
+  assert.equal(await dialog.getAttribute('data-bb-plugin'), 'icloud');
+  await expect.poll(() => dialog.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    return rect.left > 0 && rect.right < innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+      element.scrollWidth <= element.clientWidth;
+  })).toBe(true);
+  return dialog;
+}
+
+async function dismissConfirmation(page, dialog, trigger, methods) {
+  const actions = () => methods.filter(method => !['status', 'attentionPresence'].includes(method));
+  const before = actions();
+  const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await dialog.evaluate(element => element.contains(document.activeElement)), true);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await trigger.click();
+  await expect(cancel).toBeFocused();
+  if (page.viewportSize().width === 390) await cancel.tap();
+  else await cancel.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  assert.deepEqual(actions(), before);
+}
 try {
-  const statusViews = ['draining', 'drained', 'first', 'prerequisite', 'pending', 'empty', 'connected', 'paused', 'running', 'retry-pending', 'repeated-stale', 'source-changed', 'recovering', 'reconnect-needed', 'reconnected-resume', 'multi-reconnected-resume', 'capacity', 'configuration', 'critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'checkpoint-pending', 'checkpoint-held', 'retry-exhausted', ...freshMirrorViews, 'initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained', 'error'];
-  for (const view of statusViews.filter(view => (!process.env.BB_REVIEW_CHECKPOINT_ONLY || ['checkpoint-pending', 'checkpoint-held', 'retry-exhausted', ...freshMirrorViews].includes(view)) && (!process.env.BB_REVIEW_LIFECYCLE_ONLY || ['draining', 'drained', 'error', 'first', 'empty'].includes(view)) && (!process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY || ['initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained'].includes(view)) && (!process.env.BB_REVIEW_RECOVERY_ONLY || ['critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'initial-block', 'retained', 'capacity', 'configuration', 'recovering'].includes(view)))) for (const width of [1280, 390]) {
-    const page = await browser.newPage({ viewport: { width, height: 1100 } });
+  const statusViews = ['draining', 'drained', 'first', 'prerequisite', 'pending', 'empty', 'connected', 'disconnect', 'paused', 'running', 'retry-pending', 'repeated-stale', 'source-changed', 'recovering', 'reconnect-needed', 'reconnected-resume', 'multi-reconnected-resume', 'capacity', 'configuration', 'critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'checkpoint-pending', 'checkpoint-held', 'retry-exhausted', ...freshMirrorViews, 'initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained', 'error'];
+  for (const view of statusViews.filter(view => (!process.env.BB_REVIEW_CONFIRMATIONS_ONLY || confirmationViews.includes(view)) && (!process.env.BB_REVIEW_CHECKPOINT_ONLY || ['checkpoint-pending', 'checkpoint-held', 'retry-exhausted', ...freshMirrorViews].includes(view)) && (!process.env.BB_REVIEW_LIFECYCLE_ONLY || ['draining', 'drained', 'error', 'first', 'empty'].includes(view)) && (!process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY || ['initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained'].includes(view)) && (!process.env.BB_REVIEW_RECOVERY_ONLY || ['critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'initial-block', 'retained', 'capacity', 'configuration', 'recovering'].includes(view)))) for (const width of [1280, 390]) {
+    const page = await browser.newPage({ viewport: { width, height: width === 390 ? 700 : 1100 }, hasTouch: width === 390, colorScheme: width === 390 ? 'dark' : 'light' });
+    page.setDefaultTimeout(90_000);
+    await page.route('**/*', route => new URL(route.request().url()).origin === new URL(base).origin ? route.continue() : route.abort());
+    if (['paused', 'disconnect', 'deletion-guard-changed'].includes(view)) await page.clock.install();
+    await page.route('**/api/v1/plugins/icloud/http/**', route => route.abort());
     const methods = [];
     const state = { available: view !== 'prerequisite', prerequisite: view === 'prerequisite' ? 'The host needs stock rclone v1.75.2.' : null,
       connected: !['first', 'prerequisite', 'pending', 'reconnect-needed', 'critical-disconnected', 'setup-disconnected'].includes(view), challenge: view === 'pending' ? 'verification_code' : null,
+      lastSignInCompletedAt: '2026-10-10T11:00:00.000Z',
       mirrors: ['first', 'prerequisite', 'pending', 'empty', 'error'].includes(view) ? [] : [{ ...mirror }] };
     const item = state.mirrors[0];
     if (item) {
@@ -42,6 +85,7 @@ try {
         ...(view === 'checkpoint-held' ? { recoveryHold: { stage: 'final_verification', dispatched: true } } : {}) });
       if (view === 'retry-exhausted') Object.assign(item, { phase: 'failed', failure: 'sync_failed', blocker: 'retry_exhausted' });
       if (view.startsWith('deletion-guard')) Object.assign(item, guardStop);
+      if (view === 'deletion-guard-local') item.lastFault = { evidence: { ...guardStop.lastFault.evidence, deletionGuard: { side: 'local', missing: 4, previous: 6 } } };
       if (view === 'critical-paused') item.enabled = false;
       if (view === 'continuing-interrupted') Object.assign(item, { phase: 'running', recovering: true });
       if (view === 'legacy-retry') Object.assign(item, { phase: 'failed', enabled: false, failure: 'sync_failed', stale: true });
@@ -54,11 +98,24 @@ try {
       methods.push(method);
       if (method === 'pause' && view === 'running') item.enabled = false;
       if (method === 'retry' && view === 'legacy-retry') Object.assign(item, guardStop);
-      if (method === 'rebuild' && view.startsWith('deletion-guard')) {
+      if (method === 'enable') {
+        const payload = route.request().postDataJSON();
+        assert.deepEqual(payload?.input ?? payload, { id: mirror.id });
+        Object.assign(item, { phase: 'ready', enabled: true, initialized: true, blocker: null, failure: null, lastSuccess: mirror.lastSuccess });
+      }
+      if (method === 'disconnect') {
+        const payload = route.request().postDataJSON();
+        assert.equal(payload && 'input' in payload ? payload.input : payload, null);
+        state.connected = false;
+        Object.assign(item, { phase: 'paused', enabled: false });
+      }
+      if (method === 'rebuild' && ['deletion-guard', 'deletion-guard-lost-reply', 'deletion-guard-failed'].includes(view)) {
         const payload = route.request().postDataJSON();
         assert.deepEqual(payload?.input ?? payload, { id: mirror.id, afterCloudDeletion: true });
         Object.assign(item, { phase: 'retained', replacementId: 'review-replacement' });
-        state.mirrors.push({ ...mirror, id: item.replacementId });
+        const replacement = { ...mirror, id: item.replacementId };
+        if (view === 'deletion-guard-failed') Object.assign(replacement, { phase: 'failed', enabled: false, initialized: false, lastSuccess: null, failure: 'interrupted', blocker: 'initialization' });
+        state.mirrors.push(replacement);
         if (view === 'deletion-guard-lost-reply') return route.abort();
       }
       if (method === 'completeInitialRegistration') {
@@ -118,7 +175,11 @@ try {
       await page.keyboard.press('Enter');
       assert.ok(methods.includes('retry'));
     }
-    if (view.startsWith('deletion-guard')) {
+    if (view === 'deletion-guard-local') {
+      await section.getByRole('alert').filter({ hasText: /absent from the local listing/ }).waitFor();
+      assert.equal(await section.getByText('After intentional iCloud deletions', { exact: true }).count(), 0);
+      assert.equal(await section.getByRole('button', { name: 'Create fresh mirror' }).count(), 0);
+    } else if (view.startsWith('deletion-guard')) {
       await section.getByRole('status').filter({ hasText: 'Deletion safety stop' }).waitFor();
       await section.getByRole('alert').filter({ hasText: /The local copy is available.*4 of 6 previously listed entries were absent from the iCloud listing.*restore any unintentionally missing files/ }).waitFor();
       const retry = section.getByRole('button', { name: 'Retry Test Vault', exact: true });
@@ -136,30 +197,36 @@ try {
       await fresh.focus();
       assert.equal(await fresh.evaluate(element => element === document.activeElement && getComputedStyle(element).outlineStyle === 'solid'), true);
       await section.screenshot({ path: artifacts + '/' + view + '-options-' + width + '.png' });
-      for (const accept of [false, true]) {
-        const pending = page.waitForEvent('dialog');
-        const enter = page.keyboard.press('Enter');
-        const dialog = await pending;
-        assert.match(dialog.message(), /Test Vault/);
-        assert.match(dialog.message(), /unsent edits will be kept separately, not merged or uploaded/);
-        if (accept) await dialog.accept();
-        else await dialog.dismiss();
-        await enter;
-        if (!accept) {
-          assert.equal(methods.includes('rebuild'), false);
-          assert.equal(await fresh.evaluate(element => element === document.activeElement), true);
-        }
-      }
-      if (view === 'deletion-guard-lost-reply') {
-        await section.getByRole('alert').filter({ hasText: /BB could not confirm the fresh download/ }).waitFor();
-        await section.getByRole('button', { name: 'Refresh status' }).click();
+      const title = 'Create a fresh mirror of “Test Vault”?';
+      const description = /deletions were intentional.*unsent edits will be kept separately, not merged or uploaded/;
+      const dialog = await openConfirmation(page, fresh, title, description);
+      await page.screenshot({ path: `${artifacts}/fresh-mirror-confirmation-${view}-${width}.png` });
+      if (view === 'deletion-guard-changed') {
+        item.lastFault = { evidence: { ...guardStop.lastFault.evidence, deletionGuard: { side: 'local', missing: 4, previous: 6 } } };
+        await page.clock.fastForward(15_000);
+        await expect(dialog).toHaveCount(0);
+        await expect(disclosure).toHaveCount(0);
+        assert.equal(methods.includes('rebuild'), false);
       } else {
-        await section.getByText('Fresh mirror downloaded. The previous local folder is kept separately.').waitFor();
+        await dismissConfirmation(page, dialog, fresh, methods);
+        await openConfirmation(page, fresh, title, description);
+        await dialog.getByRole('button', { name: 'Create fresh mirror', exact: true }).click();
+        if (view === 'deletion-guard-lost-reply') {
+          await section.getByRole('alert').filter({ hasText: /BB could not confirm the fresh download/ }).waitFor();
+          await section.getByRole('button', { name: 'Refresh status' }).click();
+        } else if (view === 'deletion-guard-failed') {
+          await section.getByRole('status').filter({ hasText: /BB could not confirm the fresh download/ }).waitFor();
+          await section.getByText('Setup blocked', { exact: true }).waitFor();
+          await section.getByText(/Scheduling is paused/).waitFor();
+          await expect(section.getByText(/Fresh mirror downloaded/)).toHaveCount(0);
+        } else {
+          await section.getByText('Fresh mirror downloaded. The previous local folder is kept separately.').waitFor();
+        }
+        await section.getByText('Previous mirror kept', { exact: true }).waitFor();
+        if (view !== 'deletion-guard-failed') await section.getByText('Sync enabled', { exact: true }).waitFor();
+        assert.equal(methods.filter(method => method === 'rebuild').length, 1);
+        await expect(disclosure).toHaveCount(0);
       }
-      await section.getByText('Previous mirror kept', { exact: true }).waitFor();
-      await section.getByText('Sync enabled', { exact: true }).waitFor();
-      assert.equal(methods.filter(method => method === 'rebuild').length, 1);
-      assert.equal(await section.getByRole('button', { name: 'Create fresh mirror' }).count(), 0);
     }
     if (view === 'running') {
       assert.equal(await section.getByText('Syncing…', { exact: true }).count(), 1);
@@ -177,9 +244,43 @@ try {
       assert.equal(await section.evaluate(element => element.scrollWidth > element.clientWidth), false);
     }
     if (view === 'paused') {
-      const enable = section.getByRole('button', { name: 'Enable sync for Test Vault', exact: true }); await enable.waitFor();
-      const dialogPromise = page.waitForEvent('dialog'); const click = enable.click(); const dialog = await dialogPromise;
-      assert.match(dialog.message(), /two-way sync/); assert.match(dialog.message(), /deletions/); assert.match(dialog.message(), /does not back up/); await dialog.dismiss(); await click;
+      const enable = section.getByRole('button', { name: 'Enable sync for Test Vault', exact: true });
+      const title = 'Enable two-way sync for “Test Vault”?';
+      const description = /send local edits and deletions.*does not back up/;
+      const dialog = await openConfirmation(page, enable, title, description);
+      await page.screenshot({ path: `${artifacts}/enable-confirmation-${width}.png` });
+      await dismissConfirmation(page, dialog, enable, methods);
+      await openConfirmation(page, enable, title, description);
+      const newName = width === 390 ? 'LongUnbrokenFolderName'.repeat(8) : item.folder.name;
+      item.folder = { ...item.folder, name: newName, ancestors: ['changed-parent-id'] };
+      await page.clock.fastForward(15_000);
+      await expect(dialog).toHaveCount(0);
+      assert.equal(methods.includes('enable'), false);
+      const changedEnable = section.getByRole('button', { name: `Enable sync for ${newName}`, exact: true });
+      const changedDialog = await openConfirmation(page, changedEnable, `Enable two-way sync for “${newName}”?`, description);
+      if (width === 390) await page.screenshot({ path: `${artifacts}/enable-long-name-${width}.png` });
+      await changedDialog.getByRole('button', { name: 'Enable sync', exact: true }).click();
+      await section.getByText('Sync enabled', { exact: true }).waitFor();
+      assert.equal(methods.filter(method => method === 'enable').length, 1);
+    }
+    if (view === 'disconnect') {
+      const disconnect = section.getByRole('button', { name: 'Disconnect', exact: true });
+      const title = 'Disconnect Apple and pause all syncing?';
+      const description = /Local folders and any previously saved recovery copies remain on the host/;
+      const dialog = await openConfirmation(page, disconnect, title, description);
+      await page.screenshot({ path: `${artifacts}/disconnect-confirmation-${width}.png` });
+      await dismissConfirmation(page, dialog, disconnect, methods);
+      await openConfirmation(page, disconnect, title, description);
+      state.lastSignInCompletedAt = '2026-10-10T11:30:00.000Z';
+      await page.clock.fastForward(15_000);
+      await expect(dialog).toHaveCount(0);
+      assert.equal(methods.includes('disconnect'), false);
+      await openConfirmation(page, disconnect, title, description);
+      await dialog.getByRole('button', { name: 'Disconnect Apple', exact: true }).click();
+      await section.getByText('Apple disconnected. Local folders remain available.').waitFor();
+      await section.getByText('Paused', { exact: true }).waitFor();
+      await section.getByText('Test Vault', { exact: true }).waitFor();
+      assert.equal(methods.filter(method => method === 'disconnect').length, 1);
     }
     if (['retry-pending', 'repeated-stale', 'source-changed'].includes(view)) {
       await section.getByText('Retry pending', { exact: true }).waitFor();
@@ -209,6 +310,10 @@ try {
       assert.equal(await resume.evaluate(element => element === document.activeElement), true);
       assert.equal(await resume.evaluate(element => getComputedStyle(element).outlineStyle), 'solid');
       assert.equal(await section.getByRole('button', { name: 'Create fresh mirror' }).count(), 0);
+      await page.keyboard.press('Enter');
+      await section.getByText('Sync enabled', { exact: true }).waitFor();
+      await expect(page.getByRole('alertdialog')).toHaveCount(0);
+      assert.equal(methods.filter(method => method === 'enable').length, 1);
     }
     if (view === 'multi-reconnected-resume') {
       assert.equal(await section.getByText('Resume required', { exact: true }).count(), 2);
@@ -246,6 +351,7 @@ try {
         await page.keyboard.press('Enter');
         await section.getByText('Recovery required', { exact: true }).waitFor();
         assert.equal(methods.includes('continueInterrupted'), true);
+        await expect(page.getByRole('alertdialog')).toHaveCount(0);
         assert.equal(await section.getByText(/Sync resumed|Initial preparation finished/).count(), 0);
       }
       if (view === 'critical-paused') {
@@ -270,8 +376,8 @@ try {
       await page.keyboard.press('Tab'); await fresh.focus();
       assert.equal(await fresh.evaluate(element => element === document.activeElement), true);
       assert.equal(await fresh.evaluate(element => getComputedStyle(element).outlineStyle), 'solid');
-      const dialogPromise = page.waitForEvent('dialog'); const click = fresh.click(); const dialog = await dialogPromise;
-      assert.match(dialog.message(), /not merged or uploaded/); await dialog.dismiss(); await click;
+      const dialog = await openConfirmation(page, fresh, 'Create a fresh mirror of “Test Vault”?', /not merged or uploaded/);
+      await dismissConfirmation(page, dialog, fresh, methods);
     }
     if (view === 'legacy-retry') {
       const retry = section.getByRole('button', { name: 'Retry Test Vault', exact: true }); await retry.focus();
@@ -312,7 +418,7 @@ try {
     console.log(`${view} ${width}: rendered in BB, no section overflow, relevant controls checked`);
     await page.close();
   }
-  if (!process.env.BB_REVIEW_CHECKPOINT_ONLY && !process.env.BB_REVIEW_RECOVERY_ONLY && !process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY) for (const view of ['nested', 'empty-folder', 'overlap', 'long-names', 'pending-browser', 'browse-error', 'late-close']) for (const width of [1280, 390]) {
+  if (!process.env.BB_REVIEW_CONFIRMATIONS_ONLY && !process.env.BB_REVIEW_CHECKPOINT_ONLY && !process.env.BB_REVIEW_RECOVERY_ONLY && !process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY) for (const view of ['nested', 'empty-folder', 'overlap', 'long-names', 'pending-browser', 'browse-error', 'late-close']) for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 1100 } });
     const state = { available: true, prerequisite: null, connected: true, challenge: null, mirrors: view === 'overlap' ? [{ ...mirror, folder: { id: 'vault', name: 'Test Vault', ancestors: ['notes'] } }] : [] };
     const notes = { id: 'notes', name: view === 'long-names' ? 'Notes with a very long folder name that must stay readable on a narrow phone screen' : 'Notes', ancestors: [] };
@@ -394,7 +500,7 @@ try {
     { key: 'progress-success', stage: 'transferring', bytes: 1024, totalBytes: 4096, files: 1, totalFiles: 4, percent: 25 },
     { key: 'progress-failure', stage: 'transferring', bytes: 1024, totalBytes: 4096, files: 1, totalFiles: 4, percent: 25 },
   ];
-  if (!process.env.BB_REVIEW_CHECKPOINT_ONLY && !process.env.BB_REVIEW_RECOVERY_ONLY && !process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY) for (const fixture of progressCases) for (const width of [1280, 390]) {
+  if (!process.env.BB_REVIEW_CONFIRMATIONS_ONLY && !process.env.BB_REVIEW_CHECKPOINT_ONLY && !process.env.BB_REVIEW_RECOVERY_ONLY && !process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY) for (const fixture of progressCases) for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 1100 } });
     const progress = { stage: fixture.stage, bytes: fixture.bytes ?? 0, totalBytes: fixture.totalBytes ?? null, files: fixture.files ?? 0, totalFiles: fixture.totalFiles ?? null };
     const state = { available: true, prerequisite: null, connected: true, challenge: null, mirrors: [{ ...mirror, phase: 'running', progress }] };

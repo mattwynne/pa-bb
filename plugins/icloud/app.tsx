@@ -4,6 +4,7 @@ import { definePluginApp, useRpc, experimental_Icon as Icon } from '@get-bb/plug
 import type { z } from 'zod';
 import type { rpcContract, statusSchema } from './contract.js';
 import { ConnectionHeading, ConnectionButton, ConnectionAlert, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionSetup, ConnectionDisclosure } from './connection-ui.js';
+import { Confirmation } from './confirmation.js';
 import { FolderBrowser } from './folder-browser.js';
 import { SyncProgressView } from './sync-progress.js';
 import './connection-ui.css';
@@ -123,12 +124,10 @@ function ICloudSettings() {
     finally { setBusy(false); setBrowsing(false); }
   }
   function closeBrowser() { browseRequest.current++; setFolders(null); setTrail([]); }
-  function enable(id: string, initial: boolean) {
-    if (initial && !window.confirm('Enable two-way sync for this folder? BB will download its files, then send local edits and deletions back to iCloud about once a minute. Both conflicting versions are kept, but BB does not back up overwritten or deleted files.')) return;
+  function enable(id: string) {
     void act(() => rpc.call('enable', { id }));
   }
   function rebuild(mirror: Mirror, afterCloudDeletion = false) {
-    if (!window.confirm(`Download a fresh mirror of “${mirror.folder.name}” from iCloud and enable syncing for it? The previous local folder and any unsent edits will be kept separately, not merged or uploaded. Review those edits before using the fresh mirror.`)) return;
     void act(async () => {
       const next = await rpc.call('rebuild', { id: mirror.id, ...(afterCloudDeletion ? { afterCloudDeletion: true as const } : {}) });
       const retained = next.mirrors.find(item => item.id === mirror.id && item.phase === 'retained');
@@ -138,6 +137,26 @@ function ICloudSettings() {
         : 'BB could not confirm the fresh download. Check both mirror statuses before taking another action.');
       return next;
     }, '', 'BB could not confirm the fresh download. Refresh status and check for a retained folder and a replacement before taking another action.');
+  }
+  // Discard an open confirmation when polling replaces the sign-in or its target.
+  const connectionKey = JSON.stringify([state?.connected, state?.challenge, state?.lastSignInCompletedAt]);
+  const mirrorKey = (mirror: Mirror) => JSON.stringify([connectionKey, mirror.id, mirror.folder, mirror.blocker]);
+  const syncDisabled = busy || !state?.connected;
+  function syncButton(mirror: Mirror) {
+    const label = mirror.initialized ? 'Resume' : 'Enable sync';
+    const button = <ConnectionButton tone="primary" disabled={syncDisabled}
+      aria-label={`${mirror.initialized ? 'Resume' : 'Enable sync for'} ${mirror.folder.name}`}
+      onClick={mirror.initialized ? () => enable(mirror.id) : undefined}><Icon name="Play" className="pa-icloud__icon" aria-hidden />{label}</ConnectionButton>;
+    return mirror.initialized ? button : <Confirmation key={mirrorKey(mirror)} title={`Enable two-way sync for “${mirror.folder.name}”?`}
+      description="BB will download the folder’s files, then send local edits and deletions back to iCloud about once a minute. Both conflicting versions are kept, but BB does not back up overwritten or deleted files."
+      confirmLabel={label} disabled={syncDisabled} onConfirm={() => enable(mirror.id)}>{button}</Confirmation>;
+  }
+  function freshMirrorButton(mirror: Mirror, afterCloudDeletion = false) {
+    return <Confirmation key={mirrorKey(mirror)} title={`Create a fresh mirror of “${mirror.folder.name}”?`}
+      description={`${afterCloudDeletion ? 'Proceed only if the iCloud deletions were intentional. ' : ''}BB will download the current iCloud folder and enable syncing. The previous local folder and any unsent edits will be kept separately, not merged or uploaded. Review those edits before using the fresh mirror.`}
+      confirmLabel="Create fresh mirror" disabled={syncDisabled} onConfirm={() => rebuild(mirror, afterCloudDeletion)}>
+      <ConnectionButton tone="secondary" disabled={syncDisabled}><Icon name="FolderPlus" fallback="Folder" className="pa-icloud__icon" aria-hidden />Create fresh mirror</ConnectionButton>
+    </Confirmation>;
   }
   return <section className="pa-icloud" aria-label="iCloud connection and synced folders">
     <ConnectionHeading title={!state ? 'Connection' : state.challenge ? 'Finish connecting' : state.connected ? 'Connected' : 'Get started'}
@@ -212,18 +231,18 @@ function ICloudSettings() {
         })}>Continue interrupted sync</ConnectionButton>}
         {mirror.phase === 'failed' && mirror.blocker === 'retry_exhausted' && <ConnectionButton tone="primary" disabled={busy || !state.connected} aria-label={`Retry ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('retry', { id: mirror.id }))}>Retry sync</ConnectionButton>}
         {mirror.phase === 'retained' ? <p>This previous local folder will not sync again. Any unsent edits remain there for review; integrations can find it in the folder inventory.</p>
-          : mirror.phase === 'failed' && mirror.blocker === 'reconnect' ? <ConnectionDisclosure summary="Recovery steps"><p>{state.connected ? 'Resume uses rclone’s normal checks.' : 'Reconnect Apple in BB. After authorization succeeds, choose Resume; reconnection alone does not restart syncing.'}</p>{state.connected && <ConnectionButton tone="primary" disabled={busy} aria-label={`Resume ${mirror.folder.name}`} onClick={() => enable(mirror.id, false)}><Icon name="Play" className="pa-icloud__icon" aria-hidden />Resume</ConnectionButton>}<ConnectionGuide href={GUIDE}>Recovery guide ↗</ConnectionGuide></ConnectionDisclosure>
+          : mirror.phase === 'failed' && mirror.blocker === 'reconnect' ? <ConnectionDisclosure summary="Recovery steps"><p>{state.connected ? 'Resume uses rclone’s normal checks.' : 'Reconnect Apple in BB. After authorization succeeds, choose Resume; reconnection alone does not restart syncing.'}</p>{state.connected && <ConnectionButton tone="primary" disabled={busy} aria-label={`Resume ${mirror.folder.name}`} onClick={() => enable(mirror.id)}><Icon name="Play" className="pa-icloud__icon" aria-hidden />Resume</ConnectionButton>}<ConnectionGuide href={GUIDE}>Recovery guide ↗</ConnectionGuide></ConnectionDisclosure>
           : mirror.phase === 'failed' && (mirror.blocker === 'capacity' || mirror.blocker === 'configuration') ? <ConnectionDisclosure summary="Recovery steps"><p>{mirror.blocker === 'capacity' ? 'Fix host storage or transfer capacity first. Ask the host operator if needed, then Retry.' : 'Fix the supported rclone and host configuration first. Ask the host operator if needed, then Retry.'}</p><ConnectionButton tone="primary" disabled={busy || !state.connected} aria-label={`Retry ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('retry', { id: mirror.id }))}><Icon name="ArrowReloadHorizontal" fallback="Repeat" className="pa-icloud__icon" aria-hidden />Retry sync</ConnectionButton><ConnectionGuide href={GUIDE}>Recovery guide ↗</ConnectionGuide></ConnectionDisclosure>
-          : mirror.phase === 'failed' && !mirror.recoveryPending && (mirror.blocker === 'initialization' || mirror.blocker === 'rebuild') ? <ConnectionDisclosure summary="Recovery details and other options">{mirror.initialized && mirror.blocker === 'rebuild' && <><p>Continue interrupted sync verifies saved checkpoints and native conflict copies before one ordinary sync. It does not force resync or choose a winning version. If all checks pass, review preserved versions in the existing note conflict review. Scheduling resumes only if it was enabled.</p><p>If this remains stopped, preserve the files and ask the host operator to inspect recovery diagnostics. A fresh mirror is a separate option, not a repair.</p></>}<p>Create a fresh mirror only if you want a new local view downloaded from current iCloud. The previous local folder and unsent edits stay separate; this does not merge or repair them.</p><ConnectionButton tone="secondary" disabled={busy || !state.connected} onClick={() => rebuild(mirror)}><Icon name="FolderPlus" fallback="Folder" className="pa-icloud__icon" aria-hidden />Create fresh mirror</ConnectionButton><p>For merging unsent edits or restoring previously saved versions, ask the host operator to review them first.</p><ConnectionGuide href={GUIDE}>Recovery guide ↗</ConnectionGuide></ConnectionDisclosure>
+          : mirror.phase === 'failed' && !mirror.recoveryPending && (mirror.blocker === 'initialization' || mirror.blocker === 'rebuild') ? <ConnectionDisclosure summary="Recovery details and other options">{mirror.initialized && mirror.blocker === 'rebuild' && <><p>Continue interrupted sync verifies saved checkpoints and native conflict copies before one ordinary sync. It does not force resync or choose a winning version. If all checks pass, review preserved versions in the existing note conflict review. Scheduling resumes only if it was enabled.</p><p>If this remains stopped, preserve the files and ask the host operator to inspect recovery diagnostics. A fresh mirror is a separate option, not a repair.</p></>}<p>Create a fresh mirror only if you want a new local view downloaded from current iCloud. The previous local folder and unsent edits stay separate; this does not merge or repair them.</p>{freshMirrorButton(mirror)}<p>For merging unsent edits or restoring previously saved versions, ask the host operator to review them first.</p><ConnectionGuide href={GUIDE}>Recovery guide ↗</ConnectionGuide></ConnectionDisclosure>
           : mirror.phase === 'failed' && (mirror.blocker === null || mirror.blocker === 'deletion_guard') ? mirror.retryPending ? <ConnectionButton tone="secondary" disabled={busy} aria-label={`Pause ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('pause', { id: mirror.id }))}><Icon name="Pause" className="pa-icloud__icon" aria-hidden />Pause</ConnectionButton> : <ConnectionButton tone="primary" disabled={busy || !state.connected} aria-label={`Retry ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('retry', { id: mirror.id }))}><Icon name="ArrowReloadHorizontal" fallback="Repeat" className="pa-icloud__icon" aria-hidden />Retry sync</ConnectionButton>
           : mirror.phase === 'running' ? mirror.enabled
             ? <><ConnectionButton tone="secondary" disabled={busy} aria-label={`Pause ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('pause', { id: mirror.id }))}><Icon name="Pause" className="pa-icloud__icon" aria-hidden />Pause</ConnectionButton><p>Pause lets this run finish, then stops further syncs.</p></>
             : <p role="status">Pausing. This run will finish; no further syncs will start.</p>
           : mirror.enabled ? <ConnectionButton tone="secondary" disabled={busy} aria-label={`Pause ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('pause', { id: mirror.id }))}><Icon name="Pause" className="pa-icloud__icon" aria-hidden />Pause</ConnectionButton>
-          : <ConnectionButton tone="primary" disabled={busy || !state.connected} aria-label={`${mirror.initialized ? 'Resume' : 'Enable sync for'} ${mirror.folder.name}`} onClick={() => enable(mirror.id, !mirror.initialized)}><Icon name="Play" className="pa-icloud__icon" aria-hidden />{mirror.initialized ? 'Resume' : 'Enable sync'}</ConnectionButton>}
+          : syncButton(mirror)}
         {canReplaceAfterCloudDeletion(mirror) && <ConnectionDisclosure summary="After intentional iCloud deletions">
           <p>Download the current iCloud folder into a fresh mirror. BB keeps the previous local folder and any unsent edits separately.</p>
-          <ConnectionButton tone="secondary" disabled={busy || !state.connected} onClick={() => rebuild(mirror, true)}><Icon name="FolderPlus" fallback="Folder" className="pa-icloud__icon" aria-hidden />Create fresh mirror</ConnectionButton>
+          {freshMirrorButton(mirror, true)}
         </ConnectionDisclosure>}
         {mirror.phase !== 'running' && mirror.phase !== 'retained' && mirror.blocker !== null && mirror.enabled && <ConnectionButton tone="secondary" disabled={busy} aria-label={`Pause scheduling for ${mirror.folder.name}`} onClick={() => void act(() => rpc.call('pause', { id: mirror.id }))}>Pause scheduling</ConnectionButton>}
         {!mirror.enabled && mirror.phase === 'failed' && <p>Scheduling is paused. The recovery reason and saved edits are unchanged.</p>}
@@ -231,7 +250,12 @@ function ICloudSettings() {
       {state.mirrors.length > 0 && <ConnectionDisclosure summary="Sync and file safety"><p>Sync runs about once a minute. Renames propagate as a new file and a deletion. Conflicting edits keep both versions. Rclone handles change detection, deletion checks and interrupted-sync recovery. BB does not create whole-folder backups or provide undo for overwrites and deletions. Previously saved recovery copies are left untouched. Temporary failures remain visible and retry on the normal schedule unless you Pause. Critical, storage and configuration failures stay stopped.</p></ConnectionDisclosure>}
     </>}
     <ConnectionFooter><ConnectionButton tone="secondary" onClick={() => void refresh()}><Icon name="ArrowReloadHorizontal" fallback="Repeat" className="pa-icloud__icon" aria-hidden />Refresh status</ConnectionButton>
-      {state?.connected && <ConnectionButton tone="secondary" disabled={busy} onClick={() => { if (window.confirm('Disconnect Apple and pause all syncing? Local folders and any previously saved recovery copies remain on the host.')) void act(() => rpc.call('disconnect', null), 'Apple disconnected. Local folders remain available.'); }}><Icon name="CloudOff" fallback="X" className="pa-icloud__icon" aria-hidden />Disconnect</ConnectionButton>}
+      {state?.connected && <Confirmation key={connectionKey} title="Disconnect Apple and pause all syncing?"
+        description="Local folders and any previously saved recovery copies remain on the host."
+        confirmLabel="Disconnect Apple" disabled={busy}
+        onConfirm={() => void act(() => rpc.call('disconnect', null), 'Apple disconnected. Local folders remain available.')}>
+        <ConnectionButton tone="secondary" disabled={busy}><Icon name="CloudOff" fallback="X" className="pa-icloud__icon" aria-hidden />Disconnect</ConnectionButton>
+      </Confirmation>}
       {state?.connected && <ConnectionGuide href={GUIDE} />}
     </ConnectionFooter>
   </section>;
