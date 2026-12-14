@@ -10,7 +10,7 @@ const GUIDE = 'https://github.com/mattwynne/pa-bb/blob/main/plugins/xero/README.
 export function XeroSettings() {
   const rpc = useRpc<typeof rpcContract>();
   const [status, setStatus] = useState<Status | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState('');
-  const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
+  const [copiedUri, setCopiedUri] = useState('');
   async function load() {
     try { setStatus(await rpc.call('status', null)); }
     catch { setError('Could not load Xero settings. Try again.'); }
@@ -32,24 +32,26 @@ export function XeroSettings() {
     await action('Disconnecting…', () => rpc.call('disconnect', null));
   }
   async function copy(text: string) {
-    setCopyState('copying');
-    setCopyState(await experimental_copyToClipboard({ text }) ? 'copied' : 'failed');
+    setBusy('Copying callback URL…'); setError('');
+    const copied = await experimental_copyToClipboard({ text });
+    setCopiedUri(copied ? text : '');
+    if (!copied) setError('Could not copy. Select and copy the callback address instead.');
+    setBusy('');
   }
   const redirectUri = status?.redirectUri;
-  const callback = <>
-    <div className="pa-xero__callback"><code>{redirectUri ?? 'Configure an HTTPS BB_APP_URL, or use BB on localhost.'}</code>
-      {redirectUri && <ConnectionButton disabled={copyState === 'copying'} onClick={() => void copy(redirectUri)} aria-label="Copy Xero callback URL">{copyState === 'copied' ? 'Copied' : 'Copy'}</ConnectionButton>}
-      <span className="sr-only" role="status">{copyState === 'copied' ? 'Xero callback URL copied.' : ''}</span>
-    </div>
-    {copyState === 'failed' && <ConnectionAlert>Could not copy. Select and copy the callback address instead.</ConnectionAlert>}
-  </>;
+  const callbackCopied = !busy && !status?.connected && redirectUri === copiedUri;
+  const message = status?.connected && status.error ? status.error : error || status?.error;
+  const callback = <div className="pa-xero__callback">
+    <code>{redirectUri ?? 'Configure an HTTPS BB_APP_URL, or use BB on localhost.'}</code>
+    {redirectUri && <ConnectionButton disabled={Boolean(busy)} onClick={() => void copy(redirectUri)} aria-label="Copy Xero callback URL">{callbackCopied ? 'Copied' : 'Copy'}</ConnectionButton>}
+  </div>;
   const hasPractice = status?.organisations.some(org => org.tenantType === 'PRACTICE') ?? false;
   const connectedTitle = hasPractice ? status?.organisations.every(org => org.tenantType === 'PRACTICE') ? 'Connected practices' : 'Connected organisations and practices' : 'Connected organisations';
   return <section className="pa-xero" aria-label="Xero connection" aria-busy={Boolean(busy)}>
     <ConnectionHeading title={status?.connected ? connectedTitle : 'Get started'}
       description={status?.connected ? undefined : 'Use Xero’s APIs through the assistant, with the access you grant.'}
       action={status && <ConnectionButton tone="primary" disabled={Boolean(busy) || !status.configured} onClick={() => void connect()}>{status.connected ? 'Reconnect' : 'Connect Xero'}</ConnectionButton>} />
-    {(status?.error || error) && <ConnectionAlert>{status?.error || error}</ConnectionAlert>}
+    {message && <ConnectionAlert>{message}</ConnectionAlert>}
     {Boolean(status?.missingScopes.length) && <ConnectionAlert>Requested access is not granted yet. Choose Reconnect to approve it in Xero. Your existing connection has not been broadened.</ConnectionAlert>}
     {!status ? <ConnectionEmpty>{error ? <ConnectionButton onClick={() => void load()}>Try again</ConnectionButton> : 'Loading connection…'}</ConnectionEmpty>
       : status.connected ? <>
@@ -75,7 +77,7 @@ export function XeroSettings() {
         <p>A login can connect several organisations or practices, depending on its scopes. This plugin stores its own connection; it does not import credentials from other tools.</p>
         <ConnectionGuide href={GUIDE}>Complete setup and permissions guide ↗</ConnectionGuide>
       </ConnectionSetup>}
-    <p role="status" aria-live="polite" className="pa-xero__status">{busy}</p>
+    <p role="status" className={busy ? 'pa-xero__status' : 'sr-only'}>{busy || (callbackCopied && 'Xero callback URL copied.')}</p>
     <ConnectionFooter>
       {status?.connected && <><ConnectionButton disabled={Boolean(busy)} onClick={() => void action('Refreshing connections…', () => rpc.call('refresh', null))}>{hasPractice ? 'Refresh connections' : 'Refresh organisations'}</ConnectionButton>
         <ConnectionButton disabled={Boolean(busy)} onClick={() => void disconnect()}>Disconnect</ConnectionButton></>}

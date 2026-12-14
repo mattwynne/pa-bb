@@ -129,9 +129,10 @@ try {
     body.result.redirectUri = alternateUri;
     await route.fulfill({ response, json: body });
   });
-  await page.reload();
-  await page.setViewportSize({ width: 390, height: 880 }); await screen('first-run-narrow');
+  await page.setViewportSize({ width: 390, height: 880 });
+  await page.goto(url);
   await region().locator('code').getByText(alternateUri, { exact: true }).waitFor();
+  await screen('first-run-narrow');
   await copy.click(); await copied.waitFor();
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), alternateUri);
   const desktopWrites = [];
@@ -256,7 +257,7 @@ try {
     await rec.getByRole('status').filter({ hasText: 'Preparing private installer…' }).waitFor();
     assert.ok(await save.isDisabled() && await organisation.isDisabled());
   } finally { rpcRelease.resolve(); }
-  const saveError = rec.getByRole('alert').filter({ hasText: 'Could not start saving the installer.' });
+  const saveError = page.getByText("Couldn't save xero-bank-rec-installer.html", { exact: true });
   await saveError.waitFor();
   assert.equal(await saving.count(), 0);
   assert.equal(await organisation.inputValue(), secondTenant);
@@ -264,7 +265,8 @@ try {
   await page.evaluate(original => { URL.createObjectURL = original; }, createObjectURL);
   await createObjectURL.dispose();
   await verifyInstaller(secondTenant, secondBank, () => save.click());
-  assert.equal(await saveError.count(), 0);
+  await page.locator('[data-sonner-toast]').filter({ has: saveError }).getByRole('button', { name: 'Dismiss notification' }).click();
+  await saveError.waitFor({ state: 'hidden' });
   await screen('installer-started-narrow');
   await rpc('fixtureMode', 'failure'); await save.click();
   await rec.getByRole('alert').filter({ hasText: 'Could not reach Xero' }).waitFor();

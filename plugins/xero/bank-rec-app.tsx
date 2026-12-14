@@ -27,14 +27,9 @@ export function BankRecSettings({ organisations }: { organisations: { tenantId: 
       const result = await rpc.call('bankRecInstaller', { tenantId: tenant });
       if (current.current !== tenant) return;
       if (!result.ok) { setError(result.error); return; }
-      setBusy('Starting installer save…');
-      const outcome = await experimental_saveFile({
-        fileName: result.filename,
-        blob: new Blob([result.html], { type: 'text/html;charset=utf-8' }),
-      });
-      if (current.current !== tenant) return;
-      if (outcome === 'failed') { setError('Could not start saving the installer. Try Download bookmarklet installer again.'); return; }
-      setNotice('Installer save started.');
+      const blob = new Blob([result.html], { type: 'text/html;charset=utf-8' });
+      const outcome = await experimental_saveFile({ fileName: result.filename, blob });
+      if (current.current === tenant && outcome === 'started') setNotice('Installer save started.');
     } catch { setError('Could not prepare the installer. Check the selected organisation’s bank-account read access and try again.'); }
     finally { setBusy(''); }
   }
