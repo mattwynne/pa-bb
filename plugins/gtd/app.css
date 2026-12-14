@@ -104,7 +104,7 @@
 .gtd-note-actions :is(input, button):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .gtd-note-actions [aria-disabled='true'] { opacity: .6; }
 .gtd-note-actions-text { min-width: 0; overflow-wrap: anywhere; }
-.gtd-action-content > .gtd-menu { flex: none; margin-inline-start: auto; }
+.gtd-action-content > .gtd-row-action { flex: none; margin-inline-start: auto; }
 .gtd-note-actions-text a { text-decoration: underline; }
 .gtd-action-operation { display: grid; gap: 4px; margin-block: 8px; }
 .gtd-action-operation input { width: 100%; max-width: 39ch; min-width: 0; font-family: monospace; }
@@ -147,9 +147,6 @@
 .gtd-crumbs a { padding: var(--gtd-crumb-padding) 4px; margin-left: -4px; border-radius: 4px; }
 .gtd-menu { position: relative; }
 .gtd-menu-items { display: grid; min-width: max-content; padding: 4px; background: var(--popover); color: var(--popover-foreground, var(--foreground)); position: absolute; right: 0; z-index: 10; border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 2px 8px #0003; }
-.gtd-nav .gtd-menu-items button { border: 0; text-align: start; }
-.gtd-row-menu-items button { display: flex; align-items: center; gap: 8px; }
-.gtd-row-menu-items button > svg { width: 16px; height: 16px; flex: none; }
 .gtd-filter label:hover { background: var(--accent); }
 .gtd-filter .gtd-menu-items { top: calc(100% + 4px); min-width: 10rem; }
 .gtd-filter label { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 4px 10px; border-radius: 4px; cursor: pointer; }
@@ -366,7 +363,7 @@
 .gtd-person-heading p {
   margin: 0;
 }
-.gtd-person-heading > .gtd-menu { flex: none; margin-inline-start: auto; }
+.gtd-person-heading > .gtd-row-action { flex: none; margin-inline-start: auto; }
 .gtd-person-avatar {
   display: inline-grid;
   width: 5rem;

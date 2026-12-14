@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { experimental_Icon as Icon } from '@get-bb/plugin-sdk/app';
 
-export function useDisclosure() {
+function useDisclosure() {
   const menu = useRef<HTMLDetailsElement>(null);
   const trigger = useRef<HTMLElement>(null);
   const [open, setOpen] = useState(false);
@@ -14,10 +14,6 @@ export function useDisclosure() {
     details.ownerDocument.addEventListener('pointerdown', dismissOutside, true);
     return () => details.ownerDocument.removeEventListener('pointerdown', dismissOutside, true);
   }, [open]);
-  const closeAndFocus = (details: HTMLDetailsElement) => {
-    details.open = false;
-    trigger.current?.focus();
-  };
   const detailsProps: React.ComponentPropsWithRef<'details'> = { ref: menu,
     onToggle: event => setOpen(event.currentTarget.open),
     onBlur: event => {
@@ -30,10 +26,11 @@ export function useDisclosure() {
       if (event.key !== 'Escape' || !event.currentTarget.open) return;
       event.preventDefault();
       event.stopPropagation();
-      closeAndFocus(event.currentTarget);
+      event.currentTarget.open = false;
+      trigger.current?.focus();
     },
   };
-  return { detailsProps, trigger, close: () => { if (menu.current) closeAndFocus(menu.current); } };
+  return { detailsProps, trigger };
 }
 
 export function FilterControls({ label, action, active, children }: {

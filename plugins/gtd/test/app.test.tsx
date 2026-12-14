@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { act, fireEvent, cleanup, within } from '@testing-library/react';
+import { act, fireEvent, cleanup, screen, within } from '@testing-library/react';
 import { loadPluginApp, renderSlot } from '@get-bb/plugin-sdk/testing/app';
 import { areasIndex, panelHref, readRoute, recordDestination, type Destination } from '../app-routes.ts';
 const app = await loadPluginApp(() => import('../app.tsx'));
@@ -92,10 +92,10 @@ test('GTD registers a navigation panel and keeps area, project and thread action
   expect(slot.queryByRole('combobox', { name: 'Area' })).toBeNull();
   expect(slot.getByRole('link', { name: 'Areas' }).getAttribute('href')).toBe(panelHref(areasIndex));
   expect(slot.queryByLabelText('Actions for area Learning')).toBeNull();
-  fireEvent.click(slot.getByLabelText(`Actions for project ${project.title}`));
-  expect(slot.getByRole('button', { name: 'Edit Areas…' })).toBeTruthy();
-  expect(slot.getByRole('button', { name: 'Mark as done' })).toBeTruthy();
-  expect(slot.queryByRole('button', { name: 'Rename' })).toBeNull();
+  fireEvent.keyDown(slot.getByRole('button', { name: `Actions for project ${project.title}` }), { key: 'Enter' });
+  expect(screen.getByRole('menuitem', { name: 'Edit Areas…' })).toBeTruthy();
+  expect(screen.getByRole('menuitem', { name: 'Mark as done' })).toBeTruthy();
+  expect(screen.getByRole('menuitem', { name: 'Rename…' })).toBeTruthy();
   slot.lifecycle.unmount();
 });
 test('double activation while pending creates once and navigates through BB', async () => {
@@ -175,43 +175,22 @@ test('thread association choices reflect the exact source and only accept listed
   expect(missing.choices?.hint).toBe('The linked GTD project is unavailable.');
   expect(missing.choices?.items.every(choice => !choice.selected)).toBe(true);
 });
-test('the project menu dismisses outside and consumes Escape only while open', async () => {
-  const slot = setup();
+test('the project menu skips an unavailable action and returns to the original trigger after rename', async () => {
+  const slot = setup('malformed');
   await slot.findByRole('link', { name: 'Learn woodworking' });
-  const outside = slot.getByRole('button', { name: 'New thread for Area Learning' });
-  const escape = vi.fn();
-  document.addEventListener('keydown', escape);
-  try {
-    const trigger = slot.getByLabelText('Actions for project Learn woodworking');
-    const details = trigger.closest('details')!;
-    const action = details.querySelector('button')!;
-    trigger.focus();
-    fireEvent.click(trigger);
-    action.focus();
-    expect(details.open).toBe(true);
-    fireEvent.keyDown(action, { key: 'Escape' });
-    expect(details.open).toBe(false);
-    expect(document.activeElement).toBe(trigger);
-    expect(escape).not.toHaveBeenCalled();
-    fireEvent.keyDown(trigger, { key: 'Escape' });
-    expect(escape).toHaveBeenCalledTimes(1);
-    escape.mockClear();
-
-    fireEvent.click(trigger);
-    outside.focus();
-    expect(details.open).toBe(false);
-    expect(document.activeElement).toBe(outside);
-
-    trigger.focus();
-    fireEvent.click(trigger);
-    fireEvent(details, new Event('toggle'));
-    fireEvent.pointerDown(action);
-    expect(details.open).toBe(true);
-    fireEvent.pointerDown(outside);
-    expect(details.open).toBe(false);
-  } finally {
-    document.removeEventListener('keydown', escape);
-  }
+  const trigger = slot.getByRole('button', { name: 'Actions for project Learn woodworking' });
+  trigger.focus();
+  fireEvent.keyDown(trigger, { key: 'Enter' });
+  const unavailable = screen.getByRole('menuitem', { name: 'Edit Areas…' });
+  expect(unavailable.getAttribute('aria-disabled')).toBe('true');
+  fireEvent.click(unavailable);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(trigger.getAttribute('aria-expanded')).toBe('true');
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Rename…' }));
+  const rename = slot.getByRole('dialog', { name: 'Rename project' });
+  expect(trigger.getAttribute('aria-expanded')).toBe('false');
+  fireEvent.click(within(rename).getByRole('button', { name: 'Cancel' }));
+  expect(document.activeElement).toBe(trigger);
   slot.lifecycle.unmount();
 });
 test('exact record routes round-trip Unicode, delimiters, and source identity', () => {
@@ -407,8 +386,8 @@ test('a conversion or its undo whose reply is lost shows the save unconfirmed, w
       },
       undoActionProjectRemoval: async (input: unknown) => { record('undoActionProjectRemoval', input); throw new Error('Synthetic lost reply'); },
     } });
-    fireEvent.click(await slot.findByLabelText('Options for action Check the supplies'));
-    fireEvent.click(slot.getByRole('button', { name: 'Create project' }));
+    fireEvent.keyDown(await slot.findByLabelText('Options for action Check the supplies'), { key: 'Enter' });
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Create project' }));
     const dialog = await slot.findByRole('dialog', { name: 'Create project from action' });
     await vi.waitFor(() => expect((within(dialog).getByLabelText('Project name') as HTMLInputElement).value).toBe('Stock the workshop'));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Create project' }));

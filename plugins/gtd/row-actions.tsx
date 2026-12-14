@@ -1,6 +1,6 @@
-import React from 'react';
-import { experimental_Icon as Icon } from '@get-bb/plugin-sdk/app';
-import { useDisclosure } from './filter-controls.tsx';
+import { useRef } from 'react';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { Icon } from '@/components/ui/icon';
 
 export type RowAction = { label: string; icon: string; disabled?: boolean; run: (trigger: HTMLElement) => void };
 
@@ -14,19 +14,20 @@ export function obsidianNoteActions(href: string | undefined, open: (url: string
 export function RowActions({ label, projectKey, actions }: {
   label: string; projectKey?: string; actions: RowAction[];
 }) {
-  const { detailsProps, trigger, close } = useDisclosure();
-  return <details className="gtd-menu" {...detailsProps}>
-    <summary className="gtd-row-action" ref={trigger} data-gtd-project-action={projectKey} aria-label={label}><Icon name="MoreHorizontal" aria-hidden="true" /></summary>
-    <div className="gtd-menu-items gtd-row-menu-items">
+  const trigger = useRef<HTMLButtonElement>(null);
+  // Let actions move focus into their own dialog or editor during selection.
+  return <DropdownMenu modal={false}>
+    <DropdownMenuTrigger className="gtd-row-action" ref={trigger} data-gtd-project-action={projectKey} aria-label={label}>
+      <Icon name="MoreHorizontal" aria-hidden="true" />
+    </DropdownMenuTrigger>
+    <DropdownMenuContent align="end" mobileTitle={label}>
       {actions.map(action =>
-        <button type="button" key={action.label} disabled={action.disabled} onClick={() => {
-          if (!trigger.current) return;
-          close();
-          action.run(trigger.current);
+        <DropdownMenuItem key={action.label} disabled={action.disabled} onSelect={() => {
+          if (trigger.current) action.run(trigger.current);
         }}>
           <Icon name={action.icon} aria-hidden="true" />
           {action.label}
-        </button>)}
-    </div>
-  </details>;
+        </DropdownMenuItem>)}
+    </DropdownMenuContent>
+  </DropdownMenu>;
 }

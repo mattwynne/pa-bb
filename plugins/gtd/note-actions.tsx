@@ -366,6 +366,7 @@ export function NoteActions({ kind, source, id, standalone, revision, startingTh
               return <li key={action.id ?? action.line} className={leaving ? 'gtd-action-row gtd-action-exiting' : 'gtd-action-row'}
                 inert={leaving} data-complete={complete || undefined} data-clickable={canChangeRows || undefined} onClick={event => {
                   if (!canChangeRows || event.defaultPrevented || !(event.target instanceof Element)
+                    || !event.currentTarget.contains(event.target)
                     || event.target.closest('a, button, input, label, details, [role="button"], [role="link"]')) return;
                   const checkbox = event.currentTarget.querySelector<HTMLInputElement>('input[type="checkbox"]');
                   checkbox?.focus({ preventScroll: true });

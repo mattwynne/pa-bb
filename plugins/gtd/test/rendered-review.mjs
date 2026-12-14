@@ -234,7 +234,7 @@ try {
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
   for (const width of [1280, 390]) for (const mode of reviewedModes) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390,
-      colorScheme: mode === 'project-status' && width === 390 ? 'dark' : 'light' });
+      colorScheme: (mode === 'project-status' || mode === 'malformed') && width === 390 ? 'dark' : 'light' });
     page.setDefaultTimeout(12000);
     if (mode === 'flow-history') {
       const errors = [];
@@ -996,8 +996,8 @@ try {
       await page.waitForURL('**/plugins/gtd/areas');
       await nav.waitFor();
     } catch (error) {
-      await page.screenshot({ path: join(artifacts, `host-failure-${width}.png`) });
-      console.error('Host diagnostics:', errors, consoleErrors, await page.locator('body').innerText());
+      await page.screenshot({ path: join(artifacts, `host-failure-${width}.png`), timeout: 3000 }).catch(() => {});
+      console.error('Host diagnostics:', errors, consoleErrors);
       throw error;
     }
     const heading = name => nav.getByRole('heading', { name, exact: true, level: 1 });
@@ -1032,20 +1032,27 @@ try {
       await learning.press('Enter');
       await heading('Learning').waitFor();
     };
+    const menuItem = name => page.getByRole('menuitem', { name, exact: true });
+    const focusMenuItem = async item => {
+      await item.waitFor();
+      if (width === 1280) await page.locator('[role="menuitem"]:focus').waitFor();
+      for (let step = 0; step < 6 && !await item.evaluate(el => el.matches(':focus')); step++)
+        await page.keyboard.press(width === 390 ? 'Tab' : 'ArrowDown');
+      assert.ok(await item.evaluate(el => el.matches(':focus-visible')));
+    };
+    const waitForFocus = locator => locator.and(page.locator(':focus')).waitFor();
     const verifyObsidianLink = async (trigger, path, screenshot) => {
-      await trigger.focus();
-      await page.keyboard.press('Enter');
-      await page.keyboard.press('Tab');
-      const action = trigger.locator('..').getByRole('button', { name: 'Open in Obsidian' });
-      assert.ok(await action.evaluate(el => el.matches(':focus')));
+      await trigger.press('Enter');
+      const action = menuItem('Open in Obsidian');
+      await focusMenuItem(action);
       if (screenshot) await page.screenshot({ path: join(artifacts, `${screenshot}-${width}.png`) });
       await page.keyboard.press('Escape');
-      assert.ok(await trigger.evaluate(el => el.matches(':focus')));
+      await waitForFocus(trigger);
       assert.equal(await action.isVisible(), false);
       await page.keyboard.press('Enter');
       if (width === 390) await action.tap();
       else {
-        await page.keyboard.press('Tab');
+        await focusMenuItem(action);
         await page.keyboard.press('Enter');
       }
       const dialog = page.getByRole('dialog', { name: 'Open this obsidian link?' });
@@ -1403,7 +1410,9 @@ try {
       }
       await page.screenshot({ path: join(artifacts, `action-text-${width}.png`) });
       await actions.getByLabel('Options for action Pack the tools').press('Enter');
-      await actions.getByRole('button', { name: 'Edit…' }).click();
+      await menuItem('Edit…').click();
+      await waitForFocus(actions.getByRole('textbox', { name: 'Edit action' }));
+      assert.deepEqual(contextEdits, [], 'Selecting a portaled menu item must not toggle its action row');
       await actions.locator('.gtd-context-picker summary').press('Enter');
       await actions.getByRole('checkbox', { name: 'Anna', exact: true }).press('Space');
       await actions.getByRole('checkbox', { name: 'Errands', exact: true }).check();
@@ -1680,10 +1689,9 @@ try {
       const projectMenu = nav.getByLabel('Actions for project Learn woodworking');
       await projectMenu.focus();
       await page.keyboard.press('Enter');
-      const actions = projectMenu.locator('..');
-      assert.equal(await actions.getByRole('button', { name: 'Rename', exact: true }).count(), 0);
-      const markDone = actions.getByRole('button', { name: 'Mark as done', exact: true });
-      await markDone.focus();
+      assert.equal(await menuItem('Rename').count(), 0);
+      const markDone = menuItem('Mark as done');
+      await focusMenuItem(markDone);
       await page.keyboard.press('Enter');
       const confirm = nav.getByRole('dialog', { name: 'Mark as done' });
       await confirm.waitFor();
@@ -1878,9 +1886,7 @@ try {
       const completingMenu = actions.getByLabel('Options for action Pack the tools');
       const changeTaskState = async label => {
         await completingMenu.press('Enter');
-        const option = completingMenu.locator('..').getByRole('button', { name: label, exact: true });
-        for (let i = 0; i < 4; i++) await page.keyboard.press('Tab');
-        assert.ok(await option.evaluate(el => el.matches(':focus-visible')));
+        await focusMenuItem(menuItem(label));
         await page.keyboard.press('Enter');
         await completing.locator('xpath=self::*[@aria-disabled="false"]').waitFor();
       };
@@ -2025,12 +2031,10 @@ try {
       await draft.fill('Prepare the [workshop](https://example.com/workshop)');
       await draft.press('Enter');
       const conversionMenu = actions.getByLabel('Options for action Prepare the [workshop](https://example.com/workshop)', { exact: true });
-      const convert = conversionMenu.locator('..').getByRole('button', { name: 'Create project', exact: true });
+      const convert = menuItem('Create project');
       refuseAction = true;
       await conversionMenu.press('Enter');
-      await page.keyboard.press('Tab');
-      await page.keyboard.press('Tab');
-      assert.ok(await convert.evaluate(el => el.matches(':focus-visible')));
+      await focusMenuItem(convert);
       await page.screenshot({ path: join(artifacts, `create-project-from-action-${width}.png`) });
       await page.keyboard.press('Enter');
       await actions.getByRole('status').getByText('Preparing project title…').waitFor();
@@ -2224,7 +2228,8 @@ try {
       assert.equal(await plan.count(), 0);
       const actionMenu = actions.getByLabel('Options for action Check the workbench');
       await actionMenu.press('Enter');
-      await actionMenu.locator('..').getByRole('button', { name: 'Edit…' }).press('Enter');
+      await focusMenuItem(menuItem('Edit…'));
+      await page.keyboard.press('Enter');
       const edit = actions.getByRole('textbox', { name: 'Edit action' });
       assert.equal(await edit.inputValue(), 'Check the workbench');
       assert.ok(await edit.evaluate(el => el.matches(':focus')));
@@ -2283,10 +2288,9 @@ try {
       await actions.getByRole('button', { name: 'Try again' }).click();
       const menu = actions.getByLabel('Options for action Inspect the workbench');
       await selectActionFilter(actions, 'Done');
-      const start = menu.locator('..').getByRole('button', { name: 'Start a thread' });
+      const start = menuItem('Start a thread');
       await menu.press('Enter');
-      await page.keyboard.press('Tab');
-      assert.ok(await start.evaluate(el => el.matches(':focus-visible')));
+      await focusMenuItem(start);
       await page.screenshot({ path: join(artifacts, `start-action-thread-${width}.png`) });
       await page.keyboard.press('Enter');
       await nav.getByText('The note changed. Review the refreshed action before starting a thread.', { exact: true }).waitFor();
@@ -2622,7 +2626,7 @@ try {
       await heading(title).waitFor();
       const menu = nav.getByLabel(`Actions for project ${title}`);
       await menu.press('Enter');
-      const markDone = menu.locator('..').getByRole('button', { name: 'Mark as done', exact: true });
+      const markDone = menuItem('Mark as done');
       if (width === 390) await markDone.tap();
       else await markDone.press('Enter');
       const dialog = nav.getByRole('dialog', { name: 'Mark as done' });
@@ -2644,22 +2648,10 @@ try {
       await verifyObsidianLink(menu, encodeURIComponent(projectId), 'project-obsidian-menu');
       await switchArea('Learning');
       const activate = async name => {
-        await menu.focus();
-        await page.keyboard.press('Enter');
-        const action = menu.locator('..').getByRole('button', { name, exact: true });
-        if (width === 390) {
-          // Safari can blur the summary without giving focus to the tapped button.
-          await action.evaluate(button => button.addEventListener('pointerdown', () => {
-            const menu = button.closest('details');
-            menu.querySelector('summary').blur();
-            window.gtdMenuStayedOpen = menu.open;
-          }, { once: true }));
-          await action.tap();
-          assert.equal(await page.evaluate(() => window.gtdMenuStayedOpen), true, 'The menu must stay open through an in-menu pointer interaction when no element receives focus');
-        } else {
-          await action.focus();
-          await page.keyboard.press('Enter');
-        }
+        await menu.press('Enter');
+        const action = menuItem(name);
+        if (width === 390) await action.tap();
+        else { await focusMenuItem(action); await page.keyboard.press('Enter'); }
       };
       await project.waitFor();
       await activate('Edit Areas…');
@@ -2734,6 +2726,16 @@ try {
       await activate('Rename…');
       const rename = nav.getByRole('dialog', { name: 'Rename project' });
       const name = rename.getByRole('textbox', { name: 'Project name' });
+      await menuItem('Rename…').waitFor({ state: 'hidden' });
+      await waitForFocus(name);
+      await page.keyboard.press('Escape');
+      await rename.waitFor({ state: 'hidden' });
+      await waitForFocus(menu);
+      await menu.press('Enter');
+      await focusMenuItem(menuItem('Rename…'));
+      await page.keyboard.press('Enter');
+      await menuItem('Rename…').waitFor({ state: 'hidden' });
+      await waitForFocus(name);
       assert.equal(await name.inputValue(), title);
       assert.ok(await name.evaluate(el => el.matches(':focus')));
       await name.fill('Invalid/name');
@@ -2751,14 +2753,14 @@ try {
     } else if (mode === 'area-relationship-review') {
       await openLearning();
       const menu = nav.getByLabel('Actions for Area Learning', { exact: true });
-      const update = nav.getByRole('button', { name: 'Update relationships', exact: true });
+      const update = menuItem('Update relationships');
       await menu.press('Enter');
       await update.waitFor();
       assert.equal(reviewCreations.length, 0);
       await page.screenshot({ path: join(artifacts, `area-relationship-menu-${width}.png`) });
       await update.press('Escape');
       await update.waitFor({ state: 'hidden' });
-      assert.equal(await menu.evaluate(el => el.matches(':focus')), true);
+      await waitForFocus(menu);
       await menu.press('Enter');
       await update.press('Enter');
       await nav.getByText(/Change not confirmed/).waitFor();
@@ -2799,6 +2801,33 @@ try {
       await details.focus();
       await page.keyboard.press('Enter');
       await nav.getByText('Projects/Broken.md', { exact: true }).waitFor();
+      await openLearning();
+      const menu = nav.getByRole('button', { name: 'Actions for project Learn woodworking' });
+      await menu.press('Enter');
+      const unavailable = menuItem('Edit Areas…');
+      const done = menuItem('Mark as done');
+      assert.ok(await unavailable.isDisabled());
+      const items = page.getByRole('menuitem');
+      assert.deepEqual(await items.allTextContents(), ['Open in Obsidian', 'Rename…', 'Edit Areas…', 'Mark as done']);
+      assert.deepEqual(await items.evaluateAll(nodes => nodes.map(item => {
+        const icon = item.firstElementChild;
+        return [icon?.hasAttribute('data-icon-root'), icon?.getAttribute('aria-hidden'), icon?.checkVisibility()];
+      })), Array(4).fill([true, 'true', true]));
+      await focusMenuItem(menuItem('Rename…'));
+      await page.keyboard.press(width === 390 ? 'Tab' : 'ArrowDown');
+      await waitForFocus(done);
+      await page.keyboard.press(width === 390 ? 'Shift+Tab' : 'ArrowUp');
+      await waitForFocus(menuItem('Rename…'));
+      await page.screenshot({ path: join(artifacts, `project-menu-disabled-${width}.png`) });
+      await page.keyboard.press('Escape');
+      await unavailable.waitFor({ state: 'hidden' });
+      await waitForFocus(menu);
+      await menu.press('Enter');
+      await unavailable.waitFor();
+      if (width === 390) await page.locator('[data-persistent-drawer-backdrop][data-state="open"]').click({ position: { x: 30, y: 30 } });
+      else await heading('Learning').click();
+      await unavailable.waitFor({ state: 'hidden' });
+      assert.equal(projectChanges.length, 0);
     } else if (mode === 'in-step') await renderedInStep({ page, base, width, artifacts, nav, state: inStep,
       projectPath: `/plugins/gtd/projects/${Buffer.from(JSON.stringify([ref.source, projectId])).toString('base64url')}` });
     else if (mode === 'empty') await nav.getByText('No Areas yet.').waitFor();
