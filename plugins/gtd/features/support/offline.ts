@@ -31,6 +31,9 @@ const conversation = (fx: Fixture, id = 'quote') => ({ ...project(fx), conversat
 const PROFILE = 'reads the People note for its links and email, which GTD does not copy, then searches public sources';
 const SAVE_PROFILE = 'saves to the People note, which owns the profile; the copy follows once Obsidian confirms (ADR 0011)';
 const THREAD = 'the link lives in BB thread metadata';
+const PROJECTION_STATUS = 'verifies the primary personal Fastmail account with read-only JMAP metadata';
+const PROJECTION_ENABLE = 'enabling verifies the selected Fastmail account and labels before saving';
+const enableProjection = () => ({ action: 'enable', account: { provider: 'fastmail', accountId: 'u1234abcd' } });
 
 export const classification: Record<string, Entry> = {
   'rpc:readFlow': shows(() => ({ dataset: 'actions', days: 30 })),
@@ -56,6 +59,8 @@ export const classification: Record<string, Entry> = {
     url: 'https://app.fastmail.com/mail/Inbox/T-receipt', title: 'Receipt', operationId: randomUUID() })),
   'rpc:readCorrespondence': shows(project),
   'rpc:refreshCorrespondence': needs('mail', 'asks the mail plugins for unread counts, then returns due conversations in GTD', project),
+  'rpc:correspondenceProjectionStatus': needs('mail', PROJECTION_STATUS, () => null),
+  'rpc:changeCorrespondenceProjection': needs('mail', PROJECTION_ENABLE, enableProjection),
   'rpc:changeCorrespondenceSnooze': needs('mail', 'a snooze needs the mail plugin to confirm no unread messages', fx => ({ ...project(fx), url: mail('receipt'),
     operationId: randomUUID(), change: { kind: 'snooze', returnDate: '2027-01-15' } })),
   'rpc:listContexts': shows(() => null),
@@ -111,6 +116,8 @@ export const classification: Record<string, Entry> = {
   'tool:gtd_snooze_correspondence': needs('mail', 'a snooze needs the mail plugin to confirm no unread messages', fx => ({ ...conversation(fx, 'order'), returnDate: '2027-02-01' })),
   'tool:gtd_unsnooze_correspondence': changes(fx => conversation(fx, 'receipt')),
   'tool:gtd_refresh_correspondence': needs('mail', 'asks the mail plugins for unread counts, then returns due conversations in GTD', project),
+  'tool:gtd_read_correspondence_projection': needs('mail', PROJECTION_STATUS, () => ({})),
+  'tool:gtd_change_correspondence_projection': needs('mail', PROJECTION_ENABLE, enableProjection),
   'tool:gtd_defer_project': changes(fx => ({ ...project(fx), deferUntil: '2027-03-01' })),
   'tool:gtd_change_project': changes(fx => ({ ...project(fx), status: 'active' })),
   'tool:gtd_rename_area': changes(fx => ({ ...area(fx), newFilename: 'House.md' })),
