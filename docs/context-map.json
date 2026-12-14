@@ -5,7 +5,7 @@
   "height": 505,
   "seed": 1,
   "contexts": [
-    { "name": "Inbox Zero", "x": 108, "y": 165, "rx": 86, "ry": 35, "note": "Review" },
+    { "name": "Inbox Zero", "x": 108, "y": 165, "rx": 86, "ry": 35, "note": "Capture" },
     { "name": "GTD", "x": 385, "y": 200, "rx": 102, "ry": 43, "note": "Projects and Actions" }
   ],
   "outside": [
@@ -20,7 +20,7 @@
       "from": "Inbox Zero",
       "to": "Fastmail",
       "pattern": "upstream-downstream",
-      "crosses": "Messages and mailbox membership for review, plus an archive request and its outcome."
+      "crosses": "Messages and mailbox membership for each Topic, plus an archive request and its outcome."
     },
     {
       "from": "Inbox Zero",
@@ -32,7 +32,7 @@
       "from": "Inbox Zero",
       "to": "BB",
       "pattern": "upstream-downstream",
-      "crosses": "Review threads and the plan steps and progress displayed by the Checklist extension. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail)"
+      "crosses": "Threads where a Topic's Plan is prepared and carried out, with its steps and progress displayed by the Checklist extension. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail)"
     },
     {
       "from": "GTD",
