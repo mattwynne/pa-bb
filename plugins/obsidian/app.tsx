@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { definePluginApp, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { rpcContract, settingsSchema } from './contract.js';
-import { ConnectionHeading, ConnectionButton, ConnectionAccounts, ConnectionAccount, ConnectionAlert, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionSetup } from './connection-ui.js';
+import { ConnectionHeading, ConnectionButton, ConnectionAccounts, ConnectionAccount, ConnectionAlert, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionLoading, ConnectionSetup } from './connection-ui.js';
 import './connection-ui.css';
 import './app.css';
 type Status = z.infer<typeof settingsSchema>;
@@ -70,36 +70,40 @@ function ObsidianSettings() {
   return <section className="pa-obsidian" aria-label="Connected vaults and source status" aria-busy={busy}>
     {error && <ConnectionAlert>{error}</ConnectionAlert>}
     {notice && <p role="status">{notice}</p>}
-    {!state ? <ConnectionEmpty>{error ? 'Vault status unavailable.' : 'Checking vaults…'}</ConnectionEmpty> : <>
+    {!state ? !error && <ConnectionLoading>Checking vaults…</ConnectionLoading> : <>
       <ConnectionHeading title={state.vaults.length ? 'Connected vaults' : 'Get started'} count={state.vaults.length > 1 ? state.vaults.length : undefined}
         action={<ConnectionButton tone="primary" disabled={busy} onClick={() => setAdding(true)}>Add vault</ConnectionButton>} />
       {!state.vaults.length && <ConnectionSetup title="Connect your first vault">
         <p>Connect a vault so BB can read and edit all its notes. Changes are sent back through iCloud.</p>
         <ol><li>In BB’s <a className="pa-connection__guide" href={ICLOUD}>iCloud settings</a>, install or enable iCloud and connect Apple.</li><li>Choose the vault folder, enable sync and wait for its first successful sync.</li><li>Return here, choose <strong>Add vault</strong>, then connect a vault by name. On first use, BB installs the official Desktop app and CLI on this host.</li></ol>
-        <ConnectionGuide href={GUIDE}>Step-by-step setup guide ↗</ConnectionGuide>
+        <ConnectionGuide href={GUIDE}>Step-by-step setup guide</ConnectionGuide>
       </ConnectionSetup>}
       {!!state.vaults.length && desktopState === 'installing' && <p role="status">Installing the verified Obsidian Desktop bundle on this BB host…</p>}
       {!!state.vaults.length && desktopState === 'starting' && <p role="status">Preparing Obsidian Desktop for the vault…</p>}
       {!!state.vaults.length && desktopState === 'ready' && <p role="status">Obsidian Desktop is ready.</p>}
-      {!!state.vaults.length && problem && <ConnectionAlert>{problem}{' '}
-        <a className="pa-connection__guide" href={GUIDE + '#search-requirements'}>Desktop setup guide</a>
+      {!!state.vaults.length && problem && <ConnectionAlert severity={desktopState === 'unsupported_host' || desktopState === 'configuration_needed' ? 'warning' : 'error'}>{problem}{' '}
+        <ConnectionGuide href={GUIDE + '#search-requirements'}>Desktop setup guide</ConnectionGuide>
         {desktopState !== 'unsupported_host' && desktopState !== 'configuration_needed' && <ConnectionButton disabled={busy} onClick={() => void retryDesktop()}>Retry Desktop setup</ConnectionButton>}
       </ConnectionAlert>}
-      {!!state.vaults.length && !desktopState && !state.search.available && <ConnectionAlert>Vault search is unavailable. Ask the host operator to check the <a className="pa-connection__guide" href={GUIDE + '#search-requirements'}>search requirements</a>. Your vault connections and local notes are kept.</ConnectionAlert>}
-      {state.configurationUnconfirmed && <ConnectionAlert>A connection change has not been confirmed by iCloud. Check again before relying on removal or adding another vault.</ConnectionAlert>}
-      {!!state.uncertainOperationCount && <ConnectionAlert>{state.uncertainOperationCount} local operation{state.uncertainOperationCount === 1 ? '' : 's'} need exact receipt inspection with obsidian_status before retrying. No edit is replayed automatically.</ConnectionAlert>}
+      {!!state.vaults.length && !desktopState && !state.search.available && <ConnectionAlert severity="warning">Vault search is unavailable. Ask the host operator to check the <ConnectionGuide href={GUIDE + '#search-requirements'}>search requirements</ConnectionGuide>. Your vault connections and local notes are kept.</ConnectionAlert>}
+      {state.configurationUnconfirmed && <ConnectionAlert severity="warning">A connection change has not been confirmed by iCloud. Check again before relying on removal or adding another vault.</ConnectionAlert>}
+      {!!state.uncertainOperationCount && <ConnectionAlert severity="warning">{state.uncertainOperationCount} local operation{state.uncertainOperationCount === 1 ? '' : 's'} need exact receipt inspection with obsidian_status before retrying. No edit is replayed automatically.</ConnectionAlert>}
       {!!state.receiptFailures.length && <ConnectionAlert>Local receipt inspection is unavailable. Check iCloud and try again; an uncertain change must not be repeated.</ConnectionAlert>}
-      {state.nextAction && <div className="pa-obsidian__source-help" role="status"><p>{state.nextAction}</p>{state.setup !== 'check_failed' && <a className="pa-connection__guide" href={ICLOUD}>Open iCloud settings</a>}</div>}
+      {state.nextAction && <ConnectionAlert severity="warning">{state.nextAction}{' '}{state.setup !== 'check_failed' && <a className="pa-connection__guide" href={ICLOUD}>Open iCloud settings</a>}</ConnectionAlert>}
       {!!state.vaults.length && <ConnectionAccounts>{state.vaults.map(vault => {
         const name = vault.source?.name ?? vault.name ?? vault.vaultId;
         const caption = [duplicate(name) ? `Source ID: ${vault.vaultId}` : null, `Last successful host sync finished: ${vault.source?.lastSuccess ? new Date(vault.source.lastSuccess).toLocaleString(undefined, { timeZoneName: 'short' }) : 'No successful sync recorded (never synced or history unknown)'}`].filter(Boolean).join(' · ');
-        return <ConnectionAccount key={vault.vaultId} initial={name[0]?.toUpperCase() ?? 'V'} label={name} caption={caption} status={sourceStatus(vault.source, state.setup)} warning={!vault.source?.local.available || state.setup === 'incompatible' || state.setup === 'check_failed'}
+        return <ConnectionAccount key={vault.vaultId} initial={name[0]?.toUpperCase() ?? 'V'} label={name} caption={caption} status={sourceStatus(vault.source, state.setup)}
+          tone={!vault.source?.local.available || state.setup === 'incompatible' || state.setup === 'check_failed' || vault.source.local.applicationBlocker || vault.source.phase === 'failed' ? 'warning' : !vault.source.enabled || state.setup === 'apple_disconnected' ? 'muted' : 'success'}
           action={<ConnectionButton disabled={busy} aria-label={`Remove ${label(vault.vaultId, name)}`} onClick={() => void change('remove', vault.vaultId)}>Remove</ConnectionButton>} />;
       })}</ConnectionAccounts>}
       {adding && <div className="pa-obsidian__picker" aria-label="Available vaults">
         <ConnectionHeading title="Choose a vault" action={<ConnectionButton disabled={busy} onClick={() => setAdding(false)}>Close</ConnectionButton>} />
         <p>Choose a trusted vault. Desktop opens it on this host. Connecting gives BB read/write access to every Markdown note, including nested and hidden folders.</p>
-        {!state.eligible.length ? <ConnectionEmpty>{state.setup === 'check_failed' || state.setup === 'incompatible' ? 'Available vaults could not be verified. Update both plugins if incompatible, then choose Check again.' : 'No additional locally available initialized vaults. Check the source in iCloud settings.'}</ConnectionEmpty> : <ul>{state.eligible.map(source => <li key={source.id}><span><strong>{source.name}</strong>{duplicate(source.name) && <small>Source ID: {source.id}</small>}</span><ConnectionButton tone="secondary" disabled={busy} aria-label={`Connect ${label(source.id, source.name)}`} onClick={() => void change('connect', source.id)}>Connect</ConnectionButton></li>)}</ul>}
+        {!state.eligible.length ? state.setup === 'check_failed' || state.setup === 'incompatible'
+          ? <ConnectionAlert severity="warning">Available vaults could not be verified. Update both plugins if incompatible, then choose Check again.</ConnectionAlert>
+          : <ConnectionEmpty>No additional locally available initialized vaults. Check the source in iCloud settings.</ConnectionEmpty>
+          : <ul>{state.eligible.map(source => <li key={source.id}><span><strong>{source.name}</strong>{duplicate(source.name) && <small>Source ID: {source.id}</small>}</span><ConnectionButton tone="secondary" disabled={busy} aria-label={`Connect ${label(source.id, source.name)}`} onClick={() => void change('connect', source.id)}>Connect</ConnectionButton></li>)}</ul>}
       </div>}
     </>}
     <ConnectionFooter><ConnectionButton tone="secondary" disabled={busy} onClick={() => void refresh()}>Check again</ConnectionButton>{!!state?.vaults.length && <ConnectionGuide href={GUIDE} />}</ConnectionFooter>

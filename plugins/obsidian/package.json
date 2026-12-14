@@ -20,11 +20,15 @@
   },
   "dependencies": {
     "@quartz-community/remark-obsidian": "2.2.2",
+    "@radix-ui/react-slot": "1.5.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-gfm-table": "2.0.0",
     "micromark": "4.0.3",
     "micromark-extension-gfm-table": "2.1.1",
     "picomatch": "^4.0.7",
+    "tailwind-merge": "^3.7.0",
     "yaml": "2.9.1",
     "zod": "4.6.7"
   },

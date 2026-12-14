@@ -338,7 +338,7 @@ try {
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' });
   await rec.getByRole('combobox', { name: 'Organisation', exact: true }).selectOption('');
   await cli('plugin', 'config', 'xero', 'set', 'additionalScopes', 'files');
-  await page.reload(); await region().getByRole('alert').filter({ hasText: 'not granted yet' }).waitFor();
+  await page.reload(); await region().getByRole('status').filter({ hasText: 'awaiting approval' }).waitFor();
   assert.ok(!(await rpc('status')).scopes.includes('files'), 'Saving a scope cannot upgrade an existing grant');
   await screen('requested-permissions-desktop'); await page.setViewportSize({ width: 390, height: 880 }); await screen('requested-permissions-narrow');
   await rpc('fixtureGrant', (await rpc('status')).requestedScopes.join(' '));

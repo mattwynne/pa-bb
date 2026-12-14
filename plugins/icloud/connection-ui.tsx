@@ -1,10 +1,18 @@
 /* Generated from shared/connection-ui/connection-ui.tsx. Do not edit this copy. */
 // Shared source: run `node scripts/sync-connection-ui.mjs` after changes.
-import type { ButtonHTMLAttributes, ReactNode } from 'react';
+import type { ComponentPropsWithRef, ReactNode } from 'react';
+import { UrlLink } from '@get-bb/plugin-sdk/app';
+import { Alert } from './components/ui/alert.js';
+import { Button } from './components/ui/button.js';
+import { DelayedLoading } from './components/ui/delayed-loading.js';
+import { EmptyState } from './components/ui/empty-state.js';
+import { ResourceStatus, type ResourceStatusTone } from './components/ui/resource/atoms.js';
 
-type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { tone?: 'primary' | 'secondary' | 'quiet' };
+type ButtonProps = ComponentPropsWithRef<'button'> & { tone?: 'primary' | 'secondary' | 'quiet' };
+const buttonVariants = { primary: 'default', secondary: 'outline', quiet: 'ghost' } as const;
 export function ConnectionButton({ tone = 'quiet', className = '', type = 'button', ...props }: ButtonProps) {
-  return <button {...props} type={type} className={`pa-connection__button pa-connection__button--${tone} ${className}`.trim()} />;
+  return <Button {...props} type={type} variant={buttonVariants[tone]} size="sm"
+    className={`pa-connection__button h-auto min-h-8 whitespace-normal py-1.5 max-md:pointer-coarse:min-h-10 focus-visible:ring-0 ${className}`} />;
 }
 
 export function ConnectionHeading({ title, count, description, action }: { title: string; count?: number; description?: ReactNode; action?: ReactNode }) {
@@ -19,8 +27,8 @@ export function ConnectionAccounts({ children }: { children: ReactNode }) {
   return <ul className="pa-connection__accounts">{children}</ul>;
 }
 
-export function ConnectionAccount({ initial, label, caption, status, warning = false, action, unavailable = false }: {
-  initial: string; label: string; caption?: string; status: string; warning?: boolean; action?: ReactNode; unavailable?: boolean;
+export function ConnectionAccount({ initial, label, caption, status, tone = 'success', action, unavailable = false }: {
+  initial: string; label: string; caption?: string; status: string; tone?: ResourceStatusTone; action?: ReactNode; unavailable?: boolean;
 }) {
   return <li className="pa-connection__account">
     <span className="pa-connection__avatar" aria-hidden="true">{initial}</span>
@@ -28,22 +36,31 @@ export function ConnectionAccount({ initial, label, caption, status, warning = f
       <span className={`pa-connection__account-name${unavailable ? ' pa-connection__account-name--unavailable' : ''}`}>{label}</span>
       {caption && <span className="pa-connection__account-caption">{caption}</span>}
     </span>
-    <span className={`pa-connection__badge${warning ? ' pa-connection__badge--warning' : ''}`}>{status}</span>
-    {action}
+    <div className="pa-connection__account-end">
+      <ConnectionStatus tone={tone}>{status}</ConnectionStatus>
+      {action}
+    </div>
   </li>;
 }
 
-export function ConnectionEmpty({ children }: { children: ReactNode }) {
-  return <div className="pa-connection__empty">{children}</div>;
+export function ConnectionStatus({ tone, children }: { tone: ResourceStatusTone; children: ReactNode }) {
+  return <span className="pa-connection__status"><ResourceStatus tone={tone}>{children}</ResourceStatus></span>;
 }
-export function ConnectionAlert({ children }: { children: ReactNode }) {
-  return <p className="pa-connection__alert" role="alert">{children}</p>;
+export function ConnectionEmpty({ children }: { children: string }) {
+  return <EmptyState message={children} />;
+}
+export function ConnectionLoading({ children }: { children: string }) {
+  return <p className="pa-connection__loading" role="status"><DelayedLoading>{children}</DelayedLoading></p>;
+}
+export function ConnectionAlert({ children, severity = 'error' }: { children: ReactNode; severity?: 'error' | 'warning' }) {
+  return <Alert className="pa-connection__alert" variant={severity === 'error' ? 'destructive' : 'default'}
+    role={severity === 'error' ? 'alert' : 'status'}>{children}</Alert>;
 }
 export function ConnectionFooter({ children }: { children: ReactNode }) {
   return <div className="pa-connection__footer">{children}</div>;
 }
-export function ConnectionGuide({ href, children = 'Setup guide ↗' }: { href: string; children?: ReactNode }) {
-  return <a className="pa-connection__guide" href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
+export function ConnectionGuide({ href, children = 'Setup guide' }: { href: string; children?: ReactNode }) {
+  return <UrlLink className="pa-connection__guide" href={href}>{children}</UrlLink>;
 }
 export function ConnectionSetup({ title, children }: { title: string; children: ReactNode }) {
   return <div className="pa-connection__onboarding"><h4>{title}</h4>{children}</div>;

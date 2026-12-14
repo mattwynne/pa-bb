@@ -1,3 +1,5 @@
+/* Generated from shared/connection-ui/components/ui/button.tsx. Do not edit this copy. */
+// BB desktop-v0.50.1 registry: @bb/button.
 import * as React from "react";
 import { Slot } from "@radix-ui/react-slot";
 import { cva, type VariantProps } from "class-variance-authority";

@@ -2,13 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { experimental_saveFile, useRpc } from '@get-bb/plugin-sdk/app';
 import type { rpcContract } from './contract.ts';
 import type { CaptureSummary } from './bank-rec.ts';
-import { ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionGuide } from './connection-ui.tsx';
+import { ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionGuide, ConnectionLoading } from './connection-ui.tsx';
 import { SettingsConfirmation, type Confirmation } from './settings-confirmation.js';
 
 export function BankRecSettings({ organisations, connectionRevision }: { organisations: { tenantId: string; tenantName: string }[]; connectionRevision: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const [tenantId, setTenant] = useState(''), [captures, setCaptures] = useState<CaptureSummary[]>([]), [page, setPage] = useState(1), [nextPage, setNextPage] = useState<number | null>(null);
   const [total, setTotal] = useState(0), [loaded, setLoaded] = useState(false), [busy, setBusy] = useState(''), [error, setError] = useState(''), [notice, setNotice] = useState('');
+  const [readError, setReadError] = useState('');
   const current = useRef(tenantId), request = useRef(0); current.current = tenantId;
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const organisationSelect = useRef<HTMLSelectElement>(null);
@@ -19,11 +20,12 @@ export function BankRecSettings({ organisations, connectionRevision }: { organis
     try {
       const result = await rpc.call('bankRecList', { tenantId: tenant, page: targetPage });
       if (current.current !== tenant || request.current !== ticket) return;
-      if (!result.ok) { setError(result.error); return; }
+      if (!result.ok) { setReadError(result.error); return; }
+      setReadError('');
       setLoaded(true); setCaptures(result.captures); setTotal(result.total); setNextPage(result.nextPage); setPage(targetPage);
-    } catch { if (current.current === tenant && request.current === ticket) setError('Could not load imported snapshots. Previous captures are retained; try Refresh snapshots.'); }
+    } catch { if (current.current === tenant && request.current === ticket) setReadError('Could not load imported snapshots. Try Refresh snapshots.'); }
   }
-  useEffect(() => { setConfirmation(null); setCaptures([]); setLoaded(false); setTotal(0); setNextPage(null); setPage(1); setError(''); setNotice(''); if (tenantId) void load(tenantId); }, [tenantId, connectionRevision]);
+  useEffect(() => { setConfirmation(null); setCaptures([]); setLoaded(false); setTotal(0); setNextPage(null); setPage(1); setError(''); setReadError(''); setNotice(''); if (tenantId) void load(tenantId); }, [tenantId, connectionRevision]);
   async function installer() {
     const tenant = tenantId; setBusy('Preparing private installer…'); setError(''); setNotice('');
     try {
@@ -78,11 +80,12 @@ export function BankRecSettings({ organisations, connectionRevision }: { organis
         <li>In your usual browser, sign into Xero yourself, open an account’s Reconcile tab and click the bookmark. Save the JSON it downloads.</li>
         <li>Choose that JSON with Import capture JSON above. Repeat for each account or page you need. Old version-1 bookmarklet downloads are supported too.</li></ol>
       <p>Captures are editable historical evidence, not a live or complete bank feed. Identical distinct rows are kept. Overlapping snapshots must not be added together; empty or unrecognised pages fail rather than proving reconciliation is complete.</p>
-      <ConnectionGuide href="https://github.com/mattwynne/pa-bb/blob/main/plugins/xero/references/bank-rec.md">Full capture guide ↗</ConnectionGuide>
+      <ConnectionGuide href="https://github.com/mattwynne/pa-bb/blob/main/plugins/xero/references/bank-rec.md">Full capture guide</ConnectionGuide>
     </ConnectionDisclosure>
     {tenantId && <>
       <h4>Imported snapshots</h4><p>Each row is one separate capture. Ask the assistant to read it by account and capture time; import a fresh capture when you need an updated queue.</p>
-      {!loaded ? <ConnectionEmpty>{error ? 'Snapshot list unavailable. Try Refresh snapshots.' : 'Loading imported snapshots…'}</ConnectionEmpty> : !total ? <ConnectionEmpty>No snapshots imported for this organisation. Import the bookmarklet’s JSON to get started.</ConnectionEmpty>
+      {readError && <ConnectionAlert>{readError}</ConnectionAlert>}
+      {!loaded ? !readError && <ConnectionLoading>Loading imported snapshots…</ConnectionLoading> : !total ? !readError && <ConnectionEmpty>No snapshots imported for this organisation. Import the bookmarklet’s JSON to get started.</ConnectionEmpty>
         : <ul className="pa-xero-bank-rec__captures">{captures.map(capture => <li key={capture.id}><div><strong>{capture.accountName} · {capture.currency}</strong>
           <span>{capture.lineCount} visible lines · Captured {new Date(capture.capturedAt).toLocaleString()}</span><span>Imported {new Date(capture.importedAt).toLocaleString()} · Partial coverage</span></div>
           <ConnectionButton disabled={Boolean(busy)} aria-label={`Remove capture for ${capture.accountName} captured ${capture.capturedAt}`} onClick={event => {

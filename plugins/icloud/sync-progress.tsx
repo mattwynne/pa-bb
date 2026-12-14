@@ -1,4 +1,5 @@
 import type { SyncProgress } from './core/ports.ts';
+import { Progress } from './components/ui/progress.js';
 const labels = {
   checking: 'Checking for changes', backing_up_cloud: 'Saving iCloud recovery copy', backing_up_local: 'Saving BB recovery copy',
   saving_recovery: 'Saving recovery versions', transferring: 'Transferring files', verifying: 'Finishing sync checks',
@@ -20,10 +21,7 @@ export function SyncProgressView({ progress, folderName }: { progress: SyncProgr
     value.totalFiles !== null ? `${value.files} of ${value.totalFiles} ${value.totalFiles === 1 ? 'file' : 'files'}` : value.files ? `${value.files} ${value.files === 1 ? 'file' : 'files'}` : null].filter(Boolean).join(' · ');
   return <div className="pa-icloud__progress">
     <div className="pa-icloud__progress-heading"><span role="status">{label}</span>{percent !== null && <span aria-hidden>{percent}%</span>}</div>
-    <div role="progressbar" aria-label={`${label}: ${folderName}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined} aria-valuetext={details || label}
-      className={`pa-icloud__progress-track${percent === null ? ' pa-icloud__progress-track--indeterminate' : ''}`}>
-      <div className="pa-icloud__progress-fill" style={percent === null ? undefined : { width: `${percent}%` }} />
-    </div>
+    <Progress value={percent} aria-label={`${label}: ${folderName}`} aria-valuetext={details || label} className="pa-icloud__progress-track" />
     {details && <div className="pa-icloud__progress-details">{details}</div>}
     {percent === 100 && value.stage === 'transferring' && <div className="pa-icloud__progress-details">Transfers complete. Waiting for sync checks.</div>}
   </div>;

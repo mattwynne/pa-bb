@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { definePluginApp, experimental_copyToClipboard, useRpc } from '@get-bb/plugin-sdk/app';
 import type { rpcContract, Status } from './contract.ts';
-import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionSetup } from './connection-ui.tsx';
+import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionLoading, ConnectionSetup } from './connection-ui.tsx';
 import { BankRecSettings } from './bank-rec-app.tsx';
 import { SettingsConfirmation, type Confirmation } from './settings-confirmation.js';
 import './connection-ui.css';
@@ -50,12 +50,12 @@ export function XeroSettings() {
     <ConnectionHeading title={status?.connected ? connectedTitle : 'Get started'}
       description={status?.connected ? undefined : 'Use Xero’s APIs through the assistant, with the access you grant.'}
       action={status && <ConnectionButton tone="primary" disabled={Boolean(busy) || !status.configured} onClick={() => void connect()}>{status.connected ? 'Reconnect' : 'Connect Xero'}</ConnectionButton>} />
-    {message && <ConnectionAlert>{message}</ConnectionAlert>}
-    {Boolean(status?.missingScopes.length) && <ConnectionAlert>Requested access is not granted yet. Choose Reconnect to approve it in Xero. Your existing connection has not been broadened.</ConnectionAlert>}
-    {!status ? <ConnectionEmpty>{error ? <ConnectionButton onClick={() => void load()}>Try again</ConnectionButton> : 'Loading connection…'}</ConnectionEmpty>
+    {message && <ConnectionAlert>{message}{!status && <ConnectionButton onClick={() => void action('Checking connection…', load)}>Try again</ConnectionButton>}</ConnectionAlert>}
+    {Boolean(status?.missingScopes.length) && <ConnectionAlert severity="warning">Additional requested access is awaiting approval. Choose Reconnect to review it in Xero.</ConnectionAlert>}
+    {!status ? !error && <ConnectionLoading>Loading connection…</ConnectionLoading>
       : status.connected ? <>
         {status.organisations.length ? <ConnectionAccounts>{status.organisations.map(org => <ConnectionAccount key={org.tenantId} initial={org.tenantName[0]?.toUpperCase() || 'X'} label={org.tenantName}
-          status={org.checkedAt ? 'Read verified' : 'Connected'} caption={org.tenantType === 'PRACTICE' ? 'Practice connection; verify access with a requested practice API read.' : org.checkedAt ? `Accounting read verified ${new Date(org.checkedAt).toLocaleString()}` : 'Connected in Xero; Accounting API access not yet checked.'}
+          status={org.checkedAt ? 'Read verified' : 'Connected'} tone={org.checkedAt ? 'success' : 'muted'} caption={org.tenantType === 'PRACTICE' ? 'Practice connection; verify access with a requested practice API read.' : org.checkedAt ? `Accounting read verified ${new Date(org.checkedAt).toLocaleString()}` : 'Connected in Xero; Accounting API access not yet checked.'}
           action={org.tenantType === 'PRACTICE' ? undefined : <ConnectionButton disabled={Boolean(busy)} aria-label={`Check access to ${org.tenantName}`} onClick={() => void action('Checking access…', () => rpc.call('check', { tenantId: org.tenantId }))}>Check access</ConnectionButton>} />)}</ConnectionAccounts>
           : <ConnectionEmpty>No organisations or practices were returned. Refresh connections, or Reconnect and select one in Xero.</ConnectionEmpty>}
         <p className="pa-xero__note">Reads and requested changes follow your Xero permissions. Final browser reconciliation stays in Xero.</p>
@@ -74,7 +74,7 @@ export function XeroSettings() {
         </ol>
         <p>For broader access, set Additional Xero OAuth scopes using the permissions guide before connecting. Partner-only APIs still require Xero approval.</p>
         <p>A login can connect several organisations or practices, depending on its scopes. This plugin stores its own connection; it does not import credentials from other tools.</p>
-        <ConnectionGuide href={GUIDE}>Complete setup and permissions guide ↗</ConnectionGuide>
+        <ConnectionGuide href={GUIDE}>Complete setup and permissions guide</ConnectionGuide>
       </ConnectionSetup>}
     <p role="status" className={busy ? 'pa-xero__status' : 'sr-only'}>{busy || (callbackCopied && 'Xero callback URL copied.')}</p>
     <ConnectionFooter>

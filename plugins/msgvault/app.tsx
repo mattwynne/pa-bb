@@ -4,7 +4,7 @@ import type { z } from 'zod';
 import type { accountView, ProviderId, rpcContract } from './contract.ts';
 import {
   ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure,
-  ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionSetup,
+  ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionLoading, ConnectionSetup,
 } from './connection-ui.tsx';
 import './connection-ui.css';
 import './app.css';
@@ -15,6 +15,9 @@ const statusCaption = {
   off: 'Available', paused: 'Paused', queued: 'Queued', indexing: 'Indexing',
   searchable: 'Searchable', error: 'Needs attention',
 };
+const statusTone = {
+  off: 'muted', paused: 'muted', queued: 'muted', indexing: 'muted', searchable: 'success', error: 'error',
+} as const;
 type Status = z.infer<(typeof rpcContract)['status']['output']>;
 type Account = z.infer<typeof accountView>;
 
@@ -36,15 +39,21 @@ function MsgVaultSettings() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const latest = useRef(0);
+  const manualRead = useRef(false);
   const mounted = useRef(false);
   async function load(quiet = false, refresh = false) {
+    if (quiet && manualRead.current) return;
     const request = ++latest.current;
+    if (!quiet) manualRead.current = true;
     try {
       const value = await rpc.call('status', refresh ? { refresh: true } : null);
-      if (mounted.current && request === latest.current) setStatus(value);
+      if (mounted.current && request === latest.current) {
+        setStatus(value);
+        if (!quiet) setError('');
+      }
     } catch {
       if (mounted.current && request === latest.current && !quiet) setError('Could not load accounts. Try refreshing.');
-    }
+    } finally { if (request === latest.current) manualRead.current = false; }
   }
   useEffect(() => {
     mounted.current = true;
@@ -68,20 +77,19 @@ function MsgVaultSettings() {
   const fastmail = status?.providers.find(provider => provider.id === 'fastmail');
   const runtimeReady = status?.runtime === 'ready';
   return <section className="pa-email" aria-label="MsgVault accounts">
-    <ConnectionHeading title="Accounts to index"
-      description="MsgVault stores copies of messages on the BB server for search. Pausing an account hides its archive from search and keeps the local copies."
-      action={<ConnectionButton tone="secondary" onClick={() => { setError(''); void load(false, true); }}>Refresh accounts</ConnectionButton>} />
     {error && <ConnectionAlert>{error}</ConnectionAlert>}
-    {status && !runtimeReady && <ConnectionAlert>{
+    {status && !runtimeReady && <ConnectionAlert severity={status.runtime === 'missing' || status.runtime === 'unsupported' ? 'warning' : 'error'}>{
       status.runtime === 'missing' ? 'MsgVault was not found on the BB server’s PATH.'
         : status.runtime === 'unsupported' ? 'Install a supported MsgVault 0.26 release on the BB server.'
           : 'MsgVault could not start. Check the BB server installation.'
     }</ConnectionAlert>}
-    {!status && !error && <ConnectionEmpty><span role="status">Finding accounts…</span></ConnectionEmpty>}
+    {!status && !error && <ConnectionLoading>Finding accounts…</ConnectionLoading>}
+    {status && !hasAccounts && runtimeReady && workspace?.status === 'ready' && fastmail?.status === 'ready' &&
+      <ConnectionEmpty>No accounts available to index.</ConnectionEmpty>}
     {hasAccounts && <ConnectionAccounts>{status!.accounts.map(account => {
       const label = account.selected ? 'Pause' : account.phase === 'paused' ? 'Resume' : 'Index account';
       return <ConnectionAccount key={account.key} initial={account.email[0]?.toUpperCase() || 'E'} label={account.email}
-        caption={caption(account)} status={statusCaption[account.phase]} warning={account.phase === 'error' || !account.connected}
+        caption={caption(account)} status={statusCaption[account.phase]} tone={account.phase === 'error' ? 'error' : !account.connected ? 'warning' : statusTone[account.phase]}
         action={<div className="pa-email__actions">
           {account.selected && account.connected && account.phase !== 'indexing' && <ConnectionButton
             disabled={busy !== null || !runtimeReady} aria-label={`Scan mail for ${account.email}`} onClick={() => void change(account, 'refresh')}>Scan now</ConnectionButton>}
@@ -104,10 +112,15 @@ function MsgVaultSettings() {
           {(workspace?.status === 'unavailable' || fastmail?.status === 'unavailable') && <p>An unavailable account source may need a plugin update or a connection check.</p>}
         </ConnectionSetup>
       </ConnectionDisclosure>}
-    <ConnectionFooter><ConnectionGuide href={guide} /></ConnectionFooter>
+    <ConnectionFooter>
+      <ConnectionButton tone="secondary" onClick={() => { setError(''); void load(false, true); }}>Refresh accounts</ConnectionButton>
+      <ConnectionGuide href={guide} />
+    </ConnectionFooter>
   </section>;
 }
 
 export default definePluginApp(app => {
-  app.slots.settingsSection({ id: 'indexed-email-accounts', component: MsgVaultSettings });
+  app.slots.settingsSection({ id: 'indexed-email-accounts', title: 'Accounts to index',
+    description: 'MsgVault stores copies of messages on the BB server for search. Pausing an account hides its archive from search and keeps the local copies.',
+    component: MsgVaultSettings });
 });

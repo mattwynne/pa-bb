@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { definePluginApp, useBbNavigate, useRpc } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { rpcContract } from './contract.ts';
-import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionSetup } from './connection-ui.tsx';
+import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionLoading, ConnectionSetup } from './connection-ui.tsx';
+import { Input } from './components/ui/input.js';
 import './connection-ui.css';
 import './app.css';
 import { JournalPanel } from './journal.tsx';
@@ -69,8 +70,8 @@ function JournalLibrary() {
     setSaved(false);
     setRetry(value => value + 1);
   }}>Reload library choices</ConnectionButton></ConnectionAlert>;
-  if (!choices) return <p role="status" className="pa-photos__status">Loading Journal library choices…</p>;
-  if (choices.libraries.length === 0) return <p className="pa-photos__status">No photo library is available for Journal.</p>;
+  if (!choices) return <ConnectionLoading>Loading Journal library choices…</ConnectionLoading>;
+  if (choices.libraries.length === 0) return <ConnectionEmpty>No photo library is available for Journal.</ConnectionEmpty>;
   return <form className="pa-photos__form" onSubmit={event => {
     event.preventDefault();
     if (!saving && draft !== choices.selected) void save();
@@ -160,7 +161,7 @@ function ApplePhotos({ state, refresh }: { state: Status['apple']; refresh(): Pr
         ? 'Sign in once in iCloud settings, then return here to browse your photo library.'
         : 'Enable or update the iCloud plugin to use its Apple connection for Photos.'}</p>
       <div className="pa-photos__actions">
-        <ConnectionGuide href="/plugins/icloud?configure=icloud">Open iCloud settings ↗</ConnectionGuide>
+        <ConnectionGuide href="/plugins/icloud?configure=icloud">Open iCloud settings</ConnectionGuide>
         <ConnectionButton disabled={busy} onClick={() => void act(refresh)}>Refresh connection</ConnectionButton>
       </div>
     </ConnectionSetup> : <>
@@ -281,7 +282,7 @@ function Grain({ endpoint, account: signIn, setSignIn, setStatus }: {
         event.preventDefault();
         void act(async () => { setStatus(await submit('grain-connect', { endpoint: url })); setEditing(false); setVerified(false); });
       }}>
-        <label>MCP endpoint<input type="url" placeholder="https://photos.example.com/mcp" value={url} onChange={event => setUrl(event.target.value)} maxLength={2048} required /></label>
+        <label>MCP endpoint<Input type="url" placeholder="https://photos.example.com/mcp" value={url} onChange={event => setUrl(event.target.value)} maxLength={2048} required /></label>
         <div className="pa-photos__actions"><ConnectionButton type="submit" tone="primary" disabled={busy}>Save endpoint</ConnectionButton>
           {endpoint && <ConnectionButton disabled={busy} onClick={() => { setEditing(false); setError(''); }}>Cancel</ConnectionButton>}</div>
       </form>
@@ -304,8 +305,8 @@ function Grain({ endpoint, account: signIn, setSignIn, setStatus }: {
           </div>
         </>}
         {signIn.state === 'error' && !error && <ConnectionAlert>Grain sign-in didn’t finish. Try again.</ConnectionAlert>}
-        {signIn.state === 'expired' && <p role="status" className="pa-photos__status">Your Grain session expired.</p>}
-        {signIn.state === 'signed_out' && <ConnectionEmpty>Sign in to share galleries from Journal.</ConnectionEmpty>}
+        {signIn.state === 'expired' && <ConnectionAlert severity="warning">Your Grain session expired.</ConnectionAlert>}
+        {signIn.state === 'signed_out' && <p className="pa-photos__status">Sign in to share galleries from Journal.</p>}
       </>}
       <ConnectionDisclosure summary="Manage Grain connection">
         <p className="pa-photos__status">{new URL(endpoint).host}</p>
@@ -358,7 +359,7 @@ function SharingGroup({ group, account, setStatus }: {
     {error && <ConnectionAlert>{error}</ConnectionAlert>}
     {loadError && <ConnectionAlert>{loadError} <ConnectionButton onClick={refresh}>Try again</ConnectionButton></ConnectionAlert>}
     {account.state !== 'signed_in' ? <p className="pa-photos__status">Sign in to Grain to choose a default group.</p>
-      : !list ? !loadError && <p role="status">Loading Grain groups…</p>
+      : !list ? !loadError && <ConnectionLoading>Loading Grain groups…</ConnectionLoading>
       : <form className="pa-photos__form" onSubmit={event => { event.preventDefault(); void save(); }}>
         <label>Default group<select value={selected} disabled={busy || !options.length && !group}
           onChange={event => { setChoice(event.target.value); setSaved(false); }}>
@@ -367,7 +368,8 @@ function SharingGroup({ group, account, setStatus }: {
             {item.name}{item.unavailable ? ` · ${destinationDetail(item)}` : ''}
           </option>)}
         </select></label>
-        {group && !list.defaultId && <p className="pa-photos__status">The saved group is unavailable on this account.</p>}
+        {group && !list.defaultId && <ConnectionAlert severity="warning">The saved group is unavailable on this account.</ConnectionAlert>}
+        {!options.length && !group && <ConnectionEmpty>No Grain groups are available on this account.</ConnectionEmpty>}
         <p className="pa-photos__status">Journal uses your last destination when it’s available.</p>
         <div className="pa-photos__actions">
           <ConnectionButton type="submit" disabled={busy || (choice === undefined ? !group || Boolean(list.defaultId) : choice === (list.defaultId ?? ''))}>
@@ -394,9 +396,9 @@ function RecentShares() {
   }
   useEffect(() => { void refresh(); }, []);
   return <ConnectionDisclosure summary="Recent shares">
-    {error ? <ConnectionAlert>Could not load recent shares. <ConnectionButton onClick={() => void refresh()}>Try again</ConnectionButton></ConnectionAlert>
-      : shares === null ? <p role="status">Loading recent shares…</p>
-      : shares.length === 0 ? <p>No recent shares.</p>
+    {error && <ConnectionAlert>Could not load recent shares. <ConnectionButton onClick={() => void refresh()}>Try again</ConnectionButton></ConnectionAlert>}
+    {shares === null ? !error && <ConnectionLoading>Loading recent shares…</ConnectionLoading>
+      : shares.length === 0 ? !error && <ConnectionEmpty>No recent shares.</ConnectionEmpty>
       : <ul className="pa-photos__share-history">
         {shares.map(share => <li key={share.operationId}>
           <time dateTime={share.startedAt}>{new Date(share.startedAt).toLocaleString(undefined, {
@@ -429,7 +431,7 @@ function PhotosSettings() {
       <Grain endpoint={status.grain} account={status.grainSignIn} setSignIn={setGrainSignIn} setStatus={setStatus} />
       <SharingGroup key={status.grainSignIn.state === 'signed_in' ? status.grainSignIn.handle : ''}
         group={status.group} account={status.grainSignIn} setStatus={next => setStatus(current => current && { ...current, group: next.group })} /></>
-      : !error && <ConnectionEmpty><span role="status">Loading settings…</span></ConnectionEmpty>}
+      : !error && <ConnectionLoading>Loading settings…</ConnectionLoading>}
     <ConnectionFooter><ConnectionGuide href={GUIDE} /></ConnectionFooter>
   </div>;
 }

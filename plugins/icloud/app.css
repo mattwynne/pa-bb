@@ -4,8 +4,6 @@
 .pa-icloud .pa-connection__onboarding ol { list-style: decimal; padding-left: 1.5rem; }
 .pa-icloud__form { display: grid; gap: 0.5rem; margin: 1rem 0; min-width: 0; }
 .pa-icloud__form label { font-weight: 600; }
-.pa-icloud__form input { width: 100%; min-width: 0; padding: 0.5rem 0.65rem; border: 1px solid var(--border); border-radius: var(--radius, 0.4rem); color: var(--foreground); background: var(--background); font: inherit; }
-.pa-icloud__form input:focus-visible { outline: 2px solid var(--ring, var(--primary)); outline-offset: 2px; }
 .pa-icloud__form button { justify-self: start; }
 .pa-icloud__mirrors, .pa-icloud__browser ul { list-style: none; margin: 0; padding: 0; }
 .pa-icloud__mirrors > li, .pa-icloud__browser { margin: 0.75rem 0; padding: 0.9rem; border: 1px solid var(--border); border-radius: var(--radius, 0.4rem); overflow-wrap: anywhere; }
@@ -15,12 +13,8 @@
 .pa-icloud__progress { margin: 0.75rem 0; }
 .pa-icloud__progress-heading { display: flex; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.4rem; font-size: 0.8rem; }
 .pa-icloud__progress-heading [role="status"] { min-width: 0; }
-.pa-icloud__progress-track { height: 0.5rem; overflow: hidden; border-radius: 999px; background: var(--muted); }
-.pa-icloud__progress-fill { height: 100%; border-radius: inherit; background: var(--primary); }
-.pa-icloud__progress-track--indeterminate .pa-icloud__progress-fill { width: 33%; animation: pa-icloud-activity 1.8s ease-in-out infinite; }
 .pa-icloud__progress-details { margin-top: 0.4rem; color: var(--muted-foreground); font-size: 0.75rem; }
 @keyframes pa-icloud-activity { 0% { transform: translateX(-100%); } 100% { transform: translateX(305%); } }
-@media (prefers-reduced-motion: reduce) { .pa-icloud__progress-track--indeterminate .pa-icloud__progress-fill { animation: none; } }
 .pa-icloud__icon { width: 1rem; height: 1rem; flex-shrink: 0; }
 .pa-icloud__mirror-name { display: inline-flex; align-items: center; gap: 0.5rem; min-width: 0; }
 .pa-icloud__browser { padding: 0; background: var(--card); }
@@ -28,23 +22,14 @@
 .pa-icloud__browser .pa-connection__button { min-height: 2.5rem; }
 .pa-icloud__icon-button { flex: 0 0 2.5rem; width: 2.5rem; padding: 0; }
 .pa-icloud__breadcrumbs { flex: 1 1 auto; min-width: 0; align-self: center; }
-.pa-icloud__breadcrumbs ol { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; margin: 0; padding: 0; list-style: none; }
 .pa-icloud__breadcrumbs li { display: inline-flex; align-items: center; gap: 0.3rem; min-width: 0; max-width: 100%; }
-.pa-icloud__breadcrumbs button { padding: 0.2rem; border: 0; border-radius: 0.2rem; background: transparent; color: var(--muted-foreground); font: inherit; cursor: pointer; text-align: left; overflow-wrap: anywhere; }
-.pa-icloud__breadcrumbs button:hover:not(:disabled) { background: var(--muted); color: var(--foreground); }
 .pa-icloud__breadcrumbs [aria-current] { font-weight: 600; overflow-wrap: anywhere; }
 .pa-icloud__browser-help { margin: 0; padding: 0.65rem 0.75rem; color: var(--muted-foreground); font-size: 0.78rem; }
 .pa-icloud__folder-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.5rem; padding: 0.35rem 0.75rem; border-top: 1px solid var(--border); }
-.pa-icloud__folder-open { display: flex; align-items: center; gap: 0.65rem; min-width: 0; min-height: 2.75rem; padding: 0.45rem 0.3rem; border: 0; border-radius: 0.35rem; background: transparent; color: var(--foreground); font: inherit; text-align: left; cursor: pointer; }
-.pa-icloud__folder-open:hover:not(:disabled) { background: var(--muted); }
-.pa-icloud__folder-open:disabled, .pa-icloud__breadcrumbs button:disabled { opacity: 0.5; cursor: not-allowed; }
-.pa-icloud__folder-open:focus-visible, .pa-icloud__breadcrumbs button:focus-visible { outline: 2px solid var(--ring, var(--primary)); outline-offset: 2px; }
 .pa-icloud__folder-icon { width: 1.25rem; height: 1.25rem; color: var(--muted-foreground); }
 .pa-icloud__folder-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .pa-icloud__folder-chevron { color: var(--muted-foreground); }
 .pa-icloud__selection-status { display: inline-flex; align-items: center; gap: 0.35rem; max-width: 8rem; color: var(--muted-foreground); font-size: 0.75rem; }
-.pa-icloud__browser-empty { display: flex; align-items: center; gap: 0.65rem; padding: 1rem 0.75rem; border-top: 1px solid var(--border); color: var(--muted-foreground); }
-.pa-icloud__browser-empty p { margin: 0; }
 .pa-icloud__browser-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.75rem; border-top: 1px solid var(--border); background: var(--muted); }
 .pa-icloud__current-folder { display: inline-flex; flex: 1 1 8rem; align-items: center; gap: 0.5rem; min-width: 0; }
 .pa-icloud__current-folder span { overflow-wrap: anywhere; }
@@ -55,3 +40,10 @@
 .pa-icloud__attention { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-block: 12px; background: var(--muted); overflow-wrap: anywhere; }
 .pa-icloud__attention p { margin-block: 8px; }
 .pa-icloud__attention-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.pa-icloud__progress-track > [data-state="indeterminate"] { width: 33%; animation: pa-icloud-activity 1.8s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .pa-icloud__progress-track > div { transition: none; }
+  .pa-icloud__progress-track > [data-state="indeterminate"] { animation: none; transform: translateX(100%) !important; }
+}
+.pa-icloud__browser-empty { padding: 0.75rem; border-top: 1px solid var(--border); }
+.pa-icloud__browser-help .pa-connection__loading { margin: 0; }

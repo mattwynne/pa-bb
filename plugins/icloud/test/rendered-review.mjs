@@ -516,10 +516,17 @@ try {
     await section.getByText('Pause lets this run finish, then stops further syncs.', { exact: true }).waitFor();
     assert.equal(await section.evaluate(element => element.scrollWidth > element.clientWidth), false);
     await page.keyboard.press('Tab'); const focus = section.getByRole('button', { name: 'Reconnect', exact: true }); await focus.focus();
-    assert.equal(await focus.evaluate(element => getComputedStyle(element).outlineStyle), 'solid');
+    assert.ok(await focus.evaluate(element => {
+      const style = getComputedStyle(element);
+      return element.matches(':focus-visible') && (style.outlineStyle === 'solid' || style.boxShadow !== 'none');
+    }));
     if (fixture.percent === null) {
+      const indicator = bar.locator('[data-state="indeterminate"]');
+      assert.equal(await indicator.evaluate(element => getComputedStyle(element).animationName), 'pa-icloud-activity');
       await page.emulateMedia({ reducedMotion: 'reduce' });
-      assert.equal(await section.locator('.pa-icloud__progress-fill').evaluate(element => getComputedStyle(element).animationName), 'none');
+      assert.equal(await indicator.evaluate(element => getComputedStyle(element).animationName), 'none');
+      const trackBounds = await bar.boundingBox(), indicatorBounds = await indicator.boundingBox();
+      assert.ok(indicatorBounds.x > trackBounds.x && indicatorBounds.x + indicatorBounds.width < trackBounds.x + trackBounds.width);
     }
     if (fixture.key === 'all-transferred') await section.getByText('Transfers complete. Waiting for sync checks.', { exact: true }).waitFor();
     if (fixture.key === 'growing-total') {

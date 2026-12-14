@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import { definePluginApp, useRpc } from '@get-bb/plugin-sdk/app';
 import { PasteBack } from './paste-back.js';
 import type { rpcContract, ArchiveDateStatus } from './contract.js';
-import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionSetup } from './connection-ui.js';
+import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionLoading, ConnectionSetup } from './connection-ui.js';
 import './connection-ui.css';
 import './app.css';
 
@@ -70,10 +70,7 @@ function FastmailSettings() {
 
   return <section className="pa-fastmail" aria-label="Fastmail connection">
     {error && <ConnectionAlert>{error}</ConnectionAlert>}
-    {!status ? <ConnectionEmpty>
-      <span>{error ? 'Connection status unavailable.' : 'Checking connection…'}</span>
-      {error && <ConnectionButton tone="secondary" onClick={() => void reload()}>Try again</ConnectionButton>}
-    </ConnectionEmpty> : status.connected ? <>
+    {!status ? !error && <ConnectionLoading>Checking connection…</ConnectionLoading> : status.connected ? <>
       <ConnectionHeading title="Connected account" />
       <ConnectionAccounts><ConnectionAccount initial={status.defaultSendingAddress?.[0]?.toUpperCase() ?? 'F'}
         label={status.defaultSendingAddress ?? 'Default sending address unavailable'} unavailable={!status.defaultSendingAddress}
@@ -95,7 +92,7 @@ function FastmailSettings() {
           <li>Choose the access you want in Fastmail, including write or send access if needed.</li>
           <li>If localhost does not load afterward, return to BB to finish the connection.</li>
         </ol>
-        <ConnectionGuide href={GUIDE}>Step-by-step setup guide ↗</ConnectionGuide>
+        <ConnectionGuide href={GUIDE}>Step-by-step setup guide</ConnectionGuide>
       </ConnectionSetup>
     </>}
     {status && <ConnectionDisclosure summary={`Archive timing · ${dateStatus[status.archiveDates]}`}>
@@ -106,10 +103,10 @@ function FastmailSettings() {
       </ol>}
       {['account_mismatch', 'authentication_failed'].includes(status.archiveDates) &&
         <p>Check the IMAP login, app password, and JMAP mail token in Configuration.</p>}
-      <ConnectionGuide href={GUIDE + '#optional-archive-timing-for-inbox-zero'}>Archive timing setup guide ↗</ConnectionGuide>
+      <ConnectionGuide href={GUIDE + '#optional-archive-timing-for-inbox-zero'}>Archive timing setup guide</ConnectionGuide>
     </ConnectionDisclosure>}
     <ConnectionFooter>
-      <ConnectionButton onClick={() => void reload()} disabled={busy}>Refresh status</ConnectionButton>
+      <ConnectionButton onClick={() => void reload()} disabled={busy}>{!status && error ? 'Try again' : 'Refresh status'}</ConnectionButton>
       {(!status || status.pending || status.connected) && <ConnectionGuide href={GUIDE} />}
     </ConnectionFooter>
   </section>;

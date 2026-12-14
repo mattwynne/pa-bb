@@ -1,3 +1,5 @@
+/* Generated from shared/connection-ui/lib/utils.ts. Do not edit this copy. */
+// BB desktop-v0.50.1 registry: @bb/utils.
 import { type ClassValue, clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
 
