@@ -190,7 +190,7 @@ test('the project menu skips an unavailable action and returns to the original t
   const rename = slot.getByRole('dialog', { name: 'Rename project' });
   expect(trigger.getAttribute('aria-expanded')).toBe('false');
   fireEvent.click(within(rename).getByRole('button', { name: 'Cancel' }));
-  expect(document.activeElement).toBe(trigger);
+  await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
   slot.lifecycle.unmount();
 });
 test('exact record routes round-trip Unicode, delimiters, and source identity', () => {

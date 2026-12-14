@@ -234,7 +234,7 @@ try {
   assert.ok(reviewedModes.length, 'Unknown BB_REVIEW_MODE');
   for (const width of [1280, 390]) for (const mode of reviewedModes) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390,
-      colorScheme: (mode === 'project-status' || mode === 'malformed') && width === 390 ? 'dark' : 'light' });
+      colorScheme: ['project-actions', 'project-status', 'malformed'].includes(mode) && width === 390 ? 'dark' : 'light' });
     page.setDefaultTimeout(12000);
     if (mode === 'flow-history') {
       const errors = [];
@@ -272,9 +272,10 @@ try {
     let watchRevision = null, inventoryReads = 0, heldRead, failInventory = false;
     let extraProject = null;
     const publish = revision => { watchRevision = `12345678-1234-4123-8123-123456789abc:${revision}`; };
-    const projectChanges = [], areaCreations = [];
+    const projectChanges = [], projectChangeTargets = [], areaCreations = [];
     const actionCreations = [], reviewCreations = [];
     const projectCreations = [];
+    let releaseCreate, releaseConversion;
     const gmail = 'https://mail.google.com/mail/?authuser=example%40example.com#all/beef';
     const fastmail = 'https://app.fastmail.com/mail/Archive/S_anchor?u=1234abcd';
     const fastmailReply = 'https://app.fastmail.com/mail/Sent/T_one.S_reply?u=1234abcd';
@@ -569,6 +570,7 @@ try {
       }
       if (method === 'createProject') {
         projectCreations.push(input);
+        if (input.name === 'Build a shelf') await new Promise(resolve => { releaseCreate = resolve; });
         if (input.name === 'Uncertain') result = { state: 'uncertain' };
         else if (input.name === 'Existing') result = { state: 'exists' };
         else {
@@ -591,6 +593,7 @@ try {
         } else {
           ++conversionRequests;
           assert.equal(input.name, 'Organize the workshop');
+          await new Promise(resolve => { releaseConversion = resolve; });
           removedAction = action;
           extraProject = { id: 'Projects/🧰 Organize the workshop.md', title: '🧰 Organize the workshop', status: 'active', areaId: input.id };
           areaActions = areaActions.filter(item => item.line !== input.line);
@@ -781,6 +784,7 @@ try {
         };
       }
       if (method === 'changeProject') {
+        projectChangeTargets.push({ source: input.source, id: input.id });
         projectChanges.push(input.change);
         if (input.change.kind === 'area') {
           assignedAreas = input.change.areaPaths;
@@ -1698,11 +1702,13 @@ try {
       const markDone = menuItem('Mark as done');
       await focusMenuItem(markDone);
       await page.keyboard.press('Enter');
-      const confirm = nav.getByRole('dialog', { name: 'Mark as done' });
+      const confirm = page.getByRole('dialog', { name: 'Mark as done', exact: true });
       await confirm.waitFor();
+      await waitForFocus(confirm.getByRole('button', { name: 'Cancel' }));
       await page.keyboard.press('Escape');
       await confirm.waitFor({ state: 'hidden' });
-      assert.equal(await projectMenu.evaluate(el => el.matches(':focus')), true);
+      await waitForFocus(projectMenu);
+      assert.deepEqual(projectChanges, []);
       await link('Learn woodworking').click();
       const projectUrl = page.url();
       await heading('Learn woodworking').waitFor();
@@ -2056,7 +2062,7 @@ try {
       await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
       await dialog.waitFor({ state: 'detached' });
       assert.equal(conversionRequests, 0);
-      await conversionMenu.waitFor();
+      await waitForFocus(conversionMenu);
       refuseAction = false;
       if (width === 390) {
         await conversionMenu.tap();
@@ -2072,6 +2078,16 @@ try {
       await projectName.fill('Organize the workshop');
       await page.screenshot({ path: join(artifacts, `confirm-project-from-action-${width}.png`) });
       await projectName.press('Enter');
+      await dialog.getByRole('status').getByText('Saving in Obsidian…').waitFor();
+      assert.equal(await projectName.getAttribute('readonly'), '');
+      assert.ok(await dialog.getByRole('button', { name: 'Cancel' }).isDisabled());
+      await projectName.press('Enter');
+      await page.keyboard.press('Escape');
+      if (width === 390) await page.touchscreen.tap(8, 8);
+      else await page.mouse.click(8, 8);
+      assert.ok(await dialog.isVisible());
+      assert.equal(conversionRequests, 1);
+      releaseConversion();
       const conversionToast = page.locator('[data-sonner-toast]').filter({ hasText: 'Created “🧰 Organize the workshop”' });
       await conversionToast.waitFor();
       await conversionMenu.waitFor({ state: 'detached' });
@@ -2616,6 +2632,16 @@ try {
       await name.fill('Build a shelf');
       await page.screenshot({ path: join(artifacts, `create-project-dialog-${width}.png`) });
       await page.keyboard.press('Enter');
+      await dialog.getByRole('status').getByText('Saving in Obsidian…').waitFor();
+      assert.ok(await create.isDisabled());
+      assert.equal(await name.getAttribute('readonly'), '');
+      await name.press('Enter');
+      await page.keyboard.press('Escape');
+      if (width === 390) await page.touchscreen.tap(8, 8);
+      else await page.mouse.click(8, 8);
+      assert.ok(await dialog.isVisible());
+      assert.equal(projectCreations.length, 2);
+      releaseCreate();
       await dialog.waitFor({ state: 'hidden' });
       await link('🪚 Build a shelf').waitFor();
       assert.deepEqual(projectCreations.map(({ source, id, name }) => [source, id, name]),
@@ -2637,13 +2663,18 @@ try {
       const markDone = menuItem('Mark as done');
       if (width === 390) await markDone.tap();
       else await markDone.press('Enter');
-      const dialog = nav.getByRole('dialog', { name: 'Mark as done' });
-      await dialog.getByRole('button', { name: 'Mark as done', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Mark as done', exact: true });
+      await waitForFocus(dialog.getByRole('button', { name: 'Cancel' }));
+      await dialog.getByRole('button', { name: 'Mark as done', exact: true }).evaluate(button => {
+        button.form.requestSubmit(button);
+        button.form.requestSubmit(button);
+      });
       await heading('Learning').waitFor();
       await page.getByText('Project moved to Done locally and all linked threads archived.').waitFor();
       await nav.getByText('No active projects in this Area.').waitFor();
       assert.ok(await heading('Learning').evaluate(el => el.matches(':focus')));
       assert.deepEqual(projectChanges, [{ kind: 'done' }]);
+      assert.deepEqual(projectChangeTargets, [ref]);
       await page.screenshot({ path: join(artifacts, `project-done-return-${width}.png`) });
     } else if (mode === 'project-actions') {
       await openLearning();
@@ -2661,22 +2692,34 @@ try {
         if (width === 390) await action.tap();
         else { await focusMenuItem(action); await page.keyboard.press('Enter'); }
       };
+      const swipeDrawerHandle = async dialog => {
+        const { x, y } = await dialog.locator('[data-persistent-drawer-handle]').evaluate(handle => {
+          const rect = handle.getBoundingClientRect();
+          return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+        });
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x, Math.min(y + 170, 899), { steps: 6 });
+        await page.mouse.up();
+      };
       await project.waitFor();
       await activate('Edit Areas…');
-      const areaEditor = nav.getByRole('dialog', { name: 'Edit Areas' });
+      const areaEditor = page.getByRole('dialog', { name: 'Edit Areas', exact: true });
       const currentArea = areaEditor.getByRole('checkbox', { name: 'Learning' });
       const additionalArea = areaEditor.getByRole('checkbox', { name: homeArea.title });
       assert.ok(await currentArea.isChecked());
       assert.ok(await areaEditor.getByRole('button', { name: 'Save Areas' }).isDisabled());
+      await waitForFocus(areaEditor.getByRole('button', { name: 'Cancel' }));
       if (width === 390) await additionalArea.check();
       else {
         await additionalArea.focus();
         await page.keyboard.press('Space');
       }
-      await page.screenshot({ path: join(artifacts, `edit-areas-${width}.png`) });
+      await page.screenshot({ path: join(artifacts, `edit-areas-${width}.png`), animations: 'disabled' });
       await areaEditor.getByRole('button', { name: 'Save Areas', exact: true }).click();
       await nav.getByText('Project Areas saved locally. iCloud sync is pending.').waitFor();
       assert.deepEqual(projectChanges, [{ kind: 'area', areaPaths: ['Areas/Learning.md', homeArea.id] }]);
+      await waitForFocus(menu);
       await project.waitFor();
       await switchArea(homeArea.title);
       await project.click();
@@ -2692,9 +2735,25 @@ try {
       await page.waitForFunction(() => !document.querySelector('.gtd-project-row .gtd-row-action[disabled]'));
       assert.deepEqual(projectChanges.at(-1), { kind: 'area', areaPaths: [homeArea.id] });
       await activate('Mark as done');
-      const confirm = nav.getByRole('dialog', { name: 'Mark as done' });
+      const confirm = page.getByRole('dialog', { name: 'Mark as done', exact: true });
       await confirm.getByText(/archive all its linked BB threads/).waitFor();
-      await page.screenshot({ path: join(artifacts, `done-confirm-${width}.png`), timeout: 30000 });
+      if (width === 390) await page.touchscreen.tap(8, 8);
+      else await page.mouse.click(8, 8);
+      await confirm.waitFor({ state: 'hidden' });
+      await waitForFocus(menu);
+      assert.equal(projectChanges.length, 2);
+      await activate('Mark as done');
+      await waitForFocus(confirm.getByRole('button', { name: 'Cancel' }));
+      if (width === 390) {
+        await confirm.locator('[data-persistent-drawer-handle]').waitFor({ state: 'visible' });
+        await swipeDrawerHandle(confirm);
+        await confirm.waitFor({ state: 'hidden' });
+        await waitForFocus(menu);
+        assert.equal(projectChanges.length, 2);
+        await activate('Mark as done');
+        await waitForFocus(confirm.getByRole('button', { name: 'Cancel' }));
+      }
+      await page.screenshot({ path: join(artifacts, `done-confirm-${width}.png`), animations: 'disabled', timeout: 30000 });
       await page.evaluate(() => {
         window.gtdFireworksEmoji = [];
         const fillText = OffscreenCanvasRenderingContext2D.prototype.fillText;
@@ -2728,14 +2787,22 @@ try {
       await page.goto(`${base}${projectPath(projectId)}`);
       await heading(title).waitFor();
       await activate('Archive linked threads');
-      await nav.getByRole('dialog', { name: 'Archive linked threads' }).getByRole('button', { name: 'Archive linked threads' }).click();
+      await page.getByRole('dialog', { name: 'Archive linked threads', exact: true }).getByRole('button', { name: 'Archive linked threads' }).click();
       await nav.getByText('All linked threads are archived.').waitFor();
       assert.equal(await fireworks.isVisible(), false);
       await activate('Rename…');
-      const rename = nav.getByRole('dialog', { name: 'Rename project' });
+      const rename = page.getByRole('dialog', { name: 'Rename project', exact: true });
       const name = rename.getByRole('textbox', { name: 'Project name' });
       await menuItem('Rename…').waitFor({ state: 'hidden' });
       await waitForFocus(name);
+      await name.fill('Draft title');
+      if (width === 390) {
+        await page.touchscreen.tap(8, 8);
+        assert.equal(await rename.locator('[data-persistent-drawer-handle]').isVisible(), false);
+        await swipeDrawerHandle(rename);
+      } else await page.mouse.click(8, 8);
+      assert.ok(await rename.isVisible());
+      assert.equal(await name.inputValue(), 'Draft title');
       await page.keyboard.press('Escape');
       await rename.waitFor({ state: 'hidden' });
       await waitForFocus(menu);
@@ -2749,11 +2816,14 @@ try {
       await name.fill('Invalid/name');
       assert.ok(await rename.getByRole('button', { name: 'Rename', exact: true }).isDisabled());
       await name.fill('Practice woodworking');
-      await page.screenshot({ path: join(artifacts, `rename-project-${width}.png`) });
+      await page.screenshot({ path: join(artifacts, `rename-project-${width}.png`), animations: 'disabled' });
       await name.press('Enter');
       await page.waitForURL(`**${projectPath('Projects/Done/Practice woodworking.md')}`);
       await heading('Practice woodworking').waitFor();
       assert.deepEqual(projectChanges.at(-1), { kind: 'rename', name: 'Practice woodworking' });
+      const activeRef = { source: ref.source, id: `Projects/${projectEmoji ? `${projectEmoji} ` : ''}Learn woodworking.md` };
+      const doneRef = { source: ref.source, id: `Projects/Done/${activeRef.id.split('/').at(-1)}` };
+      assert.deepEqual(projectChangeTargets, [activeRef, activeRef, activeRef, doneRef, doneRef]);
       await switchArea('Learning');
       await nav.getByRole('button', { name: 'New thread for Area Learning' }).click();
       await page.waitForURL('**/threads/fixture1');

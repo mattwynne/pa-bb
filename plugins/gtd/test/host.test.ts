@@ -158,7 +158,7 @@ test('settings validation rejects traversal and survives reload; plugin imports 
       /^react$/, /^sonner$/, /^canvas-confetti$/, /^@testing-library\/react$/, /^playwright$/, /^@get-bb\/plugin-sdk\/testing$/,
       /^mdast-util-from-markdown$/, /^ipaddr\.js$/, /^parse5$/, /^better-sqlite3$/, /^typescript$/, /^@cucumber\/cucumber$/,
       // Package-local registry imports and their public dependencies.
-      /^@\/components\/ui\/(dropdown-menu|icon)$/, /^@radix-ui\/react-(dropdown-menu|slot)$/,
+      /^@\/components\/ui\/(dialog|dropdown-menu|icon)$/, /^@radix-ui\/react-(dialog|dropdown-menu|slot)$/,
       /^react-dom$/, /^clsx$/, /^tailwind-merge$/, /^vitest\/config$/,
     ],
   });

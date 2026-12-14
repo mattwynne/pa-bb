@@ -2,6 +2,7 @@ import { RecordReference } from './record-reference.tsx';
 import { noteOperationId } from './core/operation-id.ts';
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { definePluginApp, useRpc, useBbNavigate, useRealtimeConnectionState, experimental_useRpcQuery as useRpcQuery, experimental_useSidebarThreads as useThreads, experimental_useSidebarThreadSplit as useSplit, experimental_ThreadActionsMenu as ThreadMenu, experimental_ThreadActionsContextMenu as ThreadContextMenu, experimental_Icon as Icon, experimental_ThreadStatusGlyph as StatusGlyph, experimental_ThreadTitleText as TitleText, experimental_THREAD_CONTEXT_SEGMENT_GROUPS, ThreadTitle, type ExperimentalThreadContextSegmentInput, type PluginNavPanelProps, type PluginSidebarThread } from '@get-bb/plugin-sdk/app';
 import { rpcContract, reference, projectName, type linkedThreadList, type projectActionInput, type importWaiting } from './contract.ts';
 import type { z } from 'zod';
@@ -308,51 +309,55 @@ function CreateProjectDialog({ area, source, standalone, onClose }: {
 function ProjectActionDialog({ action, project, areas, onClose }: {
   action: ProjectChange['kind']; project: Project; areas: Area[]; onClose: (change?: ProjectChange) => void;
 }) {
-  const headingId = useId();
-  const dialog = useRef<HTMLDialogElement>(null);
+  const descriptionId = useId();
+  const [open, setOpen] = useState(true);
+  const submitted = useRef<ProjectChange>(undefined);
   const originalAreas = projectAreaIds(project);
   const [selected, selectAreas] = useState(originalAreas);
   const [name, setName] = useState(project.title);
   const validName = projectName.safeParse(name);
-  useLayoutEffect(() => { dialog.current?.showModal(); }, []);
-  const close = (change?: ProjectChange) => { dialog.current?.close(); onClose(change); };
   const title = action === 'rename' ? 'Rename project' : action === 'area' ? 'Edit Areas' : action === 'reopen' ? 'Reopen project'
     : project.status === 'done' ? 'Archive linked threads' : 'Mark as done';
   const options = [...areas, ...originalAreas.filter(id => !areas.some(area => area.id === id)).map(id => ({ id, title: id }))];
   const areasChanged = selected.length !== originalAreas.length || selected.some(id => !originalAreas.includes(id));
   const change: ProjectChange | undefined = action === 'rename' ? (validName.success ? { kind: action, name: validName.data } : undefined)
     : action === 'area' ? (areasChanged ? { kind: action, areaPaths: [...selected] } : undefined) : { kind: action };
-  return <dialog ref={dialog} className="gtd-project-dialog" aria-labelledby={headingId}
-    onCancel={event => { event.preventDefault(); close(); }}
-    onKeyDown={event => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      close();
-    }}>
-    <form onSubmit={event => { event.preventDefault(); if (change) close(change); }}>
-      <h2 id={headingId}>{title}</h2>
-      {action === 'area' ? <fieldset className="gtd-area-options" aria-label="Project Areas">
-        {options.map(item => <label key={item.id}>
-          <input type="checkbox" checked={selected.includes(item.id)} disabled={selected.length >= 8 && !selected.includes(item.id)}
-            onChange={event => selectAreas(event.target.checked ? [...selected, item.id] : selected.filter(id => id !== item.id))} />
-          <span>{item.title}</span>
-        </label>)}
-        {selected.length >= 8 && <p role="status">Up to eight Areas per project.</p>}
-      </fieldset> : action === 'rename' ? <label>Project name
-        <input value={name} onChange={event => setName(event.target.value)} maxLength={240} autoFocus />
-      </label> : <p>{action === 'reopen'
-        ? `Move “${project.title}” to Active in GTD.`
-        : project.status === 'done'
-        ? `Archive all BB threads linked to “${project.title}”.`
-        : `Move “${project.title}” to Done and archive all its linked BB threads.`}</p>}
-      {action === 'rename' && name.trim() && !validName.success && <p>Use a valid Obsidian filename.</p>}
-      <div className="gtd-edit-actions">
-        <button type="button" onClick={() => close()} autoFocus={action !== 'rename'}>Cancel</button>
-        <button type="submit" disabled={!change}>{action === 'area' ? 'Save Areas' : action === 'rename' ? 'Rename' : title}</button>
-      </div>
-    </form>
-  </dialog>;
+  const dirty = action === 'rename' ? name !== project.title : action === 'area' && areasChanged;
+  const description = action === 'reopen' ? `Move “${project.title}” to Active in GTD.`
+    : action !== 'done' ? undefined : project.status === 'done'
+    ? `Archive all BB threads linked to “${project.title}”.`
+    : `Move “${project.title}” to Done and archive all its linked BB threads.`;
+  return <Dialog open={open} onOpenChange={setOpen}>
+    <DialogContent hideCloseButton className="gtd-project-action-dialog max-w-[25rem] max-h-[calc(100dvh-2rem)] overflow-y-auto"
+      aria-describedby={description ? descriptionId : undefined}
+      compactContentClassName={dirty ? 'gtd-project-draft' : undefined}
+      onPointerDownOutside={event => { if (dirty) event.preventDefault(); }}
+      onAfterCloseAutoFocus={() => onClose(submitted.current)}>
+      <form onSubmit={event => {
+        event.preventDefault();
+        if (!open || !change || submitted.current) return;
+        submitted.current = change;
+        setOpen(false);
+      }}>
+        <DialogTitle>{title}</DialogTitle>
+        {action === 'area' ? <fieldset className="gtd-area-options" aria-label="Project Areas">
+          {options.map(item => <label key={item.id}>
+            <input type="checkbox" checked={selected.includes(item.id)} disabled={selected.length >= 8 && !selected.includes(item.id)}
+              onChange={event => selectAreas(event.target.checked ? [...selected, item.id] : selected.filter(id => id !== item.id))} />
+            <span>{item.title}</span>
+          </label>)}
+          {selected.length >= 8 && <p role="status">Up to eight Areas per project.</p>}
+        </fieldset> : action === 'rename' ? <label>Project name
+          <input value={name} onChange={event => setName(event.target.value)} maxLength={240} autoFocus />
+        </label> : <DialogDescription id={descriptionId}>{description}</DialogDescription>}
+        {action === 'rename' && name.trim() && !validName.success && <p>Use a valid Obsidian filename.</p>}
+        <div className="gtd-edit-actions">
+          <DialogClose type="button" autoFocus={action !== 'rename'}>Cancel</DialogClose>
+          <button type="submit" disabled={!change}>{action === 'area' ? 'Save Areas' : action === 'rename' ? 'Rename' : title}</button>
+        </div>
+      </form>
+    </DialogContent>
+  </Dialog>;
 }
 
 type ActionsView = z.output<typeof rpcContract.browseActions.output>;
