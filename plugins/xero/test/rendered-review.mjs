@@ -9,7 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
-import { account as bankFixture, capture as bankCaptureFixture } from './bank-rec-fixture.mjs';
+import { account as bankFixture, capture as bankCaptureFixture, TENANT } from './bank-rec-fixture.mjs';
+const secondTenant = '22222222-2222-4222-8222-222222222222';
+const secondBank = { ...bankFixture, AccountID: '55aaaa55-55aa-4555-8555-55aaaa555555', Name: 'Épargne & opérations' };
 const pkg = fileURLToPath(new URL('../', import.meta.url));
 const bb = process.env.BB_REVIEW_APP_ROOT ?? join(pkg, 'node_modules/bb-app');
 const chrome = process.env.BB_REVIEW_CHROME;
@@ -33,7 +35,7 @@ export default async bb => {
   });
 };
 `);
-for (const file of ['package.json', 'app.tsx', 'app.css', 'contract.ts', 'connection-ui.tsx', 'connection-ui.css', 'connection.ts', 'accounting.ts', 'diagnostic.ts', 'attachment.ts', 'api.ts', 'catalog.ts', 'permissions.ts', 'file-transfer.ts', 'reconciliation-policy.ts', 'policy-vaults.ts', 'bank-rec.ts', 'bank-rec-store.ts', 'bank-rec-app.tsx', 'bank-rec', 'upstream', 'skills', 'references']) await cp(join(pkg, file), join(source, file), { recursive: true });
+for (const file of ['package.json', 'app.tsx', 'app.css', 'contract.ts', 'connection-ui.tsx', 'connection-ui.css', 'connection.ts', 'accounting.ts', 'diagnostic.ts', 'attachment.ts', 'api.ts', 'catalog.ts', 'permissions.ts', 'file-transfer.ts', 'evidence.ts', 'evidence-pdf.ts', 'evidence-ocr.ts', 'reconciliation-policy.ts', 'policy-vaults.ts', 'bank-rec.ts', 'bank-rec-store.ts', 'bank-rec-app.tsx', 'bank-rec', 'upstream', 'skills', 'references']) await cp(join(pkg, file), join(source, file), { recursive: true });
 await cp(join(pkg, 'server.ts'), join(source, 'production.ts'));
 await symlink(join(pkg, 'node_modules'), join(source, 'node_modules'));
 await writeFile(join(source, 'server.ts'), `
@@ -45,8 +47,13 @@ export default async bb => {
   await plugin(bb, { fetcher: async (url, init) => {
     if (mode === 'failure') throw new Error('SECRET_SENTINEL PRIVATE_ACCOUNT');
     if (String(url).includes('/connect/token')) return Response.json({ access_token: 'SECRET_ACCESS', refresh_token: 'SECRET_REFRESH', expires_in: 1800, scope: grant });
-    if (String(url).endsWith('/connections')) return Response.json(mode === 'empty' ? [] : [{ tenantId: '11111111-1111-4111-8111-111111111111', tenantName: mode === 'practice' ? 'Example practice' : 'Example organisation', tenantType: mode === 'practice' ? 'PRACTICE' : 'ORGANISATION' }]);
-    if (String(url).includes('/Accounts')) return Response.json({ Accounts: [${JSON.stringify(bankFixture)}] });
+    if (String(url).endsWith('/connections')) return Response.json(mode === 'empty' ? [] : mode === 'practice'
+      ? [{ tenantId: '${TENANT}', tenantName: 'Example practice', tenantType: 'PRACTICE' }]
+      : [{ tenantId: '${TENANT}', tenantName: 'Example organisation', tenantType: 'ORGANISATION' },
+         { tenantId: '${secondTenant}', tenantName: 'Second organisation', tenantType: 'ORGANISATION' }]);
+    if (String(url).includes('/Accounts')) return Response.json({ Accounts: [
+      new Headers(init.headers).get('xero-tenant-id') === '${secondTenant}' ? ${JSON.stringify(secondBank)} : ${JSON.stringify(bankFixture)}
+    ] });
     return Response.json({ Organisations: [{ Name: 'Example organisation' }] });
   } });
   bb.rpc.register({ fixtureMode: { input: z.enum(['connected', 'failure', 'empty', 'practice']), output: z.null() }, fixtureGrant: { input: z.string(), output: z.null() }, fixtureLegacyNote: { input: z.string(), output: z.null() } }, { fixtureMode: input => { mode = input; return null; }, fixtureGrant: input => { grant = input; return null; }, fixtureLegacyNote: async note => { await bb.storage.kv.set('policy-setting-v2', { legacyNote: note }); return null; } });
@@ -77,6 +84,7 @@ try {
   assert.ok((await fetch(base + '/api/v1/settings/general', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...config.generalSettings, onboardingCompletedAt: new Date().toISOString() }) })).ok);
   browser = await chromium.launch({ headless: true, executablePath: chrome });
   const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base });
   page.on('pageerror', e => console.error('Browser error:', e.message));
   // All provider navigation is intercepted; there is never a real Xero login.
   await page.route('https://login.xero.com/**', route => {
@@ -103,12 +111,53 @@ try {
   }
   await page.goto(url); await region().getByRole('heading', { name: 'Get started' }).waitFor();
   assert.ok(await region().getByRole('button', { name: 'Connect Xero', exact: true }).isDisabled());
-  assert.equal(await region().locator('code').textContent(), base + '/api/v1/plugins/xero/http/callback');
+  const callbackUri = base + '/api/v1/plugins/xero/http/callback';
+  assert.equal(await region().locator('code').textContent(), callbackUri);
   assert.equal(await region().locator('ol').evaluate(el => getComputedStyle(el).listStyleType), 'decimal');
   await screen('first-run-desktop');
-  await page.setViewportSize({ width: 390, height: 880 }); await screen('first-run-narrow');
   const copy = region().getByRole('button', { name: 'Copy Xero callback URL' }); await copy.focus();
   assert.ok(await copy.evaluate(el => el === document.activeElement && el.matches(':focus-visible')));
+  await page.keyboard.press('Enter');
+  const copied = region().getByRole('status').filter({ hasText: 'Xero callback URL copied.' });
+  await copied.waitFor();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), callbackUri);
+  const alternateUri = 'https://synthetic-bb.example/api/v1/plugins/xero/http/callback';
+  const statusRoute = '**/api/v1/plugins/xero/rpc/status';
+  await page.route(statusRoute, async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.result.redirectUri = alternateUri;
+    await route.fulfill({ response, json: body });
+  });
+  await page.reload();
+  await page.setViewportSize({ width: 390, height: 880 }); await screen('first-run-narrow');
+  await region().locator('code').getByText(alternateUri, { exact: true }).waitFor();
+  await copy.click(); await copied.waitFor();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), alternateUri);
+  const desktopWrites = [];
+  await page.exposeFunction('recordDesktopCopy', content => desktopWrites.push(content));
+  await page.evaluate(() => {
+    // Keep the actual BB clipboard logic and stand in only for the OS bridge.
+    window.bbDesktop = { writeClipboard: content => window.recordDesktopCopy(content) };
+  });
+  await copy.click(); await copied.waitFor();
+  assert.deepEqual(desktopWrites, [{ text: alternateUri }]);
+  await page.evaluate(() => {
+    delete window.bbDesktop;
+    navigator.clipboard.writeText = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
+    document.execCommand = () => false;
+  });
+  await copy.click();
+  const copyError = region().getByRole('alert').filter({ hasText: 'Could not copy.' });
+  await copyError.waitFor();
+  assert.equal(await copied.count(), 0);
+  assert.equal(await copy.innerText(), 'Copy');
+  assert.equal(await region().locator('code').evaluate(el => getComputedStyle(el).userSelect), 'all');
+  await screen('copy-denied-narrow');
+  await page.evaluate(() => { delete navigator.clipboard.writeText; delete document.execCommand; });
+  await copy.click(); await copied.waitFor();
+  assert.equal(await copyError.count(), 0);
+  await page.unroute(statusRoute);
   const policy = page.getByRole('textbox', { name: 'Policy note path', exact: true });
   const vaultPicker = page.getByRole('button', { name: 'Policy vault', exact: true });
   await policy.waitFor(); assert.equal(await policy.inputValue(), '');
@@ -157,7 +206,7 @@ try {
   await page.reload(); await region().getByRole('button', { name: 'Connect Xero', exact: true }).click();
   await page.getByRole('heading', { name: 'Synthetic Xero consent' }).waitFor();
   await page.getByRole('link', { name: 'Approve example connection' }).click();
-  await eventually(() => rpc('status'), s => s.connected && s.organisations.length === 1);
+  await eventually(() => rpc('status'), s => s.connected && s.organisations.length === 2);
   // Host navigation is reviewed, not assumed from the redirect header alone.
   await region().getByRole('heading', { name: 'Connected organisations' }).waitFor({ timeout: 10_000 });
   assert.equal(await region().getByText('Use your own Xero app', { exact: true }).count(), 0);
@@ -165,13 +214,63 @@ try {
   await page.keyboard.press('Enter'); await region().getByText('Read verified', { exact: true }).waitFor();
   await screen('connected-narrow'); await page.setViewportSize({ width: 1280, height: 960 }); await screen('connected-desktop');
   const rec = region().getByRole('region', { name: 'Bank reconciliation snapshots' });
-  await rec.getByRole('combobox', { name: 'Organisation', exact: true }).selectOption('11111111-1111-4111-8111-111111111111');
+  const organisation = rec.getByRole('combobox', { name: 'Organisation', exact: true });
+  const save = rec.getByRole('button', { name: 'Download bookmarklet installer' });
+  assert.ok(await save.isDisabled());
+  await organisation.selectOption(TENANT);
   await rec.getByText('No snapshots imported for this organisation.', { exact: false }).waitFor(); await screen('bank-rec-empty-desktop');
-  await rec.getByRole('combobox', { name: 'Organisation', exact: true }).focus(); await page.keyboard.press('Tab');
-  assert.equal(await rec.getByRole('button', { name: 'Download bookmarklet installer' }).evaluate(el => el === document.activeElement), true);
+  await organisation.focus(); await page.keyboard.press('Tab');
+  assert.ok(await save.evaluate(el => el === document.activeElement && el.matches(':focus-visible')));
   await page.keyboard.press('Tab'); assert.equal(await rec.getByLabel('Import capture JSON').evaluate(el => el === document.activeElement), true);
-  const installerDownload = page.waitForEvent('download'); await rec.getByRole('button', { name: 'Download bookmarklet installer' }).click();
-  const installerFile = await installerDownload; assert.doesNotMatch(await readFile(await installerFile.path(), 'utf8'), /SECRET/);
+  const saving = rec.getByRole('status').filter({ hasText: 'Installer save started.' });
+  async function verifyInstaller(tenantId, bank, activate) {
+    const expected = await rpc('bankRecInstaller', { tenantId });
+    assert.equal(expected.ok, true);
+    assert.equal(expected.filename, 'xero-bank-rec-installer.html');
+    assert.ok(expected.html.includes(tenantId) && expected.html.includes(bank.AccountID));
+    assert.doesNotMatch(expected.html, /SECRET/);
+    const download = page.waitForEvent('download');
+    await activate();
+    const file = await download;
+    assert.equal(file.suggestedFilename(), expected.filename);
+    assert.deepEqual(await readFile(await file.path()), Buffer.from(expected.html, 'utf8'));
+    await saving.waitFor();
+    assert.equal(await organisation.inputValue(), tenantId);
+  }
+  await verifyInstaller(TENANT, bankFixture, async () => { await save.focus(); await page.keyboard.press('Enter'); });
+  await screen('installer-started-desktop');
+
+  await page.setViewportSize({ width: 390, height: 960 });
+  await organisation.selectOption(secondTenant);
+  const installerRoute = '**/api/v1/plugins/xero/rpc/bankRecInstaller';
+  const rpcRelease = Promise.withResolvers();
+  await page.route(installerRoute, async route => {
+    assert.deepEqual(route.request().postDataJSON(), { tenantId: secondTenant });
+    await rpcRelease.promise;
+    await route.continue();
+  }, { times: 1 });
+  const createObjectURL = await page.evaluateHandle(() => URL.createObjectURL);
+  await page.evaluate(() => { URL.createObjectURL = () => { throw new Error('Synthetic file handoff denied'); }; });
+  await save.click();
+  try {
+    await rec.getByRole('status').filter({ hasText: 'Preparing private installer…' }).waitFor();
+    assert.ok(await save.isDisabled() && await organisation.isDisabled());
+  } finally { rpcRelease.resolve(); }
+  const saveError = rec.getByRole('alert').filter({ hasText: 'Could not start saving the installer.' });
+  await saveError.waitFor();
+  assert.equal(await saving.count(), 0);
+  assert.equal(await organisation.inputValue(), secondTenant);
+  await screen('installer-denied-narrow');
+  await page.evaluate(original => { URL.createObjectURL = original; }, createObjectURL);
+  await createObjectURL.dispose();
+  await verifyInstaller(secondTenant, secondBank, () => save.click());
+  assert.equal(await saveError.count(), 0);
+  await screen('installer-started-narrow');
+  await rpc('fixtureMode', 'failure'); await save.click();
+  await rec.getByRole('alert').filter({ hasText: 'Could not reach Xero' }).waitFor();
+  assert.equal(await saving.count(), 0);
+  await rpc('fixtureMode', 'connected');
+  await organisation.selectOption(TENANT);
   await page.setViewportSize({ width: 390, height: 960 }); await rec.getByText('How to capture and import', { exact: true }).click(); await screen('bank-rec-guide-narrow');
   await rec.getByText('How to capture and import', { exact: true }).click();
   const file = { name: 'xero-bank-rec-example.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(bankCaptureFixture())) };

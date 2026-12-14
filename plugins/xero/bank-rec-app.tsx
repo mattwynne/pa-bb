@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useRpc } from '@get-bb/plugin-sdk/app';
+import { experimental_saveFile, useRpc } from '@get-bb/plugin-sdk/app';
 import type { rpcContract } from './contract.ts';
 import type { CaptureSummary } from './bank-rec.ts';
 import { ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionGuide } from './connection-ui.tsx';
@@ -27,10 +27,14 @@ export function BankRecSettings({ organisations }: { organisations: { tenantId: 
       const result = await rpc.call('bankRecInstaller', { tenantId: tenant });
       if (current.current !== tenant) return;
       if (!result.ok) { setError(result.error); return; }
-      const url = URL.createObjectURL(new Blob([result.html], { type: 'text/html;charset=utf-8' }));
-      const anchor = document.createElement('a'); anchor.href = url; anchor.download = result.filename; document.body.appendChild(anchor);
-      try { anchor.click(); } finally { anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 60_000); }
-      setNotice('Installer downloaded. Open it in your browser and follow its bookmark instructions. It contains private bank account names and IDs, not credentials.');
+      setBusy('Starting installer save…');
+      const outcome = await experimental_saveFile({
+        fileName: result.filename,
+        blob: new Blob([result.html], { type: 'text/html;charset=utf-8' }),
+      });
+      if (current.current !== tenant) return;
+      if (outcome === 'failed') { setError('Could not start saving the installer. Try Download bookmarklet installer again.'); return; }
+      setNotice('Installer save started.');
     } catch { setError('Could not prepare the installer. Check the selected organisation’s bank-account read access and try again.'); }
     finally { setBusy(''); }
   }

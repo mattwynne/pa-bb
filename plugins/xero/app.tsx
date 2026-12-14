@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { definePluginApp, useRpc } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, experimental_copyToClipboard, useRpc } from '@get-bb/plugin-sdk/app';
 import type { rpcContract, Status } from './contract.ts';
 import { ConnectionAccount, ConnectionAccounts, ConnectionAlert, ConnectionButton, ConnectionDisclosure, ConnectionEmpty, ConnectionFooter, ConnectionGuide, ConnectionHeading, ConnectionSetup } from './connection-ui.tsx';
 import { BankRecSettings } from './bank-rec-app.tsx';
@@ -9,7 +9,8 @@ import './app.css';
 const GUIDE = 'https://github.com/mattwynne/pa-bb/blob/main/plugins/xero/README.md';
 export function XeroSettings() {
   const rpc = useRpc<typeof rpcContract>();
-  const [status, setStatus] = useState<Status | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(''), [copied, setCopied] = useState(false);
+  const [status, setStatus] = useState<Status | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState('');
+  const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
   async function load() {
     try { setStatus(await rpc.call('status', null)); }
     catch { setError('Could not load Xero settings. Try again.'); }
@@ -30,12 +31,18 @@ export function XeroSettings() {
     if (!window.confirm('Disconnect this Xero login and all its organisations or practices from this BB plugin? This removes the locally stored login connection only. Imported Bank Rec snapshots are retained; reconnect to view or remove them. Xero records, source documents and other integrations remain unchanged. To revoke app access, also remove it in Xero’s Connected apps.' + (status?.appStoreEnabled ? ' App Store partner billing remains separately enabled; turn off that Configuration setting to stop new application-token requests.' : ''))) return;
     await action('Disconnecting…', () => rpc.call('disconnect', null));
   }
-  async function copy() {
-    try { if (status?.redirectUri) { await navigator.clipboard.writeText(status.redirectUri); setCopied(true); } }
-    catch { setError('Could not copy. Select and copy the callback address instead.'); }
+  async function copy(text: string) {
+    setCopyState('copying');
+    setCopyState(await experimental_copyToClipboard({ text }) ? 'copied' : 'failed');
   }
-  const callback = <div className="pa-xero__callback"><code>{status?.redirectUri ?? 'Configure an HTTPS BB_APP_URL, or use BB on localhost.'}</code>
-    {status?.redirectUri && <ConnectionButton onClick={() => void copy()} aria-label="Copy Xero callback URL">{copied ? 'Copied' : 'Copy'}</ConnectionButton>}</div>;
+  const redirectUri = status?.redirectUri;
+  const callback = <>
+    <div className="pa-xero__callback"><code>{redirectUri ?? 'Configure an HTTPS BB_APP_URL, or use BB on localhost.'}</code>
+      {redirectUri && <ConnectionButton disabled={copyState === 'copying'} onClick={() => void copy(redirectUri)} aria-label="Copy Xero callback URL">{copyState === 'copied' ? 'Copied' : 'Copy'}</ConnectionButton>}
+      <span className="sr-only" role="status">{copyState === 'copied' ? 'Xero callback URL copied.' : ''}</span>
+    </div>
+    {copyState === 'failed' && <ConnectionAlert>Could not copy. Select and copy the callback address instead.</ConnectionAlert>}
+  </>;
   const hasPractice = status?.organisations.some(org => org.tenantType === 'PRACTICE') ?? false;
   const connectedTitle = hasPractice ? status?.organisations.every(org => org.tenantType === 'PRACTICE') ? 'Connected practices' : 'Connected organisations and practices' : 'Connected organisations';
   return <section className="pa-xero" aria-label="Xero connection" aria-busy={Boolean(busy)}>
