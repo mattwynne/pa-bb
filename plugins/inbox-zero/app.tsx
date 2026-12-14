@@ -7,6 +7,10 @@ import { approvalFor, planPreview, PlanSteps, ReviewDialog, RowArea, RowMetadata
 import { MailboxList, stages } from './mailbox-list.tsx';
 import { HistoryPanel } from './history-panel.tsx';
 import { ReviewModelSettings } from './review-model-settings.tsx';
+import { Alert } from './components/ui/alert.tsx';
+import { Badge } from './components/ui/badge.tsx';
+import { Button } from './components/ui/button.tsx';
+import { EmptyState } from './components/ui/empty-state.tsx';
 import './history.css';
 import './deck.css';
 
@@ -38,18 +42,18 @@ function ApplyingPlan({ row }: { row: Row }) {
     {row.planUnavailable && <p className="deck-muted" role="status">Plan progress unavailable.</p>}
     {row.progress && <p role="status">{row.progress.done} of {row.progress.total} steps complete
       {row.progress.active && <> · {row.progress.active}</>}</p>}
-    {row.planChange && <div className="deck-notice">
+    {row.planChange && <Alert role="group" aria-label="Plan comparison">
       <strong role="status">Plan changed since approval</strong>
       <div className="deck-plan-comparison">
         <div><strong>Approved steps</strong><PlanSteps steps={row.planChange.approved} /></div>
         <div><strong>Current steps</strong><PlanSteps steps={row.planChange.current} /></div>
       </div>
-    </div>}
+    </Alert>}
   </>;
 }
 
 function AttentionBadge() {
-  return <span className="deck-badge deck-badge-needs_you">Needs you</span>;
+  return <Badge variant="destructive">Needs you</Badge>;
 }
 
 function AttentionDetails({ attention }: { attention: NonNullable<Row['attention']> }) {
@@ -378,12 +382,13 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
 
   return <main className="deck" data-screen={screen}>
     <div className="deck-top deck-controls">
-      {screen !== 'list' && <button type="button" disabled={request} onClick={() => goto('list')}>‹ Mailboxes</button>}
-      {screen !== 'add' && <button type="button" className={screen === 'list' ? 'deck-primary' : undefined}
-        disabled={request} onClick={() => void addScreen()}><Icon name="Plus" aria-hidden="true" /> Add mailbox</button>}
+      {screen !== 'list' && <Button type="button" variant="outline" size="sm" disabled={request}
+        onClick={() => goto('list')}>‹ Mailboxes</Button>}
+      {screen !== 'add' && <Button type="button" variant={screen === 'list' ? 'default' : 'outline'} size="sm"
+        disabled={request} onClick={() => void addScreen()}><Icon name="Plus" aria-hidden="true" /> Add mailbox</Button>}
     </div>
-    {readError && <p className="deck-error" role="alert">Could not read Inbox Zero. BB will try again.</p>}
-    {error && !visibleReview && <p className="deck-error" role="alert">{error}</p>}
+    {readError && <Alert variant="destructive">Could not read Inbox Zero. BB will try again.</Alert>}
+    {error && !visibleReview && <Alert variant="destructive">{error}</Alert>}
     {screen === 'list' && <section className="deck-list">
       <h2 ref={heading} tabIndex={-1}>Mailboxes</h2>
       {list ? <MailboxList list={list} busy={request} open={sessionId => void openBoard(() => rpc.call('deckSelect', { sessionId }))} /> :
@@ -391,7 +396,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     </section>}
     {screen === 'add' && <section className="deck-list">
       <h2 ref={heading} tabIndex={-1}>Add mailbox</h2>
-      {catalog && !available.length && <p>There are no additional Fastmail mailboxes available.</p>}
+      {catalog && !available.length && <EmptyState message="There are no additional Fastmail mailboxes available." />}
       {catalog && available.length > 0 && <form className="deck-form" onSubmit={event => {
         event.preventDefault();
         if (mailbox && list) void openBoard(() => rpc.call('deckStart', { accountId: catalog.accountId, mailboxId: mailbox }));
@@ -403,17 +408,17 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           </select>
         </div>
         <p className="deck-muted">Review prepares existing and incoming mail and applies clear matches to your apply-mode standing rules.</p>
-        <div className="deck-controls"><button type="submit" className="deck-primary" disabled={request || !mailbox || !list}>Add mailbox</button>
-          <button type="button" disabled={request} onClick={() => goto('list')}>Cancel</button></div>
+        <div className="deck-controls"><Button type="submit" size="sm" disabled={request || !mailbox || !list}>Add mailbox</Button>
+          <Button type="button" variant="outline" size="sm" disabled={request} onClick={() => goto('list')}>Cancel</Button></div>
       </form>}
       {!catalog && (request ? <p role="status">Loading Fastmail mailboxes…</p> :
-        <button type="button" className="deck-secondary" onClick={() => void addScreen()}>Retry</button>)}
+        <Button type="button" variant="outline" size="sm" className="justify-self-start" onClick={() => void addScreen()}>Retry</Button>)}
     </section>}
     {screen === 'board' && session && <>
       <header className="deck-board-header"><h2 ref={heading} tabIndex={-1}><bdi>{session.folder}</bdi></h2>
         {session.parentThreadId && <UrlLink href={'/threads/' + encodeURIComponent(session.parentThreadId)}>Review threads</UrlLink>}
       </header>
-      {session.discovery === 'retrying' && <p className="deck-error" role="status">Could not check for email. Inbox Zero is retrying.</p>}
+      {session.discovery === 'retrying' && <Alert variant="destructive" role="status">Could not check for email. Inbox Zero is retrying.</Alert>}
       {session.discovery === 'loading' && <p className="deck-muted" role="status">Checking for email…</p>}
       {session.cleanup.issue && <p className="deck-muted">{session.cleanup.issue}</p>}
       <span className="deck-sr-only" role="status">{approvedLast ? 'Plan approved.' : ''}</span>

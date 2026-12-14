@@ -192,7 +192,8 @@ async function renderedReview() {
   assert.ok(['incoming', 'owner', 'uncertain'].includes(updateKind));
   const historyOnly = process.argv.includes('--history');
   const updatesOnly = process.argv.includes('--updates');
-  assert.ok(bb && chrome && (checklist || historyOnly), 'Set BB_REVIEW_APP_ROOT, BB_REVIEW_CHROME and BB_REVIEW_CHECKLIST_ROOT');
+  const unsubscribeOnly = process.argv.includes('--unsubscribe');
+  assert.ok(bb && chrome && (checklist || historyOnly || unsubscribeOnly), 'Set BB_REVIEW_APP_ROOT, BB_REVIEW_CHROME and BB_REVIEW_CHECKLIST_ROOT');
   const port = Number(process.env.BB_REVIEW_PORT ?? 43014);
   const root = await mkdtemp(join(tmpdir(), 'inbox-bb-review-'));
   const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? await mkdtemp(join(tmpdir(), 'inbox-review-evidence-'));
@@ -399,8 +400,10 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
       return fetch(base).then(response => response.ok).catch(() => false);
     }, 'Disposable BB did not start');
     start('daemon', 'dist/bb-app.js', 'host-daemon', 'join', '--server-url', base);
-    await installFastmail();
-    if (!historyOnly) {
+    const unsubscribe = unsubscribeOnly ? await import('../../email-unsubscribe/test/rendered-review.mjs') : undefined;
+    if (unsubscribe) await unsubscribe.installUnsubscribeReview({ root, cli });
+    else await installFastmail();
+    if (!historyOnly && !unsubscribeOnly) {
       if (!updatesOnly) { await installObsidian(); await installReferences(); }
       const target = join(root, 'checklist');
       await mkdir(target);
@@ -409,15 +412,17 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
       await symlink(join(checklist, 'node_modules'), join(target, 'node_modules'));
       await cli('plugin', 'install', target, '--yes', '--json');
     }
-    const inboxZero = join(root, 'inbox-zero');
-    await mkdir(inboxZero);
-    const sources = (await readdir(pkg)).filter(path => /\.(?:tsx?|css)$/.test(path));
-    for (const path of [...sources, 'package.json', 'package-lock.json', 'skills'])
-      await cp(join(pkg, path), join(inboxZero, path), { recursive: true });
-    await symlink(join(pkg, 'node_modules'), join(inboxZero, 'node_modules'));
-    await cli('plugin', 'install', inboxZero, '--yes', '--json');
-    if (!historyOnly && !updatesOnly) for (const [setting, value] of Object.entries({ vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' }))
-      await cli('plugin', 'config', 'inbox-zero', 'set', setting, value);
+    if (!unsubscribeOnly) {
+      const inboxZero = join(root, 'inbox-zero');
+      await mkdir(inboxZero);
+      const sources = (await readdir(pkg)).filter(path => /\.(?:tsx?|css)$/.test(path));
+      for (const path of [...sources, 'package.json', 'package-lock.json', 'skills', 'components', 'lib'])
+        await cp(join(pkg, path), join(inboxZero, path), { recursive: true });
+      await symlink(join(pkg, 'node_modules'), join(inboxZero, 'node_modules'));
+      await cli('plugin', 'install', inboxZero, '--yes', '--json');
+      if (!historyOnly && !updatesOnly) for (const [setting, value] of Object.entries({ vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' }))
+        await cli('plugin', 'config', 'inbox-zero', 'set', setting, value);
+    }
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
       args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner, '--requeued', requeued,
@@ -425,16 +430,27 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
     await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
-    if (!historyOnly) await cli('thread-list', 'prefs', 'set', 'showRowMetadata', 'true', '--json');
+    if (!historyOnly && !unsubscribeOnly) await cli('thread-list', 'prefs', 'set', 'showRowMetadata', 'true', '--json');
     browser = await chromium.launch({ headless: true, executablePath: chrome, args: ['--no-sandbox'] });
     const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
     page.setDefaultTimeout(40000);
     const errors = [];
-    page.on('pageerror', error => errors.push(error.message));
+    page.on('pageerror', error => {
+      errors.push(error.message);
+      if (process.env.BB_REVIEW_DEBUG) console.error(error);
+    });
+    if (unsubscribe) {
+      await unsubscribe.renderedUnsubscribeReview({ page, base, root, artifacts, cli });
+      assert.deepEqual(errors, []);
+      console.log('Rendered Email Unsubscribe review passed. Screenshots: ' + artifacts);
+      return;
+    }
     if (historyOnly) {
-      await renderedHistory({ page, base, root, artifacts, cli });
-      const checks = await Promise.allSettled([renderedHistoryLoading({ browser, base, artifacts }), renderedHistoryTouch({ browser, base, artifacts })]);
-      const failures = checks.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+      const failures = [];
+      for (const check of [renderedHistory, renderedHistoryLoading, renderedHistoryTouch]) {
+        try { await check({ page, browser, base, root, artifacts, cli }); }
+        catch (error) { failures.push(error); }
+      }
       if (failures.length) throw new AggregateError(failures, 'Mail flow checks failed');
       assert.deepEqual(errors, []);
       return;
@@ -454,8 +470,12 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     };
     async function addMailbox(id) {
       await deck.getByRole('button', { name: 'Add mailbox', exact: true }).click();
+      const add = deck.getByRole('button', { name: 'Add mailbox', exact: true });
+      assert.ok(await add.isDisabled());
       await deck.getByLabel('Mailbox', { exact: true }).selectOption(id);
-      await deck.getByRole('button', { name: 'Add mailbox', exact: true }).click();
+      const submitted = page.waitForRequest('**/api/v1/plugins/inbox-zero/rpc/deckStart');
+      await add.press('Enter');
+      assert.deepEqual((await submitted).postDataJSON(), { accountId, mailboxId: id });
       await panel.waitFor();
     }
     async function showMailboxes() {
@@ -468,10 +488,12 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
       await deck.getByRole('button', { name, exact: true }).click();
       await panel.waitFor();
     }
-    const screenshot = async name => {
+    const screenshot = async (name, target) => {
       await page.setViewportSize({ width: 1280, height: 960 });
+      await target?.scrollIntoViewIfNeeded();
       await page.screenshot({ path: join(artifacts, name + '-desktop.png') });
       await page.setViewportSize({ width: 390, height: 844 });
+      await target?.scrollIntoViewIfNeeded();
       await page.screenshot({ path: join(artifacts, name + '-narrow.png') });
       assert.ok(await deck.evaluate(node => node.scrollWidth <= node.clientWidth + 1), name + ' overflows narrow board');
       await page.setViewportSize({ width: 1280, height: 960 });
@@ -547,6 +569,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await page.goto(configuration);
     await page.getByText('Obsidian vault', { exact: true }).waitFor();
     await solPicker.waitFor();
+    assert.equal(await page.getByText('Review model', { exact: true }).count(), 1);
     assert.ok(await saveModel.isDisabled());
     assert.deepEqual(await modelRead(), { providerId: 'codex', model: 'gpt-6.2-sol', reasoningLevel: 'medium' });
     await page.screenshot({ path: join(artifacts, 'review-model-desktop.png') });
@@ -556,9 +579,10 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     assert.ok(await modelSettings.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
     await page.screenshot({ path: join(artifacts, 'review-model-narrow.png') });
     const modelReadRoute = '**/api/v1/plugins/inbox-zero/rpc/reviewModelRead';
-    await page.route(modelReadRoute, route => route.fulfill({ status: 503 }), { times: 1 });
+    await page.route(modelReadRoute, route => route.fulfill({ status: 503 }));
     await page.reload();
     await modelSettings.getByRole('alert').filter({ hasText: 'Could not load the review model.' }).waitFor();
+    await page.unroute(modelReadRoute);
     await modelSettings.getByRole('button', { name: 'Reload setting' }).click();
     await solPicker.waitFor();
     await page.setViewportSize({ width: 1280, height: 960 });
@@ -568,7 +592,21 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     assert.equal(await threadModel(baseline.id), fallbackModel);
     await page.goto(reviewPage);
     await deck.getByRole('button', { name: 'Add mailbox', exact: true }).waitFor();
+    await deck.getByText('Add a Fastmail mailbox to start reviewing email.').waitFor();
     await screenshot('first-run');
+    for (const [name, width] of [['narrow', 390], ['desktop', 1280]]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.goto(reviewPage);
+      await page.route('**/api/v1/plugins/inbox-zero/rpc/deckFolders', route => route.fulfill({ status: 503 }), { times: 1 });
+      await deck.getByRole('button', { name: 'Add mailbox', exact: true }).press('Enter');
+      await deck.getByRole('alert').filter({ hasText: 'Check the connection and try again.' }).waitFor();
+      await page.screenshot({ path: join(artifacts, 'mailboxes-recovery-' + name + '.png') });
+      await deck.getByRole('button', { name: 'Retry', exact: true }).press('Enter');
+      await deck.getByLabel('Mailbox', { exact: true }).waitFor();
+      assert.equal((await board())?.id, undefined);
+      await deck.getByRole('button', { name: 'Cancel', exact: true }).press('Enter');
+    }
+    await page.setViewportSize({ width: 1280, height: 960 });
     await addMailbox('empty');
     await panel.getByText('No queued conversations.').waitFor();
     assert.equal(await panel.locator('.deck-lane').count(), 5);
@@ -587,6 +625,18 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await solPicker.focus();
     assert.ok(await solPicker.evaluate(node => node.matches(':focus-visible')));
     await page.keyboard.press('Enter');
+    await page.getByTitle('Synthetic review', { exact: true }).click();
+    await page.getByText('Synthetic alternate', { exact: true }).click();
+    await page.route('**/api/v1/plugins/inbox-zero/rpc/reviewModelSave', route => {
+      assert.equal(route.request().postDataJSON().model, chosenModel);
+      return route.fulfill({ status: 503 });
+    }, { times: 1 });
+    await saveModel.press('Enter');
+    await modelSettings.getByRole('alert').filter({ hasText: 'Reload the setting before saving again.' }).waitFor();
+    await page.screenshot({ path: join(artifacts, 'review-model-save-unconfirmed.png') });
+    assert.equal((await modelRead()).model, 'gpt-6.2-sol');
+    await modelSettings.getByRole('button', { name: 'Reload setting' }).press('Enter');
+    await solPicker.press('Enter');
     await page.getByTitle('Synthetic review', { exact: true }).click();
     await page.getByText('Synthetic alternate', { exact: true }).click();
     await saveModel.click();
@@ -619,6 +669,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await dismiss.and(page.locator(':focus-visible')).waitFor();
     await page.keyboard.press('Enter');
     await panel.getByText('Trashed by Promotions.', { exact: true }).waitFor({ state: 'hidden' });
+    await deck.getByRole('heading', { name: 'Screener', exact: true }).and(page.locator(':focus')).waitFor();
     assert.equal((await board()).cleanup.trashes[0].resultArchived, true);
     await page.setViewportSize({ width: 1280, height: 960 });
     await panel.getByText('Preparing plan').first().waitFor();
@@ -661,12 +712,16 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await showMailboxes();
     await deck.getByRole('button', { name: 'Screener', exact: true }).waitFor();
     const meter = deck.getByRole('group', { name: 'Screener stage counts' });
+    assert.equal(await deck.getByRole('button', { name: 'Screener', exact: true }).getAttribute('aria-current'), 'true');
     const segment = meter.getByRole('button', { name: /Ready to review/ });
     await segment.hover();
     assert.equal(await meter.locator('.deck-segment-number:visible').count(), 1);
     await segment.focus();
     await page.keyboard.press('Enter');
     assert.equal(await segment.getAttribute('aria-pressed'), 'true');
+    await page.keyboard.press('Escape');
+    assert.equal(await segment.getAttribute('aria-pressed'), 'false');
+    assert.ok(await segment.evaluate(node => node.matches(':focus')));
     const emptyRow = deck.getByRole('button', { name: 'Empty folder', exact: true }).locator('..');
     assert.equal(await emptyRow.locator('.deck-meter').count(), 0);
     const widths = await deck.locator('.deck-mailbox-row').evaluateAll(rows => rows.map(row => {
@@ -744,22 +799,28 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await page.keyboard.press('Escape');
     await modal.waitFor({ state: 'hidden' });
     await panel.getByText(/1 of 3 steps complete/).waitFor();
-    await screenshot('applying');
+    await screenshot('applying', panel.getByText(/1 of 3 steps complete/));
     if (process.argv.includes('--interactions')) {
       assert.deepEqual(errors, []);
       console.log('Rendered Inbox Zero interactions passed. Screenshots: ' + artifacts);
       return;
     }
     await writeFile(drift, '');
-    await panel.getByText('Plan changed since approval').waitFor();
+    await panel.getByRole('group', { name: 'Plan comparison' }).getByRole('status').filter({ hasText: 'Plan changed since approval' }).waitFor();
     await panel.getByText(venue[1], { exact: true }).waitFor();
     await panel.getByText(revised[1], { exact: true }).waitFor();
     assert.equal(await panel.getByText('Needs you', { exact: true }).count(), 0);
-    await screenshot('plan-changed');
+    await screenshot('plan-changed', panel.getByRole('group', { name: 'Plan comparison' }));
 
     await writeFile(needsOwner, '');
     await panel.getByText('Decide whether to invite guests.').waitFor();
-    await screenshot('needs-you');
+    await panel.getByText('Needs you', { exact: true }).waitFor();
+    await screenshot('needs-you', panel.getByText('Needs you', { exact: true }));
+    if (process.argv.includes('--primitives')) {
+      assert.deepEqual(errors, []);
+      console.log('Rendered Inbox Zero primitives, approval and recovery passed. Screenshots: ' + artifacts);
+      return;
+    }
     await panel.getByRole('button', { name: 'Open thread' }).click();
     await page.getByText('Should guests be invited?').waitFor();
     await cli('thread', 'tell', threadId, 'Continue the approved plan without inviting anyone.');

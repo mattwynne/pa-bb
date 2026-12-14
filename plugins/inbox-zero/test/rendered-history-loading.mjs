@@ -72,11 +72,15 @@ export async function renderedHistoryLoading({ browser, base, artifacts }) {
       sourceGate.resolve();
       await chart.waitFor();
       await waiting.waitFor();
+      await waiting.locator('.iz-flow-blank').first().waitFor();
+      await page.getByRole('status').filter({ hasText: 'Loading summary metrics…' }).waitFor();
       const delayed = await geometry();
       await page.screenshot({ path: join(artifacts, `mail-flow-${size}-loading.png`) });
       metricsGate.resolve(191.2);
       await figure(191.2).waitFor();
       await cards.getByText('Partial estimate', { exact: true }).waitFor();
+      assert.equal(await waiting.count(), 0);
+      assert.equal(await page.getByText('Loading summary metrics…', { exact: true }).count(), 0);
       checkGeometry(await geometry(), delayed);
       await page.screenshot({ path: join(artifacts, `mail-flow-${size}-loaded.png`) });
       const breakdown = page.getByText(/1,431 Archive · 844 Trash/);

@@ -223,17 +223,44 @@ export async function reviewViewportAndReturn({ page, modal, session, artifacts 
   await modal.locator(selector).evaluate(node => { node.scrollTop = 370; });
   assert.equal(await modal.locator(selector).evaluate(node => node.scrollTop), 370);
   await modal.evaluate(node => { window.reviewBeforeNavigation = node; });
-  const threadId = session.conversations.find(row => row.conversationId === 'Tvenue').threadId;
-  await thread.click();
+  const row = session.conversations.find(row => row.conversationId === 'Tvenue');
+  const threadId = row.threadId;
+  await thread.press('Enter');
   await page.waitForURL(url => url.pathname.endsWith('/' + threadId));
   await page.getByRole('button', { name: /0\/3 Checklist/ }).waitFor();
+  const composer = page.locator('[contenteditable=true]').first();
+  const draft = 'Synthetic unsent workshop reply.';
+  await composer.fill(draft);
+  const readOnReturn = page.waitForRequest(request =>
+    request.url().endsWith('/rpc/deckEmail') && request.postDataJSON().emailId === 'Mrelay');
   await page.goBack();
   await thread.and(page.locator(':focus')).waitFor();
   await modal.getByLabel('Reviewed email').waitFor();
   assert.equal(await modal.getByLabel('Reviewed email').inputValue(), 'Mrelay');
   await modal.getByText('Venue layout.pdf', { exact: true }).waitFor();
+  assert.deepEqual((await readOnReturn).postDataJSON(), {
+    sessionId: session.id, conversationId: row.conversationId, revision: row.revision, emailId: 'Mrelay',
+  });
   await page.waitForFunction(selector => document.querySelector(selector)?.scrollTop === 370, selector);
   assert.equal(await page.evaluate(() => window.reviewBeforeNavigation.isConnected), false);
+  await thread.press('Enter');
+  await page.waitForURL(url => url.pathname.endsWith('/' + threadId));
+  await composer.getByText(draft, { exact: true }).waitFor();
+  await page.goBack();
+  await thread.and(page.locator(':focus')).waitFor();
+
+  // Closing a nested native dialog must keep the review and its focus target.
+  await thread.evaluate(button => {
+    const nested = document.createElement('dialog');
+    nested.setAttribute('aria-label', 'Synthetic nested dialog');
+    nested.innerHTML = '<button type="button">Nested control</button>';
+    nested.addEventListener('close', () => nested.remove(), { once: true });
+    button.closest('dialog').append(nested);
+    nested.showModal();
+  });
+  await page.getByRole('button', { name: 'Nested control' }).and(page.locator(':focus')).waitFor();
+  await page.keyboard.press('Escape');
+  await thread.and(page.locator(':focus')).waitFor();
 }
 
 export async function reviewQueue({ browser, url, session, artifacts }) {
@@ -317,8 +344,13 @@ export async function reviewQueue({ browser, url, session, artifacts }) {
     assert.equal(await heading.isVisible(), true);
     assert.equal(await page.evaluate(() => window.reviewAnimations.length), 0);
     assert.equal(submissions[0].conversationId, 'Tfixture2');
+    assert.equal(submissions[0].sessionId, session.id);
     assert.equal(submissions[0].archive, false);
     assert.equal(submissions[0].fingerprint, template.card.plan.fingerprints.keep);
+    await page.keyboard.press('Escape');
+    assert.ok(await heading.isVisible(), 'Escape must keep the exact plan visible during approval');
+    await approve.press('Enter');
+    assert.equal(submissions.length, 1);
     firstConfirmation.resolve();
     await modal.getByRole('button', { name: 'Approved', exact: true }).waitFor();
     const later = modal.getByRole('heading', { name: 'Later plan' });

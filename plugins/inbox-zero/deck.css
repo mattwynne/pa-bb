@@ -20,7 +20,7 @@
 .deck-muted, .deck summary { color: var(--muted-foreground); }
 .deck-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .deck-controls label, .deck-field { display: grid; gap: 4px; min-width: 0; }
-.deck :is(.deck-field select, .deck-controls button) {
+.deck :is(.deck-field select, .deck-modal-actions button) {
   background: var(--background); color: var(--foreground); border: 1px solid var(--border);
   border-radius: 6px; padding: 7px 10px; min-height: 34px; max-width: 100%; font: inherit;
 }
@@ -51,16 +51,9 @@
 .deck-row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .inbox-review-model { display: grid; justify-items: start; gap: 8px; font-size: .875rem; }
 .inbox-review-model__controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
-.inbox-review-model__controls > .deck-primary {
-  min-height: 32px; padding: 3px 10px; border-radius: 6px; font: inherit;
-  background: var(--primary); color: var(--primary-foreground);
-}
-.inbox-review-model button:disabled { opacity: .55; }
-.inbox-review-model button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .deck-row-links { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: .875rem; }
 .deck-row-links:empty { display: none; }
 .deck-badge { font-size: .8125rem; border-radius: 999px; padding: 1px 8px; background: var(--muted); color: var(--muted-foreground); white-space: nowrap; }
-.deck-badge-needs_you, .deck-badge-blocked { background: var(--destructive); color: var(--destructive-foreground, var(--background)); }
 .deck-small { font-size: .875rem; }
 .deck-notice { border-inline-start: 3px solid var(--primary); padding-inline-start: 10px; }
 @media (max-width: 640px) {
@@ -72,7 +65,7 @@
 
 .deck-top { justify-content: space-between; }
 .deck-top button:last-child { margin-inline-start: auto; }
-.deck-top button, .deck-modal-tools button { display: inline-flex; align-items: center; gap: .35rem; }
+.deck-modal-tools button { display: inline-flex; align-items: center; gap: .35rem; }
 .deck :is(button, summary, li) > svg { width: 1rem; height: 1rem; flex: none; }
 .deck [data-stage=up_next] { --deck-stage: var(--muted-foreground); }
 .deck [data-stage=preparing] { --deck-stage: var(--chart-4, #9c681e); }

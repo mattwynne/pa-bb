@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { experimental_ProviderModelPicker as ProviderModelPicker, useRpc } from '@get-bb/plugin-sdk/app';
 import type { ReviewModel, reviewModelRpc } from './review-model-contract.ts';
+import { Alert } from './components/ui/alert.tsx';
+import { Button } from './components/ui/button.tsx';
+import { DelayedLoading } from './components/ui/delayed-loading.tsx';
 
 export function ReviewModelSettings() {
   const rpc = useRpc<typeof reviewModelRpc>();
@@ -50,12 +53,12 @@ export function ReviewModelSettings() {
   return <div className="inbox-review-model">
     {draft && saved ? <div className="inbox-review-model__controls">
       <ProviderModelPicker value={draft} onChange={setDraft} disabled={busy} />
-      <button type="button" className="deck-primary" disabled={busy || !changed} onClick={() => void save()}>
+      <Button type="button" size="sm" disabled={busy || !changed} onClick={() => void save()}>
         {busy ? 'Saving…' : 'Save model'}
-      </button>
-    </div> : busy ? <p role="status">Loading review model…</p> :
-      <button type="button" className="deck-secondary" onClick={() => void load()}>Reload setting</button>}
-    {error && <p role="alert" className="deck-error">{error}</p>}
+      </Button>
+    </div> : busy ? <p role="status"><DelayedLoading>Loading review model…</DelayedLoading></p> :
+      <Button type="button" variant="outline" size="sm" onClick={() => void load()}>Reload setting</Button>}
+    {error && <Alert variant="destructive">{error}</Alert>}
     {notice && <p role="status">{notice}</p>}
   </div>;
 }

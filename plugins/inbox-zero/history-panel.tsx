@@ -7,6 +7,9 @@ import { flowRpc, type Flow, type FlowBounds } from './flow-contract.ts';
 import { customDates, defaultSelection, exactVancouver, parseSelection, rangeLabel, selectionPath, type Selection } from './flow-range.ts';
 import { historyBounds, historyRanges, vancouverDate } from './vancouver.ts';
 import { previousPeriod, type Folder } from './history-chart.ts';
+import { Alert } from './components/ui/alert.tsx';
+import { Button } from './components/ui/button.tsx';
+import { DelayedLoading } from './components/ui/delayed-loading.tsx';
 
 const rangeKey = 'inbox-zero/history/range';
 const foldersKey = 'inbox-zero/history/folders';
@@ -58,7 +61,9 @@ function Metric({ title, value, pending, children }: {
   return <div className="iz-flow-metric">
     <dt>{title} <small>{children}</small></dt>
     <dd className="iz-flow-metric-value">
-      {value !== undefined ? <strong>{value}</strong> : pending && <span className="iz-flow-blank" aria-hidden="true" />}
+      {value !== undefined ? <strong>{value}</strong> : pending && <DelayedLoading>
+        <span className="iz-flow-blank" aria-hidden="true" />
+      </DelayedLoading>}
     </dd>
   </div>;
 }
@@ -228,14 +233,16 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
     {catalogError && <ReadError message="Could not load history sources." retry={() => setCatalogAttempt(value => value + 1)} />}
     {!catalogError && catalog && !series && <p role="status">No history yet. BB samples when Fastmail mail access is available.</p>}
     {history && !samples && <ReadError message="Could not load folder history." retry={() => setHistoryAttempt(value => value + 1)} />}
-    {(catalogPending || (series && !history)) && <p role="status" className="iz-history-note">Loading chart…</p>}
+    {(catalogPending || (series && !history)) && <p role="status" className="iz-history-note">
+      <DelayedLoading>Loading chart…</DelayedLoading>
+    </p>}
     {samples && (samples.some(sample => sample.capturedAt >= from && sample.capturedAt < to)
       ? <FolderGraph key={source + '/' + currentPath} samples={samples} bounds={bounds} range={range} prior={prior}
       shown={shown} setShown={chooseFolders} select={next => {
         choose({ kind: 'custom', bounds: next });
         customButton.current?.focus();
       }} /> : <p role="status">No folder observations in this range.</p>)}
-    {metricsPending && <span className="iz-history-sr" role="status">Loading summary metrics…</span>}
+    <span className="iz-history-sr" role="status">{metricsPending && <DelayedLoading>Loading summary metrics…</DelayedLoading>}</span>
     {(series || catalogPending) && <Metrics flow={flow} pending={metricsPending} />}
     {summary?.failed && <ReadError message="Could not load summary metrics." retry={() => setSummaryAttempt(value => value + 1)} />}
     {showBounds && <details className="iz-history-note">
@@ -254,10 +261,10 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
 }
 
 function ReadError({ message, retry }: { message: string; retry: () => void }) {
-  return <div className="iz-history-status">
-    <p role="alert" className="iz-error">{message}</p>
-    <button onClick={retry}>Retry</button>
-  </div>;
+  return <Alert variant="destructive" role="group" aria-label={message} className="iz-history-status">
+    <p role="alert">{message}</p>
+    <Button type="button" variant="outline" size="sm" onClick={retry}>Retry</Button>
+  </Alert>;
 }
 
 function useFolderSamples(rpc: ReturnType<typeof useRpc<typeof historyRpc>>, series: Series | undefined,
