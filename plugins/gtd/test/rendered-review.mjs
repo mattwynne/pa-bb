@@ -1036,9 +1036,14 @@ try {
     const focusMenuItem = async item => {
       await item.waitFor();
       if (width === 1280) await page.locator('[role="menuitem"]:focus').waitFor();
-      for (let step = 0; step < 6 && !await item.evaluate(el => el.matches(':focus')); step++)
-        await page.keyboard.press(width === 390 ? 'Tab' : 'ArrowDown');
-      assert.ok(await item.evaluate(el => el.matches(':focus-visible')));
+      for (let step = 0; step < 6 && !await item.evaluate(el => el.matches(':focus')); step++) {
+        const previous = await page.evaluateHandle(() => document.activeElement);
+        try {
+          await page.keyboard.press(width === 390 ? 'Tab' : 'ArrowDown');
+          await page.waitForFunction(el => document.activeElement !== el, previous);
+        } finally { await previous.dispose(); }
+      }
+      await item.and(page.locator(':focus-visible')).waitFor();
     };
     const waitForFocus = locator => locator.and(page.locator(':focus')).waitFor();
     const verifyObsidianLink = async (trigger, path, screenshot) => {
@@ -1886,8 +1891,11 @@ try {
       const completingMenu = actions.getByLabel('Options for action Pack the tools');
       const changeTaskState = async label => {
         await completingMenu.press('Enter');
-        await focusMenuItem(menuItem(label));
+        const item = menuItem(label);
+        await focusMenuItem(item);
         await page.keyboard.press('Enter');
+        await item.waitFor({ state: 'hidden' });
+        await waitForFocus(completingMenu);
         await completing.locator('xpath=self::*[@aria-disabled="false"]').waitFor();
       };
       await completing.click();
