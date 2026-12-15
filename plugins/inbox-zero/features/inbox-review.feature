@@ -3,7 +3,7 @@ Feature: Approve the email thread's Inbox Zero plan
     Given the venue email is being prepared
     Then there is no plan to approve
     When the email thread marks an empty plan ready
-    And I approve on the board with archive enabled
+    And the owner approves on the board with archive enabled
     Then the email stays in Applying until the thread has finished
     When the plan has finished
     Then the board records an archive
@@ -15,7 +15,7 @@ Feature: Approve the email thread's Inbox Zero plan
 
   Scenario: An approved plan can be reworded in its own conversation
     Given a ready plan for the venue email
-    When I approve in the email thread
+    When the owner approves in the email thread
     And the thread rewords the deposit step while working
     Then Applying shows both plans and does not need the owner
     When the plan has finished
@@ -23,7 +23,7 @@ Feature: Approve the email thread's Inbox Zero plan
 
   Scenario: A pending native approval or a new effect needs the owner
     Given a ready plan for the venue email
-    When I approve in the email thread
+    When the owner approves in the email thread
     And a native approval is pending
     Then Applying asks the owner to respond in the thread
     When the native approval has settled
@@ -37,21 +37,21 @@ Feature: Approve the email thread's Inbox Zero plan
 
   Scenario: A reply from someone else sends the conversation back to be prepared again
     Given a ready plan for the venue email
-    When I approve on the board with archive enabled
+    When the owner approves on the board with archive enabled
     And Dana replies in the conversation before the plan has finished
     When the plan has finished
     Then Review prepares the conversation again in the same thread without archiving
 
   Scenario: An email already moved out of the folder finishes as Done
     Given a ready plan for the venue email
-    When I approve on the board with archive enabled
+    When the owner approves on the board with archive enabled
     And the venue email leaves the folder before the plan has finished
     When the plan has finished
     Then the board records that the email had already moved
 
   Scenario: New mail in the folder after the reviewed email moved is prepared again
     Given a ready plan for the venue email
-    When I approve on the board with archive enabled
+    When the owner approves on the board with archive enabled
     And the venue email leaves the folder before the plan has finished
     And a new message in the same conversation arrives in the folder
     When the plan has finished

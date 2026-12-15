@@ -132,7 +132,7 @@ async function agent() {
             for (const emailId of member.emailIds) await json(bridge, 'inbox_review_original', { emailId });
           }
           if (venueMail) assert.deepEqual(group.covered.map(row => row.conversationId), ['Tvenue', 'Trelay']);
-          if (newMail) {
+          if (newMail && !process.argv.includes('--current')) {
             const { entries } = await json(bridge, 'inbox_zero_triage_read', { action: 'list', emailIds });
             assert.equal(entries[0].status, 'requeued');
           }
@@ -248,6 +248,8 @@ async function renderedReview() {
   const mailboxesOnly = process.argv.includes('--mailboxes');
   const updatesOnly = process.argv.includes('--updates');
   const threadReturnOnly = process.argv.includes('--thread-return');
+  // Opening a card checks its email against Fastmail.
+  const currentOnly = process.argv.includes('--current');
   const unsubscribeOnly = process.argv.includes('--unsubscribe');
   const useChecklist = !historyOnly && !mailboxesOnly && !unsubscribeOnly;
   assert.ok(bb && chrome && (checklist || !useChecklist), 'Set BB_REVIEW_APP_ROOT, BB_REVIEW_CHROME and BB_REVIEW_CHECKLIST_ROOT');
@@ -266,6 +268,9 @@ async function renderedReview() {
   const moved = join(root, 'moved');
   const replied = join(root, 'replied');
   const requeued = join(root, 'requeued');
+  const labelled = join(root, 'labelled');
+  const departed = join(root, 'departed');
+  const offline = join(root, 'offline');
   await Promise.all([mkdir(home), mkdir(bin), mkdir(artifacts, { recursive: true })]);
   const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
   await writeFile(join(bin, 'codex'), '#!/bin/sh\nexec ' + [process.execPath,
@@ -315,7 +320,11 @@ const archived = new Set();
 const trashed = new Set();
 // The owner moves the receipt out of the folder in Fastmail before Review archives it.
 const gone = id => ['Mprevious', 'Mupdate-reply'].includes(id) || archived.has(id) || trashed.has(id) ||
-  id === 'Mmoved' && existsSync(${JSON.stringify(moved)});
+  id === 'Mmoved' && existsSync(${JSON.stringify(moved)}) ||
+  ['Mvenue', 'Mrelay'].includes(id) && existsSync(${JSON.stringify(departed)});
+// A Fastmail rule adds a label to the venue email, or Fastmail cannot be reached.
+const labels = id => id === 'Mvenue' && existsSync(${JSON.stringify(labelled)}) ? ['events'] : [];
+const reachable = () => { if (existsSync(${JSON.stringify(offline)})) throw new Error('Synthetic Fastmail is unreachable'); };
 const applied = [];
 let drafted = false;
 // A reply joins the catering conversation while its reviewed email stays in the folder.
@@ -324,7 +333,7 @@ const members = id => drafted && id === 'Mvenue' ? [id, 'Mdraft'] :
 const time = '2026-03-01T17:00:00Z';
 const original = emailId => ({ id: emailId, subject: sourceRow(emailId)?.subject ?? 'Re: Venue', receivedAt: time,
   url: 'https://app.fastmail.com/mail/Archive/' + (sourceRow(emailId)?.conversationId ?? 'Tvenue') + '.' + emailId + '?u=12345678' });
-const source = ({ emailId }) => ({ accountId, emailId, mailboxIds: [emailId === 'Mmodel' ? 'model-check' : emailId === 'Mprevious' ? 'sent' : trashed.has(emailId) ? 'trash' : archived.has(emailId) ? 'archive' : 'screener'],
+const source = ({ emailId }) => ({ accountId, emailId, mailboxIds: [...labels(emailId), gone(emailId) && ['Mvenue', 'Mrelay'].includes(emailId) ? 'events' : emailId === 'Mmodel' ? 'model-check' : emailId === 'Mprevious' ? 'sent' : trashed.has(emailId) ? 'trash' : archived.has(emailId) ? 'archive' : 'screener'],
   identity: hash(emailId), version: hash(members(emailId)) });
 const standingMetadata = ({ emailId }) => ({ sender: (emailId === 'M-trash' ? 'trash' : emailId === 'M-archive' ? 'archive' : 'regular') + '@example.test',
   standingMetadata: { to: [], attachments: emailId === 'Mrelay' ? [{ name: 'Venue layout.pdf' }] : [] } });
@@ -338,7 +347,7 @@ const handlers = {
     return { status: 'page', state: 'fixed', total: eligible.length, rows: eligible };
   },
   inboxZeroReviewConversation: ({ conversationId }) => ({ rows: rows.filter(row => row.conversationId === conversationId && !gone(row.emailId)) }),
-  inboxZeroReviewMetadata: ({ emailIds, skim }) => ({ rows: emailIds.map(sourceRow).map(row => ({ ...row, inFolder: !gone(row.emailId),
+  inboxZeroReviewMetadata: ({ emailIds, skim }) => reachable() ?? ({ rows: emailIds.map(sourceRow).map(row => ({ ...row, inFolder: !gone(row.emailId),
     ...(skim ? { skim: { subject: row.subject, receivedAt: time, sender: 'dana@example.com', preview: 'Can you confirm 14 March?' } } : {}) })) }),
   inboxZeroOriginal: input => ({ ...source(input), original: original(input.emailId), sender: 'dana@example.com' }),
   searchReviewMail: () => ({ status: 'page', next: null, rows: rows.filter(row =>
@@ -484,7 +493,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
       args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner, '--requeued', requeued,
-        ...(updatesOnly ? ['--updates'] : [])],
+        ...(updatesOnly ? ['--updates'] : []), ...(currentOnly ? ['--current'] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
     await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
@@ -528,7 +537,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     const openCard = async name => {
       await panel.waitFor();
       if (await modal.getByRole('heading', { name }).isVisible()) return;
-      if (await modal.isVisible()) await modal.getByRole('button', { name: 'Review later' }).click();
+      if (await modal.isVisible()) await modal.getByRole('button', { name: /^(Review later|Close)$/ }).click();
       await cardButton(name).click();
       await modal.getByRole('heading', { name }).waitFor();
     };
@@ -611,13 +620,79 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
       })).includes('Mupdate'));
       await screenshot('requeued-now');
     }
-    if (updatesOnly || threadReturnOnly) {
+    if (updatesOnly || threadReturnOnly || currentOnly) {
       const modelInput = join(root, 'review-model.json');
       await waitFor(() => cli('provider', 'models', 'acp-inbox-review', '--json')
         .then(catalog => catalog.includes(JSON.stringify(chosenModel)), () => false), 'The synthetic review model is not available');
       await writeFile(modelInput, JSON.stringify({ providerId: 'acp-inbox-review', model: chosenModel, reasoningLevel: 'medium' }));
       await cli('plugin', 'rpc', 'call', 'inbox-zero', 'reviewModelSave', '--input-file', modelInput, '--json');
       await page.goto(reviewPage, { waitUntil: 'domcontentloaded' });
+      if (currentOnly) {
+        const notice = text => modal.locator('.deck-notice').filter({ hasText: text });
+        const changed = 'This email changed. Review is updating the Plan.';
+        await writeFile(prepare, '');
+        await addMailbox('screener');
+        await waitFor(async () => (await board()).current === 'Tvenue', 'The venue plan was not prepared');
+        // An unchanged card is checked when it opens and shows its plan without a notice.
+        const check = page.waitForResponse('**/rpc/deckOpenTopic');
+        await openCard(subject);
+        assert.equal((await (await check).json()).result.outcome, 'current');
+        await modal.getByText('Checking for changes in Fastmail…').waitFor({ state: 'detached' });
+        assert.equal(await modal.locator('.deck-notice').count(), 0);
+        assert.equal(await approve.getAttribute('aria-disabled'), 'false');
+        await screenshot('current-open');
+
+        // A Fastmail rule labels the email while the card is open. Reading it states the change without a retry.
+        await writeFile(labelled, '');
+        await modal.locator('.deck-email > summary').press('Enter');
+        // The reason shows in the email disclosure until the next board read replaces the card with its notice.
+        await modal.getByText(changed).first().waitFor();
+        assert.equal(await modal.getByRole('button', { name: 'Retry' }).count(), 0);
+        await screenshot('current-read-changed');
+        await notice(changed).waitFor();
+        assert.equal(await approve.count(), 0, 'a changed Topic offers no Approval');
+        assert.equal(await modal.getByText('Read email', { exact: true }).count(), 0);
+        await screenshot('current-preparing');
+        await modal.getByRole('button', { name: 'Close', exact: true }).click();
+        await writeFile(requeued, '');
+        await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tvenue').status === 'ready',
+          'The relabelled venue email was not prepared again');
+
+        // Every email in the Topic left the Mailbox before the owner opened it again.
+        await writeFile(departed, '');
+        await cardButton(subject).click();
+        await notice('Already moved out of Screener.').waitFor();
+        await modal.getByText('Done', { exact: true }).waitFor();
+        assert.equal(await approve.count(), 0, 'a moved Topic offers no Approval');
+        assert.equal(await modal.getByRole('heading', { name: 'Proposed plan' }).count(), 0);
+        await modal.getByRole('button', { name: 'Open thread' }).focus();
+        await page.keyboard.press('Tab');
+        await modal.getByRole('button', { name: 'Close', exact: true }).and(page.locator(':focus-visible')).waitFor();
+        await screenshot('current-moved');
+        assert.deepEqual((await readFile(effects, 'utf8').catch(() => '')).trim().split('\n')
+          .filter(line => line && !line.includes('standing-')), [], 'nothing in the Topic was archived or carried out');
+        await modal.getByRole('button', { name: 'Close', exact: true }).press('Enter');
+        await lane('Done').getByText('Already moved out of Screener.', { exact: true }).waitFor();
+
+        // Fastmail cannot be reached when the owner opens the newsletter card.
+        await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tnews')?.status === 'ready',
+          'The newsletter plan was not prepared');
+        await writeFile(offline, '');
+        await openCard(otherSubject);
+        await notice('Couldn’t check this email in Fastmail. It may have changed since the Plan was prepared.').waitFor();
+        assert.equal(await approve.getAttribute('aria-disabled'), 'false');
+        await screenshot('current-unverified');
+        await rm(offline);
+        await modal.getByRole('button', { name: 'Review later' }).click();
+
+        const logs = await cli('plugin', 'logs', 'inbox-zero', '-n', '80');
+        assert.match(logs, /stage=prepare_open_check reason=unavailable outcome=uncertain/);
+        assert.match(logs, /stage=plan_requeue reason=changed/);
+        assert.doesNotMatch(logs, /dana@example\.com|Spring workshop venue|Can you confirm|unreachable/);
+        assert.deepEqual(errors, []);
+        console.log('Rendered Inbox Zero open check passed. Screenshots: ' + artifacts);
+        return;
+      }
       if (threadReturnOnly) {
         const personal = JSON.parse(await cli('project', 'list', '--include-personal', '--json')).find(project => project.kind === 'personal');
         const baseline = JSON.parse(await cli('thread', 'spawn', '--project', personal.id, '--prompt', 'Synthetic ordinary thread', '--json'));

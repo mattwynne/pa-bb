@@ -6,19 +6,14 @@ import remarkGfm from 'remark-gfm';
 import type { z } from 'zod';
 import type { deckRpc, Todo } from './deck-contract.ts';
 import { RecordReference } from './record-reference.tsx';
+import { approvalFor, readFailure, reviewNotices, type Row } from './review-state.ts';
 import { shortVancouverDate, shortVancouverTime } from './vancouver.ts';
 
-export type Row = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>['conversations'][number];
+export { approvalFor, type Row };
 export type Email = z.output<typeof deckRpc.deckEmail.output>;
 type PlanChange = z.input<typeof deckRpc.deckRevisePlan.input>['change'];
 export type ReviewPosition = { conversationId: string; scrollTop: number; emailOpen: boolean; emailId?: string; focusThread?: boolean };
 export const subjectOf = (row: Row) => row.subject || '(No subject)';
-
-export function approvalFor(row: Row) {
-  const { card } = row;
-  if (row.lane !== 'now' || row.attention || row.refresh || !row.threadId || card?.plan.state !== 'available') return;
-  return { fingerprint: card.plan.fingerprints.archive, archive: true };
-}
 
 function archiveStep(row: Row) {
   return row.emailCount === 1 ? 'Archive the email from this mailbox' :
@@ -128,15 +123,15 @@ function ReadEmail({ row, read, position, restoreScroll }: {
   const [id, setId] = useState(() => messages.find(message => message.id === position.current.emailId)?.id ?? defaultEmail?.id);
   const [initiallyOpen] = useState(() => position.current.emailOpen);
   const [detail, setDetail] = useState<Email>();
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<ReturnType<typeof readFailure>>();
   const attempt = useRef(0);
   const selected = messages.find(row => row.id === id);
   const load = (emailId: string) => {
     const token = ++attempt.current;
     setDetail(undefined);
-    setFailed(false);
+    setFailed(undefined);
     void read(emailId).then(value => { if (token === attempt.current) setDetail(value); },
-      () => { if (token === attempt.current) setFailed(true); });
+      error => { if (token === attempt.current) setFailed(readFailure(error)); });
   };
   useLayoutEffect(() => {
     if (detail || failed) restoreScroll();
@@ -166,9 +161,9 @@ function ReadEmail({ row, read, position, restoreScroll }: {
           <bdi>{detail?.sender ?? row.mail?.sender}</bdi>}
         <ReceivedDate value={selected.receivedAt} full />
       </div>
-      {failed ? <><p role="status">The verified email text is unavailable.</p>
+      {failed ? <><p role="status">{failed.message}</p>
         {selected.id === defaultEmail?.id && row.card?.excerpt && <blockquote>{row.card.excerpt}</blockquote>}
-        <button type="button" className="deck-secondary" onClick={() => load(selected.id)}>Retry</button></> :
+        {failed.retry && <button type="button" className="deck-secondary" onClick={() => load(selected.id)}>Retry</button>}</> :
         detail ? <>
           {detail.text ? <div className="deck-email-body">{detail.text}</div> : <p>Fastmail did not provide a readable body.</p>}
           {detail.partial && <p className="deck-muted">Fastmail provided an excerpt.</p>}
@@ -181,8 +176,8 @@ function ReadEmail({ row, read, position, restoreScroll }: {
   </details>;
 }
 
-export function ReviewDialog({ row, stage, busy, approved, entering, resume, error, close, approve, revise, refresh, open, read, dialog }: {
-  row: Row; stage: string; busy: boolean; approved: boolean; entering: boolean; resume?: ReviewPosition; error: string;
+export function ReviewDialog({ row, stage, busy, checking = false, approved, entering, resume, error, close, approve, revise, refresh, open, read, dialog }: {
+  row: Row; stage: string; busy: boolean; checking?: boolean; approved: boolean; entering: boolean; resume?: ReviewPosition; error: string;
   close: () => void; approve: (fingerprint: string, archive: boolean) => void; refresh: () => void;
   revise: (fingerprint: string, change: PlanChange) => Promise<boolean>;
   open: (position: ReviewPosition) => void;
@@ -209,6 +204,7 @@ export function ReviewDialog({ row, stage, busy, approved, entering, resume, err
   }, []);
   const { card } = row;
   const approval = approvalFor(row);
+  const notices = reviewNotices(row);
   const plan = card?.plan.state === 'available' ? card.plan : undefined;
   const stale = Boolean(draft && plan?.fingerprints.archive !== draft.fingerprint);
   const refreshing = row.refresh?.status === 'working';
@@ -286,7 +282,8 @@ export function ReviewDialog({ row, stage, busy, approved, entering, resume, err
         </div>
       </header>
       <div className="deck-modal-content">
-        {row.notice && <p className="deck-notice" role="status">{row.notice}</p>}
+        {notices.map((notice, index) => <p key={index} className="deck-notice" role="status">{notice}</p>)}
+        {checking && <p className="deck-muted" role="status">Checking for changes in Fastmail…</p>}
         {row.refresh?.status === 'failed' && <p className="deck-error" role="alert">{row.refresh.message}</p>}
         {error && <p className="deck-error" role="alert">{error}</p>}
         {card && <>
@@ -326,7 +323,7 @@ export function ReviewDialog({ row, stage, busy, approved, entering, resume, err
           </section> :
             <p className="deck-error" role="status">Plan unavailable. Check Checklist in the BB conversation.</p>}
         </>}
-        {!card && <p role="status">This plan is being updated. Review it again when it is ready.</p>}
+        {!card && !notices.length && <p role="status">This plan is being updated. Review it again when it is ready.</p>}
         {draft && stale && <div className="deck-checklist">
           <p role="alert">The plan changed. Copy your unsaved text before discarding this edit.</p>
           <StepEditor draft={draft} busy={busy} stale change={() => {}} finish={(_, keyboard) => void finishEdit(false, keyboard)} />
@@ -342,9 +339,10 @@ export function ReviewDialog({ row, stage, busy, approved, entering, resume, err
       {card && <button type="button" aria-disabled={busy || refreshing || Boolean(draft)}
         onClick={() => { if (!busy && !refreshing && !draft) refresh(); }}>{refreshing ? 'Refreshing context…' : 'Refresh context'}</button>}
       <div className="deck-controls deck-decision-actions">
-        <button type="button" aria-disabled={busy || Boolean(draft)} onClick={() => { if (!busy && !draft) close(); }}>Review later</button>
-        <button type="button" className="deck-primary" aria-disabled={busy || Boolean(draft) || !approval}
-          onClick={() => { if (!busy && !draft && approval) approve(approval.fingerprint, approval.archive); }}>{approved ? 'Approved' : 'Approve plan'}</button>
+        <button type="button" aria-disabled={busy || Boolean(draft)} onClick={() => { if (!busy && !draft) close(); }}>{card ? 'Review later' : 'Close'}</button>
+        {/* A Topic that changed, moved or is being prepared again offers no Approval until its new plan is ready. */}
+        {(card || approved) && <button type="button" className="deck-primary" aria-disabled={busy || Boolean(draft) || !approval}
+          onClick={() => { if (!busy && !draft && approval) approve(approval.fingerprint, approval.archive); }}>{approved ? 'Approved' : 'Approve plan'}</button>}
       </div>
       <span className="deck-sr-only" role="status">{approved || entering ? 'Plan approved.' : ''}</span>
     </footer>

@@ -79,12 +79,16 @@ export function reviewMail(mail: Call) {
     return { identity: metadata.identity, mail: card.data };
   }
 
+  /**
+   * Read a card's exact email. Pass conversationVersion: false only after verifying that every message added to
+   * the conversation is the owner's own reply or draft.
+   */
   async function readDetail(accountId: string, { emailId, conversationId }: { emailId: string; conversationId: string },
-    expected: z.infer<typeof source>): Promise<z.output<typeof emailDetail>> {
+    expected: z.infer<typeof source>, { conversationVersion = true } = {}): Promise<z.output<typeof emailDetail>> {
     const detail = await reviewCheck('body_evidence', () => mail('inboxZeroEvidence',
       { accountId, emailId, standing: true, reportEmpty: true }, detailEvidence), emailId);
     if (detail.accountId !== accountId || detail.emailId !== emailId || detail.identity !== expected.identity ||
-        detail.version !== expected.version || !isDeepStrictEqual(detail.mailboxIds, expected.mailboxIds))
+        conversationVersion && detail.version !== expected.version || !isDeepStrictEqual(detail.mailboxIds, expected.mailboxIds))
       throw new ReviewCheckError('body_evidence', 'selected_evidence_changed', emailId);
     const message = detail.messages.find(row => row.id === emailId);
     const fallback = message ? undefined : await readOriginal({ accountId, mailboxId: '', anchorId: emailId, emailIds: [emailId], conversationId });

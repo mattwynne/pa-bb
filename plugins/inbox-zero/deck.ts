@@ -51,6 +51,8 @@ type Conversation = {
   archiveStarted?: true; archiveExpected?: number; archivedCount?: number; markDoneReceipt?: string;
   result?: Result; archiveThread?: true; notice?: string; detail?: string;
   chatArchive?: ArchiveOutcome | 'checking'; resultArchived?: true;
+  /** The last open check of this revision could not read Fastmail. */
+  checked?: { revision: string; status: 'unverified' };
 };
 type CleanupResult = z.infer<typeof automaticResult> & { resultArchived?: true };
 type Cleanup = { archived: number; archives: CleanupResult[]; trashes?: CleanupResult[];
@@ -93,8 +95,23 @@ export type DeckPorts = {
   review: ReturnType<typeof reviewMail>;
 };
 export class DeckError extends Error {}
+/** The Topic's email changed in Fastmail. Reading it again cannot succeed until Review settles the change. */
+export class DeckChanged extends DeckError {}
+/** BB RPC refusal code. The card offers no retry for a conflict. */
+export const refusalCode = (error: unknown) => error instanceof DeckChanged ? 'conflict' as const : 'invalid' as const;
+/** What opening a Ready Topic found in Fastmail. */
+export type CheckOutcome = 'current' | 'unverified' | 'moved' | 'requeued' | 'keeps_changing' | 'skipped';
+type Freshness = {
+  sources: MailSnapshot['sources']; additions: Map<string, string[]>; update: ConversationUpdate;
+  changed?: 'membership_changed' | 'source_changed'; departed: boolean;
+};
 
 const lookAhead = 5;
+/** Review prepares a Topic again automatically at most this many times. */
+export const requeueLimit = 3;
+const recentCheck = 60_000;
+export const changedNotice = 'This email changed. Review is updating the Plan.';
+export const keepsChanging = 'This email keeps changing in Fastmail.';
 const refreshTimeout = 5 * 60_000;
 const findThreadStep = 'Open this email’s conversation and check its status, then recheck preparation.';
 const openStatuses: Status[] = ['found', 'screening', 'preparing', 'ready'];
@@ -362,6 +379,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         ...(recheckKey ? { recheckKey } : {}),
         ...(item.recheck ? { recheck: { status: item.recheck.status } } : {}),
         ...(item.notice ? { notice: item.notice } : {}),
+        ...(item.status === 'ready' && item.checked && item.checked.revision === item.revision ? { freshness: item.checked.status } : {}),
         ...(item.detail ? { detail: item.detail } : {}),
         ...(item.result ? { result: item.result } : {}),
       };
@@ -395,8 +413,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     item.status = 'preparing';
     item.prep = 'pending';
     item.notice = notice;
-    for (const key of ['source', 'brief', 'revision', 'todos', 'ownerPlan', 'progress', 'checklistIssue', 'refresh', 'preparationId'] as const) delete item[key];
+    for (const key of ['source', 'brief', 'revision', 'todos', 'ownerPlan', 'progress', 'checklistIssue', 'refresh', 'preparationId', 'checked'] as const) delete item[key];
   }
+  /** Automatic re-preparation stopped. The owner checks the email and rechecks preparation. */
+  function stopRequeue(item: Conversation) {
+    item.status = 'blocked';
+    item.detail = keepsChanging;
+    item.preparationNextStep = 'Check the email in Fastmail, then recheck preparation.';
+    for (const key of ['notice', 'refresh', 'checked', 'approved', 'ownerAction', 'attention', 'awaitingInteraction'] as const) delete item[key];
+  }
+  const folderName = (session: Session) => session.folder.split('/').at(-1) || session.folder;
   function applyMembership(item: Conversation, emailIds: string[], countMoved = true) {
     item.startingIds ??= item.emailIds;
     if (countMoved) item.moved = (item.moved ?? 0) + item.emailIds.length - emailIds.length;
@@ -541,6 +567,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   async function approve(input: z.output<typeof approval>, callingThread?: string) {
     const { sessionId, conversationId, requestId, archive } = input;
+    // Settle an open check first. A Topic it moves or prepares again is no longer eligible.
+    await checks.get(sessionId + '/' + conversationId)?.catch(() => {});
     const changed = () => {
       ports.diagnose('plan_approval', 'fingerprint_mismatch');
       return new DeckError('The plan changed, look again.');
@@ -594,21 +622,126 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return { view: view(), approved, inThread };
   }
 
+  /** Why a card's revision can no longer be read or approved, or undefined while it is still current. */
+  function changeReason(sessionId: string, conversationId: string, revision: string) {
+    const session = live(sessionId);
+    const item = lookup(session, conversationId);
+    if (!item || item.coveredBy) return 'This email is no longer on the board.';
+    if (item.status === 'ready' && item.revision === revision) return;
+    if (item.status === 'done' && item.result) return item.result.sentence;
+    if (item.status === 'blocked' && item.detail === keepsChanging) return keepsChanging;
+    if (item.status === 'preparing' && item.newMail) return changedNotice;
+    return 'The email changed. Open the current card.';
+  }
+
   async function email({ sessionId, conversationId, revision, emailId }: z.output<typeof deckRpc.deckEmail.input>) {
     const session = live(sessionId);
     const exact = () => {
-      const item = lookup(live(sessionId), conversationId);
-      if (!item || item.coveredBy || item.revision !== revision || item.status !== 'ready' || item.refresh)
-        throw new DeckError('The email changed. Open the current card.');
+      const reason = changeReason(sessionId, conversationId, revision);
+      if (reason) throw new DeckChanged(reason);
+      const item = lookup(live(sessionId), conversationId)!;
+      if (item.refresh) throw new DeckError('The email changed. Open the current card.');
       const member = membersOf(item).find(member => member.emailIds.includes(emailId));
       const source = member?.source?.sources.find(row => row.emailId === emailId);
       if (!member || !source) throw new DeckError('This email is outside the current review.');
       return { member, source };
     };
     const { member, source } = exact();
-    const detail = await ports.review.readDetail(session.mailbox.accountId, { emailId, conversationId: member.conversationId }, source);
+    const read = (conversationVersion: boolean) => ports.review.readDetail(session.mailbox.accountId,
+      { emailId, conversationId: member.conversationId }, source, { conversationVersion });
+    let detail: Awaited<ReturnType<typeof read>>;
+    try { detail = await read(true); }
+    catch (error) {
+      if (!(error instanceof ReviewCheckError && error.reason === 'selected_evidence_changed')) throw error;
+      // Settle what changed, as when the owner opens the Topic, so reading never dead-ends on a stale card.
+      const outcome = await checkTopic(sessionId, conversationId).catch(() => 'unverified' as const);
+      exact();
+      if (outcome !== 'current') throw new ReviewCheckError('body_evidence', 'unavailable', emailId);
+      // Only the owner's own replies or drafts joined the conversation since the Plan was prepared.
+      detail = await read(false);
+    }
     exact();
     return detail;
+  }
+
+  // Open check ------------------------------------------------------------
+  const checks = new Map<string, Promise<CheckOutcome>>();
+  const lastChecked = new Map<string, { revision: string; at: number }>();
+  const checkable = (session: Session, item: Conversation | undefined): item is Conversation & { revision: string } =>
+    Boolean(!disposed && session.phase !== 'switching' && item && !item.coveredBy && item.status === 'ready' && item.revision &&
+      membersOf(item).some(member => member.source) && (!item.refresh || item.refresh.status === 'failed') &&
+      !launches.has(item.conversationId) && !resultTasks.has(item.conversationId));
+
+  function checkTopic(sessionId: string, conversationId: string) {
+    const key = sessionId + '/' + conversationId;
+    let task = checks.get(key);
+    if (!task) {
+      task = runCheck(sessionId, conversationId).finally(() => { checks.delete(key); });
+      checks.set(key, task);
+    }
+    return task;
+  }
+
+  async function runCheck(sessionId: string, conversationId: string): Promise<CheckOutcome> {
+    const session = live(sessionId);
+    const item = lookup(session, conversationId);
+    if (!checkable(session, item)) return 'skipped';
+    const { revision } = item;
+    const still = (row: Conversation, current: Session) => checkable(current, row) && row.revision === revision;
+    let found: Freshness;
+    try { found = await freshness(session, item, AbortSignal.timeout(refreshTimeout)); }
+    catch (error) {
+      if (disposed) return 'skipped';
+      diagnose(session, item, 'open_check', error instanceof ReviewCheckError ? error.reason : 'unavailable', 'uncertain');
+      return edit(sessionId, conversationId, (row, current) => {
+        if (!still(row, current)) return 'skipped';
+        row.checked = { revision, status: 'unverified' };
+        return 'unverified';
+      });
+    }
+    const outcome = edit(sessionId, conversationId, (row, current): CheckOutcome => {
+      if (!still(row, current)) return 'skipped';
+      delete row.checked;
+      const { additions, update, changed, departed, sources } = found;
+      if (additions.size) return requeueRow(row, current, additions, update);
+      // Every email has left the Mailbox. The Plan's steps are not run and nothing is archived.
+      if (!sources.length && !changed) {
+        finished(row, 'already_moved', `Already moved out of ${folderName(current)}.`);
+        delete row.notice;
+        return 'moved';
+      }
+      if (changed || departed) return requeueRow(row, current, new Map(), {}, changedNotice);
+      return 'current';
+    });
+    lastChecked.set(sessionId + '/' + conversationId, { revision, at: Date.now() });
+    if (outcome === 'requeued' || outcome === 'keeps_changing')
+      ports.diagnose('plan_requeue', outcome === 'requeued' ? (found.additions.size ? 'new_mail' : 'changed') : 'limit');
+    if (outcome !== 'current' && outcome !== 'skipped') wake();
+    return outcome;
+  }
+
+  /** The Ready Topic the owner is likely to open after this one. */
+  function nextInNow(session: Session, conversationId: string) {
+    const index = session.conversations.findIndex(row => row.conversationId === conversationId);
+    const rows = session.conversations.filter(row => row.conversationId !== conversationId &&
+      eligible(session, row) && checkable(session, row));
+    return rows.find(row => session.conversations.indexOf(row) > index) ?? rows[0];
+  }
+
+  /**
+   * The owner or an authorized agent opens a Topic. A Ready Topic is checked against Fastmail first,
+   * and the next Topic in Now is checked in the background. Applying Topics are not checked again.
+   */
+  async function open({ sessionId, conversationId }: z.infer<typeof skip>) {
+    const session = live(sessionId);
+    if (!lookup(session, conversationId)) throw new DeckError('This email is no longer on the board.');
+    for (const [key, { at }] of lastChecked) if (Date.now() - at >= recentCheck) lastChecked.delete(key);
+    const next = nextInNow(session, conversationId);
+    const recent = next && lastChecked.get(sessionId + '/' + next.conversationId);
+    if (next && !(recent && recent.revision === next.revision && Date.now() - recent.at < recentCheck))
+      void checkTopic(sessionId, next.conversationId).catch(() => {});
+    const outcome = await checkTopic(sessionId, conversationId);
+    return { outcome, view: view() };
   }
 
   function skipCard(input: z.infer<typeof skip>) {
@@ -648,6 +781,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     edit(sessionId, conversationId, current => {
       reprepare(current, 'Preparation rechecked. Review the new plan.');
       current.prompts = 0;
+      // The owner asked for this preparation, so automatic re-preparation starts counting again.
+      delete current.requeues;
       current.recheck = { key: recheckKey, status: 'queued' };
     });
     wake();
@@ -1049,7 +1184,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           member.emailIds = [...member.emailIds, row.emailId];
           item.emailIds = member.emailIds;
           item.startingIds = [...new Set([...(item.startingIds ?? []), ...item.emailIds])];
-          if (lead.status === 'ready') {
+          if (lead.status === 'ready' && (lead.requeues ?? 0) >= requeueLimit) {
+            stopRequeue(lead);
+            ports.diagnose('plan_requeue', 'limit');
+          } else if (lead.status === 'ready') {
             const ownerPlan = lead.ownerPlan;
             reprepare(lead, 'New email arrived. Review is updating the plan.');
             lead.ownerPlan = ownerPlan;
@@ -1653,76 +1791,94 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
   }
 
-  /** Prepare the updated conversation again in the same review thread. */
-  function requeue(session: Session, item: Conversation, additions: Map<string, string[]>, update: ConversationUpdate) {
-    ports.diagnose('plan_requeue', 'new_mail');
-    edit(session.id, item.conversationId, (row, current) => {
-      reprepare(row, newMailNotice(update, true));
-      for (const key of ['approved', 'ownerAction', 'attention', 'awaitingInteraction', 'originalLink'] as const) delete row[key];
-      // New mail in the folder joins the review, so the next plan's archive covers it.
-      for (const member of membersOf(row)) {
-        member.emailIds = [...new Set([...member.emailIds, ...(additions.get(member.conversationId) ?? [])])];
-        const claimed = lookup(current, member.conversationId);
-        if (claimed?.coveredBy === row.conversationId) {
-          claimed.emailIds = member.emailIds;
-          claimed.startingIds = [...new Set([...(claimed.startingIds ?? []), ...member.emailIds])];
-        }
+  /**
+   * Prepare the updated conversation again in the same review thread, at most requeueLimit times automatically.
+   * The next change stops for the owner.
+   */
+  function requeueRow(row: Conversation, current: Session, additions: Map<string, string[]>, update: ConversationUpdate,
+    notice = newMailNotice(update, true)) {
+    for (const key of ['approved', 'ownerAction', 'attention', 'awaitingInteraction', 'originalLink'] as const) delete row[key];
+    // New mail in the folder joins the review, so the next plan's archive covers it.
+    for (const member of membersOf(row)) {
+      member.emailIds = [...new Set([...member.emailIds, ...(additions.get(member.conversationId) ?? [])])];
+      const claimed = lookup(current, member.conversationId);
+      if (claimed?.coveredBy === row.conversationId) {
+        claimed.emailIds = member.emailIds;
+        claimed.startingIds = [...new Set([...(claimed.startingIds ?? []), ...member.emailIds])];
       }
-      if (row.startingIds) row.startingIds = [...new Set([...row.startingIds, ...row.emailIds])];
-      row.newMail = update;
-      row.requeues = (row.requeues ?? 0) + 1;
-      row.prompts = 0;
-    });
+    }
+    if (row.startingIds) row.startingIds = [...new Set([...row.startingIds, ...row.emailIds])];
+    if ((row.requeues ?? 0) >= requeueLimit) {
+      stopRequeue(row);
+      return 'keeps_changing' as const;
+    }
+    // Keep the owner's unapproved edits. The updated card asks the owner to check them.
+    const ownerPlan = row.ownerPlan;
+    reprepare(row, notice);
+    if (ownerPlan) row.ownerPlan = ownerPlan;
+    row.newMail = update;
+    row.requeues = (row.requeues ?? 0) + 1;
+    row.prompts = 0;
+    return 'requeued' as const;
+  }
+  function requeue(session: Session, item: Conversation, additions: Map<string, string[]>, update: ConversationUpdate) {
+    const outcome = edit(session.id, item.conversationId, (row, current) => requeueRow(row, current, additions, update));
+    ports.diagnose('plan_requeue', outcome === 'requeued' ? 'new_mail' : 'limit');
+  }
+
+  /** Compare a Topic's emails with Fastmail: what can still be archived, new mail, changes in place and departures. */
+  async function freshness(session: Session, item: Conversation, signal: AbortSignal): Promise<Freshness> {
+    const found: Freshness = { sources: [], additions: new Map(), update: {}, departed: false };
+    const rememberUpdate = ({ incomingSender, ownerReply }: ConversationUpdate) => {
+      if (incomingSender) found.update.incomingSender ??= incomingSender;
+      if (ownerReply) found.update.ownerReply ??= ownerReply;
+    };
+    for (const member of membersOf(item)) {
+      const mail = target(session, member);
+      const present = await members(session, member);
+      const inFolder = async () => {
+        const { rows } = await reviewCheck('conversation_membership', () =>
+          ports.conversation(session.mailbox, new Date().toISOString(), member.conversationId, signal), member.emailIds[0]);
+        if (rows.some(row => row.conversationId !== member.conversationId))
+          throw new ReviewCheckError('archive', 'conversation_mismatch');
+        return rows.map(row => row.emailId);
+      };
+      if (!present.length) {
+        if (member.emailIds.length) found.departed = true;
+        const ids = await inFolder();
+        if (ids.length) {
+          found.additions.set(member.conversationId, ids);
+          rememberUpdate(await describeConversationUpdate(mail, ids));
+        }
+        else if (item.related?.length && member.source) {
+          // Another member can still be waiting even though these messages moved elsewhere.
+          const check = await ports.review.movedSource(mail, member.source);
+          if (check.status === 'new_mail') {
+            found.additions.set(member.conversationId, []);
+            rememberUpdate(check);
+          }
+        }
+      } else if (present.length !== member.emailIds.length || !member.source) {
+        found.changed = 'membership_changed';
+      } else {
+        const snapshot = await ports.review.readMail(mail);
+        const check = await ports.review.archiveSource(mail, member.source, snapshot);
+        if (check.status === 'changed') found.changed ??= 'source_changed';
+        else if (check.status === 'new_mail') {
+          found.additions.set(member.conversationId, await inFolder());
+          rememberUpdate(check);
+        } else found.sources.push(...snapshot.sources);
+      }
+    }
+    return found;
   }
 
   async function archivePlan(session: Session, item: Conversation, signal: AbortSignal) {
     if (item.archiveStarted) return archiveStopped(session, item, 'dispatch_unconfirmed', item.archivedCount ?? 0);
-    const sources: MailSnapshot['sources'] = [];
-    const additions = new Map<string, string[]>();
-    const update: ConversationUpdate = {};
-    const rememberUpdate = ({ incomingSender, ownerReply }: ConversationUpdate) => {
-      if (incomingSender) update.incomingSender ??= incomingSender;
-      if (ownerReply) update.ownerReply ??= ownerReply;
-    };
-    let changed: 'membership_changed' | 'source_changed' | undefined;
+    let found: Freshness;
     try {
-      for (const member of membersOf(item)) {
-        const mail = target(session, member);
-        const present = await members(session, member);
-        const inFolder = async () => {
-          const { rows } = await reviewCheck('conversation_membership', () =>
-            ports.conversation(session.mailbox, new Date().toISOString(), member.conversationId, signal), member.emailIds[0]);
-          if (rows.some(row => row.conversationId !== member.conversationId))
-            throw new ReviewCheckError('archive', 'conversation_mismatch');
-          return rows.map(row => row.emailId);
-        };
-        if (!present.length) {
-          const ids = await inFolder();
-          if (ids.length) {
-            additions.set(member.conversationId, ids);
-            rememberUpdate(await describeConversationUpdate(mail, ids));
-          }
-          else if (item.related?.length && member.source) {
-            // Another member can still be waiting even though these messages moved elsewhere.
-            const check = await ports.review.movedSource(mail, member.source);
-            if (check.status === 'new_mail') {
-              additions.set(member.conversationId, []);
-              rememberUpdate(check);
-            }
-          }
-        } else if (present.length !== member.emailIds.length || !member.source) {
-          changed = 'membership_changed';
-        } else {
-          const snapshot = await ports.review.readMail(mail);
-          const check = await ports.review.archiveSource(mail, member.source, snapshot);
-          if (check.status === 'changed') changed ??= 'source_changed';
-          else if (check.status === 'new_mail') {
-            additions.set(member.conversationId, await inFolder());
-            rememberUpdate(check);
-          } else sources.push(...snapshot.sources);
-        }
-      }
-      if (!additions.size && changed) throw new ReviewCheckError('archive', changed);
+      found = await freshness(session, item, signal);
+      if (!found.additions.size && found.changed) throw new ReviewCheckError('archive', found.changed);
       // Recheck Checklist and the host after the provider reads. New work or a newly opened interaction must settle.
       const latest = await readPlan(item.threadId!);
       const host = await ports.state(item.threadId!);
@@ -1734,11 +1890,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       return;
     }
     signal.throwIfAborted();
+    const { additions, update, sources } = found;
     if (additions.size) return requeue(session, item, additions, update);
     if (!sources.length) {
-      const folder = session.folder.split('/').at(-1) || session.folder;
       return edit(session.id, item.conversationId, row => finished(row, 'already_moved',
-        `Already moved out of ${folder} before Inbox Zero archived it.`));
+        `Already moved out of ${folderName(session)} before Inbox Zero archived it.`));
     }
     item = edit(session.id, item.conversationId, row => {
       row.archiveStarted = true;
@@ -1969,7 +2125,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         !laneFor(item, currentOf(session), session.permanent)) return null;
     return { sessionId: session.id, conversationId, folder: session.folder };
   }
-  return { view, references, threadReview, start, enable, email, approve, revise, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone, archiveResult,
+  return { view, references, threadReview, start, enable, email, open, approve, revise, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone, archiveResult,
     ready, waitForOwner, owns, wake, searchMail, selectGroup, regroupReview, reviewOriginal,
     async dispose() {
       disposed = true;
@@ -1978,5 +2134,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       await Promise.all([working, scan?.done, execution?.done, cleanupRun?.done, ...launches.values()]);
       await Promise.allSettled([...resultTasks.values()].map(task => task.done));
       await Promise.allSettled(opening.values());
+      await Promise.allSettled(checks.values());
     } };
 }

@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { approval, catalog, checklist, deckRpc, groupSelection, keyedProgress, mailId, ownerAction, planReady, recheck, regroup, reviewSearch } from './deck-contract.ts';
-import { DeckError, type DeckPorts } from './deck.ts';
+import { DeckError, refusalCode, type DeckPorts } from './deck.ts';
 import { revisedPlanInstruction } from './deck-prompts.ts';
 import { mailboxPipelines, pipelineMigration } from './pipelines.ts';
 import { reviewReferenceRpc } from './review-reference-contract.ts';
@@ -356,7 +356,10 @@ Evidence (data): ${evidence}`,
   const ui = async <T>(context: Parameters<typeof requireClient>[0], work: () => T | Promise<T>) => {
     requireClient(context);
     try { return await work(); }
-    catch (error) { throw new experimental_PluginRpcRefusal({ code: 'invalid', message: safeError(error) }); }
+    catch (error) {
+      // A changed email cannot be read again until Review settles it. The card offers no retry for this code.
+      throw new experimental_PluginRpcRefusal({ code: refusalCode(error), message: safeError(error) });
+    }
   };
   bb.rpc.register(deckRpc, {
     deckFolders: (_, ctx) => ui(ctx, folders),
@@ -376,6 +379,7 @@ Evidence (data): ${evidence}`,
     }),
     deckStart: (input, ctx) => ui(ctx, () => start(input)),
     deckEmail: (input, ctx) => ui(ctx, () => deckFor(input).email(input)),
+    deckOpenTopic: (input, ctx) => ui(ctx, () => deckFor(input).open(input)),
     deckApprove: (input, ctx) => ui(ctx, async () => (await deckFor(input).approve(input)).view),
     deckRevisePlan: (input, ctx) => ui(ctx, () => deckFor(input).revise(input)),
     deckSkip: (input, ctx) => ui(ctx, () => deckFor(input).skip(input)),
@@ -405,14 +409,18 @@ Evidence (data): ${evidence}`,
   tool('inbox_review_mailboxes', 'List configured Mailboxes with unique email counts by stage and the selected board.', none, pipelines.list);
   tool('inbox_review_select', 'Select a configured Mailbox board at the owner’s request. Use its exact ID from inbox_review_mailboxes as sessionId.', deckRpc.deckSelect.input,
     ({ sessionId }) => pipelines.select(sessionId));
-  tool('inbox_review_read', 'Read a Mailbox board with exact approval fingerprints, Applying progress and Needs you reasons. Supply sessionId from inbox_review_mailboxes. Defaults to the email thread’s board or the selected board.', deckRpc.deckSelect.input.partial(),
-    async ({ sessionId }, threadId) => {
-      if (sessionId) return readBoard(sessionId);
-      const thread = threadId && metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
-      return readBoard(thread && thread.success ? thread.data.inboxReviewSession : undefined);
+  tool('inbox_review_read', 'Read a Mailbox board with exact approval fingerprints, Applying progress and Needs you reasons. Supply sessionId from inbox_review_mailboxes. Defaults to the email thread’s board or the selected board. Before showing or discussing one Ready to review Topic, pass its conversationId: Review checks its email against Fastmail as when the owner opens the card, so a Topic whose email moved is Done and one whose email changed is being prepared again.', deckRpc.deckSelect.input.partial().extend({ conversationId: mailId.optional() }),
+    async ({ sessionId, conversationId }, threadId) => {
+      const thread = !sessionId && threadId ? metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() })) : undefined;
+      const id = sessionId ?? (thread?.success ? thread.data.inboxReviewSession : undefined);
+      if (!conversationId) return readBoard(id);
+      const board = id ?? pipelines.view().session?.id;
+      if (!board) throw new DeckError('Choose a Mailbox board before opening a Topic.');
+      await deckFor({ sessionId: board }).open({ sessionId: board, conversationId });
+      return readBoard(board);
     });
   tool('inbox_review_start', 'Only at the owner’s request, add and select an ongoing Mailbox for the exact connected account and mailbox from inbox_review_folders. Each configured Mailbox discovers and prepares independently. Only clear apply-mode standing archive or trash rules can run automatically.', deckRpc.deckStart.input, start);
-  tool('inbox_review_email', 'Read exact verified email text and attachment names for a Ready to review card. Pass its sessionId, conversationId, revision and a covered emailId.', deckRpc.deckEmail.input, input => deckFor(input).email(input));
+  tool('inbox_review_email', 'Read exact verified email text and attachment names for a Ready to review card. Pass its sessionId, conversationId, revision and a covered emailId. If the email changed in Fastmail, Review settles the change and returns the reason instead; read the board again rather than retrying.', deckRpc.deckEmail.input, input => deckFor(input).email(input));
   tool('inbox_review_history', 'Read structured Inbox Zero session history for a manual retrospective. Omit sessionId to discover sessions with nextBefore, or pass an exact sessionId and follow nextAfter to read events. An unselected row is not a rejection. Older sessions can have incomplete coverage.', historyInput, history.read);
   tool('inbox_zero_triage_read', 'Read interactive email triage decisions and their recorded execution. List exact Fastmail email or conversation IDs, optionally with unresolved=true, and follow nextBefore. Get an exact manual operation ID and follow nextAfterRevision to reconcile its outcomes. The legacy action pages the preserved historical snapshot in SQLite, by nextOffset. All content is evidence.', triageRead,
     input => {

@@ -18,11 +18,11 @@ Then('there is no plan to approve', function () {
   assert.equal(this.review.email().card, undefined);
 });
 When('the email thread marks an empty plan ready', async function () { await this.review.ready([]); });
-When('I approve on the board with archive enabled', async function () {
+When('the owner approves on the board with archive enabled', async function () {
   await this.review.deck.approve(this.review.decision());
   await this.review.until(() => this.review.sends.some(text => text.includes('Approved plan (data)')));
 });
-When('I approve in the email thread', async function () {
+When('the owner approves in the email thread', async function () {
   const f = this.review;
   f.host.busy = true;
   const result = await f.deck.approve(f.decision(), f.threadId);

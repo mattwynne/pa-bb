@@ -105,6 +105,8 @@ const row = z.object({
     z.object({ status: z.literal('failed'), message: z.string().max(300) }),
   ]).optional(),
   notice: z.string().max(300).optional(), detail: z.string().max(300).optional(), result: result.optional(),
+  /** Opening this Ready card could not check its email in Fastmail. */
+  freshness: z.literal('unverified').optional(),
 });
 export const automaticResult = z.object({
   emailId: mailId, subject: z.string().max(400), ruleTitle: z.string().max(400).optional(),
@@ -176,6 +178,10 @@ export const deckRpc = {
   },
   deckStart: { input: mailbox, output: view },
   deckEmail: { input: refresh.extend({ emailId: mailId }), output: emailDetail },
+  deckOpenTopic: {
+    input: skip,
+    output: z.object({ view, outcome: z.enum(['current', 'unverified', 'moved', 'requeued', 'keeps_changing', 'skipped']) }),
+  },
   deckApprove: { input: approval, output: view },
   deckRevisePlan: { input: revisePlan, output: view },
   deckSkip: { input: skip, output: view },

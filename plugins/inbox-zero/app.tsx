@@ -6,6 +6,7 @@ import { standingResultSentence, type deckRpc } from './deck-contract.ts';
 import { approvalFor, planPreview, PlanSteps, ReviewDialog, RowArea, RowMetadata, subjectOf,
   type ReviewPosition, type Row } from './review-card.tsx';
 import { MailboxList, stages } from './mailbox-list.tsx';
+import { reviewNotices } from './review-state.ts';
 import { HistoryPanel } from './history-panel.tsx';
 import { ReviewModelSettings } from './review-model-settings.tsx';
 import { Alert } from './components/ui/alert.tsx';
@@ -239,6 +240,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
   const [resume, setResume] = useState<ReviewPosition>();
   const [focusRow, setFocusRow] = useState<string>();
   const [approvedLast, setApprovedLast] = useState(false);
+  const [checking, setChecking] = useState<string>();
   const exitAnimation = useRef<Animation | undefined>(undefined);
   const running = useRef(false);
   const selection = useRef<string | undefined>(pathBoard);
@@ -320,9 +322,9 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
             if (firstRead || pathReview) {
               const pending = readReviewPosition(id);
               const conversationId = pathReview ?? pending?.conversationId;
-              const row = value.session?.conversations.find(row => row.conversationId === conversationId &&
-                (pathReview ? row.lane : row.card));
-              if (row?.card) {
+              const row = value.session?.conversations.find(row => row.conversationId === conversationId && row.lane);
+              // Reopen a card, or the Topic the owner had open if it changed meanwhile and has a reason to show.
+              if (row?.card || row && !pathReview && reviewNotices(row).length) {
                 const position = pending?.conversationId === row.conversationId ? pending :
                   { conversationId: row.conversationId, scrollTop: 0, emailOpen: false };
                 setResume(position);
@@ -350,6 +352,19 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     document.addEventListener('visibilitychange', refresh);
     return () => { mounted = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
   }, [rpc, navigate, screen, pathBoard, pathReview]);
+
+  // Opening a Ready card checks its email against Fastmail, whether opened from the board, a thread or after an approval.
+  const checkId = review?.status === 'ready' ? review.conversationId : undefined;
+  const checkSession = session?.id;
+  useEffect(() => {
+    if (!checkId || !checkSession) return;
+    let mounted = true;
+    setChecking(checkId);
+    rpc.call('deckOpenTopic', { sessionId: checkSession, conversationId: checkId })
+      .then(result => { if (mounted) accept(result.view); }, () => { /* The board's next read shows the card's current state. */ })
+      .finally(() => { if (mounted) setChecking(undefined); });
+    return () => { mounted = false; };
+  }, [rpc, checkId, checkSession]);
 
   function goto(next: typeof screen) {
     setError('');
@@ -513,7 +528,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
       </div>
       {visibleReview && <ReviewDialog key={visibleReview.conversationId} row={visibleReview} resume={resume}
         stage={stages.find(([id]) => id === visibleReview.lane)?.[1] ?? 'Review'}
-        dialog={dialog} busy={request} approved={Boolean(outgoing)} entering={entering} error={error}
+        dialog={dialog} busy={request} checking={checking === visibleReview.conversationId} approved={Boolean(outgoing)} entering={entering} error={error}
         close={() => close()} open={position => openThread(visibleReview, position)}
         approve={(fingerprint, archive) => void approve(visibleReview, fingerprint, archive)}
         revise={async (fingerprint, change) => Boolean(await perform(async () => {
