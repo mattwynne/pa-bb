@@ -45,6 +45,7 @@ Given('the owner has replied to Dana from the owner\'s Fastmail account', functi
     mailboxes: ['sent'], own: true });
 });
 When('Dana\'s next reply to the venue email arrives in Screener', function () {
+  this.promptsBefore = venuePrompts(this.topic).length;
   this.topic.world.add({ id: 'Mreply4', thread: venue, subject: 'Re: Spring workshop venue', from: people.dana });
 });
 Given('Fastmail can\'t be reached', function () { this.topic.world.unreachable(); });
@@ -75,10 +76,10 @@ Given('the venue Plan says {string}', async function (step) {
   f.threads.get(f.threadOf(venue)).todos = [{ content: step, status: 'pending' }];
   await f.until(() => f.row(venue).card?.plan.todos?.[0]?.content === step, 'the revised Plan');
 });
-Given('the venue Topic has been prepared again automatically {int} times', function (times) {
+Given('the venue Topic has been prepared again for changed emails {int} times', function (times) {
   const { store } = this.topic;
   const state = store.read();
-  state.session.conversations.find(row => row.conversationId === venue).requeues = times;
+  Object.assign(state.session.conversations.find(row => row.conversationId === venue), { requeues: times, changes: times });
   state.revision++;
   store.save(state);
 });
@@ -163,11 +164,12 @@ Then('the venue review is not linked to the Events Area', function () {
 });
 Then('the venue Topic is prepared again', async function () {
   const f = this.topic;
-  assert.equal(this.opened.outcome, 'requeued');
+  if (this.opened) assert.equal(this.opened.outcome, 'requeued');
+  else await f.until(() => f.row(venue).status === 'preparing', 'the venue Topic back in Preparing');
   const row = f.row(venue);
   assert.equal(row.status, 'preparing');
   assert.equal(row.lane, 'preparing');
-  assert.match(row.notice, /^(This email changed\. Review is updating the Plan\.|New email from Dana Example\.)$/);
+  assert.match(row.notice, /^(This email changed\. Review is updating the Plan\.|New email from Dana Example\.|New email arrived\. Review is updating the plan\.)$/);
   assert.equal(approvalFor(row), undefined);
   await f.until(() => venuePrompts(f).length > this.promptsBefore, 'a new preparation request in the same thread');
   assert.equal(f.row(venue).threadId, f.threadOf(venue));

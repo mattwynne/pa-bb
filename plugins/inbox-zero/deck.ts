@@ -42,6 +42,8 @@ type Conversation = {
   preparationId?: string; groupChecked?: string; selected?: true;
   /** Prepared again because the conversation gained messages after approval. */
   newMail?: ConversationUpdate; requeues?: number;
+  /** Automatic re-preparations because an email changed in place. Limited to requeueLimit; new mail is not counted. */
+  changes?: number;
   refresh?: ContextRefresh;
   brief?: Pick<PlanReady, 'brief' | 'excerpt' | 'project' | 'area'>; revision?: string;
   ownerPlan?: { revision: string; todos: Todo[]; removed?: { index: number; todo: Todo } };
@@ -710,7 +712,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         delete row.notice;
         return 'moved';
       }
-      if (changed || departed) return requeueRow(row, current, new Map(), {}, changedNotice);
+      if (changed || departed) return requeueRow(row, current, new Map(), {}, true);
       return 'current';
     });
     lastChecked.set(sessionId + '/' + conversationId, { revision, at: Date.now() });
@@ -783,6 +785,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       current.prompts = 0;
       // The owner asked for this preparation, so automatic re-preparation starts counting again.
       delete current.requeues;
+      delete current.changes;
       current.recheck = { key: recheckKey, status: 'queued' };
     });
     wake();
@@ -1184,10 +1187,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           member.emailIds = [...member.emailIds, row.emailId];
           item.emailIds = member.emailIds;
           item.startingIds = [...new Set([...(item.startingIds ?? []), ...item.emailIds])];
-          if (lead.status === 'ready' && (lead.requeues ?? 0) >= requeueLimit) {
-            stopRequeue(lead);
-            ports.diagnose('plan_requeue', 'limit');
-          } else if (lead.status === 'ready') {
+          if (lead.status === 'ready') {
             const ownerPlan = lead.ownerPlan;
             reprepare(lead, 'New email arrived. Review is updating the plan.');
             lead.ownerPlan = ownerPlan;
@@ -1792,11 +1792,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
 
   /**
-   * Prepare the updated conversation again in the same review thread, at most requeueLimit times automatically.
-   * The next change stops for the owner.
+   * Prepare the updated conversation again in the same review thread.
+   * New mail always does. A changed email does at most requeueLimit times automatically; the next change stops for the owner.
    */
   function requeueRow(row: Conversation, current: Session, additions: Map<string, string[]>, update: ConversationUpdate,
-    notice = newMailNotice(update, true)) {
+    changed = false) {
     for (const key of ['approved', 'ownerAction', 'attention', 'awaitingInteraction', 'originalLink'] as const) delete row[key];
     // New mail in the folder joins the review, so the next plan's archive covers it.
     for (const member of membersOf(row)) {
@@ -1808,22 +1808,23 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       }
     }
     if (row.startingIds) row.startingIds = [...new Set([...row.startingIds, ...row.emailIds])];
-    if ((row.requeues ?? 0) >= requeueLimit) {
+    if (changed && (row.changes ?? 0) >= requeueLimit) {
       stopRequeue(row);
       return 'keeps_changing' as const;
     }
     // Keep the owner's unapproved edits. The updated card asks the owner to check them.
     const ownerPlan = row.ownerPlan;
-    reprepare(row, notice);
+    reprepare(row, changed ? changedNotice : newMailNotice(update, true));
     if (ownerPlan) row.ownerPlan = ownerPlan;
     row.newMail = update;
     row.requeues = (row.requeues ?? 0) + 1;
+    if (changed) row.changes = (row.changes ?? 0) + 1;
     row.prompts = 0;
     return 'requeued' as const;
   }
   function requeue(session: Session, item: Conversation, additions: Map<string, string[]>, update: ConversationUpdate) {
-    const outcome = edit(session.id, item.conversationId, (row, current) => requeueRow(row, current, additions, update));
-    ports.diagnose('plan_requeue', outcome === 'requeued' ? 'new_mail' : 'limit');
+    edit(session.id, item.conversationId, (row, current) => requeueRow(row, current, additions, update));
+    ports.diagnose('plan_requeue', 'new_mail');
   }
 
   /** Compare a Topic's emails with Fastmail: what can still be archived, new mail, changes in place and departures. */

@@ -90,7 +90,8 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
         add('plan_changed', { approved: item.approved.steps, current: steps });
       if (item.approved && !isDeepStrictEqual(item.progress, old?.progress))
         add('plan_progress', { done: item.progress?.done, total: item.progress?.total, state: item.checklistIssue ?? 'available' });
-      if ((item.requeues ?? 0) > (old?.requeues ?? 0)) add('plan_requeued', { reason: 'new_mail' });
+      if ((item.requeues ?? 0) > (old?.requeues ?? 0))
+        add('plan_requeued', { reason: (item.changes ?? 0) > (old?.changes ?? 0) ? 'changed' : 'new_mail' });
       if (item.attention && !isDeepStrictEqual(item.attention, old?.attention)) add('plan_needs_you');
       if (item.status === 'blocked' && old?.status !== 'blocked') add('preparation_needs_you');
       if (item.result?.archiveState && item.result.archiveState !== old?.result?.archiveState)

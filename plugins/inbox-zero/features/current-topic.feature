@@ -78,21 +78,19 @@ Feature: Inbox Zero keeps an opened Topic current
       When the owner opens the venue Topic
       Then the venue Plan is shown without a notice
 
-  Rule: A Topic is prepared again automatically at most 3 times
+  Rule: A Topic is prepared again automatically for changed emails at most 3 times
 
     Scenario: A Fastmail rule keeps relabelling the venue email
-      Given the venue Topic has been prepared again automatically 3 times
+      Given the venue Topic has been prepared again for changed emails 3 times
       And a Fastmail rule has added the Archive label to the venue email
       When the owner opens the venue Topic
       Then the venue Topic needs the owner
       And the owner is told the venue email keeps changing
 
-    # Assumed in discovery: new mail in the Mailbox counts towards the limit.
-    Scenario: Dana sends a fourth follow-up to Screener
-      Given the venue Topic has been prepared again automatically 3 times
+    Scenario: Dana's next reply still updates the Plan
+      Given the venue Topic has been prepared again for changed emails 3 times
       When Dana's next reply to the venue email arrives in Screener
-      Then the venue Topic needs the owner
-      And the owner is told the venue email keeps changing
+      Then the venue Topic is prepared again
 
   Rule: The owner never acts on a Topic that has changed
 
