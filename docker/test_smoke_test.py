@@ -37,8 +37,8 @@ class FakeDocker:
         self.plugins = [{'id': key, 'source': value, 'enabled': True}
                         for key, value in self.expected.items()]
         self.gtk_failure = False
-        self.search = {'version': 1, 'available': True, 'matches': 2}
-        self.search_failure = False
+        self.ripgrep = 'ripgrep 14.1.0\n'
+        self.ripgrep_failure = False
         self.email = {'version': 1, 'available': True, 'messages': 1, 'isolated': True, 'read': True}
         self.email_failure = False
         self.desktop = "# pass 1\n# skipped 0\n"
@@ -102,10 +102,12 @@ class FakeDocker:
                 if self.email_failure:
                     return self.fail(True, command)
                 output = json.dumps(self.email)
-            else:
-                if self.search_failure:
+            elif args[3:] == ['rg', '--no-config', '--version']:
+                if self.ripgrep_failure:
                     return self.fail(True, command)
-                output = json.dumps(self.search)
+                output = self.ripgrep
+            else:
+                raise AssertionError(f'Unexpected Docker command: {args}')
         else:
             raise AssertionError(f'Unexpected Docker command: {args}')
         if key in self.after_write:
@@ -161,22 +163,16 @@ class SmokeTestTests(unittest.TestCase):
         self.docker.desktop = '# pass 0\n# skipped 1\n'
         self.assert_failure('Managed Desktop vault operations')
 
-    def test_note_search_capability_and_real_matches_are_required(self):
-        variants = [None, 'PRIVATE_OUTPUT SECRET_TOKEN',
-                    {'version': 1, 'available': False, 'reason': 'unsupported_version'},
-                    {'version': 1, 'available': True, 'matches': 0},
-                    {'version': 1, 'available': True, 'matches': 1},
-                    {'version': 1, 'available': 1, 'matches': 2},
-                    {'version': 2, 'available': True, 'matches': 2}]
-        for result in variants:
+    def test_supported_ripgrep_is_required(self):
+        for result in ['', 'PRIVATE_OUTPUT SECRET_TOKEN', 'ripgrep 13.0.0\n']:
             with self.subTest(result=result):
-                self.docker.search = result
-                self.assert_failure('Note-search capability')
+                self.docker.ripgrep = result
+                self.assert_failure('Ripgrep 14 or newer was not confirmed')
                 self.assertEqual(self.docker.resources, {})
 
-    def test_search_command_failure_is_safe_and_cleans_up(self):
-        self.docker.search_failure = True
-        self.assert_failure('Note-search capability')
+    def test_ripgrep_command_failure_is_safe_and_cleans_up(self):
+        self.docker.ripgrep_failure = True
+        self.assert_failure('Ripgrep could not run in the image')
         self.assert_cleaned()
 
     def test_gtk_loader_failure_is_safe_and_cleans_up(self):
@@ -184,12 +180,13 @@ class SmokeTestTests(unittest.TestCase):
         self.assert_failure('GTK 3 shared library could not be loaded')
         self.assert_cleaned()
 
-    def test_success_executes_plugin_search_with_its_typescript_loader(self):
+    def test_success_runs_native_obsidian_tools_against_the_disposable_vault(self):
         self.assertEqual(self.smoke.run(), 2)
-        search = next(c for c in self.docker.commands if c[:2] == ['container', 'exec']
-                      and '--import' in c)
-        self.assertIn('/opt/pa-bb/plugins/icloud/node_modules/tsx/dist/loader.mjs', search)
-        self.assertIn('--input-type=module', search)
+        desktop = next(c for c in self.docker.commands if c[-1] == 'test/desktop-links.test.ts')
+        self.assertEqual(desktop[2:7], ['--env', 'PA_OBSIDIAN_TEST_MANAGED=1',
+                         '--workdir', '/opt/pa-bb/plugins/obsidian', self.smoke.container])
+        self.assertEqual(desktop[7:], ['node', '--import', 'tsx', '--test', '--test-reporter=tap',
+                         '--test-name-pattern=normal tools use native Desktop', 'test/desktop-links.test.ts'])
         self.assert_cleaned()
 
     def test_email_archive_read_import_and_isolation_are_required(self):

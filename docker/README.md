@@ -46,12 +46,12 @@ same local image that passed the smoke test:
 These are development builds, not versioned releases. Tag pushes do not trigger
 this workflow, and it does not publish `latest`. The smoke test waits for Docker
 health and completed startup registration, then verifies each expected plugin's
-source and enabled state through BB's CLI. It also runs the note-search plugin's
-capability probe and searches generated visible and hidden Markdown files, even
-when a generated `.gitignore` excludes them. A missing match, unsupported ripgrep
-or failed search blocks publication. It checks that the GTK 3 shared library
-loads. A generated vault connection inside the running BB container exercises the
-managed download and native note tools. A separate smoke test runs the plugin’s installer inside the image, then reuses its
+source and enabled state through BB's CLI. It checks that ripgrep 14 or newer
+runs and that the GTK 3 shared library loads. A generated vault connection inside
+the running BB container exercises the managed download and native note tools.
+The Obsidian search tool finds a visible Markdown note listed in `.gitignore`,
+omits a matching note in a dot folder and returns no results for an absent term.
+A separate smoke test runs the plugin’s installer inside the image, then reuses its
 verified bundle from a read-only volume in a fresh, network-isolated container.
 It checks the Chromium sandbox, restricted mode and a real CLI backlink query. The MsgVault check verifies that running
 BB meets the plugin's minimum version, imports the same generated email twice through
@@ -98,8 +98,8 @@ BB is pinned to 0.50.1 and MsgVault to 0.26.0, satisfying the plugin's host requ
 MsgVault's upstream archive, executable and license are checksum-verified.
 Hermes is not bundled. The base image's npm is pinned to a patched release, and
 rclone 1.76.0 and ripgrep 14.1.0 use independently verified archive and binary
-checksums. The upstream static ripgrep binary satisfies note search's 14+ requirement;
-Bookworm's ripgrep 13 package does not.
+checksums. The upstream static ripgrep binary keeps the Docker runtime aligned
+with the ripgrep major version in Ansible provisioning.
 Each PA plugin gets `npm ci` from its lockfile.
 
 Shared runtime prerequisites, application versions and download checksums must

@@ -94,10 +94,12 @@ test('normal tools use native Desktop against a disposable vault', {
 }, async t => {
   const owner = await mkdtemp('/tmp/pa-native-desktop-');
   const root = join(owner, 'vault');
-  await Promise.all(['.obsidian', 'Active', 'Done', 'OldFolder', 'Elsewhere', 'Active/Support/Nested'].map(folder => mkdir(join(root, folder), { recursive: true })));
+  await Promise.all(['.obsidian', '.hidden', 'Active', 'Done', 'OldFolder', 'Elsewhere', 'Active/Support/Nested'].map(folder => mkdir(join(root, folder), { recursive: true })));
   await writeFile(join(root, '.obsidian/app.json'), '{"alwaysUpdateLinks":true}');
+  await writeFile(join(root, '.gitignore'), 'Active/Target.md\n');
   const original = '\r\n# Target\r\n\r\n- [ ] item\r\n';
   await writeFile(join(root, 'Active/Target.md'), original);
+  await writeFile(join(root, '.hidden/Hidden.md'), 'item\n');
   const accentPath = 'Café.md';
   const accentFilename = accentPath.normalize('NFD');
   const accentOriginal = '---\r\nstatus: ready # keep\r\n---\r\n\r\nOriginal café\r\n';
@@ -311,8 +313,15 @@ process.exitCode = result.status ?? 1;
   assert.ok(refreshed.incomplete || !(paths.includes('Active/Support/Visible.md') && paths.includes('Active/Support/Arrived.md')));
   assert.equal((await tool('resolve_link', { path: 'Reference.md', link: '[[Target]]' })).status, 'ambiguous');
   assert.deepEqual((await tool('get_note_metadata', { path: 'Active/Target.md', backlinks: true })).backlinkSources, ['Reference.md']);
-  assert.deepEqual((await tool('search_notes', { text: 'missing-unique-native-search-query' })).results, []);
-  assert.equal((await tool('search_notes', { text: 'item' })).results.find((row: any) => row.path === 'Active/Target.md').lineStart, 4);
+  const matches = await tool('search_notes', { text: 'item' });
+  assert.deepEqual(matches.failures, []);
+  assert.equal(matches.nextCursor, null);
+  assert.deepEqual(matches.results.map(({ path, lineStart }: { path: string; lineStart: number }) => ({ path, lineStart })),
+    [{ path: 'Active/Target.md', lineStart: 4 }], 'Desktop searches visible notes regardless of .gitignore and omits dot folders');
+  const empty = await tool('search_notes', { text: 'missing-unique-native-search-query' });
+  assert.deepEqual(empty.failures, []);
+  assert.equal(empty.nextCursor, null);
+  assert.deepEqual(empty.results, []);
   assert.equal((await tool('list_tasks', { path: 'Active/Target.md' })).results[0].marker, ' ');
   const task = await tool('edit_note', { path: 'Active/Target.md', expectedHash: first.hash, task: { line: 4, marker: 'x' } });
   assert.equal(task.receipt.outcome, 'saved_locally_pending_sync');
