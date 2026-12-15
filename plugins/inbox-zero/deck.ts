@@ -1962,7 +1962,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       item.threadId && !item.coveredBy && laneFor(item, undefined, true) ?
         [{ threadId: item.threadId, project: item.brief?.project, area: item.brief?.area }] : []) ?? [];
   }
-  return { view, references, start, enable, email, approve, revise, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone, archiveResult,
+  function threadReview(conversationId: string, threadId: string) {
+    const { session } = read();
+    const item = session && lookup(session, conversationId);
+    if (!session || !item || item.threadId !== threadId || item.coveredBy ||
+        !laneFor(item, currentOf(session), session.permanent)) return null;
+    return { sessionId: session.id, conversationId, folder: session.folder };
+  }
+  return { view, references, threadReview, start, enable, email, approve, revise, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone, archiveResult,
     ready, waitForOwner, owns, wake, searchMail, selectGroup, regroupReview, reviewOriginal,
     async dispose() {
       disposed = true;

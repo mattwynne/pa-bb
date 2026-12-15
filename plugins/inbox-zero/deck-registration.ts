@@ -363,6 +363,17 @@ Evidence (data): ${evidence}`,
     deckMailboxes: (_, ctx) => ui(ctx, pipelines.list),
     deckSelect: (input, ctx) => ui(ctx, () => pipelines.select(input.sessionId)),
     deckRead: (input, ctx) => ui(ctx, () => readBoard(input?.sessionId)),
+    deckThreadReview: ({ threadId }, ctx) => ui(ctx, async () => {
+      try {
+        const value = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
+        if (!value.success) return null;
+        return pipelines.threadReview(value.data.inboxReviewSession, value.data.inboxReviewConversation, threadId);
+      } catch (error) {
+        if (missingThread(error)) return null;
+        if (!lifetime.signal.aborted) diagnose('review_thread_location', 'unavailable');
+        throw new DeckError('Could not look up the Inbox Zero review for this thread.');
+      }
+    }),
     deckStart: (input, ctx) => ui(ctx, () => start(input)),
     deckEmail: (input, ctx) => ui(ctx, () => deckFor(input).email(input)),
     deckApprove: (input, ctx) => ui(ctx, async () => (await deckFor(input).approve(input)).view),

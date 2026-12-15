@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { definePluginApp, experimental_Icon as Icon, UrlLink, useBbNavigate, useRpc, type PluginNavPanelProps } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, experimental_Icon as Icon, UrlLink, useBbNavigate, useRpc,
+  type ExperimentalThreadHeaderRowProps, type PluginNavPanelProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import { standingResultSentence, type deckRpc } from './deck-contract.ts';
 import { approvalFor, planPreview, PlanSteps, ReviewDialog, RowArea, RowMetadata, subjectOf,
@@ -89,7 +90,7 @@ function BoardRows({ session, tab, busy, showReview, openThread, recheck, markDo
   if (!rows.length && !automatic.length) return <p className="deck-muted">{empty[tab]}</p>;
   if (tab === 'done') {
     return <ul className="deck-results">
-      {rows.map(row => <li key={row.conversationId}>
+      {rows.map(row => <li key={row.conversationId} data-review-row={row.conversationId} tabIndex={-1}>
         <RowArea row={row} />
         <div className="deck-result-head">
           <div className="deck-row-title"><strong><bdi>{subjectOf(row)}</bdi></strong>{row.attention && <AttentionBadge />}</div>
@@ -128,7 +129,8 @@ function BoardRows({ session, tab, busy, showReview, openThread, recheck, markDo
   return <ul className="deck-results" aria-label={tab === 'applying' ? 'Approved work' : undefined}>
     {rows.map(row => {
       const rechecking = row.recheck?.status === 'queued' || row.recheck?.status === 'working';
-      return <li key={row.conversationId} className={tab === 'now' && row.card ? 'deck-ready-card' : undefined}>
+      return <li key={row.conversationId} data-review-row={row.conversationId} tabIndex={-1}
+        className={tab === 'now' && row.card ? 'deck-ready-card' : undefined}>
         <RowArea row={row} />
         <div className="deck-row-title">
           {row.card ? <button className="deck-card-trigger" type="button" aria-disabled={busy} aria-haspopup="dialog"
@@ -189,10 +191,39 @@ function nextReview(rows: Row[], approvedId: string, previous: Row[]) {
   return rows.find(row => !earlier.has(row.conversationId) && approvalFor(row)) ?? rows.find(approvalFor);
 }
 
+function ThreadReviewRow({ threadId }: ExperimentalThreadHeaderRowProps) {
+  return <ThreadReviewLink key={threadId} threadId={threadId} />;
+}
+
+function ThreadReviewLink({ threadId }: { threadId: string }) {
+  const rpc = useRpc<typeof deckRpc>();
+  const navigate = useBbNavigate();
+  const [review, setReview] = useState<z.output<typeof deckRpc.deckThreadReview.output>>(null);
+  useEffect(() => {
+    let mounted = true;
+    void rpc.call('deckThreadReview', { threadId }).then(value => {
+      if (mounted) setReview(value);
+    }, () => {
+      if (mounted) setReview(null);
+    });
+    return () => { mounted = false; };
+  }, [rpc, threadId]);
+  if (!review) return null;
+  return <div className="deck-thread-return">
+    <Button type="button" variant="ghost" size="sm" onClick={() =>
+      navigate.toPluginPanel('inbox-zero', { subPath: `${review.sessionId}/${review.conversationId}` })}>
+      <Icon name="ChevronLeft" aria-hidden="true" /> Back to review
+    </Button>
+    <bdi title={review.folder}>{review.folder}</bdi>
+  </div>;
+}
+
 function ReviewPanel({ subPath }: PluginNavPanelProps) {
   const rpc = useRpc<typeof deckRpc>();
   const navigate = useBbNavigate();
-  const pathBoard = subPath && boardRoute.test(subPath) ? subPath : undefined;
+  const [boardId, target, extra] = subPath.split('/');
+  const pathBoard = boardRoute.test(boardId) && extra === undefined ? boardId : undefined;
+  const pathReview = pathBoard && target && /^[A-Za-z0-9_-]{1,256}$/.test(target) ? target : undefined;
   const [screen, setScreen] = useState<'list' | 'add' | 'board'>(pathBoard ? 'board' : 'list');
   const [state, setState] = useState<State>();
   const latest = useRef<State | undefined>(undefined);
@@ -206,6 +237,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
   const [outgoing, setOutgoing] = useState<Row>();
   const [entering, setEntering] = useState(false);
   const [resume, setResume] = useState<ReviewPosition>();
+  const [focusRow, setFocusRow] = useState<string>();
   const [approvedLast, setApprovedLast] = useState(false);
   const exitAnimation = useRef<Animation | undefined>(undefined);
   const running = useRef(false);
@@ -244,12 +276,20 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     setReview(undefined);
     setOutgoing(undefined);
     setResume(undefined);
+    setFocusRow(undefined);
     setEntering(false);
     setApprovedLast(false);
   }, [pathBoard]);
   useLayoutEffect(() => {
     if (!dialog.current?.open) heading.current?.focus();
   }, [screen, session?.id]);
+  useLayoutEffect(() => {
+    if (!focusRow) return;
+    const row = board.current?.querySelector<HTMLElement>(`[data-review-row="${CSS.escape(focusRow)}"]`);
+    row?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    (row ?? heading.current)?.focus({ preventScroll: true });
+    setFocusRow(undefined);
+  }, [focusRow]);
   useLayoutEffect(() => {
     if (!outgoing) {
       exitAnimation.current?.cancel();
@@ -274,17 +314,27 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
       try {
         if (screen === 'board' && id) {
           const value = await rpc.call('deckRead', { sessionId: id });
-          if (mounted) {
+          if (mounted && selection.current === id) {
             const firstRead = latest.current?.session?.id !== id;
             accept(value);
-            if (firstRead) {
+            if (firstRead || pathReview) {
               const pending = readReviewPosition(id);
-              const row = value.session?.conversations.find(row => row.conversationId === pending?.conversationId && row.card);
-              if (row) {
-                setResume(pending);
+              const conversationId = pathReview ?? pending?.conversationId;
+              const row = value.session?.conversations.find(row => row.conversationId === conversationId &&
+                (pathReview ? row.lane : row.card));
+              if (row?.card) {
+                const position = pending?.conversationId === row.conversationId ? pending :
+                  { conversationId: row.conversationId, scrollTop: 0, emailOpen: false };
+                setResume(position);
                 setReview(row);
-                if (pending?.focusThread) saveReviewPosition(id, { ...pending, focusThread: false });
-              } else if (pending) saveReviewPosition(id);
+                if (pathReview || position.focusThread) saveReviewPosition(id, { ...position, focusThread: false });
+              } else {
+                if (pending) saveReviewPosition(id);
+                if (row) setFocusRow(row.conversationId);
+                else if (pathReview) setError('This review is no longer on this board.');
+              }
+              // Consume the thread's target once, so closing the card leaves the regular board.
+              if (pathReview) navigate.toPluginPanel('inbox-zero', { subPath: id, replace: true });
             }
           }
         } else {
@@ -299,7 +349,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     const timer = window.setInterval(refresh, 1500);
     document.addEventListener('visibilitychange', refresh);
     return () => { mounted = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
-  }, [rpc, screen, pathBoard]);
+  }, [rpc, navigate, screen, pathBoard, pathReview]);
 
   function goto(next: typeof screen) {
     setError('');
@@ -506,5 +556,6 @@ export default definePluginApp(app => {
     <path d="M4 4v16h16M8 15l4-5 4 2 4-6" />
   </NavigationIcon> });
   app.slots.navPanel({ id: 'review', path: 'inbox-zero', title: 'Review', icon: reviewIcon, component: ReviewPanel });
+  app.slots.experimental_threadHeaderRow({ id: 'review-return', component: ThreadReviewRow });
   app.slots.navPanel({ id: 'history', path: 'history', title: 'Mail flow', icon: historyIcon, component: HistoryPanel });
 });

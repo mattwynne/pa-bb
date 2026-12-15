@@ -197,6 +197,7 @@ async function renderedReview() {
   assert.ok(['incoming', 'owner', 'uncertain'].includes(updateKind));
   const historyOnly = process.argv.includes('--history');
   const updatesOnly = process.argv.includes('--updates');
+  const threadReturnOnly = process.argv.includes('--thread-return');
   const unsubscribeOnly = process.argv.includes('--unsubscribe');
   assert.ok(bb && chrome && (checklist || historyOnly || unsubscribeOnly), 'Set BB_REVIEW_APP_ROOT, BB_REVIEW_CHROME and BB_REVIEW_CHECKLIST_ROOT');
   const port = Number(process.env.BB_REVIEW_PORT ?? 43014);
@@ -553,13 +554,102 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
       })).includes('Mupdate'));
       await screenshot('requeued-now');
     }
-    if (updatesOnly) {
+    if (updatesOnly || threadReturnOnly) {
       const modelInput = join(root, 'review-model.json');
       await waitFor(() => cli('provider', 'models', 'acp-inbox-review', '--json')
         .then(catalog => catalog.includes(JSON.stringify(chosenModel)), () => false), 'The synthetic review model is not available');
       await writeFile(modelInput, JSON.stringify({ providerId: 'acp-inbox-review', model: chosenModel, reasoningLevel: 'medium' }));
       await cli('plugin', 'rpc', 'call', 'inbox-zero', 'reviewModelSave', '--input-file', modelInput, '--json');
       await page.goto(reviewPage, { waitUntil: 'domcontentloaded' });
+      if (threadReturnOnly) {
+        const personal = JSON.parse(await cli('project', 'list', '--include-personal', '--json')).find(project => project.kind === 'personal');
+        const baseline = JSON.parse(await cli('thread', 'spawn', '--project', personal.id, '--prompt', 'Synthetic ordinary thread', '--json'));
+        await addMailbox('empty');
+        await showMailboxes();
+        await writeFile(prepare, '');
+        await addMailbox('screener');
+        await waitFor(async () => (await board()).current === 'Tvenue', 'The venue plan was not prepared');
+        await openCard(subject);
+        const session = await board();
+        const row = session.conversations.find(row => row.conversationId === 'Tvenue');
+        // Change the saved plan after opening the thread in a fresh browser context.
+        const chat = await browser.newPage({ viewport: { width: 1280, height: 960 } });
+        chat.on('pageerror', error => {
+          errors.push(error.message);
+          if (process.env.BB_REVIEW_DEBUG) console.error(error);
+        });
+        await chat.goto(base);
+        const threadEntry = id => chat.locator(`a[href$="/${id}"]`).first();
+        const lookup = chat.waitForResponse('**/rpc/deckThreadReview');
+        await threadEntry(baseline.id).press('Enter');
+        assert.equal((await (await lookup).json()).result, null);
+        assert.equal(await chat.getByRole('button', { name: 'Back to review' }).count(), 0);
+        const back = chat.getByRole('button', { name: 'Back to review' });
+        await threadEntry(row.threadId).press('Enter');
+        await back.waitFor();
+        const headerRow = chat.locator('.deck-thread-return');
+        assert.equal(await headerRow.locator('bdi').textContent(), 'Screener');
+        assert.equal(await back.locator('svg[data-icon=ChevronLeft]').count(), 1);
+        assert.doesNotMatch(await headerRow.innerText(), /Ready to review/);
+        assert.deepEqual(await chat.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('inbox-zero:review:'))), []);
+        await chat.screenshot({ path: join(artifacts, 'review-return-desktop.png') });
+
+        const updatedStep = 'Confirm the updated workshop venue and save the reply.';
+        await modal.locator('[data-focus=step]').first().click();
+        const edit = modal.getByRole('textbox', { name: 'Edit step 1' });
+        await edit.fill(updatedStep);
+        await edit.press('Enter');
+        await modal.getByText(updatedStep, { exact: true }).waitFor();
+
+        // Put another mailbox in the selected state before following the thread link.
+        await modal.getByRole('button', { name: 'Review later' }).click();
+        await openMailbox('Empty folder');
+        assert.notEqual((await board()).id, session.id);
+        await chat.setViewportSize({ width: 390, height: 844 });
+        assert.ok(await headerRow.evaluate(node => node.scrollWidth <= node.clientWidth));
+        await back.focus();
+        await chat.keyboard.press('Tab');
+        await chat.keyboard.press('Shift+Tab');
+        await back.and(chat.locator(':focus-visible')).waitFor();
+        await chat.screenshot({ path: join(artifacts, 'review-return-narrow.png') });
+        await chat.keyboard.press('Enter');
+        const returned = chat.getByRole('dialog', { name: subject });
+        await returned.getByRole('heading', { name: subject }).and(chat.locator(':focus')).waitFor();
+        await returned.getByText(updatedStep, { exact: true }).waitFor();
+        assert.equal(await returned.getByRole('button', { name: 'Approve plan' }).getAttribute('aria-disabled'), 'false');
+        await chat.waitForURL(url => url.pathname.endsWith('/' + session.id));
+        await chat.screenshot({ path: join(artifacts, 'review-return-card-narrow.png') });
+
+        const openThread = returned.getByRole('button', { name: 'Open thread' });
+        await openThread.press('Enter');
+        await back.waitFor();
+        await chat.goBack();
+        await openThread.and(chat.locator(':focus')).waitFor();
+
+        // Model board changes between rendering the link and arriving at its destination.
+        for (const stage of ['applying', 'removed']) {
+          await chat.goBack();
+          await back.waitFor();
+          await chat.route('**/rpc/deckRead', route => route.fulfill({
+            json: { ok: true, result: { revision: 1000, session: { ...session, conversations: session.conversations.flatMap(item =>
+              item.conversationId !== row.conversationId ? [item] :
+                stage === 'applying' ? [{ ...item, lane: 'applying', status: 'applying', card: undefined }] : []) } } },
+          }));
+          await back.click();
+          if (stage === 'applying') {
+            const applying = chat.locator('[data-stage=applying] [data-review-row=Tvenue]');
+            await applying.and(chat.locator(':focus')).getByText(subject, { exact: true }).waitFor();
+          } else await chat.getByRole('alert').filter({ hasText: 'This review is no longer on this board.' }).waitFor();
+          await chat.waitForURL(url => url.pathname.endsWith('/' + session.id));
+          const boardView = chat.locator('.deck');
+          assert.equal(await boardView.getByRole('dialog').count(), 0);
+          assert.equal(await boardView.getByRole('button', { name: 'Approve plan' }).count(), 0);
+          await chat.unroute('**/rpc/deckRead');
+        }
+        assert.deepEqual(errors, []);
+        console.log('Rendered Inbox Zero thread return passed. Screenshots: ' + artifacts);
+        return;
+      }
       await writeFile(prepare, '');
       await addMailbox('screener');
       await waitFor(async () => (await board()).current === 'Tupdate', 'The update fixture was not ready');

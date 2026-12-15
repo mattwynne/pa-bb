@@ -1,3 +1,21 @@
+.deck-thread-return {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  min-width: 0;
+  padding: .125rem .75rem;
+  border-bottom: 1px solid var(--border);
+}
+.deck-thread-return > button { flex: none; }
+.deck-thread-return > bdi {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+  font-size: .8125rem;
+}
 .deck {
   flex: 1;
   min-height: 0;
@@ -29,6 +47,7 @@
 .deck :is(button,input):disabled, .deck button[aria-disabled="true"] { opacity: .55; }
 .deck :is(button,select,input,textarea,a,summary,[role="tabpanel"]):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .deck :is(h2,.deck-board):focus-visible { outline: 2px solid var(--ring); outline-offset: 6px; border-radius: 4px; }
+.deck [data-review-row]:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; border-radius: 4px; }
 .deck .deck-modal-title h2:focus { outline: none; }
 .deck-markdown { display: grid; gap: 8px; min-width: 0; }
 .deck-advice { gap: .5625rem; padding: .75rem .875rem; border: 1px solid var(--border);

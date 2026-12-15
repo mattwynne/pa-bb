@@ -122,6 +122,9 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
   }
   return {
     get, add, list, view, select,
+    threadReview(sessionId: string, conversationId: string, threadId: string) {
+      return decks.get(sessionId)?.threadReview(conversationId, threadId) ?? null;
+    },
     owns(accountId: string, conversationId: string, emailId: string, mailboxIds?: string[], except?: string) {
       return [...decks].some(([id, deck]) => id !== except && deck.owns(accountId, conversationId, emailId, mailboxIds));
     },

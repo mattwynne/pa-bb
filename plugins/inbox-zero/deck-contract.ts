@@ -170,6 +170,10 @@ export const deckRpc = {
   deckMailboxes: { input: z.null(), output: mailboxList },
   deckSelect: { input: mailboxSelection, output: view },
   deckRead: { input: mailboxSelection.nullable(), output: view },
+  deckThreadReview: {
+    input: z.strictObject({ threadId: z.string().min(1).max(256) }),
+    output: z.object({ sessionId: id, conversationId: mailId, folder: z.string() }).nullable(),
+  },
   deckStart: { input: mailbox, output: view },
   deckEmail: { input: refresh.extend({ emailId: mailId }), output: emailDetail },
   deckApprove: { input: approval, output: view },
