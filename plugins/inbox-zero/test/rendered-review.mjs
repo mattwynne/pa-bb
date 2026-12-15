@@ -188,6 +188,55 @@ async function agent() {
   }
 }
 
+async function renderedMailboxes({ page, base, artifacts }) {
+  await page.goto(base + '/plugins/inbox-zero/inbox-zero');
+  await page.getByText('Add a Fastmail mailbox to start reviewing email.').waitFor();
+
+  const rpc = '**/api/v1/plugins/inbox-zero/rpc/deckMailboxes';
+  const inboxId = '12f24e01-756d-4d7c-9490-160e66f74dee';
+  const receiptsId = '12f24e01-756d-4d7c-9490-160e66f74def';
+  const row = (id, folder, counts, total) => ({ id, folder, counts, total, enabled: true, discovery: 'verified',
+    mailbox: { accountId, mailboxId: folder.toLowerCase() } });
+  const counts = { up_next: 0, preparing: 0, now: 1, applying: 0, done: 1 };
+  const receiptRow = row(receiptsId, 'Receipts', { ...counts, up_next: 1, preparing: 1, applying: 1, done: 0 }, 4);
+  let inbox = row(inboxId, 'Inbox', counts, 2);
+  await page.route(rpc, route => route.fulfill({ json: { ok: true, result: {
+    selected: inbox.id, mailboxes: [inbox, receiptRow],
+  } } }));
+  const headline = page.getByRole('button', { name: /^Inbox, .* remaining\. Show all stage counts$/ });
+  const meter = page.getByRole('group', { name: 'Inbox stage counts' });
+  const done = meter.locator('[data-stage="done"]');
+  const disclosedDone = page.locator('#deck-counts-' + inboxId).getByRole('listitem').filter({ hasText: /^Done/ });
+  async function checkHeadline(label, doneCount, width) {
+    await page.getByRole('button', { name: `Inbox, ${label}. Show all stage counts`, exact: true }).waitFor();
+    assert.equal(await headline.innerText(), label);
+    await meter.getByRole('button', { name: new RegExp(`^Done, ${doneCount} emails?$`) }).waitFor();
+    assert.equal(await done.evaluate(node => node.style.width), width);
+  }
+
+  await checkHeadline('1 email remaining', 1, '25%');
+  await page.getByRole('button', { name: 'Inbox', exact: true }).focus();
+  await page.keyboard.press('Tab');
+  await headline.and(page.locator(':focus-visible')).waitFor();
+  await page.keyboard.press('Enter');
+  await disclosedDone.getByText('1', { exact: true }).waitFor();
+
+  inbox = row(inboxId, 'Inbox', { ...counts, now: 0, done: 2 }, 2);
+  await checkHeadline('0 emails remaining', 2, '50%');
+  await disclosedDone.getByText('2', { exact: true }).waitFor();
+  await page.screenshot({ path: join(artifacts, 'mailboxes-remaining-desktop.png') });
+
+  inbox = row(inboxId, 'Inbox', { ...counts, now: 0, done: 1 }, 1);
+  await checkHeadline('0 emails remaining', 1, '25%');
+  await disclosedDone.getByText('1', { exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await headline.getAttribute('aria-expanded'), 'false');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await checkHeadline('0 emails remaining', 1, '25%');
+  assert.ok(await page.locator('.deck').evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await page.screenshot({ path: join(artifacts, 'mailboxes-remaining-narrow.png') });
+}
+
 async function renderedReview() {
   const { chromium } = createRequire(import.meta.url)('playwright');
   const bb = process.env.BB_REVIEW_APP_ROOT;
@@ -196,10 +245,12 @@ async function renderedReview() {
   const updateKind = process.env.BB_REVIEW_UPDATE ?? 'incoming';
   assert.ok(['incoming', 'owner', 'uncertain'].includes(updateKind));
   const historyOnly = process.argv.includes('--history');
+  const mailboxesOnly = process.argv.includes('--mailboxes');
   const updatesOnly = process.argv.includes('--updates');
   const threadReturnOnly = process.argv.includes('--thread-return');
   const unsubscribeOnly = process.argv.includes('--unsubscribe');
-  assert.ok(bb && chrome && (checklist || historyOnly || unsubscribeOnly), 'Set BB_REVIEW_APP_ROOT, BB_REVIEW_CHROME and BB_REVIEW_CHECKLIST_ROOT');
+  const useChecklist = !historyOnly && !mailboxesOnly && !unsubscribeOnly;
+  assert.ok(bb && chrome && (checklist || !useChecklist), 'Set BB_REVIEW_APP_ROOT, BB_REVIEW_CHROME and BB_REVIEW_CHECKLIST_ROOT');
   const port = Number(process.env.BB_REVIEW_PORT ?? 43014);
   const root = await mkdtemp(join(tmpdir(), 'inbox-bb-review-'));
   const artifacts = process.env.BB_REVIEW_ARTIFACTS ?? await mkdtemp(join(tmpdir(), 'inbox-review-evidence-'));
@@ -409,8 +460,8 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     start('daemon', 'dist/bb-app.js', 'host-daemon', 'join', '--server-url', base);
     const unsubscribe = unsubscribeOnly ? await import('../../email-unsubscribe/test/rendered-review.mjs') : undefined;
     if (unsubscribe) await unsubscribe.installUnsubscribeReview({ root, cli });
-    else await installFastmail();
-    if (!historyOnly && !unsubscribeOnly) {
+    else if (!mailboxesOnly) await installFastmail();
+    if (useChecklist) {
       if (!updatesOnly) { await installObsidian(); await installReferences(); }
       const target = join(root, 'checklist');
       await mkdir(target);
@@ -427,7 +478,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
         await cp(join(pkg, path), join(inboxZero, path), { recursive: true });
       await symlink(join(pkg, 'node_modules'), join(inboxZero, 'node_modules'));
       await cli('plugin', 'install', inboxZero, '--yes', '--json');
-      if (!historyOnly && !updatesOnly) for (const [setting, value] of Object.entries({ vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' }))
+      if (useChecklist && !updatesOnly) for (const [setting, value] of Object.entries({ vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' }))
         await cli('plugin', 'config', 'inbox-zero', 'set', setting, value);
     }
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
@@ -437,7 +488,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
     await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
-    if (!historyOnly && !unsubscribeOnly) await cli('thread-list', 'prefs', 'set', 'showRowMetadata', 'true', '--json');
+    if (useChecklist) await cli('thread-list', 'prefs', 'set', 'showRowMetadata', 'true', '--json');
     browser = await chromium.launch({ headless: true, executablePath: chrome, args: ['--no-sandbox'] });
     const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
     page.setDefaultTimeout(40000);
@@ -446,6 +497,12 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
       errors.push(error.message);
       if (process.env.BB_REVIEW_DEBUG) console.error(error);
     });
+    if (mailboxesOnly) {
+      await renderedMailboxes({ page, base, artifacts });
+      assert.deepEqual(errors, []);
+      console.log('Rendered Mailboxes remaining counts passed. Screenshots: ' + artifacts);
+      return;
+    }
     if (unsubscribe) {
       await unsubscribe.renderedUnsubscribeReview({ page, base, root, artifacts, cli });
       assert.deepEqual(errors, []);
@@ -834,7 +891,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await touchSegment.tap();
     assert.equal(await touchSegment.getAttribute('aria-pressed'), 'true');
     assert.equal(await touchSegment.locator('.deck-segment-number:visible').count(), 1);
-    const touchMeter = touch.getByRole('button', { name: /^Screener, \d+ emails. Show all stage counts/ });
+    const touchMeter = touch.getByRole('button', { name: /^Screener, \d+ emails? remaining\. Show all stage counts$/ });
     await touchMeter.tap();
     assert.equal(await touchMeter.getAttribute('aria-expanded'), 'true');
     await touch.locator('.deck-meter-counts:visible').getByRole('listitem').filter({ hasText: /^Ready to review/ }).waitFor();

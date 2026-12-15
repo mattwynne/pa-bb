@@ -17,6 +17,7 @@ export function MailboxList({ list, busy, open }: { list: Mailboxes; busy: boole
   if (!list.mailboxes.length) return <EmptyState message="Add a Fastmail mailbox to start reviewing email." />;
   return <ul className="deck-mailboxes">
     {list.mailboxes.map(row => {
+      const remaining = `${emailCount(row.total - row.counts.done)} remaining`;
       const allCounts = revealed?.row === row.id && !revealed.stage;
       const description = 'deck-counts-' + row.id;
       const health = !row.enabled ? 'Earlier review' : row.discovery === 'retrying' ? 'Reconnecting' :
@@ -30,9 +31,9 @@ export function MailboxList({ list, busy, open }: { list: Mailboxes; busy: boole
             <Icon name="Mail" aria-hidden="true" /><bdi>{row.folder}</bdi>
           </button>
           <button type="button" className="deck-meter-button"
-            aria-label={`${row.folder}, ${emailCount(row.total)}. Show all stage counts`}
+            aria-label={`${row.folder}, ${remaining}. Show all stage counts`}
             aria-expanded={allCounts} aria-controls={description}
-            onClick={() => setRevealed(allCounts ? undefined : { row: row.id })}>{emailCount(row.total)}</button>
+            onClick={() => setRevealed(allCounts ? undefined : { row: row.id })}>{remaining}</button>
           <small className="deck-mailbox-health" data-running={health === 'Running'}>{health}</small>
           <Icon name="ChevronRight" className="deck-mailbox-chevron" aria-hidden="true" />
         </div>
