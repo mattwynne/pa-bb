@@ -4,7 +4,7 @@ FROM node:24-bookworm-slim
 # Keep shared runtime prerequisites and pins aligned with Ansible
 # (checked by docker/test_dockerfile.py).
 ARG BB_VERSION=0.50.1
-ARG PI_VERSION=1.5.0
+ARG PI_VERSION=1.8.0
 ARG CODEX_VERSION=0.163.0
 ARG CLAUDE_VERSION=2.1.319
 ARG RCLONE_VERSION=1.76.0
@@ -23,9 +23,11 @@ ARG UV_SHA256=c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83
 ARG CHROME_KEY_SHA256=54dea5f6c2a26091578cf52a999cebc6b64df478d37ad4dce96376b711e3b27c
 
 # The Chrome and verified binary downloads below currently support amd64 only.
+# Apply security updates to packages already present in the Debian base image.
 RUN set -eu; \
     test "$(dpkg --print-architecture)" = amd64; \
     apt-get update; \
+    apt-get upgrade -y; \
     apt-get install -y --no-install-recommends \
       bubblewrap build-essential ca-certificates curl git libatomic1 poppler-utils python3 \
       tesseract-ocr tesseract-ocr-eng tini unzip util-linux; \

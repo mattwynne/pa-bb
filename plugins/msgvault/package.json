@@ -43,6 +43,6 @@
     "test": "node --experimental-transform-types --test test/*.test.ts"
   },
   "overrides": {
-    "cross-spawn": "7.1.0"
+    "cross-spawn": "7.1.2"
   }
 }

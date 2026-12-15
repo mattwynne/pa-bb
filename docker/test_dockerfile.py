@@ -21,6 +21,10 @@ def scalar(text, key):
 
 
 class DockerfileTests(unittest.TestCase):
+    def test_debian_base_packages_receive_security_updates(self):
+        self.assertRegex(DOCKERFILE.replace('\\\n', ''),
+                         r'apt-get update;\s+apt-get upgrade -y;\s+apt-get install ')
+
     def test_application_pins_match_ansible(self):
         args = dict(re.findall(r'^ARG (\w+)=(\S+)$', DOCKERFILE, re.MULTILINE))
         runtime = (ROLES / 'pa_bb_runtime/defaults/main.yml').read_text()

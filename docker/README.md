@@ -61,6 +61,8 @@ and home volume, without publishing a port or using existing BB state. It does n
 verify provider sign-in or browser automation.
 
 Trivy scans OS and application packages, including vulnerabilities without fixes.
+The image build applies updates to the Debian base packages before installing
+runtime prerequisites. Ubuntu host updates follow the host's own update policy.
 Each run shows severity counts in its summary and saves the JSON report as the
 `image-vulnerabilities` artifact for 14 days. **HIGH/CRITICAL findings with an
 available fix block publication**, as do scanner, database, malformed-report,
