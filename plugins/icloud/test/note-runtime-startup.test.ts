@@ -151,3 +151,24 @@ test('an unavailable prerequisite retries on the existing schedule and diagnosti
     assert.equal((await host.harness.behavior.callRpc('diagnostics', {}) as { persistent: boolean }).persistent, true);
   } finally { await host.harness.lifecycle.dispose(); await worker.stop(); }
 });
+
+test('a replacement generation defers its startup wake until the durable maintenance hold is restored', { skip: !enabled, timeout: 10000 }, async () => {
+  const host = createFakePluginHost({ pluginId: 'icloud' });
+  const db = host.bb.storage.database();
+  const root = join(dirname(db.name), 'sync');
+  const worker = new RcloneProcess(root, process.env.RCLONE_TEST_BINARY!);
+  const repository = new MemoryState();
+  const runId = 'dcfbc0f1-095a-42ea-b580-e2f83ef2b968';
+  repository.value.maintenance = { hold: { runId, enabledIds: [] }, lastRestore: null };
+  const runtime = new MirrorRuntime(root, db, worker, new FileStore(join(root, 'note-operations')), () => repository.value);
+  const wake = runtime.wake.bind(runtime);
+  let wakes = 0;
+  runtime.wake = () => { wakes++; wake(); };
+  try {
+    await plugin(host.bb, { repository, worker, runtime });
+    assert.equal(wakes, 0);
+    const result = await host.harness.behavior.runCli(['maintenance', 'restore', '--run-id', runId, '--json']);
+    assert.equal(result.exitCode, 0);
+    assert.equal(wakes, 1);
+  } finally { await host.harness.lifecycle.dispose(); await worker.stop(); }
+});

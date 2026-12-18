@@ -133,8 +133,7 @@ export class MirrorRuntime {
       for (const mirror of this.state().mirrors) if (!mirror.enabled && mirror.failure === 'interrupted' && this.overlay.pending().some(p => p.mirrorId === mirror.id)) this.nativeBlocked.set(mirror.id, 'uncertain');
       this.persistedOnly = false;
       this.ready = true;
-      this.wake();
-      this.scheduleMaintenance();
+      if (!this.state().maintenance?.hold) this.wake();
     } catch (error) {
       const failure = error instanceof FileError ? error.category : error instanceof CloudError ? error.category : 'unavailable';
       this.diagnose('mirror_start', failure);
@@ -223,8 +222,8 @@ export class MirrorRuntime {
   }
   private async verifyCloudSource(mirror: Mirror) {
     const { type } = await this.verifyAccount();
-    if (type === 'alias') return;
     const expected = this.folderWitness(mirror);
+    if (type === 'alias' && !expected) return;
     if (!expected) throw new FolderIdentityChanged();
     await this.worker.call('fscache/clear', {});
     let observed;
@@ -906,7 +905,9 @@ export class MirrorRuntime {
     }
   }
   private async quantum() {
-    if (!this.ready || this.closed || this.state().maintenance?.hold) return;
+    // Maintenance closes new server admission. Already admitted local saves
+    // still need their application turn before the maintenance drain settles.
+    if (!this.ready || this.closed) return;
     const start = performance.now(); let count = 0;
     const pending = this.overlay.pending();
     const mirrors = [...new Set(pending.map(p => p.mirrorId))].sort();
@@ -944,11 +945,11 @@ export class MirrorRuntime {
     if (count && this.overlay.pending().length) this.wake();
   }
   private scheduleMaintenance() {
-    if (this.maintenanceScheduled || this.maintenance || !this.ready || this.closed || this.storageBlocked || this.state().maintenance?.hold) return;
+    if (this.maintenanceScheduled || this.maintenance || !this.ready || this.closed || this.storageBlocked) return;
     this.maintenanceScheduled = true;
     setImmediate(() => {
       this.maintenanceScheduled = false;
-      if (!this.ready || this.closed || this.storageBlocked || this.state().maintenance?.hold) return;
+      if (!this.ready || this.closed || this.storageBlocked) return;
       let more = false;
       this.maintenance = this.overlay.maintain(64).then(result => {
         more = result.examined === 64;
