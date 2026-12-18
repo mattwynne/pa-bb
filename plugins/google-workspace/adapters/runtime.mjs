@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { startOwnedHelper } from './owned-helper.mjs';
 import { fail } from '../diagnostic.mjs';
 
 export const UPSTREAM_VERSION = '2.3.0';
@@ -25,8 +26,8 @@ export function runtimeEnvironment(port, parent = process.env) {
     WORKSPACE_MCP_DISABLE_LOCAL_FILES: 'true', WORKSPACE_MCP_LOG_LEVEL: 'CRITICAL',
   };
 }
-export function createRuntime({ launch = spawn, getPort = unusedPort, fetchImpl = fetch, wait = delay, attempts = 120, diagnose = /** @type {(stage: string, error: unknown) => void} */ (() => {}) } = {}) {
-  let child, starting, state = 'idle', stopped = false;
+export function createRuntime({ launch = spawn, getPort = unusedPort, fetchImpl = fetch, wait = delay, attempts = 120, helperStorage = /** @type {string | undefined} */ (undefined), diagnose = /** @type {(stage: string, error: unknown) => void} */ (() => {}) } = {}) {
+  let child, managed, starting, state = 'idle', stopped = false;
   const lifetime = new AbortController();
   const runtime = {
     get state() { return state; },
@@ -40,15 +41,35 @@ export function createRuntime({ launch = spawn, getPort = unusedPort, fetchImpl 
         if (stopped) fail('disabled');
         const url = new URL(`http://127.0.0.1:${port}/mcp`);
         let launchFailure;
-        child = launch('uvx', ['--python', '3.12', '--from', `workspace-mcp==${UPSTREAM_VERSION}`, 'workspace-mcp', '--transport', 'streamable-http', '--tools', 'drive', 'docs', 'sheets', 'calendar', 'gmail', '--tool-tier', 'complete'], {
-          env: runtimeEnvironment(port), stdio: ['ignore', 'ignore', 'ignore'],
-        });
-        const process = child;
-        child.once('error', error => { launchFailure = error.code === 'ENOENT' ? 'runtime_missing' : 'runtime_exit'; });
-        child.once('exit', () => {
+        const args = ['--python', '3.12', '--from', `workspace-mcp==${UPSTREAM_VERSION}`, 'workspace-mcp',
+          '--transport', 'streamable-http', '--tools', 'drive', 'docs', 'sheets', 'calendar', 'gmail', '--tool-tier', 'complete'];
+        const env = runtimeEnvironment(port);
+        const onExit = () => {
           launchFailure ||= 'runtime_exit';
-          if (child === process) { child = null; if (!stopped) { state = 'unavailable'; diagnose('runtime_exit', { workspaceCategory: 'runtime_exit' }); } }
-        });
+          if (!stopped) {
+            state = 'unavailable';
+            diagnose('runtime_exit', { workspaceCategory: 'runtime_exit' });
+          }
+        };
+        if (helperStorage) {
+          try {
+            managed = await startOwnedHelper(helperStorage, 'google-workspace', 'uvx', args, { env },
+              outcome => diagnose('workspace_runtime', { workspaceCategory: outcome }), lifetime.signal);
+          } catch (error) {
+            if (stopped) fail('disabled');
+            fail(error.outcome === 'missing' ? 'runtime_missing' : 'runtime_unavailable');
+          }
+        }
+        if (stopped) fail('disabled');
+        if (managed) {
+          const session = managed;
+          void session.exit.then(() => { if (managed === session) { managed = null; onExit(); } });
+        } else {
+          child = launch('uvx', args, { env, stdio: ['ignore', 'ignore', 'ignore'] });
+          const process = child;
+          process.once('error', error => { launchFailure = error.code === 'ENOENT' ? 'runtime_missing' : 'runtime_exit'; });
+          process.once('exit', () => { if (child === process) { child = null; onExit(); } });
+        }
         for (let i = 0; i < attempts; i++) {
           if (stopped) fail('disabled');
           if (launchFailure) fail(launchFailure);
@@ -61,7 +82,12 @@ export function createRuntime({ launch = spawn, getPort = unusedPort, fetchImpl 
           await wait(500, undefined, { signal: lifetime.signal });
         }
         fail('runtime_timeout');
-      })().catch(error => { state = 'unavailable'; child?.kill('SIGTERM'); throw error; }).finally(() => { starting = null; });
+      })().catch(async error => {
+        if (!stopped) state = 'unavailable';
+        child?.kill('SIGTERM');
+        await managed?.close().catch(() => {});
+        throw error;
+      }).finally(() => { starting = null; });
       return starting;
     },
     async close() {
@@ -75,6 +101,7 @@ export function createRuntime({ launch = spawn, getPort = unusedPort, fetchImpl 
         });
       }
       await starting?.catch(() => {});
+      await managed?.close();
     },
   };
   return runtime;

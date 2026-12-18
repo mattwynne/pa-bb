@@ -1,5 +1,6 @@
 const kinds = ['account_missing', 'configuration', 'authorization', 'authorization_transport', 'oauth_state', 'scope_required', 'identity',
-  'runtime_missing', 'runtime_exit', 'runtime_timeout', 'provider_error', 'schema_unsupported', 'tool_unavailable',
+  'runtime_missing', 'runtime_exit', 'runtime_timeout', 'runtime_unavailable',
+  'owner_active', 'identity_unverified', 'stop_unconfirmed', 'launch_failed', 'provider_error', 'schema_unsupported', 'tool_unavailable',
   'mcp_unavailable', 'mcp_busy', 'docs_transport', 'docs_forbidden', 'docs_not_found', 'docs_rate_limited', 'docs_invalid_response'];
 export function category(error) {
   if (kinds.includes(error?.workspaceCategory)) return error.workspaceCategory;
@@ -43,6 +44,7 @@ export function message(error) {
     case 'scope_required': return 'Google did not grant all required Workspace permissions. Reconnect and approve the requested services.';
     case 'oauth_state': return 'Google authorization was cancelled, expired or already used. Start again in Workspace settings.';
     case 'runtime_missing': return 'Workspace MCP could not start. Install uv on the BB server and make uvx available to the BB service.';
+    case 'runtime_unavailable': return 'Workspace MCP could not safely start its helper. Check the Workspace plugin logs before retrying.';
     case 'runtime_timeout': return 'Workspace MCP did not become ready. First startup downloads its pinned runtime; check server network access and choose Refresh.';
     default: return 'Google Workspace could not complete the call. Check the connection and current Google state before retrying a write.';
   }

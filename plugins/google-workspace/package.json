@@ -43,7 +43,7 @@
   "scripts": {
     "build": "bb plugin build",
     "typecheck": "tsc --noEmit && bb plugin types --check",
-    "test": "node --test test/*.test.mjs",
+    "test": "node ../../scripts/sync-owned-helper.mjs --check && node --test test/*.test.mjs",
     "test:host": "npm run build && node --test test/host/plugin.test.mjs test/host/store.test.mjs",
     "test:runtime": "node --test test/runtime.integration.mjs"
   }

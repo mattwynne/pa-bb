@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { experimental_PluginRpcCallError } from '@get-bb/plugin-sdk';
@@ -193,6 +193,12 @@ process.exitCode = result.status ?? 1;
   const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'inventory-test' } };
   const vaultInventory = async () => harness.behavior.callRpc('vaultInventory', { vaultId: id, root: '', fields: ['status', 'title'] }, caller) as Promise<any>;
   const first = await tool('read_note', { path: 'Active/Target.md' });
+  if (process.env.PA_OBSIDIAN_ASSERT_OWNED === '1') {
+    const record = JSON.parse(await readFile(join(dirname(bb.storage.database().name), 'owned-helper', 'owner.json'), 'utf8'));
+    assert.equal(record.version, 1);
+    assert.equal(record.owner[0], process.pid);
+    assert.match(await readFile(`/proc/${record.target[0]}/status`, 'utf8'), /^NSpid:.*[ \t]1[ \t]*$/m);
+  }
   assert.equal(first.text, original);
   assert.equal(first.hash, createHash('sha256').update(original).digest('hex'));
   const admitted = await vaultInventory();

@@ -47,14 +47,14 @@ export class ICloud implements MirrorCatalog, VaultFiles {
 
   constructor(private sdk: BbPluginApi['sdk'], private diagnose: Diagnose, private ledger?: LocalReceipts,
     private parser: NoteParser = new MarkdownNotes(), private setup?: DesktopConfiguration, private managed?: ManagedDesktop,
-    private bindingLost: (vaultId: string) => void = () => {}) {
+    private bindingLost: (vaultId: string) => void = () => {}, helperStorage?: string) {
     if (ledger) {
       this.localReceiptWrites = true;
       this.filesystem = new FilesystemVault(this.directory.bind(this), this.directoryGrant.bind(this), ledger, diagnose,
         row => this.push(row), (id, revision, signal) => this.request('mirrorWriteCheck', { mirrorId: id, revision }, false, signal),
         this.assertSelected.bind(this));
       const binaries = setup?.binaries ?? managed?.binaries;
-      if (binaries) this.desktopRunner = new DesktopLinks(binaries, diagnose, !!managed);
+      if (binaries) this.desktopRunner = new DesktopLinks(binaries, diagnose, !!managed, helperStorage);
     }
   }
   private forgetRoot(vaultId: string) {

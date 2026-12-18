@@ -1,3 +1,4 @@
+import { dirname } from 'node:path';
 import { blockedSend, mailSendBlock } from './mail-dispatch.ts';
 import * as sdk from '@get-bb/plugin-sdk';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
@@ -26,7 +27,8 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
     clientId: { type: 'string', label: 'Web OAuth client ID', default: '', description: 'Reuse your existing Google Cloud OAuth app. See the setup guide below.' },
     clientSecret: { type: 'string', label: 'Client secret', secret: true },
   });
-  const store = createBbStore(bb.storage.database(), (...args: any[]) => (bb.storage.migrate as any)(...args));
+  const database = bb.storage.database();
+  const store = createBbStore(database, (...args: any[]) => (bb.storage.migrate as any)(...args));
   const lifetime = new AbortController(), registered = new Set<string>();
   let lastError: string | null = null;
   const diagnose = (stage: string, error: unknown, tool?: string) =>
@@ -37,7 +39,7 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
     return new URL(`/api/v1/plugins/${bb.pluginId}/http/callback`, origin).toString();
   };
   const auth = createGoogleAuth({ store, oauth: ports.oauth || createGoogleOAuth(), getClient: () => settings.get(), callbackUrl });
-  const runtime = createRuntime({ diagnose });
+  const runtime = createRuntime({ diagnose, helperStorage: dirname(database.name) });
   const mcp = ports.mcp || createMcpAdapter({ endpoint: () => runtime.start(), closeRuntime: () => runtime.close(), diagnose });
   const workspace = createWorkspace({ accounts: auth, mcp });
   async function call(name: string, args: Record<string, unknown>, signal?: AbortSignal) {

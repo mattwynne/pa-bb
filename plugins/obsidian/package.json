@@ -56,6 +56,6 @@
     "build": "bb plugin build",
     "typecheck": "tsc --noEmit && bb plugin types --check",
     "spec": "node --import tsx node_modules/@cucumber/cucumber/bin/cucumber.js --import 'features/step_definitions/*.ts' --format progress",
-    "test": "node ../../scripts/sync-connection-ui.mjs --check && npm run build && npm run spec && node --import tsx --test test/*.test.ts"
+    "test": "node ../../scripts/sync-owned-helper.mjs --check && node ../../scripts/sync-connection-ui.mjs --check && npm run build && npm run spec && node --import tsx --test test/*.test.ts"
   }
 }

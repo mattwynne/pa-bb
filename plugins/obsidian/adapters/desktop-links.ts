@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { VaultError, type Diagnose, type DesktopLinkOperation, type DesktopLinkResult } from '../core/ports.ts';
 import type { InventoryTrace } from '../core/inventory-trace.ts';
+import { OwnedHelperError, startOwnedHelper } from './owned-helper.mjs';
 import { validateNotePath } from './local-notes.ts';
 
 export type DesktopBinaries = { desktop: string; cli: string };
@@ -126,7 +127,7 @@ export class DesktopLinks {
   private shutdown = new AbortController();
   private session?: Session;
 
-  constructor(private binaries: DesktopBinaries, private diagnose: Diagnose, private pinned = false) {}
+  constructor(private binaries: DesktopBinaries, private diagnose: Diagnose, private pinned = false, private helperStorage?: string) {}
 
   get running() { return this.session?.alive() ?? false; }
 
@@ -271,6 +272,7 @@ export class DesktopLinks {
       XDG_CACHE_HOME: join(runtime, 'cache'), XDG_DATA_HOME: join(runtime, 'data'), XDG_STATE_HOME: join(runtime, 'state'),
     };
     let stop: (() => Promise<void>) | undefined;
+    let safeToRemoveProfile = true;
     try {
       for (const directory of Object.values(env).slice(2)) await mkdir(directory, { mode: 0o700 });
       await mkdir(profile, { mode: 0o700 });
@@ -278,9 +280,22 @@ export class DesktopLinks {
         cli: true, ...(this.pinned ? { updateDisabled: true } : {}), vaults: { [target.id]: { path: target.directory, ts: 1, open: true } },
       }), { mode: 0o600, flag: 'wx' });
       signal.throwIfAborted();
-      const child = spawn(this.binaries.desktop, [`--user-data-dir=${profile}`, '--ozone-platform=headless',
-        '--disable-gpu', '--disable-crash-reporter'], { detached: true, env, cwd: runtime, stdio: 'ignore' });
-      const exit = exited(child, 'exit');
+      const args = [`--user-data-dir=${profile}`, '--ozone-platform=headless', '--disable-gpu', '--disable-crash-reporter'];
+      let managed: Awaited<ReturnType<typeof startOwnedHelper>>;
+      if (this.helperStorage) {
+        safeToRemoveProfile = false;
+        try {
+          managed = await startOwnedHelper(this.helperStorage, 'obsidian', this.binaries.desktop, args, { env, cwd: runtime },
+            outcome => this.diagnose('desktop_cleanup', outcome), signal);
+        } catch (error) {
+          safeToRemoveProfile = error instanceof OwnedHelperError &&
+            ['owner_active', 'missing', 'launch_failed'].includes(error.outcome);
+          throw error;
+        }
+        safeToRemoveProfile = !managed;
+      }
+      const child = managed ? undefined : spawn(this.binaries.desktop, args, { detached: true, env, cwd: runtime, stdio: 'ignore' });
+      const exit = managed ? managed.exit.then(() => null) : exited(child!, 'exit');
       let alive = true, ready = false;
       void exit.then(() => { alive = false; });
       const invoke = (args: string[], abort: AbortSignal, ms?: number) => {
@@ -290,13 +305,18 @@ export class DesktopLinks {
       stop = async () => {
         try {
           if (alive && ready) await invoke(['eval', 'code=setTimeout(() => window.close(), 50); "closing"'], AbortSignal.timeout(1500)).catch(() => {});
-          if (alive && !(ready && await withinExit(exit, 1500))) {
+          if (alive && !(ready && await withinExit(exit, 1500)) && child) {
             killGroup(child, 'SIGTERM');
             await withinExit(exit, 500);
           }
         } finally {
-          killGroup(child, 'SIGKILL');
-          await withinExit(exit, 1000);
+          if (managed) {
+            await managed.close();
+            safeToRemoveProfile = true;
+          } else if (child) {
+            killGroup(child, 'SIGKILL');
+            await withinExit(exit, 1000);
+          }
         }
       };
       const deadline = AbortSignal.timeout(START_MS);
@@ -314,7 +334,7 @@ export class DesktopLinks {
             if (state.restricted !== true) throw new VaultError('desktop_restricted');
             ready = true;
             return { target, invoke, exit, alive: () => alive, close: async () => {
-              try { await stop?.(); } finally { await rm(runtime, { recursive: true, force: true }); }
+              try { await stop?.(); } finally { if (safeToRemoveProfile) await rm(runtime, { recursive: true, force: true }); }
             } };
           }
         } else if (entry) throw new VaultError('desktop_reply');
@@ -323,7 +343,7 @@ export class DesktopLinks {
       signal.throwIfAborted();
       throw new VaultError(deadline.aborted ? 'desktop_timeout' : 'unavailable');
     } catch (error) {
-      try { await stop?.(); } finally { await rm(runtime, { recursive: true, force: true }); }
+      try { await stop?.(); } finally { if (safeToRemoveProfile) await rm(runtime, { recursive: true, force: true }); }
       throw error;
     }
   }

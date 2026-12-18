@@ -1,6 +1,6 @@
 # 079 — Stop plugin helpers that outlive BB
 
-**Status:** Proposed. No runtime or deployment changes.
+**Status:** Implemented and verified in disposable Linux BB. Live reload awaits separate approval.
 
 When BB crashes, the Obsidian and Google Workspace plugins can leave their helper processes running. A replacement BB starts new helpers, and each crash can leave another copy taking up memory. In this iteration, new helpers end when their BB owner dies. If cleanup was interrupted, the plugin checks for its own leftover helpers before starting a replacement. **We never close the user's Obsidian, even if it has the same vault open.**
 
