@@ -4,13 +4,6 @@ import { z } from 'zod';
 const policy = z.object({ draftOnly: z.boolean() }).strict();
 type BlockReason = 'draft_only' | 'mail_policy_unavailable';
 
-export function draftGuidance(reason: BlockReason, manual = 'Save a draft for the owner to review and send in their email client.') {
-  const explanation = reason === 'draft_only'
-    ? 'Draft-only agent email is enabled.'
-    : 'BB could not check the draft-only email setting in PA Mode.';
-  return `${explanation} ${manual}`;
-}
-
 export async function mailSendBlock(bb: BbPluginApi, signal: AbortSignal): Promise<BlockReason | undefined> {
   let reason: BlockReason | undefined;
   try {
@@ -28,5 +21,9 @@ export async function mailSendBlock(bb: BbPluginApi, signal: AbortSignal): Promi
 }
 
 export function blockedSend(reason: BlockReason) {
-  return { isError: true, content: [{ type: 'text' as const, text: draftGuidance(reason) }] };
+  const explanation = reason === 'draft_only'
+    ? 'Draft-only agent email is enabled.'
+    : 'BB could not check the draft-only email setting in PA Mode.';
+  return { isError: true, content: [{ type: 'text' as const,
+    text: `${explanation} Save a draft for the owner to review and send in their email client.` }] };
 }

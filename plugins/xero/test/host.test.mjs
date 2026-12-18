@@ -255,33 +255,29 @@ test('discovery works without login, and saving requested access does not upgrad
     await w.host.harness.behavior.setSettings({ enableAppStore: true }); assert.equal(w.calls.length, calls, 'billing enablement requests no token by itself');
   } finally { await w.close(); }
 });
-test('draft-only stops catalog and raw invoice email before authorization or Xero requests', async () => {
-  let draftOnly = false;
-  const w = await world(undefined, undefined, { sdk: { plugins: { callRpc: async ({ pluginId }) =>
-    pluginId === 'pa-mode' ? { draftOnly } : policyCatalog,
-  } } });
+test('Xero can email invoices through the catalog or raw path during draft-only mode', async () => {
+  let policyReads = 0;
+  const w = await world(undefined, undefined, { sdk: { plugins: { callRpc: async ({ pluginId }) => {
+    if (pluginId === 'pa-mode') {
+      policyReads++;
+      return { draftOnly: true };
+    }
+    return policyCatalog;
+  } } } });
   try {
     await w.connect();
-    const use = input => w.host.harness.behavior.callAgentTool('xero_request', { tenantId: TENANT, ...input });
-    const send = { operationId: 'emailInvoice', parameters: { InvoiceID: INVOICE }, body: {} };
-    assert.notEqual((await use(send)).isError, true);
-    draftOnly = true;
-    w.age();
     w.calls.length = 0;
+    const path = `/Invoices/${INVOICE}/Email`;
     for (const input of [
-      send,
-      { path: `/Invoices/${INVOICE}/Email`, method: 'POST', body: {} },
-      { path: '/invoices/{id}/%45mail/', pathParameters: { id: INVOICE }, method: 'POST', body: { ignored: 'PRIVATE_EMAIL_VALUE' } },
+      { operationId: 'emailInvoice', parameters: { InvoiceID: INVOICE } },
+      { path, method: 'POST' },
     ]) {
-      const blocked = await use(input);
-      assert.equal(blocked.isError, true);
-      assert.match(blocked.content[0].text, /Review and send the invoice manually in Xero/);
+      const result = await w.host.harness.behavior.callAgentTool('xero_request', { tenantId: TENANT, body: {}, ...input });
+      assert.notEqual(result.isError, true);
     }
-    assert.deepEqual(w.calls, []);
-    const logs = JSON.stringify(w.host.harness.inspection.logEntries);
-    assert.match(logs, /email_dispatch draft_only/);
-    assert.doesNotMatch(logs, /SECRET|PRIVATE_EMAIL_VALUE/);
-    assert.notEqual((await use({ path: `/Invoices/${INVOICE}`, method: 'GET' })).isError, true);
+    assert.equal(policyReads, 0);
+    assert.deepEqual(w.calls.map(({ url, init }) => [init.method, new URL(url).pathname]),
+      [['POST', '/api.xro/2.0' + path], ['POST', '/api.xro/2.0' + path]]);
   } finally { await w.close(); }
 });
 test('general API partial results expose a bounded receipt and safe diagnostics without raw provider errors', async () => {

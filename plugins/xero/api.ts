@@ -36,15 +36,15 @@ export class ApiResultError extends ApiRequestError {
 function invalid(message: string): never { throw new XeroError('input', 'api_validation', message); }
 function safePath(path: string) {
   if (!path.startsWith('/') || path.startsWith('//') || /[\\?#\x00-\x20\x7f]/.test(path)) invalid('Use a relative Xero API path; put query parameters in query. URLs, backslashes and control characters are not accepted.');
-  return path.split('/').map(segment => {
+  for (const segment of path.split('/')) {
     let decoded = segment;
     for (let i = 0; i < 5; i++) {
       try { const next = decodeURIComponent(decoded); if (next === decoded) break; decoded = next; }
       catch { invalid('Use valid percent-encoding in the Xero path.'); }
     }
     if (decoded === '.' || decoded === '..' || /[\\/\x00-\x1f\x7f]/.test(decoded) || /%[a-f\d]{2}/i.test(decoded)) invalid('Path traversal and encoded path separators are not accepted.');
-    return decoded;
-  });
+  }
+  return path;
 }
 function fillPath(template: string, parameters: Record<string, unknown>) {
   return template.replace(/\{([^}]+)\}/g, (_, name: string) => {
@@ -85,8 +85,7 @@ function observedIds(value: unknown) {
   }
   visit(value, 0); return [...ids];
 }
-export function createApi({ connection, fetcher = fetch, signal, save, checkEmailDispatch }: { connection: Connection; fetcher?: typeof fetch; signal: AbortSignal;
-  checkEmailDispatch?: (signal: AbortSignal) => Promise<void>;
+export function createApi({ connection, fetcher = fetch, signal, save }: { connection: Connection; fetcher?: typeof fetch; signal: AbortSignal;
   save?: (bytes: Buffer, mimeType: string, name: string, signal: AbortSignal) => Promise<unknown> }) {
   return {
     async request(input: ApiRequest, callerSignal?: AbortSignal) {
@@ -111,8 +110,7 @@ export function createApi({ connection, fetcher = fetch, signal, save, checkEmai
         }
       }
       for (const [name, value] of Object.entries(input.headers ?? {})) suppliedHeaders[name] = header(name, value);
-      const path = fillPath(op?.wirePath ?? input.path!, op ? parameters : input.pathParameters ?? {});
-      const decodedPath = safePath(path).filter(Boolean).join('/');
+      const path = safePath(fillPath(op?.wirePath ?? input.path!, op ? parameters : input.pathParameters ?? {}));
       const url = new URL(family.baseUrl + path);
       if (url.origin !== 'https://api.xero.com' || !url.pathname.startsWith(new URL(family.baseUrl).pathname + (family.baseUrl.endsWith('.com') ? '' : '/'))) invalid('The path must stay within the selected Xero API family.');
       // Identity only manages connections; token endpoints and secrets are never available through tools.
@@ -123,9 +121,6 @@ export function createApi({ connection, fetcher = fetch, signal, save, checkEmai
       const stage = mutation ? 'api_write' : 'api_read';
       if (!['identity', 'platform'].includes(input.api) && family.authentication !== 'client_credentials' && !input.tenantId) invalid('Select an explicit connected tenantId for this Xero API family.');
       if (input.downloadName) fileName(input.downloadName);
-      const combined = AbortSignal.any([signal, callerSignal ?? signal]);
-      if (input.api === 'accounting' && /^Invoices\/[^/]+\/Email$/i.test(decodedPath)) await checkEmailDispatch?.(combined);
-      combined.throwIfAborted();
       const auth = family.authentication === 'client_credentials' ? await connection.application() : await connection.authorize(input.tenantId);
       const accept = input.accept ?? Object.values(op?.responses ?? {}).flatMap(r => Object.keys(r.content ?? {}))[0] ?? (input.api === 'practice-manager' ? 'application/xml' : 'application/json');
       const headers: Record<string, string> = { ...suppliedHeaders, Authorization: `Bearer ${auth.token}`, Accept: accept,
@@ -147,7 +142,7 @@ export function createApi({ connection, fetcher = fetch, signal, save, checkEmai
         body = encoded; headers['Content-Type'] = bodyType;
       }
       auth.ensure();
-      combined.throwIfAborted();
+      const combined = AbortSignal.any([signal, callerSignal ?? signal]); combined.throwIfAborted();
       let httpStatus: number | null = null;
       try {
       const exchange = async () => {
