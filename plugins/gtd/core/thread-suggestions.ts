@@ -24,7 +24,9 @@ type AutoAssociate = (threadId: string, target: ThreadTarget, signal: AbortSigna
   beforeWrite: () => Promise<boolean>, activeOnly?: boolean) => Promise<void>;
 export type TrackProjectCreation = <T extends { state: string }>(context: PluginAgentToolContext, tool: string, source: string,
   run: (onCreated: (id: string) => void) => Promise<T>) => Promise<T>;
-export type ProposeThreadLink = (prompts: string[], candidates: ClassifierCandidate[], signal: AbortSignal) => Promise<string>;
+/** Why GTD refuses an agent's own link of its thread, as a bounded category. */
+export type AgentLinkRefusal = 'not_ready' | 'linked' | 'decided' | 'ineligible' | 'not_personal' | 'other_thread' | 'invalid_target' | 'not_active' | 'unknown_project';
+export type ProposeThreadLink =(prompts: string[], candidates: ClassifierCandidate[], signal: AbortSignal) => Promise<string>;
 const eventLimit = 32;
 const requestPageSize = 100;
 const replyEventLimit = 100;
@@ -507,6 +509,20 @@ export function threadSuggestions(bb: BbPluginApi, select: () => Promise<Backend
 
   return {
     suppress,
+    /**
+     * Why an agent may not link this thread on its own initiative, or nothing when it may. A thread already linked, or one
+     * whose link or suggestion was already decided (by the user, or by GTD setting it aside), keeps that decision; only a
+     * visible, top-level Personal thread qualifies, as for a suggestion.
+     */
+    async agentLinkRefusal(threadId: string, signal: AbortSignal): Promise<AgentLinkRefusal | undefined> {
+      const link = linked(threadId);
+      if (link === undefined) return 'not_ready';
+      if (link) return 'linked';
+      if (row(threadId)?.suppressed) return 'decided';
+      const thread = await withinBb(bb.log, 'threads.get', bbLimits.read, signal, limited => bb.sdk.threads.get({ threadId, signal: limited }));
+      if (!isEligible(thread)) return 'ineligible';
+      if (!await isPersonal(thread.projectId, signal)) return 'not_personal';
+    },
     async trackCreation<T extends { state: string }>(context: PluginAgentToolContext, tool: string, source: string,
       run: (onCreated: (id: string) => void) => Promise<T>) {
       const evidence = turnEvidence.get(context.threadId);

@@ -3,10 +3,10 @@ import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { decideThreadSuggestionInput, linkedThreadsInput, rpcContract, reference, newThreadInput } from '../contract.ts';
 import { threadActions } from '../core/threads.ts';
-import { threadSuggestions } from '../core/thread-suggestions.ts';
+import { threadSuggestions, type AgentLinkRefusal } from '../core/thread-suggestions.ts';
 import type { Gtd } from './compose.ts';
 import type { ActionSurface } from './actions.ts';
-import { answerTool, plainText, type Handlers } from './answers.ts';
+import { answerTool, plainText, ToolRefusal, type Handlers } from './answers.ts';
 import { refusedWhileStopping, shuttingDown } from '../core/model.ts';
 import { projectAreaIds } from '../core/model.ts';
 import { panelHref, recordDestination } from '../app-routes.ts';
@@ -15,6 +15,20 @@ import { reviewReferenceRpc } from '../review-reference-contract.ts';
 const notRecorded = 'GTD has not recorded its thread links yet.';
 /** A link request that names both a Project and an Area, or neither. */
 class OneTarget extends Error {}
+const leaveIt = 'Leave the thread unlinked and do not try again in this thread.';
+/** What an agent is told when GTD refuses to link its thread on its own initiative. */
+const agentLinkRefusals: Record<AgentLinkRefusal, string> = {
+  not_ready: `GTD has not recorded its thread links yet, so it cannot link this thread on an agent's initiative. ${leaveIt}`,
+  linked: 'This thread already has a GTD link. Keep it; only the user changes it.',
+  decided: `This thread's GTD link was already decided: the user unlinked it or dismissed a suggestion, or GTD set it aside. ${leaveIt}`,
+  ineligible: `Only a visible, top-level, open thread can be linked on an agent's initiative. ${leaveIt}`,
+  not_personal: `Only a thread in the Personal BB project can be linked on an agent's initiative. ${leaveIt}`,
+  other_thread: 'An agent can link only its own thread on its own initiative: omit threadId. No link was changed.',
+  invalid_target: 'An agent-initiated link names one existing Project: give project, not area or null. No link was changed.',
+  not_active: `Only an Active GTD project can be linked on an agent's initiative. ${leaveIt}`,
+  unknown_project: 'GTD has no Project with that exact {source,id}. Use the values gtd_list_projects returned. No link was changed.',
+};
+const loggedThread = (threadId: string) => /^thr_[a-z0-9]{1,64}$/.test(threadId) ? threadId : 'unknown';
 
 export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: ActionSurface) {
   const { writes, catalog, ready, localProject, localArea, select, selectAreas, dependencies } = gtd;
@@ -86,12 +100,36 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
     description: 'Create a personal conversation only when the user requests it, linked to an existing GTD Area. Supply exact source.id and Area id from gtd_list_areas, using the values exactly as returned. Optional title (240 chars) and summary (4000 chars) are context only; the new thread acknowledges readiness and waits. Retain requestId (UUID): completed duplicates return the original threadId. On uncertainty inspect threads, never automatically retry or use a new requestId. No notes or accounts are changed.',
     presentation: { label: { pending: 'Creating Area conversation', completed: 'Created Area conversation' } } },
     (input, context) => start(input, context.signal, { kind: 'area' }), plainText('Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically or use a new requestId to bypass uncertainty.'));
+  /** Why GTD will not link the calling thread to this Project on its agent's initiative, or nothing when it will. */
+  const agentLinkRefusal = async (threadId: string, ref: z.infer<typeof reference>, signal: AbortSignal): Promise<AgentLinkRefusal | undefined> => {
+    const refused = await suggestions.agentLinkRefusal(threadId, signal);
+    if (refused) return refused;
+    if (!catalog.scope()) return 'not_ready';
+    const project = localProject(ref)?.project;
+    if (!project) return 'unknown_project';
+    if (project.status !== 'active') return 'not_active';
+  };
+  async function agentLink(input: { threadId?: string; project?: z.infer<typeof reference> | null; area?: unknown }, context: { threadId: string; signal: AbortSignal }) {
+    const { threadId, signal } = context;
+    const project = input.project;
+    const refused = input.threadId !== undefined && input.threadId !== threadId ? 'other_thread'
+      : input.area !== undefined || !project ? 'invalid_target'
+        : await links.agentLink(threadId, project, signal, () => agentLinkRefusal(threadId, project, signal));
+    if (refused) {
+      guarded.log.info(`GTD agent_link outcome=refused reason=${refused} thread_id=${loggedThread(threadId)}`);
+      throw new ToolRefusal(agentLinkRefusals[refused]);
+    }
+    guarded.log.info(`GTD agent_link outcome=linked thread_id=${loggedThread(threadId)}`);
+    return { threadId, project, threadLink: `@thread:${threadId}` };
+  }
   answerTool(guarded, {
     name: 'gtd_link_thread', parameters: z.object({ threadId: z.string().min(1).max(128).optional(), project: reference.nullable().optional(),
-      area: reference.optional().describe('An existing GTD Area, by the exact {source,id} gtd_list_areas returned. Give it instead of project.') }).strict(),
-    description: 'Link one BB thread to an existing GTD project or Area, or remove its GTD link with project null, on the user\'s request or as a scheduled GTD follow-up\'s first step. Give exactly one of project or area. threadId defaults to the calling thread. Supply the exact {source,id} returned by gtd_list_projects or gtd_list_areas. A manual change supersedes any suggestion. On uncertainty inspect the thread before another change.',
+      area: reference.optional().describe('An existing GTD Area, by the exact {source,id} gtd_list_areas returned. Give it instead of project.'),
+      agentInitiated: z.literal(true).optional().describe('True only when you link your own thread on your own initiative, not at the user\'s request: give project only, an Active Project from gtd_list_projects. GTD refuses when the thread is already linked, the user unlinked it or dismissed a suggestion, it is not a top-level Personal thread, or the Project is not Active. A refusal is final for this thread.') }).strict(),
+    description: 'Link one BB thread to an existing GTD project or Area, or remove its GTD link with project null, on the user\'s request or as a scheduled GTD follow-up\'s first step. Give exactly one of project or area. threadId defaults to the calling thread. Supply the exact {source,id} returned by gtd_list_projects or gtd_list_areas. A manual change supersedes any suggestion. With agentInitiated, link your own unlinked Personal thread to the one Active project its work clearly centres on, never while still comparing projects. On uncertainty inspect the thread before another change.',
     presentation: { label: { pending: 'Linking thread to GTD project', completed: 'Updated GTD project link' } } },
     async (input, context) => {
+      if (input.agentInitiated) return agentLink(input, context);
       const threadId = input.threadId ?? context.threadId;
       if ((input.project === undefined) === (input.area === undefined)) throw new OneTarget();
       await links.associate({ threadId, project: input.project, area: input.area }, context.signal);

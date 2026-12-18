@@ -941,3 +941,122 @@ test('reload retains a reserved attempt and a changed or vanished candidate cann
     assert.equal(await stale.read(), null);
   } finally { await stale.harness.lifecycle.dispose(); }
 });
+
+const acme = { title: '🚀 Facilitate the Acme Workshop' };
+const acmeRef = { source: 'vault', id: projectId(10) };
+const acmePrompt = 'I want to wrap up the Acme workshop project: send my invoice and ask for a testimonial';
+/** Call gtd_link_thread from the fixture's thread; a refusal answers its words. */
+async function linkTool(f: Awaited<ReturnType<typeof fixture>>, input: object) {
+  const value = await f.harness.behavior.callAgentTool('gtd_link_thread', input, { threadId, projectId: personalId });
+  assert.ok(typeof value !== 'string');
+  const text = (value.content[0] as { text: string }).text;
+  return value.isError ? { refused: text } : { text };
+}
+const agentLogs = (f: Awaited<ReturnType<typeof fixture>>) =>
+  f.harness.inspection.logEntries.filter(entry => entry.message.startsWith('GTD agent_link ')).map(entry => `${entry.level} ${entry.message}`);
+
+test('an agent links its own Personal thread to the one Active project its work centres on', async () => {
+  const f = await fixture(async () => '0', [acme]);
+  try {
+    f.requests.splice(0, f.requests.length, request(1, acmePrompt));
+    await f.created();
+    await f.active();
+    const listed = await f.harness.behavior.callAgentTool('gtd_list_actions', { ...acmeRef, kind: 'project' }, { threadId, projectId: personalId });
+    assert.ok(typeof listed !== 'string' && !listed.isError, JSON.stringify(listed));
+    assert.deepEqual(await linkTool(f, { project: acmeRef, agentInitiated: true }),
+      { text: JSON.stringify({ threadId, project: acmeRef, threadLink: `@thread:${threadId}` }) });
+    assert.deepEqual(f.recorded(), [{ kind: 'project', ...acmeRef }]);
+    assert.deepEqual(f.metadata(), { project: acmeRef });
+    assert.equal(f.linkWrites(), 1);
+    // The link supersedes any suggestion, as other links do.
+    assert.equal(await f.read(), null);
+    // Linked once, the thread keeps that link: a second attempt, even to the same project, is refused.
+    assert.match((await linkTool(f, { project: acmeRef, agentInitiated: true })).refused!, /already has a GTD link/);
+    assert.equal(f.linkWrites(), 1);
+    assert.deepEqual(agentLogs(f), [`info GTD agent_link outcome=linked thread_id=${threadId}`,
+      `info GTD agent_link outcome=refused reason=linked thread_id=${threadId}`]);
+    diagnostics(f, []);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('an agent-initiated link is refused where a manual choice or the thread or project rules it out', async () => {
+  const scenarios = {
+    'already linked': ['linked', /already has a GTD link/],
+    'user unlinked': ['decided', /user unlinked it or dismissed a suggestion/],
+    'dismissed suggestion': ['decided', /user unlinked it or dismissed a suggestion/],
+    'coding thread': ['not_personal', /Personal BB project/],
+    'child thread': ['ineligible', /top-level/],
+    'hidden thread': ['ineligible', /top-level/],
+    'plugin thread': ['ineligible', /top-level/],
+    'done project': ['not_active', /Only an Active GTD project/],
+    'someday project': ['not_active', /Only an Active GTD project/],
+    'unknown project': ['unknown_project', /exact \{source,id\}/],
+    'another thread': ['other_thread', /only its own thread/],
+    'area target': ['invalid_target', /give project, not area or null/],
+    'unlink': ['invalid_target', /give project, not area or null/],
+  } as const;
+  for (const [scenario, [reason, words]] of Object.entries(scenarios)) {
+    const f = await fixture(async () => '1', [acme]);
+    try {
+      await f.created();
+      let input: object = { project: acmeRef, agentInitiated: true };
+      let writes = 0;
+      let recorded: object[] = [];
+      if (scenario === 'already linked') { f.link({ project: { source: 'vault', id: coaching.id } }); recorded = [{ kind: 'project', source: 'vault', id: coaching.id }]; }
+      if (scenario === 'user unlinked') { await f.harness.behavior.callRpc('associate', { threadId, project: null }); writes = 1; }
+      if (scenario === 'dismissed suggestion') {
+        await f.idle();
+        assert.deepEqual(await f.read(), { ...ref, title: project.title });
+        await f.decide('dismiss');
+      }
+      if (scenario === 'coding thread') f.setThread({ projectId: 'coding' });
+      if (scenario === 'child thread') f.setThread({ parentThreadId: 'thr_parent' });
+      if (scenario === 'hidden thread') f.setThread({ visibility: 'hidden' });
+      if (scenario === 'plugin thread') f.setThread({ originPluginId: 'automation' });
+      if (scenario === 'done project') await f.done(acmeRef.id);
+      if (scenario === 'someday project')
+        assert.equal((await f.installation.tool('gtd_change_project', { ...acmeRef, status: 'someday' })).state, 'applied');
+      if (scenario === 'unknown project') input = { project: { source: 'vault', id: projectId(99) }, agentInitiated: true };
+      if (scenario === 'another thread') input = { threadId: 'thr_other', project: acmeRef, agentInitiated: true };
+      if (scenario === 'area target') input = { area: { source: 'vault', id: f.areaRef.id }, agentInitiated: true };
+      if (scenario === 'unlink') input = { project: null, agentInitiated: true };
+      const answer = await linkTool(f, input);
+      assert.match(answer.refused ?? '', words, scenario);
+      assert.equal(f.linkWrites(), writes, scenario);
+      assert.deepEqual(f.recorded(), recorded, scenario);
+      assert.deepEqual(agentLogs(f), [`info GTD agent_link outcome=refused reason=${reason} thread_id=${threadId}`], scenario);
+      assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /Acme|Workshop|PRIVATE/);
+    } finally { await f.harness.lifecycle.dispose(); }
+  }
+});
+
+test('a user-requested link still overrides suppression and answers the same bytes without agentInitiated', async () => {
+  const f = await fixture(async () => '1', [acme]);
+  try {
+    await f.created();
+    await f.idle();
+    await f.decide('dismiss');
+    await f.done(acmeRef.id);
+    const answer = (value: object) => ({ text: JSON.stringify({ threadId, ...value, threadLink: `@thread:${threadId}` }) });
+    // The user may link a dismissed thread, even to a project that is no longer Active, then to an Area, and unlink it.
+    assert.deepEqual(await linkTool(f, { project: acmeRef }), answer({ project: acmeRef }));
+    assert.deepEqual(f.recorded(), [{ kind: 'project', ...acmeRef }]);
+    const areaTarget = { source: 'vault', id: f.areaRef.id };
+    assert.deepEqual(await linkTool(f, { area: areaTarget }), answer({ area: areaTarget }));
+    assert.deepEqual(await linkTool(f, { project: null }), answer({ project: null }));
+    assert.deepEqual(f.recorded(), []);
+    assert.deepEqual(agentLogs(f), []);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('an agent-initiated link that cannot check the thread is unconfirmed, not refused', async () => {
+  const f = await fixture(async () => '0', [acme]);
+  try {
+    await f.created();
+    f.failEligibility();
+    assert.match((await linkTool(f, { project: acmeRef, agentInitiated: true })).refused!, /Association was not confirmed/);
+    assert.equal(f.linkWrites(), 0);
+    assert.deepEqual(agentLogs(f), ['warn GTD agent_link outcome=unconfirmed stage=check']);
+    assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /PRIVATE/);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
