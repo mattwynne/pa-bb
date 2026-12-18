@@ -42,7 +42,7 @@ Thick outlines mark the PA models in this design. Dashed arrows point toward the
 
 A Topic can span many Reviews. Finishing a Review leaves the Topic available for later correspondence. Related Topics can be reviewed together with independent Plans and Approvals.
 
-Before planning, Inbox Zero should automatically associate a Topic with the unambiguous existing GTD Project or Area that represents it, respecting owner corrections and removals. GTD remains authoritative. An Area can explain why an Uncaptured Topic matters while the specific outcome still needs a Project. An Association alone creates no work, files no correspondence and changes no BB Thread link. The [iteration 009 proposal](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md) tests these distinctions with synthetic mail.
+Before planning, Inbox Zero should automatically associate a Topic with the unambiguous existing GTD Project or Area that represents it, respecting owner corrections and removals. GTD remains authoritative. An Area can explain why an Uncaptured Topic matters while the specific outcome still needs a Project. An Association alone creates no work, files no correspondence and changes no BB Thread link. [Iteration 009](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md) will use these distinctions to prepare Plans and show the owner what changed since the last Review in a configured Mailbox.
 
 ### Filing and Reference
 

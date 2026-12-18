@@ -22,7 +22,7 @@ This lexicon records PA for BB terminology. Entries identified as agreed retain 
 
 **Observed PA context.** Inbox Zero helps the owner decide how to handle mail and capture work in GTD. The provider owns messages and Mailbox membership. GTD owns Projects, Areas and Actions.
 
-**Agreed language.** The distinction between Topic and Review guides the [proposed discovery experiment](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md). Today's [Review tools](context-map.md#observed-today) still use Topic for the mail grouped in a Review. Finishing a Review leaves the Topic open to later correspondence.
+**Agreed language.** The distinction between Topic and Review guides [Inbox Zero iteration 009](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md). Today's [Review tools](context-map.md#observed-today) still use Topic for the mail grouped in a Review. Finishing a Review leaves the Topic open to later correspondence.
 
 - A **Mailbox** is a provider-managed collection of email that an Inbox Zero Pipeline can act on.
 - A **Pipeline** continuously picks up and processes email in a specific Mailbox. Inbox Zero calls it a **Mailbox** in the UI and uses the provider’s mailbox name to identify it.
@@ -37,7 +37,7 @@ This lexicon records PA for BB terminology. Entries identified as agreed retain 
 
 ## Open Questions
 
-- When should Inbox Zero ask the owner to confirm that several whole provider Conversations need one Review? The [proposed test](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md#what-to-decide-before-planning) groups them when a correction would change the same decision.
+- When should Inbox Zero ask the owner to confirm that several whole provider Conversations need one Review? The [009 grouping rule](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md#what-to-decide-before-planning) groups them when a correction would change the same decision.
 
 # GTD
 

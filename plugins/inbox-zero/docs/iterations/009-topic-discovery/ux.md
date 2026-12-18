@@ -1,34 +1,31 @@
-# Iteration 009 UX plan — Decide one Review at a time
+# Iteration 009 — Decide one Review at a time
 
 I want to see what needs my decision, check the original mail and know exactly what approving will do. I need to leave and come back without losing my place.
 
-## 1. Walk through Paper Kite Arts
+## Put the decision first
 
-Use the [replay snapshots](plan.md) in a clearly labelled, resettable prototype in disposable stock BB. Supply fixture Plans and simulated receipts locally. Disable live services and writes. Inspect the host and a comparable plugin first. Use BB’s shell and native thread navigation. Keep detailed Mail flow. Defer sidebar changes, chart rebuilds, live Plans and rollout.
+Start with the [Paper Kite Arts flow](plan.md#1-deliver-the-first-review-and-its-follow-up). In [ReviewPanel](../../../app.tsx) and [review-card.tsx](../../../review-card.tsx), show one ready Review in BB’s main pane. Keep the existing Mailbox picker, saved selection, detailed Mail flow and native thread navigation. Other configured Mailboxes keep preparing independently.
 
-Show one ready Review in the main pane. Lead with the question, then the enduring Topic. Group originals by whole Conversation. Separate evidence from covered mail. Keep editable steps and exact final archive scope visible even on long Plans.
+Lead with the question, then the enduring Topic and relevant prior decision. Show Community Events as context and the proposed Project step. On the later survey show the automatic Project Association and only the new work. **Why?** reveals evidence. **Change** and **Remove** persist local choices. Show unresolved evidence separately. A BB Thread link must never mask a correction or restore a removed Association.
 
-Show the Uncaptured Topic, Community Events as context and a proposed Project step. Finish the Review, restart and advance through the GTD change and survey. Show the new question, same Topic, prior decision and automatic Project Association. No duplicate creation step, automatic filing or BB Thread link.
+Group original emails by whole Conversation with verified links. Separate supporting evidence. For the rota, show the successor’s reply beside the explanation and only the eligible request in the archive scope. Keep the real Plan editable with remove and undo. Keep the exact final archive scope visible beside Approval as long Plans scroll.
 
-## 2. Exercise independent decisions and interruptions
+## Keep the owner’s place
 
-| Try | Check |
+| Interaction | Required behaviour |
 | --- | --- |
-| Inspect an automatic Association with **Why?**, then **Change** the maintenance bulletin to Community Events | Restart and see the Area. **Remove**, restart and see neither target restored. Distinguish deliberate removal from unresolved evidence. L7 stays untouched. |
-| Open the rota request | The successor’s reply explains the resolution. Only the eligible request appears in the archive scope. |
-| Switch between the workshop date and grant report | Explain the shared lookup and keep the register open. Approve the date alone. The report stays undecided. |
-| Edit a long Plan, expand mail, visit the thread or Mail flow and return | Restore Review, edits, disclosures, scroll and keyboard focus on both paths. Unrelated arrivals never steal focus. |
-| Choose **Later** | Set aside just this Review and advance without credit. Unlike Skip, keep it aside across restarts until explicitly resumed. No cycling or timed snooze. |
-| Inject a relevant reply after Approval | Preserve the decision and completed effects. Show the coverage change and require fresh Approval. Never retry uncertain effects automatically. |
+| Start reviewing a Mailbox | Save the starting set of ready Review IDs. With one of six approved, accepting a three-email Review shows **2 of 6 Reviews approved** immediately. Count distinct Reviews with accepted Approval receipts once, even after reapproval. Show Applying and new Reviews separately. Completion belongs to the Review. |
+| Nothing ready while preparation continues | Show **No Reviews ready** and work underway. Use actual Mailbox observations for the chart. Keep gaps visible and email counts separate from Review progress. |
+| Choose **Later** | Persist the Review, advance without credit and free its look-ahead slot. Keep it aside across restarts until explicit resume and freshness check. No cycling as with Skip, no timed snooze. |
+| Visit the thread or Mail flow and return | Restore Mailbox, Review, edits, disclosure, scroll and keyboard focus. If the revision changed, explain it and protect edits from silent replacement. Unrelated arrivals never steal focus. |
+| Switch between workshop date and grant report | Explain the shared lookup and keep the register open. Each Review retains its own Plan, Approval and completion. |
+| Inspect **Activity** | Lead with **Needs you**, then work underway and outcomes. Keep recovery, thread access and verified results available. Show failures and uncertain effects separately. |
+| Receive a relevant reply after Approval | Show changed coverage, the earlier decision and completed steps. Require fresh Approval for the revised Plan. Never automatically repeat uncertain effects. |
 
-Freeze the starting set of Review IDs. With one approved, accept a three-email Review and show **2 of 6 Reviews approved** immediately. Count each Review once, even after reapproval. Show Applying and new Reviews separately. Never imply the Topic is complete. Use only replay Mailbox observations for the chart. While preparation continues with nothing ready, show **No Reviews ready**. Lead Activity with **Needs you**, then work underway and outcomes.
+## Verify the shipping plugin
 
-## 3. Verify in BB and decide
+Extend [deck-contract.ts](../../../deck-contract.ts) and [deck-registration.ts](../../../deck-registration.ts) so every operation, including inspecting reasons, correcting Associations, Later, resume and recovery, has a supported agent path. Exercise the same permissions, persisted state, revision checks and owner consent from both surfaces.
 
-Extend the [rendered review harness](../../../test/rendered-review.mjs) using the [disposable setup](../../../README.md#review-history). Follow the [UX standards](../../../../../docs/ux-standards.md). Verify every operation through supported agent tools sharing state, permissions and owner handoff.
+Follow the [UX standards](../../../../../docs/ux-standards.md). Inspect BB and a comparable plugin, then run the built plugin in [disposable stock BB](../../../README.md#review-history) with fictional inputs through the production Pipeline. Extend [rendered-review.mjs](../../../test/rendered-review.mjs). Run `node test/rendered-review.mjs` and `node test/rendered-review.mjs --history`. Check the automatic archive result and December Vancouver range label independently. Both previously timed out and remain unverified until observed.
 
-Run the built prototype at 1280, 390 and 320 px. Check first run, connected, preparing, empty, approval, failure and recovery states. Exercise keyboard navigation, focus return, accessible labels and announcements, and sticky archive scope without obscuring steps. Record synthetic screenshots, interaction results and parity failures by width.
-
-Keep standalone mockup checks separate. Independently rerun two previously timed-out stock BB checks, the automatic archive result and the December Vancouver range label. Mark each unverified until observed.
-
-**Keep the single-Review design for the next iteration?** Keep it if the owner can identify exact effects, decide independently and resume safely across widths and agent paths. Otherwise revise the failing interaction and retest. Record unverified states explicitly. This decision grants no rollout authority.
+At 1280, 390 and 320 px check first run, configured Mailboxes, preparing, empty, approval, failure and recovery. Exercise all interactions above, keyboard navigation, focus return, accessible labels and announcements. Check sticky archive scope never obscures steps. Record fictional screenshots and results by width. Resolve failures before [live rollout and owner use](plan.md#4-roll-out-and-verify-owner-use).

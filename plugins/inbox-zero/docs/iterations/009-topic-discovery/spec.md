@@ -1,35 +1,33 @@
-# Inbox Zero iteration 009 proposal — Recognise a Topic across Reviews
+# Inbox Zero iteration 009 — Recognise a Topic across Reviews
 
-**Recommended next slice.** Replay one synthetic Mailbox over time, read-only. Test whether Inbox Zero can remember screening decisions and recognise a [Topic](../../../../../docs/lexicon.md#inbox-zero) after a restart. Discovery stops before planning and is scored independently.
+When I open a Mailbox, I want the next decision ready. If a survey follows a discussion we finished last week, show me what we decided, which Project now covers it and what still needs my answer.
 
-[Iteration 008](../008-discover-topics/spec.md) started with an already screened snapshot. Both methods found the same eight groups in both orders. Batch discovery used less total active time, but the first useful result took more active time. Those groups were called Topics. They tell us which Conversations needed one decision, leaving open what to reuse next time.
+Deliver this in the existing Inbox Zero plugin. Each configured Mailbox works ahead while I’m away. I can check the evidence, correct a match, edit and approve one Plan, then see what happened. The [implementation plan](plan.md) and [focused Review experience](ux.md) ship together. The iteration is complete when the installed plugin is working in an existing Mailbox and the owner has tried it.
 
-Follow the [iteration plan](plan.md) for discovery and the [UX plan](ux.md) for a separate working prototype in disposable BB. The prototype pairs replay snapshots with fixture Plans and simulated receipts.
+[Iteration 008](../008-discover-topics/spec.md) started with an already screened snapshot. Both methods found the same eight groups in both orders. Batch discovery used less total active time, but the first useful result took more active time. Those groups were called Topics. In the [agreed language](../../../../../docs/lexicon.md#inbox-zero), a Topic endures across Reviews. Each Review has its own exact mail, Plan, Approval and completion.
 
 ## What to decide before planning
 
-1. **Screen each arrival.** Verify the account, Mailbox membership, Conversation and message IDs. Read the originals, handling rules, earlier decisions and verified outcomes. Record separately what to do with this message, how future mail should be routed, who is responsible and what work remains. A missing match is never enough to classify mail as junk.
-2. **Identify the subject.** Follow exact references, saved correspondence and verified replies. Check GTD Projects including Done, then Areas. Automatically associate an unambiguous existing target before planning, even for reference mail. Preserve owner corrections and explicit removals. Leave ambiguous or incomplete lookups unresolved.
-3. **Look for missing work.** An Area may supply context while the desired outcome remains an Uncaptured Topic. If the owner wants a significant outcome requiring several Actions, check for duplicates and propose a missing Project under the appropriate Area. One-off tasks, reference mail and other people’s work can stand alone.
-4. **Group for this Review.** Keep each provider Conversation whole. Combine waiting Conversations when a material correction in either would change the same decision. Derive exact coverage from eligible messages only. Sent replies and archived evidence can resolve work without becoming actionable mail. Suggest reviewing Related Topics together only for a concrete benefit. Each Review retains its own Plan, Approval and completion.
+1. **Screen each arrival.** Verify the account, Mailbox membership, Conversation and message IDs. Read originals, handling rules, prior decisions and verified outcomes. Record separately what to do now, future routing, who is responsible and what work remains. A missing match is insufficient evidence of junk.
+2. **Recognise the Topic.** Follow exact references, verified replies and saved correspondence across open and completed Reviews. Check GTD Projects including Done, then Areas. Automatically associate a clear existing target, even for reference mail. Leave incomplete or ambiguous matches unresolved. Preserve owner corrections and explicit removals.
+3. **Identify missing work.** An Area may provide context for an Uncaptured Topic. For a significant owner outcome requiring several Actions, check for duplicates before proposing a Project under the appropriate Area. One-off tasks, reference mail and other people’s work can stand alone.
+4. **Group for this Review.** Keep each provider Conversation whole. Combine waiting Conversations when a material correction in either would change the same decision. Cover each eligible message exactly once. Sent and archived mail provide evidence only. Suggest Related Topics only for a concrete benefit. Keep their decisions independent.
 
-An Association identifies an existing GTD record. Creating work, saving a Conversation as [Project correspondence](../../../../gtd/README.md#email-correspondence) and linking a BB Thread are separate effects. [Today's Review guidance](../../../skills/inbox-review/SKILL.md#gtd-association-on-initial-review) proposes useful links and filing for approval. A [BB Thread](../../../../gtd/README.md#sidebar-and-thread-associations) has at most one GTD target. [Agent-initiated linking](../../../../gtd/README.md#usage) is limited to the agent's own unlinked top-level Personal thread and an Active Project or current Area, respecting unlink and dismissal.
+## What Approval covers
 
-## Fictional acceptance cases
+An Association is local to Inbox Zero. Show work creation, [Project correspondence](../../../../gtd/README.md#email-correspondence) filing, future routing changes and [BB Thread linking](../../../../gtd/README.md#sidebar-and-thread-associations) as separate proposed steps requiring approval. Respect [link restrictions](../../../../gtd/README.md#usage). Only existing, explicitly authorised apply-mode rules can automatically archive or trash matching mail. Discovery grants no new authority.
+
+Show only remaining steps and the final archive scope. Approval covers exactly that displayed Plan and mail for one Review. A relevant reply during execution requires a fresh decision on changed scope. Preserve the original Approval, completed effects and unresolved receipts. Once a Review finishes, later correspondence can start another on the same Topic without inheriting Approval.
+
+## Regression examples
+
+Exercise these fictional cases through the shipping Pipeline, Review and agent tools.
 
 | Arrival or change | Expected result |
 | --- | --- |
-| Lantern Hall sends an optional newsletter advertising winter discounts. | The owner wants no offers. Suggest archiving this issue. A future newsletter filter is a separate choice. No commitment or work. |
-| The same sender says booking L7 must end at eight. The owner promised a public reading until nine. | Keep this notice visible. L7 matches the reading Project's saved booking. Associate it and flag the need to secure the last hour. Saving this new notice still requires approval. Never route all Lantern Hall mail as promotions. |
-| A separate hall maintenance bulletin mentions L7. The owner corrects the reading Project to its Community Events Area. | Keep that Area for the bulletin after restart. Leave the booking decision alone. Then remove the Association and restart again. Neither target should return automatically. |
-| Paper Kite Arts changes its access standards. The owner wants step-free access at every studio, requiring surveys and renovations. | Community Events provides context. Propose one Project under it. After that Review finishes, a survey arrives and the next GTD snapshot contains the matching Project. Associate the same Topic with its GTD ID in a new Review. Drop the creation proposal and retain the earlier decision. |
-| The same arts partner asks for a grant report and a workshop date in separate Conversations. Both need the attendance register. | Suggest reviewing these Related Topics together to open the register once. Approving the date leaves the report undecided. |
-| A former volunteer receives a rota request. A verified reply shows the successor accepted it. | Suggest archiving the request and consider redirecting future requests separately. The successor owns the rota. No outstanding owner Action. |
-
-## How to judge the replay
-
-Save a local checkpoint after screening and discovery. Keep references to versioned originals, Topic evidence, exact Review coverage, reasons, corrections and prior decisions, including verified outcomes. Reference GTD by source and ID without maintaining a parallel catalogue. Restart between arrivals. Replaying unchanged input should reuse screening and discovery without another investigation. Reconsider only affected decisions when originals, membership, rules, ownership or GTD evidence change. Retain superseded decisions and check uncertain effects before suggesting repeats.
-
-Use the 008 discovery method as a control. Give it each screened snapshot from scratch with the same evidence available at that time. Score screening separately against expected decisions fixed in advance. Require the same decisions with and without restarts and cover each eligible message exactly once. Fail on lost corrections, duplicate work or widened Approvals. Count incorrect merges and splits, wrong or missed Associations, and missed commitments. Look for fewer repeated investigations without worse decisions. Report calls and time to first useful result alongside total active time.
-
-Defer live integration, Plan generation, writes and production board changes. Keep live Approval scoped to one Review’s displayed Plan and exact mail. Inject a late reply after a simulated Approval and verify that the old Approval cannot cover it. Changed scope requires fresh approval. Test semantic retrieval later only if exact evidence misses relevant material, measuring additional correct matches against false Associations and lookup cost.
+| Paper Kite Arts changes its access standards. A survey follows after the Project is captured. | Follow the [first working flow](plan.md#1-deliver-the-first-review-and-its-follow-up). Remember the earlier decision and ask only the new question. |
+| Lantern Hall sends unwanted offers, then says booking L7 must end at eight. The owner promised a reading until nine. | Suggest archiving the newsletter. Treat a future filter separately. Match the saved L7 booking, keep the notice visible and flag the missing hour. Filing still needs approval. |
+| Two waiting Conversations correct that cutoff. A separate maintenance bulletin mentions L7. | Group the corrections. Keep the bulletin separate. Change its Association to Community Events, restart, remove it and restart again. Neither target returns automatically. Leave the booking alone. |
+| A reference-only receipt identifies a Done Project. | Associate it without reopening the Project or inventing work. |
+| Paper Kite Arts requests a grant report and a workshop date separately. Both need the attendance register. | Offer to review them together. Approving the date leaves the report undecided. |
+| A former volunteer receives a rota request. A verified reply shows the successor accepted. | Suggest archiving only the request. Consider redirection separately. The successor owns the rota. No owner Action remains. |
