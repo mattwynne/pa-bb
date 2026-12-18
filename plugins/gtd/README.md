@@ -197,6 +197,8 @@ npm run typecheck
 npm run build
 ```
 
+`npm test` includes the Obsidian agreement check, which runs the real Obsidian plugin and so also needs `npm ci` in `plugins/obsidian`. Install it in a worktree, not in the checkout BB runs the live plugin from. Without it, the check fails and names the missing packages.
+
 See [BB row menu](docs/bb-row-menu.md) for the component registry pin and update steps.
 
 Use BB's supported local-path build/reload lifecycle, preserving settings, identity and data. A successful build alone does not prove the running plugin is updated. For coordinated updates, disable GTD then Obsidian through BB's native controls before changing the producer. Native disposal closes dispatch; GTD drains entered title requests and Obsidian drains admitted title/tool work before invalidating service state. Caller cancellation before save admission prevents a write; an entered producer save remains owned until its receipt settles. Pause scheduled source sync and let active work drain before disabling/updating iCloud. Restore only previously enabled plugins and safe prior folder enablement, never user-paused or failed sources. Do not mistake empty receipts or an idle agent for a drain guarantee.

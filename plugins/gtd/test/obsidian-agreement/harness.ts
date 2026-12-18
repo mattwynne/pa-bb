@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { noteConflict, rpcDeclined, unknownMethod } from '../../adapters/obsidian.ts';
 import { StandInLimit } from '../../features/support/obsidian-stand-in-notes.ts';
@@ -26,12 +27,27 @@ export function assertNoNetwork() {
 }
 
 const obsidianRoot = fileURLToPath(new URL('../../../obsidian/', import.meta.url));
+/**
+ * Packages the real plugin's server loads: one of its own, and the SDK, which only its full (development) install has.
+ * A production-only install, as in the checkout BB runs the live plugin from, has the first and not the second.
+ */
+const obsidianPackages = ['yaml', '@get-bb/plugin-sdk'];
+/** The packages above that Node would not find from the Obsidian plugin's folder, looking in each `node_modules` up from it. */
+export function missingObsidianDependencies(root = obsidianRoot) {
+  return obsidianPackages.filter(name => {
+    for (let folder = resolve(root); ; folder = dirname(folder)) {
+      if (existsSync(join(folder, 'node_modules', name, 'package.json'))) return false;
+      if (dirname(folder) === folder) return true;
+    }
+  });
+}
+export const obsidianDependenciesMessage = (missing: string[]) =>
+  `The Obsidian agreement test needs the Obsidian plugin's dev dependencies (missing ${missing.join(', ')}). ` +
+  'Run `npm ci` in plugins/obsidian (in a worktree, not the live shared checkout).';
 /** The real plugin's dependencies must be installed; without them the check fails, saying what to install. */
-export async function requireObsidianDependencies() {
-  try { await access(join(obsidianRoot, 'node_modules', 'yaml', 'package.json')); }
-  catch {
-    throw new Error('The Obsidian agreement check runs the real Obsidian plugin: install its dependencies with `npm ci` in plugins/obsidian.');
-  }
+export function requireObsidianDependencies(root = obsidianRoot) {
+  const missing = missingObsidianDependencies(root);
+  if (missing.length) throw new Error(obsidianDependenciesMessage(missing));
 }
 
 export const vaultId = 'vault';
@@ -100,7 +116,7 @@ const desktopVariables = ['PA_OBSIDIAN_DESKTOP', 'PA_OBSIDIAN_CLI', 'PA_OBSIDIAN
  * block shows any attempt to fetch one: the calls the plugin answers through Desktop are not compared (Plan 070).
  */
 export async function realSide(): Promise<Side> {
-  await requireObsidianDependencies();
+  requireObsidianDependencies();
   const { createFakePluginHost } = await import('@get-bb/plugin-sdk/testing');
   const { plugin } = await import('./real-plugin.mjs');
   // The live service's Desktop settings never reach this plugin.

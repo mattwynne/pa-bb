@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import { cases, needsDesktop, runCase, type Result } from './obsidian-agreement/cases.ts';
-import { assertNoNetwork, realSide, standInSide, type Side } from './obsidian-agreement/harness.ts';
-import { rpcContract } from './obsidian-agreement/real-plugin.mjs';
+import { assertNoNetwork, missingObsidianDependencies, obsidianDependenciesMessage, realSide, standInSide, type Side } from './obsidian-agreement/harness.ts';
 import { refusals, replyChecks } from './obsidian-agreement/reply-checks.ts';
 import { variants } from './obsidian-agreement/variants.ts';
 
@@ -19,6 +18,13 @@ type Pin = { reason: string; standIn: Result; real: Result };
 type Pins = { differences: Record<string, Pin>; standInOnly: Record<string, Result> };
 const pinsPath = new URL('./obsidian-agreement/pins.json', import.meta.url);
 const pins: Pins = JSON.parse(readFileSync(pinsPath, 'utf8'));
+/**
+ * The real plugin loads only from a full install of the Obsidian plugin's packages. Without one, this file is a single
+ * failing test that says what to install, rather than a module-not-found error from inside the Obsidian plugin.
+ */
+const missing = missingObsidianDependencies();
+let rpcContract: typeof import('./obsidian-agreement/real-plugin.mjs').rpcContract = {};
+if (!missing.length) ({ rpcContract } = await import('./obsidian-agreement/real-plugin.mjs'));
 /** Set to a file path to write every case's two results there, for reviewing pins. */
 const record = process.env.PA_GTD_AGREEMENT_RECORD;
 const recorded: Record<string, { desktop: boolean; standIn: Result; real?: Result }> = {};
@@ -51,7 +57,8 @@ const deliberate: { call: string; fields: string[]; refusals: string[]; reason: 
 const known = (call: string, field: string, refusal: string) => deliberate.find(d => d.call === call &&
   d.fields.includes(field) && d.refusals.includes(refusal));
 
-describe('GTD\'s stand-in agrees with the Obsidian plugin', () => {
+if (missing.length) it('has the Obsidian plugin\'s dev dependencies to run it', () => assert.fail(obsidianDependenciesMessage(missing)));
+else describe('GTD\'s stand-in agrees with the Obsidian plugin', () => {
   let standIn: Side, real: Side;
   const routed = new Map<string, boolean>();
   before(async () => {
