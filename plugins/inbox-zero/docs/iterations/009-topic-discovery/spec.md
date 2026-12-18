@@ -1,8 +1,10 @@
 # Inbox Zero iteration 009 proposal — Recognise a Topic across Reviews
 
-**Recommended next slice.** Replay one synthetic Mailbox over time, read-only. Test whether Inbox Zero can remember screening decisions and recognise a [Topic](../../../../../docs/lexicon.md#inbox-zero) after a restart. Stop before preparing a Plan.
+**Recommended next slice.** Replay one synthetic Mailbox over time, read-only. Test whether Inbox Zero can remember screening decisions and recognise a [Topic](../../../../../docs/lexicon.md#inbox-zero) after a restart. Discovery stops before planning and is scored independently.
 
 [Iteration 008](../008-discover-topics/spec.md) started with an already screened snapshot. Both methods found the same eight groups in both orders. Batch discovery used less total active time, but the first useful result took more active time. Those groups were called Topics. They tell us which Conversations needed one decision, leaving open what to reuse next time.
+
+Follow the [iteration plan](plan.md) for discovery and the [UX plan](ux.md) for a separate working prototype in disposable BB. The prototype pairs replay snapshots with fixture Plans and simulated receipts.
 
 ## What to decide before planning
 
@@ -30,4 +32,4 @@ Save a local checkpoint after screening and discovery. Keep references to versio
 
 Use the 008 discovery method as a control. Give it each screened snapshot from scratch with the same evidence available at that time. Score screening separately against expected decisions fixed in advance. Require the same decisions with and without restarts and cover each eligible message exactly once. Fail on lost corrections, duplicate work or widened Approvals. Count incorrect merges and splits, wrong or missed Associations, and missed commitments. Look for fewer repeated investigations without worse decisions. Report calls and time to first useful result alongside total active time.
 
-Defer live integration, planning, writes and board changes. Keep live Approval scoped to one Review’s displayed Plan and exact mail. Inject a late reply after a simulated Approval and verify that the old Approval cannot cover it. Changed scope requires fresh approval. Test semantic retrieval later only if exact evidence misses relevant material, measuring additional correct matches against false Associations and lookup cost.
+Defer live integration, Plan generation, writes and production board changes. Keep live Approval scoped to one Review’s displayed Plan and exact mail. Inject a late reply after a simulated Approval and verify that the old Approval cannot cover it. Changed scope requires fresh approval. Test semantic retrieval later only if exact evidence misses relevant material, measuring additional correct matches against false Associations and lookup cost.
