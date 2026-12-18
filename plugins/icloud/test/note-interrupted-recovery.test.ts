@@ -22,7 +22,7 @@ async function fixture() {
   await mkdir(local, { recursive: true }); await mkdir(baseline, { recursive: true });
   await writeFile(join(baseline, 'initialized'), '1', { mode: 0o600 });
   const create = () => {
-    const worker = new RcloneProcess(root); worker.ensure = async () => {};
+    const worker = new RcloneProcess(root, '/synthetic/rclone'); worker.ensureOwnership = worker.ensure = async () => {};
     worker.call = async () => ({ type: 'alias', remote: 'generated' });
     worker.withFiles = async action => action(new AbortController().signal);
     const runtime = new MirrorRuntime(root, db, worker, new FileStore(join(root, 'legacy')), () => state);
@@ -36,7 +36,6 @@ async function fixture() {
   };
   const fence = () => { state.mirrors[0].blocker = 'rebuild'; state.mirrors[0].failure = 'recovery_required'; state.mirrors[0].phase = 'running'; };
   return { root, local, baseline, db, state, save, fence, get runtime() { return runtime; },
-    args: ['bisync', 'icloud:generated', local, '--recover', '--resilient'],
     async restart() { await runtime.stop(); runtime = create(); await runtime.start(); },
     async close() { await runtime.stop(); db.close(); await rm(root, { recursive: true, force: true }); } };
 }
@@ -55,7 +54,7 @@ test('verified sole BB copy stays held and fenced until a complete pair is captu
       await assert.rejects(readFile(join(f.local, 'Note.md')));
       await writeFile(join(f.local, 'Note.md.icloud-conflict1'), 'Incoming C'); return '';
     };
-    const pending = f.runtime.continueInterrupted(f.args); await entered.promise;
+    const pending = f.runtime.run({ mirror: f.state.mirrors[0]!, kind: 'continue' }); await entered.promise;
     assert.equal((await f.runtime.availability('one')).reason, 'recovery_required');
     assert.equal(f.state.mirrors[0].blocker, 'rebuild');
     released.release(); await pending;
@@ -76,8 +75,9 @@ test('a native rebuild blocker with no overlay heads refuses continuation before
   const f = await fixture();
   try {
     await writeFile(join(f.local, 'Note.md'), 'Existing file');
+    f.state.mirrors[0]!.phase = 'running';
     f.runtime.worker.run = async () => { throw new CloudError('recovery_required'); };
-    await assert.rejects(f.runtime.run(f.args), { category: 'recovery_required' });
+    await assert.rejects(f.runtime.run({ mirror: f.state.mirrors[0]!, kind: 'ordinary' }), { category: 'recovery_required' });
     f.fence();
     assert.deepEqual(f.runtime.overlay.pending(), []);
 
@@ -85,7 +85,7 @@ test('a native rebuild blocker with no overlay heads refuses continuation before
     const checkCopies = f.runtime.overlay.interruptedCopies.bind(f.runtime.overlay);
     f.runtime.overlay.interruptedCopies = (...args) => { checks++; return checkCopies(...args); };
     f.runtime.worker.run = async () => { launches++; return ''; };
-    await assert.rejects(f.runtime.continueInterrupted(f.args), { category: 'recovery_required' });
+    await assert.rejects(f.runtime.run({ mirror: f.state.mirrors[0]!, kind: 'continue' }), { category: 'recovery_required' });
     assert.equal(checks, 1);
     assert.equal(launches, 0);
     assert.equal(f.state.mirrors[0].blocker, 'rebuild');
@@ -128,7 +128,7 @@ for (const variant of ['changed_bytes', 'ambiguous_copies', 'missing_pair', 'can
       if (variant === 'canonical_D') await writeFile(join(f.local, 'Note.md'), 'Distinct D');
       return '';
     };
-    await assert.rejects(f.runtime.continueInterrupted(f.args));
+    await assert.rejects(f.runtime.run({ mirror: f.state.mirrors[0]!, kind: 'continue' }));
     assert.equal(invoked, ['missing_pair', 'canonical_D', 'late_canonical_D'].includes(variant) ? 1 : 0);
     assert.deepEqual(f.runtime.overlay.beforeRun('one').map(h => h.applied), variant === 'journal' ? savedHeads.filter(h => h.path !== 'Note.md').map(h => h.applied) : savedHeads.map(h => h.applied));
     assert.equal(await f.runtime.overlay.inspect('one', 'Note.md'), null);
@@ -146,9 +146,9 @@ test('complete pair on restart needs explicit continuation, never startup or ord
     await f.restart();
     assert.equal((await f.runtime.availability('one')).reason, 'recovery_required');
     assert.equal(f.runtime.overlay.beforeRun('one').length, 1);
-    await assert.rejects(f.runtime.run(f.args), /recovery_required/);
+    await assert.rejects(f.runtime.run({ mirror: f.state.mirrors[0]!, kind: 'ordinary' }), /recovery_required/);
     let runs = 0; f.runtime.worker.run = async () => { runs++; return ''; };
-    await f.runtime.continueInterrupted(f.args);
+    await f.runtime.run({ mirror: f.state.mirrors[0]!, kind: 'continue' });
     assert.equal(runs, 1); assert.equal((await f.runtime.overlay.inspect('one', 'Note.md'))?.incomingHash, hash('Incoming C'));
   } finally { await f.close(); }
 });
@@ -163,7 +163,7 @@ test('already-entered suspended save cannot publish through a newly durable reco
     const rejected = assert.rejects(save, /recovery_required/); await entered.promise;
     await rename(join(f.local, 'Note.md'), join(f.local, 'Note.md.bb-conflict1')); f.fence();
     let invoked = false; f.runtime.worker.run = async () => { invoked = true; await writeFile(join(f.local, 'Note.md.icloud-conflict1'), 'Incoming C'); return ''; };
-    const recovery = f.runtime.continueInterrupted(f.args);
+    const recovery = f.runtime.run({ mirror: f.state.mirrors[0]!, kind: 'continue' });
     await new Promise(resolve => setImmediate(resolve)); assert.equal(invoked, false);
     released.release(); await rejected; await recovery;
     assert.equal(await f.runtime.overlay.receipt(operationId), null);

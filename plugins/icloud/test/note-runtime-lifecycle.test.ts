@@ -1,3 +1,4 @@
+import { commandProvider } from './command-provider.ts';
 import test from 'node:test';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -24,21 +25,31 @@ async function fixture(native = false, initialized = true, drainConsumer?: (id: 
   const state = emptyState(); state.connected = true;
   state.mirrors.push({ id: 'one', folder: { id: 'Z2VuZXJhdGVk', name: 'Generated', ancestors: [] }, initialized, enabled: true, phase: 'ready', failure: null, blocker: null, lastSuccess: null });
   await mkdir(join(root, 'mirrors/one'), { recursive: true }); await mkdir(join(root, 'baselines/one'), { recursive: true });
-  await writeFile(join(root, 'baselines/one/initialized'), '1', { mode: 0o600 });
-  const worker = new RcloneProcess(root, process.env.RCLONE_TEST_BINARY);
+  if (initialized) {
+    await writeFile(join(root, 'baselines/one/initialized'), '1', { mode: 0o600 });
+    for (const side of [1, 2]) await writeFile(join(root, 'baselines/one', 'generated.path' + side + '.lst'), 'fixture listing');
+  }
+  const worker = new RcloneProcess(root, process.env.RCLONE_TEST_BINARY ?? '/synthetic/rclone');
   // Generated Linux fixture: real queue/overlay/storage, optional OS ownership, no provider.
   if (native) {
     await worker.ensure();
     await worker.call('config/create', { name: 'icloud', type: 'alias', parameters: { remote: root }, opt: { nonInteractive: true } });
   } else {
-    worker.ensure = async () => {};
+    worker.ensureOwnership = worker.ensure = async () => {};
     worker.call = async () => ({ type: 'alias', remote: 'generated' });
     worker.withFiles = async action => action(new AbortController().signal);
   }
   const newRuntime = () => new MirrorRuntime(root, db, worker, new FileStore(join(root, 'legacy')), () => state, undefined, undefined, drainConsumer);
   const runtime = newRuntime();
   await runtime.start();
-  return { root, db, state, runtime, worker, newRuntime, async close() { await runtime.stop(); db.close(); await rm(root, { recursive: true, force: true }); } };
+  const scan = async () => {
+    const mirror = state.mirrors[0]!;
+    const prior = mirror.phase;
+    mirror.phase = 'running';
+    try { await runtime.run({ kind: 'ordinary', mirror }); }
+    finally { mirror.phase = prior; }
+  };
+  return { root, db, state, runtime, worker, newRuntime, scan, async close() { await runtime.stop(); db.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
 test('filesystem handoff waits for acknowledged legacy bytes and conflict recovery, and persists the write fence', async () => {
@@ -64,8 +75,7 @@ test('filesystem handoff waits for acknowledged legacy bytes and conflict recove
     assert.equal((await f.runtime.read('one', 1, path) as { bytes: Buffer }).bytes.toString(), 'B');
 
     f.worker.run = async () => { await writeFile(join(directory, path), 'C'); return ''; };
-    const args = ['bisync', 'generated:', directory];
-    await f.runtime.run(args);
+    await f.scan();
     assert.equal(f.runtime.filesystemStatus('one', true), 'legacy_conflict');
     await assert.rejects(f.runtime.mirrorDirectory('one', 1), /conflict/);
     await assert.rejects(f.runtime.mirrorDirectoryGrant('one', 1), /conflict/);
@@ -74,7 +84,7 @@ test('filesystem handoff waits for acknowledged legacy bytes and conflict recove
     assert.equal((await f.runtime.read('one', 1, path, conflict.token) as { bytes: Buffer }).bytes.toString(), 'C');
     await f.runtime.resolve('one', 1, path, { operationId: operationId(), token: conflict.token, expectedLogicalHash: conflict.logicalHash, expectedIncomingHash: conflict.incomingHash, choice: 'keep_local' });
     f.worker.run = async () => '';
-    await f.runtime.run(args);
+    await f.scan();
 
     f.state.connected = false;
     f.state.mirrors[0].enabled = false;
@@ -113,7 +123,7 @@ test('an ordinary scan keeps an exact direct grant open and retains staging excl
   const directory = join(f.root, 'mirrors/one');
   const entered = deferred(), release = deferred();
   const { runtime } = f;
-  let scan: Promise<string> | undefined;
+  let scan: Promise<void> | undefined;
   try {
     runtime.configure(1, ['one']);
     const grant = await runtime.mirrorDirectoryGrant('one', 1);
@@ -126,7 +136,7 @@ test('an ordinary scan keeps an exact direct grant open and retains staging excl
       assert.ok(args.some(arg => arg.startsWith('.bb-mirror-')));
       entered.resolve(); await release.promise; return '';
     };
-    scan = runtime.run(['bisync', 'generated:', directory, '--workdir', baseline]);
+    scan = f.scan();
     await Promise.race([entered.promise, scan]);
     assert.equal(drains, 0);
     assert.equal(runtime.filesystemStatus('one', true), 'ready');
@@ -243,7 +253,7 @@ test('move uses native exclusion, refuses outstanding overlays, and blocks sync 
     const second = { ...input, path: 'Second.md', destination: 'Reference/Second.md', operationId: randomUUID() };
     assert.equal((await f.runtime.move(1, second)).outcome, 'uncertain');
     await assert.rejects(f.runtime.read('one', 1, 'Second.md'), /uncertain/);
-    await assert.rejects(f.runtime.run(['bisync', 'generated:', root]), /uncertain/);
+    await assert.rejects(f.scan(), /uncertain/);
     assert.equal((await f.runtime.moveReceipts('one', 1, second.operationId))[0].outcome, 'uncertain');
   } finally { await f.close(); }
 });
@@ -273,25 +283,29 @@ test('registration verifies account outside filesystem exclusion but in the same
     if (method === 'config/get') { entered.resolve(); await release.promise; }
     return { type: 'alias', remote: 'generated' };
   };
+  f.worker.run = async () => { events.push('bisync'); return ''; };
   f.worker.withFiles = async action => {
     assert.equal(fileWork, false); fileWork = true; events.push('files');
     try { return await action(new AbortController().signal); }
     finally { fileWork = false; }
   };
   try {
-    const registration = f.runtime.registerMirror(f.state.mirrors[0]);
+    const mirror = f.state.mirrors[0]!;
+    mirror.phase = 'running';
+    const registration = f.runtime.run({ kind: 'initial', mirror });
     await entered.promise;
     const queued = f.runtime.call('rc/noop', {});
     assert.deepEqual(events, ['config/get']);
     release.resolve(); await registration; await queued;
-    assert.deepEqual(events, ['config/get', 'files', 'rc/noop']);
+    assert.deepEqual(events, ['config/get', 'files', 'bisync', 'files', 'rc/noop']);
     f.state.mirrors[0].initialized = true;
     assert.equal((await f.runtime.availability('one')).available, true);
+    for (const side of [1, 2]) await writeFile(join(f.root, 'baselines/one', 'generated.path' + side + '.lst'), 'fixture listing');
     // Account mismatch still fails before any filesystem work; private config
     // or exception content must not escape as the domain error.
     f.worker.call = async () => ({ type: 'alias', remote: 'PRIVATE_SENTINEL' });
     events.length = 0;
-    await assert.rejects(f.runtime.registerMirror(f.state.mirrors[0]), (error: any) => {
+    await assert.rejects(f.runtime.run({ kind: 'ordinary', mirror: f.state.mirrors[0]! }), (error: any) => {
       assert.equal(error.category, 'source_changed');
       assert.doesNotMatch(String(error) + JSON.stringify(error), /PRIVATE_SENTINEL/); return true;
     });
@@ -316,9 +330,10 @@ test('native failure plus failed post-run reconciliation preserves both safe bou
     };
     const repository = new MemoryState(); repository.value = f.state;
     for (const side of [1, 2]) await writeFile(join(f.root, `baselines/one/generated.path${side}.lst`), 'fixture native listing');
-    const provider = new RcloneCloudProvider(f.root, f.runtime.call.bind(f.runtime), f.runtime.run.bind(f.runtime), async () => {}, () => f.runtime.stop());
+    const provider = new RcloneCloudProvider(f.root, f.runtime.call.bind(f.runtime), f.runtime, async () => {}, () => f.runtime.stop());
     const logs: string[] = [];
     const sync: ICloudSync = new ICloudSync(provider, repository, () => new Date().toISOString(), () => 'unused', (stage, failure, details) => logs.push(diagnosticMessage(stage, failure, details)));
+    (f.runtime as any).state = () => sync.status();
     await sync.start(); await sync.tick();
     const run = (await sync.diagnostics()).runs[0];
     assert.equal(run.failure, 'recovery_required');
@@ -344,7 +359,7 @@ test('runtime stop interrupts before draining and retains the native owner throu
   // Observe actual synthetic child readiness, not a sleep before signaling it.
   const execute = (f.worker as any).execute.bind(f.worker);
   (f.worker as any).execute = (...args: any[]) => { const task = execute(...args); const child = [...(f.worker as any).children][0] as any; child.stdout.once('data', () => childReady.resolve()); return task; };
-  const active = f.runtime.run(['bisync', 'generated:', join(f.root, 'mirrors/one')]);
+  const active = f.scan();
   const failed = assert.rejects(active, (error: any) => error.category === 'interrupted' && error.evidence.kind === 'command_stopped');
   try {
     await childReady.promise;
@@ -352,7 +367,7 @@ test('runtime stop interrupts before draining and retains the native owner throu
     let stopped = false;
     const stopping = f.runtime.stop().then(() => { stopped = true; });
     const again = f.runtime.stop().then(() => { assert.equal(released, true); });
-    await assert.rejects(f.runtime.run(['lsjson']), /interrupted/);
+    await assert.rejects(f.runtime.call('rc/noop', {}), /interrupted/);
     await reconcile.promise;
     assert.equal(released, false); assert.equal(stopped, false);
     if (native) {
@@ -370,7 +385,7 @@ test('service stop requests interruption before awaiting its active operation an
   const repository = new MemoryState(); repository.value.connected = true;
   repository.value.mirrors = [{ id: 'one', folder: { id: 'Z2VuZXJhdGVk', name: 'Generated', ancestors: [] }, initialized: true, enabled: true, phase: 'ready', failure: null, blocker: null, lastSuccess: null }];
   let stopped = 0;
-  const provider: RcloneCloudProvider = new RcloneCloudProvider('/tmp/generated', async () => ({}), async () => '', async () => {}, async () => { assert.equal((await sync.diagnostics()).active, null); stopped++; }, undefined, undefined, undefined, undefined, () => interrupted.resolve());
+  const provider = commandProvider('/tmp/generated', async () => ({}), async () => '', async () => {}, async () => { assert.equal((await sync.diagnostics()).active, null); stopped++; }, () => interrupted.resolve());
   provider.synchronize = async () => { entered.resolve(); await interrupted.promise; await drained.promise; throw new CloudError('interrupted'); };
   const sync: ICloudSync = new ICloudSync(provider, repository, () => new Date().toISOString(), () => 'unused', () => {});
   await sync.start(); const active = sync.tick(); await entered.promise;
@@ -386,7 +401,7 @@ test('post-run failure after native success stays blocked with bounded unknown-e
     f.runtime.overlay.beforeRun = () => [{ path: 'PRIVATE_SENTINEL.md', generation: 1 }] as any;
     f.worker.run = async () => '';
     f.runtime.overlay.afterRun = async () => { throw Object.assign(new Error('PRIVATE_SENTINEL provider content'), { code: 'PRIVATE_SENTINEL', cause: 'PRIVATE_SENTINEL' }); };
-    await assert.rejects(f.runtime.run(['bisync', 'generated:', join(f.root, 'mirrors/one')]), (error: unknown) => {
+    await assert.rejects(f.scan(), (error: unknown) => {
       assert.ok(error instanceof CloudError); assert.equal(error.category, 'recovery_required');
       assert.deepEqual(error.evidence, { kind: 'post_run_reconcile', reason: 'unavailable', command: null });
       assert.doesNotMatch(JSON.stringify(error), /PRIVATE_SENTINEL/); return true;

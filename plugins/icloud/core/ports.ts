@@ -54,10 +54,21 @@ export class CloudError extends Error {
     this.commandId = safeCommandId(commandId);
   }
 }
+// An account-level read failed. Callers can back off the account without
+// treating an individual mirror or its last verified local binding as broken.
+export class AccountUnavailable extends CloudError {
+  constructor(failure: Failure, proof?: FailureEvidence | null, commandId?: string | null,
+    readonly accountFailure = failure, readonly afterDispatch = false) {
+    super(failure, proof ?? undefined, commandId);
+  }
+}
+export class FolderIdentityChanged extends CloudError {
+  constructor() { super('source_changed'); }
+}
 export const safeCommandId = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value) ? value : null;
 export type Challenge = 'verification_code' | 'trusted_device';
 // Connected means the protected authentication flow and verification read succeeded.
-export type Connection = { connected: true } | { connected: false; challenge: Challenge };
+export type Connection = { connected: true; verifiedBinding?: true } | { connected: false; challenge: Challenge };
 export type CloudFolder = { id: string; name: string; ancestors: string[]; identity?: string };
 export const BLOCKERS = ['reconnect', 'configuration', 'capacity', 'deletion_guard', 'initialization', 'rebuild', 'retry_exhausted'] as const;
 export type Blocker = typeof BLOCKERS[number];
@@ -69,10 +80,12 @@ export type TransferProgress = { bytes: number; totalBytes: number | null; files
 export type SyncProgress = TransferProgress & { stage: SyncStage; reusedFiles?: number };
 export type ProgressReporter = (progress: SyncProgress) => void;
 export const activity = (stage: SyncStage): SyncProgress => ({ stage, bytes: 0, totalBytes: null, files: 0, totalFiles: null });
-export type State = { connected: boolean; challenge: Challenge | null; mirrors: Mirror[]; lastSignInCompletedAt?: string | null; attentionState?: AttentionState; maintenance?: MaintenanceRecord };
+export type AccountRetry = { attempts: number; after: number };
+export type State = { accountRetry?: AccountRetry; accountBindingBlocked?: true; connected: boolean; challenge: Challenge | null; mirrors: Mirror[]; lastSignInCompletedAt?: string | null; attentionState?: AttentionState; maintenance?: MaintenanceRecord };
 export interface CloudProvider {
   checkAvailability(): Promise<void>;
   verifyConnection(): Promise<void>;
+  canResumeAfterSignIn?(mirror: Mirror): boolean;
   connect(credentials: { account: string; password: string }): Promise<Connection>;
   answerChallenge(answer: string): Promise<Connection>;
   listFolders(parent: string | null): Promise<CloudFolder[]>;
@@ -89,8 +102,6 @@ export interface CloudProvider {
   stop(): Promise<void>;
   // Explicit consuming-integration boundary, never settings path selection.
   localFolder(mirror: Mirror): string;
-  // Executes under the existing native generation's inherited worker flock.
-  withMirrorFiles?<T>(mirror: Mirror, operation: (signal: AbortSignal) => Promise<T>): Promise<T>;
 }
 export interface StateRepository { load(): Promise<State | undefined>; save(state: State): Promise<void> }
 export const emptyState = (): State => ({ connected: false, challenge: null, mirrors: [] });

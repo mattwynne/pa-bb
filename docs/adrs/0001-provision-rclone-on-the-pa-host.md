@@ -6,9 +6,11 @@ Status: accepted.
 
 ## Context
 
-The [iCloud plugin](../../plugins/icloud/README.md) needs two-way background sync
-between iCloud Drive and local folders, initially for Obsidian. Users should
-configure their connection in BB without managing command-line tools.
+The [iCloud plugin](../../plugins/icloud/README.md) gives BB on Linux direct
+access to iCloud Drive, where Apple's native client is unavailable. It needs
+two-way background sync between iCloud Drive and local folders, initially
+for Obsidian. Users configure the connection in BB. Development and
+verification use stock Linux rclone and generated local remotes.
 
 ## Decision
 

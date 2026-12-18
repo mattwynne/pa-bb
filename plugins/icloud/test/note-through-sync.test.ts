@@ -35,7 +35,7 @@ async function fixture() {
   const root = join(dir, 'sync'), local = join(root, 'mirrors/one'), baseline = join(root, 'baselines/one');
   const remote = join(dir, 'cloud/Vault');
   for (const folder of [local, baseline, remote]) await mkdir(folder, { recursive: true });
-  const native = () => new RcloneProcess(root, process.env.RCLONE_TEST_BINARY);
+  const native = () => new RcloneProcess(root, process.env.RCLONE_TEST_BINARY ?? 'rclone');
   const initial = native();
   const args = syncArguments('icloud:Vault', local, baseline, false);
   try {
@@ -73,6 +73,11 @@ async function fixture() {
         { experimental_caller: { kind: 'plugin', pluginId: 'icloud' } })),
     } } });
     await plugin({ ...host.bb, storage: { ...host.bb.storage, database: () => db } }, { repository, worker, runtime });
+    for (let i = 0; i < 150; i++) {
+      const status = await host.harness.behavior.callRpc('status', null) as { connectionCheck: string };
+      if (status.connectionCheck === 'verified') break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
     const sdk = { plugins: { list: async () => ({ plugins: [{ id: 'icloud', enabled: true, status: 'running' }] }),
       callRpc: async (req: { method: string; input: unknown; outputSchema: { parse(data: unknown): unknown } }) =>
         req.outputSchema.parse(await host.harness.behavior.callRpc(req.method, req.input, { experimental_caller: { kind: 'plugin', pluginId: 'obsidian' } })) } };
@@ -94,7 +99,7 @@ async function fixture() {
       log: { ...obsidianHost.bb.log, info: observe, warn: observe } } as unknown as Parameters<typeof obsidianPlugin>[0], { repository: state, merge: (...args) => merge(...args) });
     return { adapter, service, runtime, worker, outcomes, completed, resolver: (value: Merge) => { merge = value; },
       control: (method: 'retry' | 'pause') => host.harness.behavior.callRpc(method, { id: 'one' }),
-      scheduledScan: () => host.harness.behavior.runSchedule('selected-folder-sync'), scan: () => runtime.run(args),
+      scheduledScan: () => host.harness.behavior.runSchedule('selected-folder-sync'), scan: () => host.harness.behavior.runSchedule('selected-folder-sync'),
       async stop() { await service.stop(); await adapter.stop(); await obsidianHost.harness.lifecycle.dispose(); await host.harness.lifecycle.dispose(); db.close(); vault.db.close(); } };
   }
   return { local, remote, boot, close: () => rm(dir, { recursive: true, force: true }) };

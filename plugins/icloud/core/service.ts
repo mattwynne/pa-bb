@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { attentionSnapshot, emptyAttention, loadAttention, verifiedDate, DAY } from './attention.ts';
-import { CloudError, category, evidence, failureEvidence, emptyState, activity } from './ports.ts';
+import { AccountUnavailable, CloudError, FolderIdentityChanged, category, evidence, failureEvidence, emptyState, activity } from './ports.ts';
 import type { CloudProvider, StateRepository, State, CloudFolder, Mirror, SyncProgress, ProgressReporter, Diagnose, Failure, FailureEvidence, Blocker } from './ports.ts';
 import { progressSnapshot } from './progress.ts';
 import { SyncDiagnostics, syncFailureSummarySchema } from './diagnostics.ts';
@@ -14,6 +14,7 @@ class RunStartError extends CloudError {
 }
 const MAX_RETRY_ATTEMPTS = 8;
 const MAX_RETRY_DELAY = 30 * 60_000;
+const MAX_ACCOUNT_DELAY = 15 * 60_000;
 
 export class ICloudSync {
   private state: State = emptyState();
@@ -35,6 +36,7 @@ export class ICloudSync {
   private maintenanceWriting = false;
   private maintenanceUncertain = false;
   private connectionRestorePending = false;
+  private lastScheduled: string | null = null;
   // Called after each successful ordinary scan, so consumers can act on what it brought in.
   onSynced: (mirrorId: string) => void = () => {};
   constructor(private provider: CloudProvider, private repository: StateRepository,
@@ -53,6 +55,13 @@ export class ICloudSync {
     state.attentionState = loadAttention(state.attentionState, Date.parse(this.clock()));
     // Authentication continuations live only inside the provider instance.
     state.challenge = null;
+    if (state.accountRetry) {
+      const { attempts, after } = state.accountRetry;
+      if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > MAX_RETRY_ATTEMPTS || !Number.isSafeInteger(after) || after < 0) delete state.accountRetry;
+      else state.accountRetry.after = Math.min(after, Date.parse(this.clock()) + MAX_ACCOUNT_DELAY);
+    }
+    if (state.accountBindingBlocked !== true) delete state.accountBindingBlocked;
+    if (state.accountRetry || state.accountBindingBlocked) this.connectionCheck = 'unavailable';
     for (const mirror of state.mirrors) {
       // The field is deliberately additive: old records are accepted without a
       // migration framework, but their prior failure is never silently cleared.
@@ -93,22 +102,19 @@ export class ICloudSync {
     // Remote Apple listing must not hold startup or ordinary local file admission.
   }
   restoreConnection() {
-    if (!this.state.connected) return;
+    if (!this.cloudReady) return;
     this.connectionRestorePending = true;
     setImmediate(() => {
       this.connectionRestorePending = false;
-      if (this.stopped) return;
+      if (this.stopped || !this.cloudReady) return;
       void this.exclusive(async () => {
-        try { await this.provider.verifyConnection(); this.connectionCheck = 'verified'; }
-        catch (error) {
-          const failure = category(error);
-          this.connectionCheck = 'unavailable'; this.connectionFailure(failure); await this.save();
-          this.diagnose('restore_connection', failure, { evidence: evidence(error) });
-        }
+        await this.probeAccount('restore_connection');
       }).catch(error => this.diagnose('restore_connection', category(error), { evidence: evidence(error) }));
     });
   }
-  status() { return { connected: this.state.connected, challenge: this.state.challenge, connectionCheck: this.connectionCheck, lastSignInCompletedAt: verifiedDate(this.state.lastSignInCompletedAt, Date.parse(this.clock())), attention: this.attention(), mirrors: this.state.mirrors.map(mirror => ({ ...structuredClone(mirror), completingInitial: this.completingInitial === mirror.id, recoveryPending: !this.maintenanceHeld && this.state.connected && mirror.enabled && mirror.initialized && mirror.blocker === 'rebuild' && !mirror.recoveryHold && !!this.provider.recoverCheckpoint, retryPending: !this.maintenanceHeld && this.state.connected && mirror.enabled && mirror.initialized && mirror.phase === 'failed' && mirror.blocker === null, recovering: mirror.phase === 'running' && mirror.failure !== null, progress: mirror.phase === 'running' || this.completingInitial === mirror.id ? structuredClone(this.progress.get(mirror.id) ?? activity('checking')) : null })) }; }
+  get currentState(): Readonly<State> { return this.state; }
+  get cloudReady() { return this.state.connected && !this.state.accountRetry && !this.state.accountBindingBlocked && !this.maintenanceHeld; }
+  status() { return { ...(this.state.accountRetry ? { accountRetry: { ...this.state.accountRetry } } : {}), ...(this.state.accountBindingBlocked ? { accountBindingBlocked: true as const } : {}), connected: this.state.connected, challenge: this.state.challenge, connectionCheck: this.connectionCheck, lastSignInCompletedAt: verifiedDate(this.state.lastSignInCompletedAt, Date.parse(this.clock())), attention: this.attention(), mirrors: this.state.mirrors.map(mirror => ({ ...structuredClone(mirror), completingInitial: this.completingInitial === mirror.id, recoveryPending: !this.maintenanceHeld && this.state.connected && mirror.enabled && mirror.initialized && mirror.blocker === 'rebuild' && !mirror.recoveryHold && !!this.provider.recoverCheckpoint, retryPending: !this.maintenanceHeld && this.state.connected && mirror.enabled && mirror.initialized && mirror.phase === 'failed' && mirror.blocker === null, recovering: mirror.phase === 'running' && mirror.failure !== null, progress: mirror.phase === 'running' || this.completingInitial === mirror.id ? structuredClone(this.progress.get(mirror.id) ?? activity('checking')) : null })) }; }
   activity() { return { busy: this.stopped || this.busy || this.controlsPending > 0 || this.maintenanceWriting || this.connectionRestorePending, admissionPaused: this.maintenanceHeld || this.state.mirrors.every(m => !m.enabled || m.phase === 'retained') }; }
   get maintenanceHeld() { return this.maintenanceWriting || this.maintenanceUncertain || !!this.state.maintenance?.hold; }
   maintenanceStatus() {
@@ -247,11 +253,49 @@ export class ICloudSync {
     });
     this.attentionWrites = task; return task;
   }
+  private delayAccount() {
+    const attempts = Math.min(MAX_RETRY_ATTEMPTS, (this.state.accountRetry?.attempts ?? 0) + 1);
+    this.state.accountRetry = { attempts, after: Date.parse(this.clock()) + Math.min(MAX_ACCOUNT_DELAY, 60_000 * 2 ** (attempts - 1)) };
+    this.connectionCheck = 'unavailable';
+  }
+  private noteAccountFailure(error: unknown) {
+    const failure = error instanceof AccountUnavailable ? error.accountFailure : category(error);
+    if (failure === 'authentication') this.connectionFailure(failure);
+    else if (error instanceof AccountUnavailable && failure === 'source_changed') {
+      this.state.accountBindingBlocked = true;
+      delete this.state.accountRetry;
+      this.connectionCheck = 'unavailable';
+    } else if (failure === 'provider_rejected' || error instanceof AccountUnavailable) {
+      if (!this.state.accountRetry || Date.parse(this.clock()) >= this.state.accountRetry.after) this.delayAccount();
+    } else return false;
+    return true;
+  }
+  recordAccountFailure(error: unknown) {
+    if (this.noteAccountFailure(error)) return this.save();
+  }
+  private async probeAccount(stage: string) {
+    try {
+      if (this.state.accountRetry) await this.provider.checkAvailability();
+      await this.provider.verifyConnection();
+      this.connectionCheck = 'verified';
+      if (this.state.accountRetry) { delete this.state.accountRetry; await this.save(); }
+      return true;
+    } catch (error) {
+      const failure = category(error);
+      if (failure === 'busy' || failure === 'interrupted') return false;
+      if (!this.noteAccountFailure(error)) this.delayAccount();
+      this.diagnose(stage, failure, { evidence: evidence(error) });
+      await this.save();
+      return false;
+    }
+  }
   private connectionFailure(failure: Failure) {
-    if (failure !== 'authentication' && failure !== 'provider_rejected') return;
+    if (failure !== 'authentication') return;
+    this.connectionCheck = 'unavailable';
+    delete this.state.accountRetry;
     const state = this.state.attentionState!;
-    if (state.issue !== failure && state.issue !== 'authentication') { state.issue = failure; state.revision = (state.revision + 1) % Number.MAX_SAFE_INTEGER; }
-    if (failure === 'authentication') this.state.connected = false;
+    if (state.issue !== failure) { state.issue = failure; state.revision = (state.revision + 1) % Number.MAX_SAFE_INTEGER; }
+    this.state.connected = false;
     this.requireResume(failure);
   }
   private folder(id: string) {
@@ -281,24 +325,32 @@ export class ICloudSync {
     // Authorization belongs to the account, not just the first folder that
     // encountered expiry. Preserve Pause/Disconnect and stronger safety stops.
     for (const mirror of this.state.mirrors) {
-      if (!mirror.enabled || !mirror.initialized || mirror.phase === 'retained' || mirror.blocker !== null) continue;
+      if (!mirror.enabled || !mirror.initialized || mirror.phase === 'retained' || mirror.blocker !== null || mirror.failure !== null) continue;
       mirror.phase = 'failed'; mirror.failure = failure; mirror.blocker = 'reconnect';
     }
   }
   connect(credentials: { account: string; password: string }) {
     return this.exclusive(async () => {
+      const previous = structuredClone(this.state), previousCheck = this.connectionCheck;
       this.requireResume();
       this.connectionCheck = 'unknown'; this.state.connected = false; this.state.challenge = null; this.discovered.clear();
       await this.save();
       try { return await this.applyConnection(await this.provider.connect(credentials)); }
-      catch (error) { this.connectionFailure(category(error)); await this.save(); this.diagnose('connect', category(error), { evidence: evidence(error) }); throw new CloudError(category(error)); }
+      catch (error) {
+        const failure = category(error);
+        if (failure === 'invalid_selection') { this.state = previous; this.connectionCheck = previousCheck; }
+        else this.noteAccountFailure(error);
+        await this.save();
+        this.diagnose('connect', failure, { evidence: evidence(error) });
+        throw new CloudError(failure);
+      }
     });
   }
   answerChallenge(answer: string) {
     return this.exclusive(async () => {
       if (!this.state.challenge) throw new CloudError('authentication');
       try { return await this.applyConnection(await this.provider.answerChallenge(answer)); }
-      catch (error) { this.connectionFailure(category(error)); await this.save(); this.diagnose('challenge', category(error), { evidence: evidence(error) }); throw new CloudError(category(error)); }
+      catch (error) { this.noteAccountFailure(error); await this.save(); this.diagnose('challenge', category(error), { evidence: evidence(error) }); throw new CloudError(category(error)); }
     });
   }
   private async applyConnection(result: Awaited<ReturnType<CloudProvider['connect']>>) {
@@ -308,6 +360,14 @@ export class ICloudSync {
       // Provider returns connected only after the protected flow's verification read.
       this.state.lastSignInCompletedAt = verifiedDate(this.clock(), Date.parse(this.clock()));
       this.state.attentionState = emptyAttention();
+      delete this.state.accountRetry;
+      delete this.state.accountBindingBlocked;
+      if (result.verifiedBinding) for (const mirror of this.state.mirrors) {
+        if (!mirror.enabled || !mirror.initialized || mirror.blocker !== 'reconnect' ||
+            mirror.recoveryHold || !this.provider.canResumeAfterSignIn?.(mirror)) continue;
+        Object.assign(mirror, { phase: 'ready', blocker: null, failure: null });
+        delete mirror.retry;
+      }
     }
     await this.save(); return this.status();
   }
@@ -319,7 +379,7 @@ export class ICloudSync {
         const folders = await this.provider.listFolders(parent); this.connectionCheck = 'verified';
         for (const folder of folders) this.discovered.set(folder.id, folder);
         return folders;
-      } catch (error) { this.connectionCheck = 'unavailable'; this.connectionFailure(category(error)); await this.save(); this.diagnose('browse', category(error), { evidence: evidence(error) }); throw new CloudError(category(error)); }
+      } catch (error) { this.connectionCheck = 'unavailable'; await this.recordAccountFailure(error); this.diagnose('browse', category(error), { evidence: evidence(error) }); throw new CloudError(category(error)); }
     });
   }
   select(folderId: string) {
@@ -331,9 +391,14 @@ export class ICloudSync {
       this.state.mirrors.push(mirror); await this.save(); return this.status();
     });
   }
+  private checkCloudAdmission() {
+    if (!this.state.connected) throw new CloudError('authentication');
+    if (this.state.accountBindingBlocked) throw new CloudError('source_changed');
+    if (this.state.accountRetry || this.maintenanceHeld) throw new CloudError('busy');
+  }
   enable(id: string, resumeOnly = false) {
     const target = () => {
-      if (!this.state.connected) throw new CloudError('authentication');
+      this.checkCloudAdmission();
       const mirror = this.folder(id);
       if (mirror.phase === 'retained') throw new CloudError('invalid_selection');
       if (mirror.blocker !== null && mirror.blocker !== 'reconnect') throw new CloudError('recovery_required');
@@ -372,7 +437,7 @@ export class ICloudSync {
   }
   retry(id: string, beforeRetry?: () => Promise<void>, manualOnly = false) {
     const target = () => {
-      if (!this.state.connected) throw new CloudError('authentication');
+      this.checkCloudAdmission();
       const mirror = this.folder(id);
       if (mirror.phase === 'retained') throw new CloudError('invalid_selection');
       if (!mirror.initialized || mirror.phase !== 'failed' || ![null, 'capacity', 'configuration', 'deletion_guard', 'retry_exhausted'].includes(mirror.blocker)) throw new CloudError('recovery_required');
@@ -385,14 +450,15 @@ export class ICloudSync {
       // Explicit retry is also the conservative upgrade path for a legacy
       // failed initialized mirror. It always takes the ordinary native
       // bisync path; it never resyncs or clears the old outcome in advance.
+      const prior = structuredClone(mirror);
       mirror.enabled = true; mirror.blocker = null; delete mirror.retry; await this.save();
-      await this.run(mirror, false);
+      await this.run(mirror, false, false, false, prior);
       return this.status();
     }, true);
   }
   continueInterrupted(id: string) {
     return this.exclusive(async () => {
-      if (!this.state.connected) throw new CloudError('authentication');
+      this.checkCloudAdmission();
       const mirror = this.folder(id);
       if (!mirror.initialized || mirror.phase !== 'failed' || mirror.blocker !== 'rebuild' || !this.provider.continueInterrupted) throw new CloudError('recovery_required');
       if (mirror.recoveryHold?.dispatched) throw new CloudError('recovery_required');
@@ -404,9 +470,9 @@ export class ICloudSync {
   }
   completeInitialRegistration(id: string) {
     return this.exclusive(async () => {
-      if (!this.state.connected) throw new CloudError('authentication');
       const mirror = this.folder(id);
       if (mirror.initialized || mirror.enabled || mirror.phase !== 'failed' || mirror.failure !== 'source_changed' || mirror.blocker !== 'initialization' || mirror.initialCompletionAttempted || !this.provider.completeInitialRegistration) throw new CloudError('recovery_required');
+      this.checkCloudAdmission();
       // Consume this explicit request durably BEFORE any possibly-applied native
       // work. A lost response/restart cannot blindly repeat it. Preserve the
       // original failure and disabled state until every check and save succeeds.
@@ -428,6 +494,7 @@ export class ICloudSync {
         catch (error) { Object.assign(mirror, previous); throw error; }
       } catch (error) {
         failure = category(error); proof = evidence(error);
+        await this.recordAccountFailure(error);
         this.diagnose(`initial_completion/${this.progress.get(id)?.stage ?? 'checking'}`, failure, this.history.context(proof));
         // Do not turn a possibly-applied command into an automatic retry or
         // replace the incident's original failure. History records this attempt.
@@ -451,18 +518,19 @@ export class ICloudSync {
     mirror.enabled = false;
     if (!['running', 'failed', 'retained'].includes(mirror.phase)) mirror.phase = 'paused';
   }
-  rebuild(id: string, afterCloudDeletion?: (mirror: Mirror) => Promise<void>) {
+  rebuild(id: string, afterCloudDeletion = false, verifySource?: (mirror: Mirror) => Promise<void>) {
     return this.exclusive(async () => {
-      if (!this.state.connected) throw new CloudError('authentication');
+      this.checkCloudAdmission();
       const previous = this.folder(id);
       const eligible = afterCloudDeletion ? canReplaceAfterCloudDeletion(previous) :
         previous.phase === 'failed' && previous.blocker !== 'deletion_guard';
       if (!eligible || previous.replacementId || this.state.mirrors.length >= 20) throw new CloudError('recovery_required');
       const nextId = this.id();
       if (this.state.mirrors.some(mirror => mirror.id === nextId)) throw new CloudError('invalid_selection');
-      await afterCloudDeletion?.(structuredClone(previous));
+      try { await verifySource?.(structuredClone(previous)); }
+      catch (error) { await this.recordAccountFailure(error); throw error; }
       if (this.maintenanceHeld || this.stopped) throw new CloudError('busy');
-      if (!this.state.connected) throw new CloudError('authentication');
+      this.checkCloudAdmission();
 
       // Record both identities before any native preparation. The replacement
       // starts disabled so an interruption cannot schedule another download.
@@ -498,29 +566,30 @@ export class ICloudSync {
       return this.status();
     });
   }
-  async tick(targets?: ReadonlySet<string>, allowed = () => true) {
-    const admitted = () => !this.maintenanceHeld && allowed();
-    if (this.stopped || !this.state.connected || !admitted()) return true;
-    // A change hint can wait for a turn already in flight. The minute poll
-    // always returns immediately when another operation owns the service.
-    if (targets && (this.busy || this.controlsPending)) await Promise.allSettled([this.current, this.controls]);
-    if (this.stopped || !this.state.connected || !admitted()) return true;
+  async tick(allowed = () => true) {
+    const admitted = () => !this.stopped && this.state.connected && !this.maintenanceHeld && allowed();
+    if (!admitted() || this.state.accountBindingBlocked) return true;
     if (this.busy || this.controlsPending) return false;
-    return this.exclusive(async () => {
-      for (const mirror of this.state.mirrors) {
-        if (!this.state.connected || this.stopped || !admitted()) break;
-        if (targets && !targets.has(mirror.id)) continue;
-        if (targets && (!mirror.initialized || mirror.phase !== 'ready')) continue;
-        if (mirror.retry && Date.parse(this.clock()) < mirror.retry.after) continue;
-        const checkpoint = mirror.initialized && mirror.phase === 'failed' && mirror.blocker === 'rebuild' &&
-          !mirror.recoveryHold && !!this.provider.recoverCheckpoint;
-        if (mirror.enabled && (checkpoint || mirror.blocker === null && (mirror.phase === 'ready' || mirror.phase === 'failed'))) {
-          try { await this.run(mirror, !mirror.initialized, false, checkpoint); }
-          catch (error) { if (!(error instanceof RunStartError)) throw error; }
-        }
+    if (this.state.accountRetry) {
+      if (Date.parse(this.clock()) < this.state.accountRetry.after) return true;
+      if (!await this.exclusive(() => this.probeAccount('account_recheck'))) return true;
+    }
+    const mirrors = this.state.mirrors.slice();
+    const offset = mirrors.findIndex(mirror => mirror.id === this.lastScheduled) + 1;
+    for (let i = 0; i < mirrors.length; i++) {
+      if (!admitted() || this.state.accountRetry || this.state.accountBindingBlocked) break;
+      if (this.busy || this.controlsPending) return false;
+      const mirror = mirrors[(offset + i) % mirrors.length]!;
+      if (!mirror.enabled || mirror.retry && Date.parse(this.clock()) < mirror.retry.after) continue;
+      const checkpoint = mirror.initialized && mirror.phase === 'failed' && mirror.blocker === 'rebuild' &&
+        !mirror.recoveryHold && !!this.provider.recoverCheckpoint;
+      if (checkpoint || mirror.blocker === null && (mirror.phase === 'ready' || mirror.phase === 'failed')) {
+        this.lastScheduled = mirror.id;
+        try { await this.exclusive(() => this.run(mirror, !mirror.initialized, false, checkpoint), true); }
+        catch (error) { if (!(error instanceof RunStartError)) throw error; }
       }
-      return true;
-    }, true);
+    }
+    return true;
   }
   private blockerFor(failure: Failure | null, initial: boolean): Blocker | null {
     if (initial) return failure === null ? null : 'initialization';
@@ -535,8 +604,7 @@ export class ICloudSync {
   private assertRunConnection(mirror: Mirror) {
     if (mirror.blocker === 'reconnect') throw new CloudError(mirror.failure ?? 'authentication');
   }
-  private async run(mirror: Mirror, initial: boolean, interrupted = false, checkpoint = false) {
-    const prior = structuredClone(mirror);
+  private async run(mirror: Mirror, initial: boolean, interrupted = false, checkpoint = false, prior = structuredClone(mirror)) {
     try { await this.saveRunStart(mirror); }
     catch (error) {
       this.diagnose(`${initial ? 'prepare' : 'sync'}/persist_start`, category(error));
@@ -561,6 +629,7 @@ export class ICloudSync {
         // A concurrent directory read may have proved account authorization
         // invalid. A finishing child cannot silently clear that stronger stop.
         this.assertRunConnection(mirror);
+        this.connectionCheck = 'verified';
         // Recorded after the provider operation returns, not proof of delivery to another device.
         if (!checkpoint) {
           mirror.initialized = true; mirror.lastSuccess = this.clock(); mirror.failure = null; mirror.blocker = null; mirror.phase = mirror.enabled ? 'ready' : 'paused';
@@ -568,13 +637,14 @@ export class ICloudSync {
           delete mirror.recoveryHold;
         }
       } catch (error) {
-        mirror.phase = 'failed'; mirror.failure = category(error); mirror.blocker = interrupted || checkpoint ? 'rebuild' : this.blockerFor(mirror.failure, initial); failure = mirror.failure; proof = evidence(error);
+        const shared = error instanceof AccountUnavailable || category(error) === 'provider_rejected';
+        mirror.phase = 'failed'; mirror.failure = category(error); mirror.blocker = interrupted || checkpoint ? 'rebuild' : (error instanceof FolderIdentityChanged && !initial ? 'configuration' : this.blockerFor(mirror.failure, initial)); failure = mirror.failure; proof = evidence(error);
         const checkpointRetryable = checkpoint && proof?.kind === 'checkpoint_recovery' && !proof.dispatched &&
-          ['sync_failed', 'authentication', 'provider_rejected'].includes(failure);
+          (shared || ['sync_failed', 'authentication', 'provider_rejected'].includes(failure));
         if (checkpoint && failure !== 'busy' && !checkpointRetryable && !this.stopped) {
           mirror.recoveryHold = proof?.kind === 'checkpoint_recovery' ? proof : { kind: 'checkpoint_recovery', stage: 'pending_receipts', dispatched: false, command: null };
         }
-        if (!initial && mirror.enabled && (mirror.blocker === null || checkpointRetryable && failure === 'sync_failed') && !this.stopped && failure !== 'busy') {
+        if (!shared && !initial && mirror.enabled && (mirror.blocker === null || checkpointRetryable && failure === 'sync_failed') && !this.stopped && failure !== 'busy') {
           const attempts = (mirror.retry?.attempts ?? 0) + 1;
           // The regular one-minute poll supplies the first delay. Increase the
           // interval after a repeated failure, preserving it across restarts.
@@ -584,13 +654,21 @@ export class ICloudSync {
             if (checkpoint && proof?.kind === 'checkpoint_recovery') mirror.recoveryHold = proof;
             else mirror.blocker = 'retry_exhausted';
           }
-        } else if (mirror.blocker !== null && failure !== 'busy') delete mirror.retry;
-        if (initial) mirror.enabled = false;
-        this.connectionFailure(mirror.failure);
+        } else if (!shared && mirror.blocker !== null && failure !== 'busy') delete mirror.retry;
+        const preflightFailure = shared && !(error instanceof AccountUnavailable && error.afterDispatch) &&
+          failure !== 'authentication' && (!checkpoint || checkpointRetryable);
+        const keepPrior = preflightFailure || failure === 'busy' && !initial && !interrupted && !checkpoint;
         const detail = this.history.context(proof);
         const commandId = error instanceof CloudError ? error.commandId : null;
-        mirror.lastFault = { failure, run: detail.run ?? null, commandId, evidence: proof };
-        this.diagnose(`${initial ? 'prepare' : 'sync'}/${this.progress.get(mirror.id)?.stage ?? 'checking'}`, mirror.failure,
+        if (keepPrior) {
+          const enabled = mirror.enabled && prior.enabled;
+          Object.assign(mirror, prior, { enabled, phase: !enabled && prior.phase === 'ready' ? 'paused' : prior.phase });
+        } else {
+          if (initial) mirror.enabled = false;
+          mirror.lastFault = { failure, run: detail.run ?? null, commandId, evidence: proof };
+        }
+        this.noteAccountFailure(error);
+        this.diagnose(`${initial ? 'prepare' : 'sync'}/${this.progress.get(mirror.id)?.stage ?? 'checking'}`, failure,
           commandId ? { ...detail, commandId } : detail);
       }
       if (checkpoint && failure === null) await this.saveRecovered(mirror);
@@ -617,6 +695,8 @@ export class ICloudSync {
   disconnect() {
     return this.exclusive(async () => {
       this.connectionCheck = 'unknown'; this.state.connected = false; this.state.challenge = null; this.discovered.clear();
+      delete this.state.accountRetry;
+      delete this.state.accountBindingBlocked;
       for (const mirror of this.state.mirrors) { mirror.enabled = false; if (mirror.blocker === null && mirror.phase !== 'retained') mirror.phase = 'paused'; }
       await this.save();
       try { await this.provider.disconnect(); } catch (error) { this.diagnose('disconnect', category(error), { evidence: evidence(error) }); throw new CloudError(category(error)); }

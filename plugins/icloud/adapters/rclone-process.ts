@@ -14,9 +14,9 @@ import { RcloneStatsStream } from './rclone-stats.ts';
 import { RcloneBisyncObservation } from './rclone-bisync-observation.ts';
 import { RcloneTrace } from './rclone-trace.ts';
 
-// Ordinary bisync can legitimately list/compare without transfer counters.
-// Bound explicit interruption, not the total duration of that native work.
-export const COMMAND_TIMEOUTS = { listing: 5 * 60_000, transfer: 15 * 60_000, initialBisync: 20 * 60_000, bisync: null } as const;
+// Ordinary bisync gets an outer deadline. Listings and comparisons can run
+// quietly, so neither log activity nor transfer counters reset the deadline.
+export const COMMAND_TIMEOUTS = { listing: 5 * 60_000, transfer: 15 * 60_000, initialBisync: 20 * 60_000, bisync: 60 * 60_000 } as const;
 export const FLOCK_BINARY = '/usr/bin/flock';
 const executeLocal = promisify(execFile);
 
@@ -32,6 +32,7 @@ export class RcloneProcess {
   private children = new Set<ChildProcess>();
   private fileWork: { controller: AbortController; task: Promise<unknown> } | null = null;
   private started: Promise<void> | null = null;
+  private acquiring: Promise<void> | null = null;
   private stopping = false;
   private stopped: Promise<void> | null = null;
   private released: Promise<void> | null = null;
@@ -51,6 +52,8 @@ export class RcloneProcess {
     this.socket = join(root, 'control.sock'); this.config = join(root, 'state', 'rclone.conf');
     this.helper = join(root, 'secrets', 'read-key.cjs'); this.key = join(root, 'secrets', 'config.key');
   }
+  // Synthetic stock-rclone fixtures inject their binary and use local aliases.
+  get acceptsFixtureAlias() { return this.explicitBinary !== undefined; }
   async checkAvailability() {
     if (process.platform !== 'linux') throw new CloudError('unavailable');
     try {
@@ -102,12 +105,22 @@ export class RcloneProcess {
       throw new CloudError((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'authentication' : 'configuration');
     }
   }
-  async ensure() {
+  async ensureOwnership() {
     if (this.stopping) throw new CloudError('interrupted');
-    if (this.started) { await this.started; if (this.stopping) throw new CloudError('interrupted'); return; }
-    const attempt = this.start(); this.started = attempt;
-    try { await attempt; if (this.stopping) throw new CloudError('interrupted'); }
+    if (!this.ownsLock || this.acquiring) {
+      const attempt = this.acquiring ??= this.acquire();
+      try { await attempt; }
+      finally { if (this.acquiring === attempt) this.acquiring = null; }
+    }
+    if (this.stopping) throw new CloudError('interrupted');
+  }
+  async ensure() {
+    await this.ensureOwnership();
+    const attempt = this.started ??= this.startDaemon();
+    try { await attempt; }
     catch (error) { if (this.started === attempt) this.started = null; throw error; }
+    if (this.stopping) throw new CloudError('interrupted');
+    if (!this.child || this.child.exitCode !== null || this.child.signalCode !== null) throw new CloudError('unavailable');
   }
   private async hasLiveParentDaemon() {
     try {
@@ -121,7 +134,7 @@ export class RcloneProcess {
     } catch { throw new CloudError('configuration'); }
     return false;
   }
-  private async start() {
+  private async acquire() {
     if (!isAbsolute(this.root) || Buffer.byteLength(this.socket) > 100) throw new CloudError('unavailable');
     // BB loads the replacement generation before disposing its predecessor.
     // A same-parent daemon is therefore live ownership, not an orphan to kill.
@@ -154,6 +167,8 @@ export class RcloneProcess {
       await this.lock.close().catch(() => {}); this.lock = null; this.ownsLock = false;
       throw error;
     }
+  }
+  private async startDaemon() {
     try {
       await this.secureDirectory(this.root);
       for (const dir of ['state', 'secrets', 'cache', 'mirrors', 'baselines']) await this.secureDirectory(join(this.root, dir));
@@ -180,19 +195,25 @@ export class RcloneProcess {
       await chmod(this.config, 0o600);
       // An orphaned control daemon cannot own sync work, and the flock proves
       // no old transfer child is still active. Retire it before rebinding.
-      await this.rawCall('core/quit', {}).catch(() => {});
+      await this.rawCall('core/quit', {}, AbortSignal.timeout(2000)).catch(() => {});
       await unlink(this.socket).catch(() => {});
       if (this.stopping) throw new CloudError('interrupted');
       const child = spawn(this.binary!, ['rcd', '--rc-addr', `unix://${this.socket}`, '--rc-no-auth', '--rc-serve', '--rc-serve-no-modtime', ...this.flags()], { env: safeEnvironment(), stdio: 'ignore' });
       this.child = child;
       child.on('error', () => {});
+      child.once('close', () => {
+        if (this.child === child) { this.child = null; this.started = null; }
+      });
       for (let attempt = 0; attempt < 100; attempt++) {
         if (this.stopping) throw new CloudError('interrupted');
         if (child.exitCode !== null || child.signalCode !== null) throw new CloudError('unavailable');
-        try { await this.rawCall('rc/noop', {}); await chmod(this.socket, 0o600); return; } catch { await new Promise(resolve => setTimeout(resolve, 50)); }
+        try { await this.rawCall('rc/noop', {}, AbortSignal.timeout(500)); await chmod(this.socket, 0o600); return; } catch { await new Promise(resolve => setTimeout(resolve, 50)); }
       }
       throw new CloudError('unavailable');
-    } catch (error) { this.requestStop(); await this.release(); throw error instanceof CloudError ? error : new CloudError('unavailable'); }
+    } catch (error) {
+      if (this.child) await this.drain(this.child);
+      throw error instanceof CloudError ? error : new CloudError('unavailable');
+    }
   }
   private rawCall(method: string, body: Record<string, unknown>, signal?: AbortSignal, limit = 4 * 1024 * 1024): Promise<any> {
     return new Promise((resolve, reject) => {
@@ -213,7 +234,22 @@ export class RcloneProcess {
       req.end(JSON.stringify(body));
     });
   }
-  async call(method: string, body: Record<string, unknown>) { await this.ensure(); if (this.stopping) throw new CloudError('interrupted'); if (this.fileWork) throw new CloudError('busy'); return this.rawCall(method, body); }
+  async call(method: string, body: Record<string, unknown>) {
+    await this.ensure();
+    if (this.stopping) throw new CloudError('interrupted');
+    if (this.fileWork) throw new CloudError('busy');
+    const daemon = this.child;
+    try { return await this.rawCall(method, body); }
+    catch (error) {
+      if (daemon && error instanceof CloudError && error.category === 'unavailable' && !this.stopping) {
+        // A provider read can time out while the control daemon stays healthy.
+        // Retire only a daemon that also fails a local liveness probe.
+        try { await this.rawCall('rc/noop', {}, AbortSignal.timeout(2000)); }
+        catch { await this.drain(daemon); }
+      }
+      throw error;
+    }
+  }
   async listPhotos(parts: string[], signal: AbortSignal) {
     await this.ensure();
     signal.throwIfAborted();
@@ -265,7 +301,7 @@ export class RcloneProcess {
   // Same native generation and inherited flock as run(), not a second mutex
   // claiming to exclude rclone. No native command may start during this work.
   async withFiles<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    await this.ensure();
+    await this.ensureOwnership();
     if (this.stopping || this.fileWork || this.children.size) throw new CloudError('busy');
     if (!this.ownsLock || !this.lock) throw new CloudError('unavailable');
     const controller = new AbortController();
@@ -365,21 +401,26 @@ export class RcloneProcess {
   stop(): Promise<void> {
     this.requestStop();
     return this.stopped ??= (async () => {
+      await this.acquiring?.catch(() => {});
       await this.started?.catch(() => {});
       await this.release();
     })();
+  }
+  private drain(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    return new Promise(resolve => {
+      child.once('close', () => {
+        clearTimeout(this.interruptions.get(child)); this.interruptions.delete(child); resolve();
+      });
+      if (!child.pid) return;
+      this.interrupt(child);
+    });
   }
   private release(): Promise<void> {
     return this.released ??= (async () => {
       await this.fileWork?.task.catch(() => {});
       const children = [...this.children, ...(this.child ? [this.child] : [])];
-      await Promise.all(children.map(child => new Promise<void>(resolve => {
-        if (child.exitCode !== null || child.signalCode !== null) return resolve();
-        child.once('close', () => {
-          clearTimeout(this.interruptions.get(child)); this.interruptions.delete(child); resolve();
-        });
-        this.interrupt(child);
-      })));
+      await Promise.all(children.map(child => this.drain(child)));
       await this.trace.stop();
       if (this.ownsLock) await unlink(this.socket).catch(() => {});
       await this.lock?.close().catch(() => {}); this.lock = null;

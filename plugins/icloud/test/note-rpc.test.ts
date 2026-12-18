@@ -110,8 +110,8 @@ test('a synthetic vault selects Markdown over the same RPC that reads and saves 
     id: 'one', folder: { id: 'generated', name: 'Generated', ancestors: [] },
     initialized: true, enabled: false, phase: 'paused', failure: null, blocker: null, lastSuccess: null,
   });
-  const worker = new RcloneProcess(root);
-  worker.ensure = async () => {};
+  const worker = new RcloneProcess(root, '/synthetic/rclone');
+  worker.ensureOwnership = worker.ensure = async () => {};
   worker.checkAvailability = async () => {};
   worker.call = async () => ({ type: 'alias', remote: 'generated' });
   const runtime = new MirrorRuntime(root, host.bb.storage.database() as Database.Database, worker,
@@ -180,8 +180,8 @@ test('fake-host grant stays additive and authorizes only the current validated b
   const baseline = join(root, 'baselines', mirrorId);
   const repository = new MemoryState();
   repository.value.mirrors.push({ id: mirrorId, folder: { id: 'generated', name: 'Generated', ancestors: [] }, initialized: true, enabled: false, phase: 'paused', failure: null, blocker: null, lastSuccess: null });
-  const worker = new RcloneProcess(root);
-  worker.ensure = async () => {};
+  const worker = new RcloneProcess(root, '/synthetic/rclone');
+  worker.ensureOwnership = worker.ensure = async () => {};
   worker.checkAvailability = async () => {};
   worker.call = async method => { assert.equal(method, 'config/get'); return { type: 'alias', remote: 'generated' }; };
   try {

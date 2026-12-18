@@ -159,10 +159,16 @@ for (const canonicalD of [false, true]) test(`owned interrupted conflict continu
   let interrupted = true, continuations = 0;
   const repository = new MemoryState(); repository.value.connected = true;
   repository.value.mirrors.push({ id: 'one', folder: { id: Buffer.from('generated').toString('base64url'), name: 'Generated', ancestors: [] }, initialized: true, enabled: true, phase: 'ready', failure: null, blocker: null, lastSuccess: null });
-  const provider = new RcloneCloudProvider(root, (method, body) => runtime!.call(method, body),
-    (args, capture, report) => runtime!.run(interrupted ? [...args, '--disable', 'Copy', '--bwlimit', '16k', '--transfers', '1', '--checkers', '1'] : args, capture, report),
-    async () => {}, async () => runtime!.stop(), undefined, undefined, undefined, undefined, undefined,
-    (args, capture, report) => { continuations++; assert.deepEqual(args, syncArguments('icloud:generated', local, baseline, false)); return runtime!.continueInterrupted(args, capture, report); });
+  const native = worker.run.bind(worker);
+  worker.run = (args, capture, report, onCommand) => {
+    return native(interrupted && args[0] === 'bisync' ? [...args, '--disable', 'Copy', '--bwlimit', '16k', '--transfers', '1', '--checkers', '1'] : args, capture, report, onCommand);
+  };
+  const provider = new RcloneCloudProvider(root, (method, body) => runtime!.call(method, body), {
+    run: (job, report) => { if (job.kind === 'continue') continuations++; return runtime!.run(job, report); },
+    verifyConnection: () => runtime!.verifyConnection(),
+    canResumeAfterSignIn: mirror => runtime!.canResumeAfterSignIn(mirror),
+    requestStop: () => runtime!.requestStop(),
+  }, async () => {}, async () => runtime!.stop());
   const sync = new ICloudSync(provider, repository, () => new Date().toISOString(), () => 'unused', () => {});
   const sha = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
   const B = 'B'.repeat(512 * 1024), C = 'C'.repeat(512 * 1024), D = 'Distinct canonical D';
@@ -171,8 +177,8 @@ for (const canonicalD of [false, true]) test(`owned interrupted conflict continu
     await worker.call('config/create', { name: 'icloud', type: 'alias', parameters: { remote: cloud }, opt: { nonInteractive: true } });
     for (let i = 0; i < 5; i++) await put(join(source, `seed-${i}`), 'seed');
     await put(join(source, 'Note.md'), 'Original A');
-    await worker.run(syncArguments('icloud:generated', local, baseline, true));
-    await worker.run(syncArguments('icloud:generated', local, baseline, false)); // native old listing pair
+    await native(syncArguments('icloud:generated', local, baseline, true));
+    await native(syncArguments('icloud:generated', local, baseline, false)); // native old listing pair
     await writeFile(join(baseline, 'initialized'), '1', { mode: 0o600 });
     await sync.start();
     runtime = new MirrorRuntime(root, db, worker, new FileStore(join(root, 'legacy')), () => sync.status());

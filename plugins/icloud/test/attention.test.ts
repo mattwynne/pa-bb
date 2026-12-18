@@ -1,3 +1,4 @@
+import { commandProvider } from './command-provider.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ICloudSync } from '../core/service.ts';
@@ -5,7 +6,6 @@ import { CloudError } from '../core/ports.ts';
 import type { Mirror } from '../core/ports.ts';
 import { attentionSnapshot, emptyAttention, DAY, verifiedDate } from '../core/attention.ts';
 import { rcConnectionFailure } from '../adapters/rclone-connection-failure.ts';
-import { RcloneCloudProvider } from '../adapters/rclone-cloud-provider.ts';
 import { diagnosticMessage } from '../adapters/diagnostic-log.ts';
 import { FakeCloudProvider, MemoryState } from './fakes.ts';
 const signed = '2026-01-01T00:00:00.000Z';
@@ -40,7 +40,7 @@ test('only completed protected sign-in advances metadata; pending, failed, resto
 });
 test('protected provider verification failure never returns a connected result or seeds a date', async () => {
   const repository = new MemoryState();
-  const provider = new RcloneCloudProvider('/synthetic', async method => {
+  const provider = commandProvider('/synthetic', async method => {
     if (method === 'config/listremotes') return { remotes: [] };
     if (method === 'operations/list') throw new CloudError('unavailable');
     return { State: '' };
@@ -53,7 +53,7 @@ for (const failure of ['authentication', 'provider_rejected', 'unavailable', 'in
   const f = fixture(); f.repository.value = { connected: true, challenge: null, mirrors: [mirror('one'), mirror('two'), mirror('paused', { enabled: false, phase: 'paused' }), mirror('critical', { phase: 'failed', blocker: 'rebuild', failure: 'recovery_required' })] }; await f.sync.start();
   f.provider.fail = failure; await f.sync.tick();
   const failed = f.sync.status();
-  assert.equal(failed.attention?.stage ?? null, ['authentication', 'provider_rejected'].includes(failure) ? failure : null);
+  assert.equal(failed.attention?.stage ?? null, failure === 'authentication' ? failure : null);
   assert.equal(failed.connected, failure !== 'authentication');
   const count = f.provider.synced; await f.sync.tick();
   if (['authentication', 'provider_rejected'].includes(failure)) assert.equal(f.provider.synced, count);

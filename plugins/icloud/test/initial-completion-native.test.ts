@@ -45,14 +45,11 @@ async function fixture(bandwidth?: string) {
     await rpc('select', { folderId: folders.find((item: any) => item.name === 'Reference').id });
     const reference = (await rpc('status', null)).mirrors[0];
     await rpc('enable', { id: reference.id }); await rpc('pause', { id: reference.id });
-    const register = runtime.registerMirror.bind(runtime);
-    runtime.registerMirror = async () => runtime.idleFiles(async () => {
-      try { await worker.call('config/get', { name: 'icloud' }); }
-      catch { throw new CloudError('source_changed'); }
-    });
+    const register = runtime['registerMirror'].bind(runtime);
+    runtime['registerMirror'] = async () => { throw new CloudError('source_changed'); };
     await rpc('select', { folderId: folders.find((item: any) => item.name === 'Downloads').id });
     const id = (await rpc('status', null)).mirrors[1].id;
-    await rpc('enable', { id }); runtime.registerMirror = register;
+    await rpc('enable', { id }); runtime['registerMirror'] = register;
     const failed = (await rpc('status', null)).mirrors[1];
     assert.equal(failed.failure, 'source_changed'); assert.equal(failed.blocker, 'initialization');
     assert.equal(failed.initialized, false); assert.equal(failed.enabled, false);
@@ -108,10 +105,10 @@ for (const variant of ['missing_marker', 'symlink_marker', 'hardlink_marker', 'p
     if (variant === 'public_marker') await chmod(f.marker, 0o644);
     if (variant === 'wrong_marker') await writeFile(f.marker, '0');
     if (variant === 'public_root') await chmod(f.local, 0o755);
-    if (variant === 'account') await f.runtime.call('config/update', { name: 'icloud', parameters: { remote: f.generated }, opt: { nonInteractive: true } });
+    if (variant === 'account') await f.worker.call('config/update', { name: 'icloud', parameters: { remote: f.generated }, opt: { nonInteractive: true } });
     if (variant === 'root_binding' || variant === 'folder_binding') {
       // A registration may have bound the filesystem before failing later.
-      await f.runtime.registerMirror({ ...f.before, blocker: null });
+      await f.runtime['registerMirror']({ ...f.before, blocker: null });
       if (variant === 'root_binding') {
         await rename(f.local, join(f.generated, 'preserved')); await mkdir(f.local, { mode: 0o700 });
         await writeFile(join(f.local, 'Generated.md'), 'Replacement must not be sent');

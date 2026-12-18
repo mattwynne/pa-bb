@@ -26,10 +26,10 @@ test('subprocess environment excludes credentials and provider overrides', () =>
   assert.equal(safeEnvironment().RCLONE_CONFIG_PASS, undefined); assert.equal(safeEnvironment().BB_TOKEN, undefined);
   delete process.env.RCLONE_CONFIG_PASS; delete process.env.BB_TOKEN;
 });
-test('commands retain stock retry defaults and category-specific deadlines without a total bisync deadline', () => {
+test('commands retain stock retry defaults and category-specific outer deadlines', () => {
   const runner = new RcloneProcess('/tmp/unused-defaults') as unknown as { flags(): string[] };
   const flags = runner.flags(); assert.ok(!flags.includes('--retries')); assert.ok(!flags.includes('--low-level-retries'));
-  assert.deepEqual(COMMAND_TIMEOUTS, { listing: 300_000, transfer: 900_000, initialBisync: 1_200_000, bisync: null });
+  assert.deepEqual(COMMAND_TIMEOUTS, { listing: 300_000, transfer: 900_000, initialBisync: 1_200_000, bisync: 3_600_000 });
   assert.equal(FLOCK_BINARY, '/usr/bin/flock');
 });
 test('real stock rclone uses a private socket, encrypted config and survives a clean restart', { skip: !binary }, async () => {
@@ -300,8 +300,8 @@ setTimeout(() => { process.stderr.write(JSON.stringify({stats:{bytes:4,transfers
 `, { mode: 0o700 });
     runner.ensure = async () => {}; runner.binary = executable;
     const execute = runner.execute.bind(runner);
-    // Scale every finite production deadline, not the command's duration.
-    runner.execute = (binary: string, args: string[], capture: boolean, timeout: number | null, ...rest: any[]) => execute(binary, args, capture, timeout === null ? null : 100, ...rest);
+    // Shorten listing and setup deadlines while allowing the quiet ordinary listing to finish.
+    runner.execute = (binary: string, args: string[], capture: boolean, timeout: number | null, ...rest: any[]) => execute(binary, args, capture, timeout === COMMAND_TIMEOUTS.bisync ? timeout : 100, ...rest);
     const progress: TransferProgress[] = [];
     await runner.run(['bisync', 'generated:'], false, (stats: TransferProgress) => progress.push(stats));
     assert.equal(progress.at(-1)?.bytes, 4);
@@ -357,4 +357,25 @@ test('stop during native startup drains the in-flight acquisition without admitt
     try { await replacement.ensure(); await replacement.call('rc/noop', {}); }
     finally { await replacement.stop(); }
   } finally { await worker.stop(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('a dead RC daemon restarts under the same flock while local file access stays available', { skip: !binary, timeout: 10000 }, async () => {
+  const root = await mkdtemp('/tmp/rclone-rc-restart-');
+  const worker = new RcloneProcess(root, binary);
+  const contender = new RcloneProcess(root, binary);
+  try {
+    await worker.ensure();
+    const daemon = worker['child']!;
+    const exited = new Promise(resolve => daemon.once('close', resolve));
+    daemon.kill('SIGKILL');
+    await exited;
+    assert.equal(await worker.withFiles(async () => 'locally readable'), 'locally readable');
+    await assert.rejects(contender.ensureOwnership(), { category: 'busy' });
+    await worker.call('rc/noop', {});
+    assert.notEqual(worker['child'], daemon);
+    await assert.rejects(contender.ensureOwnership(), { category: 'busy' });
+  } finally {
+    await worker.stop(); await contender.stop();
+    await rm(root, { recursive: true, force: true });
+  }
 });

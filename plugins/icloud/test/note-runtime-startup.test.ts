@@ -11,7 +11,7 @@ import { MemoryState } from './fakes.ts';
 import { FileStore } from '../adapters/file-store.ts';
 import { MirrorRuntime } from '../adapters/mirror-runtime.ts';
 import { syncArguments } from '../adapters/rclone-cloud-provider.ts';
-import { emptyState } from '../core/ports.ts';
+import { CloudError, emptyState } from '../core/ports.ts';
 const enabled = process.platform === 'linux' && !!process.env.RCLONE_TEST_BINARY && process.env.ICLOUD_RUNTIME_NATIVE === '1';
 
 test('plugin startup cannot write sync state or migrate history before owning the native generation', { skip: !enabled, timeout: 20000 }, async () => {
@@ -127,4 +127,27 @@ test('a live owner with a persisted grant refuses replacement, then workerless s
     await host.harness.lifecycle.dispose(); await candidate.stop(); await unavailable.stop(); await returned.stop(); await runtime.stop();
     await rm(cloud, { recursive: true, force: true });
   }
+});
+
+test('an unavailable prerequisite retries on the existing schedule and diagnostics cannot migrate before ownership', { skip: !enabled, timeout: 10000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const host = createFakePluginHost({ pluginId: 'icloud' });
+  const db = host.bb.storage.database();
+  const worker = new RcloneProcess(join(dirname(db.name), 'sync'), process.env.RCLONE_TEST_BINARY!);
+  const acquire = worker.ensureOwnership.bind(worker);
+  let available = false;
+  worker.ensureOwnership = async () => {
+    if (!available) throw new CloudError('unavailable');
+    return acquire();
+  };
+  try {
+    await plugin(host.bb, { worker });
+    await assert.rejects(host.harness.behavior.callRpc('diagnostics', {}));
+    assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name='icloud_sync_runs'").get(), undefined);
+    available = true;
+    t.mock.timers.tick(60_001);
+    await host.harness.behavior.runSchedule('selected-folder-sync');
+    assert.equal((await host.harness.behavior.callRpc('status', null) as { available: boolean }).available, true);
+    assert.equal((await host.harness.behavior.callRpc('diagnostics', {}) as { persistent: boolean }).persistent, true);
+  } finally { await host.harness.lifecycle.dispose(); await worker.stop(); }
 });

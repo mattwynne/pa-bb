@@ -138,7 +138,7 @@ test('BB agent cleanup archives a duplicate, then native bisync propagates its r
   assert.deepEqual(await act(initial.orphanedDuplicate.token, 'cleanup'), { status: 'blocked', dependency: 'baseline_required' });
   assert.deepEqual(await readFile(join(local, duplicate)), text);
 
-  const scan = () => runtime.run(syncArguments('icloud:generated', local, baseline, false));
+  const scan = () => host.harness.behavior.runSchedule('selected-folder-sync');
   await scan();
   const { orphanedDuplicate: inspected } = await inspect();
   const old = await stat(join(remote, duplicate));

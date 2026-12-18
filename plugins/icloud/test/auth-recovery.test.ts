@@ -1,3 +1,4 @@
+import { commandProvider } from './command-provider.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -5,7 +6,6 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { RcloneProcess } from '../adapters/rclone-process.ts';
-import { RcloneCloudProvider } from '../adapters/rclone-cloud-provider.ts';
 import { plugin } from '../server.ts';
 import { statusSchema } from '../contract.ts';
 import { diagnosticsSchema } from '../core/diagnostics.ts';
@@ -70,7 +70,7 @@ test('stock RC expiry at reload blocks all enabled recoverable folders with boun
   const repository = new MemoryState(); repository.value.connected = true;
   repository.value.mirrors = [mirror('one'), mirror('two'), { ...mirror('paused'), enabled: false, phase: 'paused' }];
   fixture.fail({ status: 500, error: expired, input: { token: 'sentinel-token' } });
-  const provider = new RcloneCloudProvider(fixture.root, fixture.process.call.bind(fixture.process), async () => '', async () => {}, async () => {});
+  const provider = commandProvider(fixture.root, fixture.process.call.bind(fixture.process), async () => '', async () => {}, async () => {});
   try {
     await plugin(host.bb, { provider, repository });
     // Apple verification is deliberately deferred past local startup.
@@ -88,7 +88,7 @@ test('a failed scheduled bisync verifies expiry through harmless RC without losi
   const fixture = await rcFixture(); const host = createFakePluginHost({ pluginId: 'icloud' });
   const repository = new MemoryState(); repository.value.connected = true; repository.value.mirrors = [mirror('one'), mirror('two')];
   const commands: string[] = [];
-  const provider = new RcloneCloudProvider(fixture.root, fixture.process.call.bind(fixture.process), async args => {
+  const provider = commandProvider(fixture.root, fixture.process.call.bind(fixture.process), async args => {
     commands.push(args[0]); throw new CloudError('sync_failed', { kind: 'command_exit', exitCode: 1 });
   }, async () => {}, async () => {});
   try {
@@ -116,7 +116,7 @@ test('a failed CLI command remains its original failure unless the read probe pr
     for (const category of ['sync_failed', 'capacity', 'configuration', 'recovery_required', 'source_changed', 'interrupted'] as const) {
       for (const probe of ['success', 'sync_failed', 'authentication'] as const) {
         const original = new CloudError(category, { kind: 'command_exit', exitCode: 1 }); let reads = 0; let bisyncs = 0;
-        const provider = new RcloneCloudProvider(root, async method => {
+        const provider = commandProvider(root, async method => {
           if (method === 'operations/list') { reads++; if (probe !== 'success') throw new CloudError(probe); }
           return {};
         }, async args => { if (args[0] === 'bisync') bisyncs++; throw original; }, async () => {}, async () => {});

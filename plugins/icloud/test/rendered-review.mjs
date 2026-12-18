@@ -51,8 +51,8 @@ async function dismissConfirmation(page, dialog, trigger, methods) {
   assert.deepEqual(actions(), before);
 }
 try {
-  const statusViews = ['draining', 'drained', 'first', 'prerequisite', 'pending', 'empty', 'connected', 'disconnect', 'paused', 'running', 'retry-pending', 'repeated-stale', 'source-changed', 'recovering', 'reconnect-needed', 'reconnected-resume', 'multi-reconnected-resume', 'capacity', 'configuration', 'critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'checkpoint-pending', 'checkpoint-held', 'retry-exhausted', ...freshMirrorViews, 'initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained', 'error'];
-  for (const view of statusViews.filter(view => (!process.env.BB_REVIEW_CONFIRMATIONS_ONLY || confirmationViews.includes(view)) && (!process.env.BB_REVIEW_CHECKPOINT_ONLY || ['checkpoint-pending', 'checkpoint-held', 'retry-exhausted', ...freshMirrorViews].includes(view)) && (!process.env.BB_REVIEW_LIFECYCLE_ONLY || ['draining', 'drained', 'error', 'first', 'empty'].includes(view)) && (!process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY || ['initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained'].includes(view)) && (!process.env.BB_REVIEW_RECOVERY_ONLY || ['critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'initial-block', 'retained', 'capacity', 'configuration', 'recovering'].includes(view)))) for (const width of [1280, 390]) {
+  const statusViews = ['draining', 'drained', 'first', 'prerequisite', 'pending', 'empty', 'connected', 'disconnect', 'paused', 'running', 'retry-pending', 'repeated-stale', 'source-changed', 'recovering', 'reconnect-needed', 'reconnected-resume', 'multi-reconnected-resume', 'account-backoff', 'binding-hold', 'capacity', 'configuration', 'critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'checkpoint-pending', 'checkpoint-held', 'retry-exhausted', ...freshMirrorViews, 'initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained', 'error'];
+  for (const view of statusViews.filter(view => (!process.env.BB_REVIEW_RENEWAL_ONLY || ['first', 'connected', 'reconnect-needed', 'reconnected-resume', 'account-backoff', 'binding-hold'].includes(view)) && (!process.env.BB_REVIEW_CONFIRMATIONS_ONLY || confirmationViews.includes(view)) && (!process.env.BB_REVIEW_CHECKPOINT_ONLY || ['checkpoint-pending', 'checkpoint-held', 'retry-exhausted', ...freshMirrorViews].includes(view)) && (!process.env.BB_REVIEW_LIFECYCLE_ONLY || ['draining', 'drained', 'error', 'first', 'empty'].includes(view)) && (!process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY || ['initial-block', 'downloaded-setup', 'downloaded-setup-failure', 'setup-completing', 'setup-attempted', 'setup-disconnected', 'retained'].includes(view)) && (!process.env.BB_REVIEW_RECOVERY_ONLY || ['critical', 'critical-paused', 'continuing-interrupted', 'critical-disconnected', 'initial-block', 'retained', 'capacity', 'configuration', 'recovering'].includes(view)))) for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: width === 390 ? 700 : 1100 }, hasTouch: width === 390, colorScheme: width === 390 ? 'dark' : 'light' });
     page.setDefaultTimeout(90_000);
     await page.route('**/*', route => new URL(route.request().url()).origin === new URL(base).origin ? route.continue() : route.abort());
@@ -63,6 +63,8 @@ try {
       connected: !['first', 'prerequisite', 'pending', 'reconnect-needed', 'critical-disconnected', 'setup-disconnected'].includes(view), challenge: view === 'pending' ? 'verification_code' : null,
       lastSignInCompletedAt: '2026-10-10T11:00:00.000Z',
       mirrors: ['first', 'prerequisite', 'pending', 'empty', 'error'].includes(view) ? [] : [{ ...mirror }] };
+    if (view === 'account-backoff') { state.connectionCheck = 'unavailable'; state.accountRetry = { attempts: 2, after: Date.now() + 120_000 }; }
+    if (view === 'binding-hold') { state.connectionCheck = 'unavailable'; state.accountBindingBlocked = true; }
     const item = state.mirrors[0];
     if (item) {
       if (['draining', 'drained'].includes(view)) {
@@ -297,7 +299,10 @@ try {
       assert.equal(await section.getByRole('button', { name: 'Pause Test Vault', exact: true }).isEnabled(), true);
       assert.equal(await section.getByRole('button', { name: /Retry|Create fresh mirror/ }).count(), 0);
     }
+    if (view === 'account-backoff') await section.getByRole('status').filter({ hasText: 'BB will check again automatically' }).waitFor();
+    if (view === 'binding-hold') await section.getByText(/could not verify the saved Apple account binding/).waitFor();
     if (view === 'reconnect-needed') {
+      await section.getByText(/Eligible enabled folders return to the sync schedule/).waitFor();
       await section.getByText('Reconnect required', { exact: true }).waitFor();
       assert.equal(await section.getByRole('button', { name: 'Resume Test Vault', exact: true }).count(), 0);
     }
@@ -418,7 +423,7 @@ try {
     console.log(`${view} ${width}: rendered in BB, no section overflow, relevant controls checked`);
     await page.close();
   }
-  if (!process.env.BB_REVIEW_CONFIRMATIONS_ONLY && !process.env.BB_REVIEW_CHECKPOINT_ONLY && !process.env.BB_REVIEW_RECOVERY_ONLY && !process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY) for (const view of ['nested', 'empty-folder', 'overlap', 'long-names', 'pending-browser', 'browse-error', 'late-close']) for (const width of [1280, 390]) {
+  if (!process.env.BB_REVIEW_RENEWAL_ONLY && !process.env.BB_REVIEW_CONFIRMATIONS_ONLY && !process.env.BB_REVIEW_CHECKPOINT_ONLY && !process.env.BB_REVIEW_RECOVERY_ONLY && !process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY) for (const view of ['nested', 'empty-folder', 'overlap', 'long-names', 'pending-browser', 'browse-error', 'late-close']) for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 1100 } });
     const state = { available: true, prerequisite: null, connected: true, challenge: null, mirrors: view === 'overlap' ? [{ ...mirror, folder: { id: 'vault', name: 'Test Vault', ancestors: ['notes'] } }] : [] };
     const notes = { id: 'notes', name: view === 'long-names' ? 'Notes with a very long folder name that must stay readable on a narrow phone screen' : 'Notes', ancestors: [] };
@@ -500,7 +505,7 @@ try {
     { key: 'progress-success', stage: 'transferring', bytes: 1024, totalBytes: 4096, files: 1, totalFiles: 4, percent: 25 },
     { key: 'progress-failure', stage: 'transferring', bytes: 1024, totalBytes: 4096, files: 1, totalFiles: 4, percent: 25 },
   ];
-  if (!process.env.BB_REVIEW_CONFIRMATIONS_ONLY && !process.env.BB_REVIEW_CHECKPOINT_ONLY && !process.env.BB_REVIEW_RECOVERY_ONLY && !process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY) for (const fixture of progressCases) for (const width of [1280, 390]) {
+  if (!process.env.BB_REVIEW_RENEWAL_ONLY && !process.env.BB_REVIEW_CONFIRMATIONS_ONLY && !process.env.BB_REVIEW_CHECKPOINT_ONLY && !process.env.BB_REVIEW_RECOVERY_ONLY && !process.env.BB_REVIEW_INITIAL_COMPLETION_ONLY) for (const fixture of progressCases) for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 1100 } });
     const progress = { stage: fixture.stage, bytes: fixture.bytes ?? 0, totalBytes: fixture.totalBytes ?? null, files: fixture.files ?? 0, totalFiles: fixture.totalFiles ?? null };
     const state = { available: true, prerequisite: null, connected: true, challenge: null, mirrors: [{ ...mirror, phase: 'running', progress }] };

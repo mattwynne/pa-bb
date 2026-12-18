@@ -50,16 +50,17 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     if (process.root !== root) throw new CloudError('unavailable');
     const files = new FileStore(join(root, 'note-operations'));
     // Runtime state is read only after sync.start; construction is side-effect free.
-    runtime = dependencies?.runtime ?? new MirrorRuntime(root, database as Database.Database, process, files, () => sync.status(), undefined, diagnose,
+    runtime = dependencies?.runtime ?? new MirrorRuntime(root, database as Database.Database, process, files, () => sync.currentState, undefined, diagnose,
       mirrorId => bb.sdk.plugins.callRpc({ pluginId: 'obsidian', method: 'mirrorCloudWriteReady', input: { mirrorId },
         outputSchema: z.boolean(), signal: AbortSignal.timeout(30_000) }));
     if (runtime.root !== root || runtime.worker !== process) throw new CloudError('unavailable');
-    provider = new RcloneCloudProvider(root, (method, body) => runtime!.call(method, body), (args, capture, report) => runtime!.run(args, capture, report), () => process.checkAvailability(), () => runtime!.stop(), undefined, undefined, mirror => runtime!.registerMirror(mirror), operation => runtime!.idleFiles(operation), () => runtime!.requestStop(), (args, capture, report) => runtime!.continueInterrupted(args, capture, report), (mirror, args, capture, report) => runtime!.completeInitialRegistration(mirror, args, capture, report), (args, capture, report) => runtime!.recoverCheckpoint(args, capture, report));
+    provider = new RcloneCloudProvider(root, runtime.call.bind(runtime), runtime,
+      () => process.checkAvailability(), runtime.stop.bind(runtime));
   }
   // State recovery and history migration belong to the native owner. A
   // generation without the lock may only serve existing local authority.
   let ownerFailure: CloudError | undefined;
-  try { await runtime?.worker.ensure(); }
+  try { await runtime?.worker.ensureOwnership(); }
   catch (error) {
     const failure = category(error);
     diagnose('mirror_owner', failure, { evidence: evidence(error) });
@@ -67,35 +68,41 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     ownerFailure = new CloudError(failure);
   }
   const sync: ICloudSync = new ICloudSync(provider, dependencies?.repository ?? bbState(bb), () => new Date().toISOString(), randomUUID, diagnose,
-    ownerFailure ? undefined : dependencies?.history ?? bbRunHistory(bb));
+    dependencies?.history ?? bbRunHistory(bb));
   // Send a completion notification to the authorized local mirror consumer.
   sync.onSynced = mirrorId => void bb.sdk.plugins.callRpc({ pluginId: 'obsidian', method: 'mirrorScanFinished', input: { mirrorId },
     outputSchema: z.null(), signal: AbortSignal.timeout(5000) }).catch(() => {});
   const updatePause = new UpdatePause(sync, { get: () => bb.storage.kv.get('pa-update-pause-v1'), set: value => bb.storage.kv.set('pa-update-pause-v1', value) });
   let bootStage = 'startup';
+  let available = false;
+  const startOwned = async () => {
+    bootStage = 'startup';
+    await sync.start();
+    await updatePause.start();
+    bootStage = 'mirror_start';
+    await runtime?.start();
+    ownerFailure = undefined;
+    available = !!runtime;
+    sync.restoreConnection();
+  };
   try {
     if (ownerFailure) {
       await sync.readPersistedState();
       await updatePause.start();
-      bootStage = 'mirror_persisted_access';
       try { await runtime!.startPersistedAccess(); }
-      catch (error) { diagnose(bootStage, category(error)); throw ownerFailure; }
+      catch (error) { diagnose('mirror_persisted_access', category(error)); }
     } else {
-      await sync.start(); await updatePause.start();
-      bootStage = 'mirror_start';
-      await runtime?.start();
+      await startOwned();
+      if (!runtime) {
+        try { await sync.checkAvailability(); available = true; }
+        catch (error) { diagnose('prerequisite', category(error), { evidence: evidence(error) }); }
+      }
     }
   } catch (error) {
     const failure = category(error);
-    // Runtime startup handles its own diagnostic; earlier boundaries do not.
-    if (bootStage !== 'mirror_start' && bootStage !== 'mirror_persisted_access') diagnose(bootStage, failure, { evidence: evidence(error) });
+    if (bootStage !== 'mirror_start') diagnose(bootStage, failure, { evidence: evidence(error) });
     try { await runtime?.stop(); } catch { diagnose('mirror_owner', 'unknown'); }
     throw new CloudError(failure === 'unknown' ? 'unavailable' : failure);
-  }
-  let available = false;
-  if (!ownerFailure) {
-    sync.restoreConnection();
-    try { await sync.checkAvailability(); available = true; } catch (error) { diagnose('prerequisite', category(error), { evidence: evidence(error) }); }
   }
   const requireNative = () => { if (ownerFailure) throw ownerFailure; };
   const refreshLocalState = async () => { if (ownerFailure) await sync.readPersistedState(); };
@@ -131,10 +138,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
   });
   const rebuildFolder = (id: string, afterCloudDeletion: boolean) => admit(() => {
     updatePause.assertUserCanStartSync();
-    return sync.rebuild(id, afterCloudDeletion ? async mirror => { await runtime?.verifyFreshMirrorSource(mirror); } : undefined);
+    return sync.rebuild(id, afterCloudDeletion, runtime?.verifyFreshMirrorSource.bind(runtime));
   });
   const readFolder = async (mirror: ReturnType<ICloudSync['status']>['mirrors'][number]) => ({
     ...folderStatus(mirror), ...(await local(mirror.id)).access,
+    ...(runtime && !ownerFailure ? { folderIdentityRecorded: runtime.hasFolderWitness(mirror) } : {}),
     ...(runtime?.lastPush(mirror.id) ? { lastPush: runtime.lastPush(mirror.id) } : {}),
   });
   const controlFolder: FolderControl = async ({ action, folderId }, signal) => {
@@ -158,7 +166,8 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       const replacements = folder.phase === 'retained' && folder.replacementId ? snapshot.mirrors.filter(mirror =>
         mirror.id === folder.replacementId && mirror.id !== folder.id && mirror.folder.id === folder.folder.id) : [];
       if (folder.replacementId && replacements.length !== 1) throw new CloudError('unavailable');
-      return { ok: true, action, connected: snapshot.connected,
+      return { ok: true, action, connected: snapshot.connected, ...(snapshot.accountRetry ? { accountRetry: snapshot.accountRetry } : {}),
+        ...(snapshot.accountBindingBlocked ? { accountBindingBlocked: true as const } : {}),
         folder: await readFolder(folder), ...(replacements.length === 1 ? { replacement: await readFolder(replacements[0]) } : {}) };
     } catch (error) {
       const failure = category(error);
@@ -167,7 +176,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     }
   };
   // Read-only cloud file access for one configured folder, independent of mirror health.
-  const cloudSource = ownerFailure ? undefined : dependencies?.cloudFiles ?? (runtime && worker ? new RcloneCloudFiles(worker, runtime) : undefined);
+  const cloudSource = dependencies?.cloudFiles ?? (runtime && worker ? new RcloneCloudFiles(worker, runtime) : undefined);
   const cloudFiles = cloudSource ? new CloudFiles(cloudSource) : null;
   const cloudReads = new Set<AbortController>();
   let cloudFetching = false;
@@ -195,7 +204,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     let reserved = false;
     cloudReads.add(controller);
     try {
-      if (!cloudFiles) cloudFail('unavailable');
+      if (!cloudFiles || ownerFailure) cloudFail('unavailable');
       if (sync.maintenanceHeld) cloudFail('busy');
       const snapshot = sync.status();
       const matches = snapshot.mirrors.filter(mirror => mirror.id === folderId);
@@ -232,24 +241,34 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
         return outcome;
       }
       if (sync.maintenanceStatus().runId === runId && !maintenanceActivity().ready) throw new CloudError('busy');
-      return sync.restoreMaintenance(runId, mirror => {
+      const outcome = await sync.restoreMaintenance(runId, mirror => {
         try { return runtime?.canRestoreScheduling(mirror.id) ?? true; }
         catch { diagnose('maintenance_restore', 'unavailable'); throw new CloudError('unavailable'); }
       });
+      runtime?.wake();
+      sync.restoreConnection();
+      return outcome;
     }),
     controlFolder,
-    () => ({ folders: sync.status().mirrors.map(mirror => ({ ...folderStatus(mirror), name: mirror.folder.name })) }),
+    () => {
+      const { mirrors, accountRetry, accountBindingBlocked } = sync.status();
+      return { accountRetry, accountBindingBlocked, folders: mirrors.map(mirror => ({
+        ...folderStatus(mirror), name: mirror.folder.name,
+        ...(runtime && !ownerFailure ? { folderIdentityRecorded: runtime.hasFolderWitness(mirror) } : {}),
+      })) };
+    },
   ));
   let photoAccountUpdates = 0;
-  const photoRemote = ownerFailure ? undefined : dependencies?.photoRemote ?? (worker && {
+  const photoRemote = dependencies?.photoRemote ?? (worker && {
     list: worker.listPhotos.bind(worker),
     object: worker.openPhoto.bind(worker),
   });
-  const photoConnected = () => photoAccountUpdates === 0 && sync.status().connected;
+  const photoConnected = () => !ownerFailure && photoAccountUpdates === 0 && sync.status().connected;
   const photos = photoRemote ? photoLibrary(photoRemote, photoConnected) : null;
-  const photoCloud = ownerFailure ? undefined : dependencies?.photoCloud ?? (worker && new CloudKitPhotos(signal =>
+  const photoCloud = dependencies?.photoCloud ?? (worker && new CloudKitPhotos(signal =>
     readPhotoSession(worker!.root, () => worker!.readPhotoConfig(signal))));
-  if (photoCloud) {
+  const startPhotoIndex = () => {
+    if (!photoCloud || ownerFailure || photoPrimitives) return;
     try {
       // CloudKit only reads the saved session and writes the scoped metadata DB.
       // It never needs a mirror file turn, the daemon, or a Drive sync slot.
@@ -258,6 +277,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
         () => photoConnected() && !sync.maintenanceHeld);
     } catch { diagnose('photo_index_storage', 'unavailable'); }
   }
+  startPhotoIndex();
   const photoAccountUpdate = async <T>(operation: () => Promise<T>) => {
     photoAccountUpdates++;
     photos?.invalidate();
@@ -299,10 +319,13 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     } catch (error) { return { ok: false as const, error: photoFailure(stage, error) }; }
   };
   // Push BB's own changes now; the scheduled scan pulls iCloud changes and repairs the rest.
-  const pushes = !ownerFailure && runtime && worker ? new DirectPush(worker.call.bind(worker), worker.run.bind(worker), worker.root,
-    (id, action) => runtime!.push(id, action), id => {
+  const pushes = runtime && worker ? new DirectPush(worker.call.bind(worker), worker.run.bind(worker), worker.root,
+    (id, action) => {
+    if (ownerFailure || !sync.cloudReady || updatePause.held) return Promise.reject(new CloudError('busy'));
+    return runtime!.push(id, action).catch(async error => { await sync.recordAccountFailure(error); throw error; });
+  }, id => {
     const snapshot = sync.status(), mirror = snapshot.mirrors.find(m => m.id === id);
-    return mirror && snapshot.connected && !sync.maintenanceHeld && !updatePause.held && mirror.initialized && mirror.enabled &&
+    return mirror && sync.cloudReady && !updatePause.held && mirror.initialized && mirror.enabled &&
       (mirror.phase === 'ready' || mirror.phase === 'running') && mirror.blocker === null && mirror.failure === null &&
       runtime!.canRestoreScheduling(id) ? mirror : null;
   }, (outcome, kind, elapsedMs, id, receipt) => {
@@ -317,7 +340,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     const snapshot = sync.status();
     const mirrors = await Promise.all(snapshot.mirrors.map(async mirror => {
       const { access, filesystem } = await local(mirror.id);
-      return { ...mirror, local: access, filesystem };
+      return { ...mirror, local: access, filesystem, ...(runtime && !ownerFailure ? { folderIdentityRecorded: runtime.hasFolderWitness(mirror) } : {}) };
     }));
     const maintenance = maintenanceActivity();
     return { ...snapshot, ...(runtime ? { orphanedConflictAccessVersion: 1 as const } : {}), maintenance, updatePause: updatePause.status(), mirrors, mirrorFileAccessVersion: runtime ? 1 as const : null, mirrorAccessVersion: runtime ? 3 as const : null, available, prerequisite: available ? null : 'The Linux host needs stock rclone v1.75.2, util-linux flock, mounted procfs, persistent writable storage and private Unix sockets. Ask the host operator to check setup.' };
@@ -511,7 +534,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
       return null;
     },
     inventory() { return inventory(); },
-    diagnostics(input) { return sync.diagnostics(input ?? {}); },
+    diagnostics(input) { requireNative(); return sync.diagnostics(input ?? {}); },
     async rcloneLogs(input) {
       const result = worker ? await worker.trace.snapshot(input?.limit ?? 100) : { available: false, failure: 'unavailable' as const, incomplete: true, droppedRecords: 0, queuedRecords: 0, entries: [], limits: RCLONE_LOG_LIMITS };
       if (result.failure && !traceReadWarned) { traceReadWarned = true; diagnose('rclone_log_read', 'unavailable'); }
@@ -596,9 +619,28 @@ export async function plugin(bb: BbPluginApi, dependencies?: { provider?: CloudP
     }
   }, { auth: 'local' });
 
+  let retryOwnerAt = Date.now() + 60_000;
   bb.background.schedule('selected-folder-sync', '* * * * *', async () => {
-    if (ownerFailure) return;
-    try { await sync.tick(undefined, () => !updatePause.held); } catch (error) { diagnose('schedule', category(error), { evidence: evidence(error) }); }
+    if (ownerFailure) {
+      if (Date.now() < retryOwnerAt) return;
+      retryOwnerAt = Date.now() + 5 * 60_000;
+      try { await runtime!.worker.ensureOwnership(); }
+      catch (error) {
+        diagnose('mirror_owner_recheck', category(error), { evidence: evidence(error) });
+        return;
+      }
+      try { await startOwned(); startPhotoIndex(); }
+      catch (error) {
+        // Durable recovery/migration failure needs operator review. A stopped
+        // worker cannot participate in future acquisition attempts.
+        retryOwnerAt = Infinity;
+        diagnose('mirror_owner_recheck', category(error), { evidence: evidence(error) });
+        await runtime!.stop().catch(() => diagnose('mirror_owner', 'unknown'));
+        return;
+      }
+      return;
+    }
+    try { await sync.tick(() => !updatePause.held); } catch (error) { diagnose('schedule', category(error), { evidence: evidence(error) }); }
   });
   bb.onDispose(async () => {
     cancelCloudReads();

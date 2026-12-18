@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdtemp, open, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
-import { CloudError, evidence, type CheckpointStage } from '../core/ports.ts';
+import { AccountUnavailable, CloudError, evidence, type CheckpointStage } from '../core/ports.ts';
 import { SYNC_TRANSFER_LIMIT } from './rclone-cloud-provider.ts';
 import type { CommandRunner } from './rclone-process.ts';
 
@@ -151,8 +151,10 @@ export class CheckpointRecovery {
         : !dispatched && (stage === 'identity' && error instanceof CloudError && error.category === 'sync_failed' ||
           proof?.kind === 'command_exit' && (proof.exitCode === 5 || proof.native === 'retryable_abort' && proof.reason === 'listing_failure'))
           ? 'sync_failed' : 'recovery_required';
-      throw new CloudError(reason, { kind: 'checkpoint_recovery', stage, dispatched,
-        command: proof && proof.kind !== 'checkpoint_recovery' && proof.kind !== 'post_run_reconcile' ? proof : null }, error instanceof CloudError ? error.commandId : null);
+      const details = { kind: 'checkpoint_recovery' as const, stage, dispatched,
+        command: proof && proof.kind !== 'checkpoint_recovery' && proof.kind !== 'post_run_reconcile' ? proof : null };
+      if (error instanceof AccountUnavailable) throw new AccountUnavailable(reason, details, error.commandId, error.accountFailure, dispatched);
+      throw new CloudError(reason, details, error instanceof CloudError ? error.commandId : null);
     }
   }
 

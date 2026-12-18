@@ -1,3 +1,4 @@
+import { commandProvider } from './command-provider.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat, utimes } from 'node:fs/promises';
@@ -6,7 +7,6 @@ import { randomUUID } from 'node:crypto';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { RcloneProcess } from '../adapters/rclone-process.ts';
-import { RcloneCloudProvider } from '../adapters/rclone-cloud-provider.ts';
 import { CloudError } from '../core/ports.ts';
 import type { Mirror } from '../core/ports.ts';
 import { MemoryState } from './fakes.ts';
@@ -18,7 +18,7 @@ const mirror: Mirror = { id: 'mirror-1', folder: { id: Buffer.from('Test Vault')
 
 // Startup deliberately restores the remote connection in the background. Wait
 // for that read-only boundary rather than race a consent action against it.
-async function loadAfterRestore(host: ReturnType<typeof createFakePluginHost>, provider: RcloneCloudProvider, repository: MemoryState) {
+async function loadAfterRestore(host: ReturnType<typeof createFakePluginHost>, provider: ReturnType<typeof commandProvider>, repository: MemoryState) {
   const verify = provider.verifyConnection.bind(provider); let completed!: () => void;
   const restored = new Promise<void>(resolve => { completed = resolve; });
   provider.verifyConnection = async () => { try { await verify(); } finally { completed(); } };
@@ -206,7 +206,7 @@ test('ordinary Retry uses only native bisync, preserves opaque legacy copies and
   await mkdir(cloud, { recursive: true }); await writeFile(cloud + '/note.md', 'kept cloud version');
   const process = new RcloneProcess(workerRoot, binary); const repository = new MemoryState(); const host = createFakePluginHost({ pluginId: 'icloud' });
   let failNext = false; const commands: string[][] = [];
-  const provider = new RcloneCloudProvider(workerRoot, (method, body) => process.call(method, body), async (args, capture, report) => {
+  const provider = commandProvider(workerRoot, (method, body) => process.call(method, body), async (args, capture, report) => {
     assert.equal(args[0], 'bisync'); commands.push(args);
     if (failNext) { failNext = false; throw new CloudError('sync_failed', { kind: 'command_exit', exitCode: 1 }); }
     return process.run(args, capture, report);
@@ -238,7 +238,7 @@ test('ordinary Retry uses only native bisync, preserves opaque legacy copies and
 test('scheduler retries native interruption, respects Pause across reload, and preserves stronger critical blockers', { skip: !binary, timeout: 90_000 }, async () => {
   const root = await mkdtemp('/tmp/icloud-native-scheduler-'); const cloud = root + '/cloud/Test Vault'; const workerRoot = root + '/worker'; await mkdir(cloud, { recursive: true });
   const repository = new MemoryState(); let process = new RcloneProcess(workerRoot, binary); let failure: CloudError | null = null; const commands: string[][] = [];
-  const provider = () => new RcloneCloudProvider(workerRoot, (method, body) => process.call(method, body), async (args, capture, report) => {
+  const provider = () => commandProvider(workerRoot, (method, body) => process.call(method, body), async (args, capture, report) => {
     assert.equal(args[0], 'bisync'); commands.push(args);
     if (failure) { const error = failure; failure = null; throw error; }
     return process.run(args, capture, report);

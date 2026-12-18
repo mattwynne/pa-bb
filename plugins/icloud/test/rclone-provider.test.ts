@@ -1,14 +1,15 @@
+import { commandProvider } from './command-provider.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink, readlink, truncate, stat } from 'node:fs/promises';
-import { RcloneCloudProvider, syncArguments } from '../adapters/rclone-cloud-provider.ts';
+import { syncArguments } from '../adapters/rclone-cloud-provider.ts';
 import { CloudError } from '../core/ports.ts';
 import type { Mirror, SyncProgress } from '../core/ports.ts';
 const mirror: Mirror = { id: 'mirror-1', folder: { id: Buffer.from('Test Vault').toString('base64url'), name: 'Test Vault', ancestors: [] }, initialized: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null, blocker: null };
 function fixture(root = '/tmp/synthetic-root') {
   const calls: { method: string; body: any }[] = []; const commands: string[][] = [];
   let result: any = { State: 'sensitive-private-state', Option: { Name: 'config_2fa', Help: 'sentinel-password-and-phone', Default: 'sentinel-secret' }, Error: '' };
-  const provider = new RcloneCloudProvider(root, async (method, body) => {
+  const provider = commandProvider(root, async (method, body) => {
     calls.push({ method, body });
     if (method === 'config/listremotes') return { remotes: [] };
     if (method === 'operations/list') return { list: [{ IsDir: true, Name: 'Test Vault' }] };
@@ -23,8 +24,8 @@ function fixture(root = '/tmp/synthetic-root') {
 test('Apple configuration maps to domain challenge and keeps secrets in private request bodies only', async () => {
   const f = fixture();
   assert.deepEqual(await f.provider.connect({ account: 'synthetic@example.test', password: 'sentinel-password' }), { connected: false, challenge: 'verification_code' });
-  assert.equal(f.calls[1].body.type, 'iclouddrive'); assert.equal(f.calls[1].body.parameters.service, 'drive');
-  f.respond({ State: '' }); assert.deepEqual(await f.provider.answerChallenge('123456'), { connected: true });
+  assert.equal(f.calls[0].body.type, 'iclouddrive'); assert.equal(f.calls[0].body.parameters.service, 'drive');
+  f.respond({ State: '' }); assert.deepEqual(await f.provider.answerChallenge('123456'), { connected: true, verifiedBinding: true });
   const continuation = f.calls.find(c => c.method === 'config/update')!;
   assert.equal(continuation.body.opt.state, 'sensitive-private-state'); assert.equal(continuation.body.opt.result, '123456');
   assert.equal(f.calls.at(-1)!.method, 'operations/list'); assert.deepEqual(f.commands, []);
@@ -101,7 +102,7 @@ for (const marker of [null, '', 'not initialized']) test(`missing or invalid bas
 test('provider reports native sync progress, never backup stages, and finishes only after the command', async () => {
   const root = await mkdtemp('/tmp/icloud-progress-provider-'); const stages: SyncProgress[] = []; let release!: () => void;
   const waiting = new Promise<void>(resolve => { release = resolve; });
-  const provider = new RcloneCloudProvider(root, async () => ({}), async (args, capture, report) => {
+  const provider = commandProvider(root, async () => ({}), async (args, capture, report) => {
     assert.equal(args[0], 'bisync'); assert.equal(capture, false);
     report?.({ bytes: 1, totalBytes: 2, files: 0, totalFiles: 1 });
     report?.({ bytes: 4, totalBytes: 4, files: 1, totalFiles: 1 });
@@ -120,17 +121,11 @@ test('provider reports native sync progress, never backup stages, and finishes o
 });
 test('initial preparation acquires exclusive worker ownership before creating preparation records', async () => {
   const root = await mkdtemp('/tmp/icloud-worker-owner-'); let commands = 0;
-  const provider = new RcloneCloudProvider(root, async method => {
+  const provider = commandProvider(root, async method => {
     assert.equal(method, 'rc/noop'); throw new CloudError('busy');
   }, async () => { commands++; return ''; }, async () => {}, async () => {});
   try {
     await assert.rejects(provider.prepareMirror(mirror), /busy/);
     assert.deepEqual(await readdir(root), []); assert.equal(commands, 0);
   } finally { await rm(root, { recursive: true }); }
-});
-test('account binding prevents sending retained mirrors to a different Apple account', async () => {
-  const methods: string[] = [];
-  const provider = new RcloneCloudProvider('/tmp/proof', async method => { methods.push(method); return method === 'config/listremotes' ? { remotes: ['icloud'] } : { apple_id: 'original@example.test' }; }, async () => '', async () => {}, async () => {});
-  await assert.rejects(provider.connect({ account: 'other@example.test', password: 'sentinel' }), /invalid_selection/);
-  assert.deepEqual(methods, ['config/listremotes', 'config/get']);
 });

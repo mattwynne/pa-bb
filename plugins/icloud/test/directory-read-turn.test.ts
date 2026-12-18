@@ -1,3 +1,4 @@
+import { fixtureCommand } from './native-turn.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type Database from 'better-sqlite3';
@@ -17,7 +18,7 @@ test('only exact cloud directory reads share native work, and drain before the n
   } as unknown as RcloneProcess;
   // No startup/admission or filesystem operation is invoked in this turn test.
   const runtime = new MirrorRuntime('/synthetic', {} as Database.Database, worker, new FileStore('/synthetic'), emptyState);
-  const running = runtime.run(['copy', '/synthetic/source', '/synthetic/target']);
+  const running = fixtureCommand(runtime, ['copy', '/synthetic/source', '/synthetic/target']);
   try {
     await entered.promise;
     const read = runtime.call('operations/list', { fs: 'icloud:', remote: '', opt: { dirsOnly: true } });
@@ -44,7 +45,7 @@ test('owned native worker lists cloud directories during a real throttled transf
     await writeFile(root + '/remote/generated.bin', Buffer.alloc(3 * 1024 * 1024));
     await worker.call('config/create', { name: 'icloud', type: 'alias', parameters: { remote: root + '/remote' }, opt: { nonInteractive: true } });
     await runtime.start(); const entered = deferred(); let finished = false;
-    running = runtime.run(['copy', root + '/remote', root + '/target', '--disable', 'Copy'], false, () => entered.resolve()).then(() => { finished = true; });
+    running = fixtureCommand(runtime, ['copy', root + '/remote', root + '/target', '--disable', 'Copy'], false, () => entered.resolve()).then(() => { finished = true; });
     await entered.promise;
     const at = performance.now();
     const result = await runtime.call('operations/list', { fs: 'icloud:', remote: '', opt: { dirsOnly: true } });

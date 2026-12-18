@@ -51,8 +51,7 @@ async function fixture() {
       return execute(args, capture, report);
     };
     runtime = new MirrorRuntime(root, db, worker, new FileStore(join(root, 'legacy')), () => sync.status());
-    const provider = new RcloneCloudProvider(root, runtime.call.bind(runtime), runtime.run.bind(runtime), async () => {}, runtime.stop.bind(runtime),
-      undefined, undefined, undefined, undefined, runtime.requestStop.bind(runtime), undefined, undefined, runtime.recoverCheckpoint.bind(runtime));
+    const provider = new RcloneCloudProvider(root, runtime.call.bind(runtime), runtime, async () => {}, runtime.stop.bind(runtime));
     sync = new ICloudSync(provider, state, () => new Date().toISOString(), randomUUID, () => {});
     await sync.start(); await runtime.start(); runtime.configure(1, ['one']);
   };

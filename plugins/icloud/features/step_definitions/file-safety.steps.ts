@@ -1,3 +1,4 @@
+import { commandProvider } from '../../test/command-provider.ts';
 import { Given, When, Then, After } from '@cucumber/cucumber';
 import type { World } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
@@ -19,7 +20,7 @@ Given('two disposable filesystem folders and stock rclone', async function(this:
   const worker = new RcloneProcess(root + '/worker', process.env.RCLONE_TEST_BINARY);
   const mirror: Mirror = { id: 'mirror-1', folder: { id: Buffer.from('Test Vault').toString('base64url'), name: 'Test Vault', ancestors: [] }, initialized: false, enabled: false, phase: 'paused', lastSuccess: null, failure: null, blocker: null };
   const commands: string[][] = [];
-  const provider = new RcloneCloudProvider(root + '/worker', (method, body) => worker.call(method, body), async (args, capture, report) => {
+  const provider = commandProvider(root + '/worker', (method, body) => worker.call(method, body), async (args, capture, report) => {
     commands.push(args);
     return trace(['lsjson', 'copy', 'copyto', 'bisync'].includes(args[0]) ? args[0] : 'command', () => worker.run(args, capture, report));
   }, () => worker.checkAvailability(), () => worker.stop());

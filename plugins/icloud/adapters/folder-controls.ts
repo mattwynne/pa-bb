@@ -31,7 +31,7 @@ export function folderControlError(failure: Failure) {
 type Folder = ReturnType<typeof folderStatus> & {
   applicationBlocker: 'application_uncertain' | 'native_recovery' | null;
 };
-type Result = { ok: true; action: Input['action']; connected: boolean; folder: Folder; replacement?: Folder } |
+type Result = { ok: true; action: Input['action']; connected: boolean; accountRetry?: MirrorStatus['retry']; accountBindingBlocked?: true; folder: Folder; replacement?: Folder } |
   { ok: false; action: Input['action']; error: ReturnType<typeof folderControlError> };
 export type FolderControl = (input: Input, signal?: AbortSignal) => Promise<Result>;
 

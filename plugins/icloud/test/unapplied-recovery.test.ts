@@ -1,3 +1,4 @@
+import { fixtureCommand } from './native-turn.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
@@ -18,7 +19,7 @@ async function fixture() {
   await mkdir(join(root, 'mirrors/one'), { recursive: true }); await mkdir(join(root, 'baselines/one'), { recursive: true });
   await writeFile(join(root, 'baselines/one/initialized'), '1', { mode: 0o600 });
   const file = join(root, 'mirrors/one/Example.md'); await writeFile(file, 'original');
-  const worker = new RcloneProcess(root); worker.ensure = async () => {}; worker.call = async () => ({ type: 'alias', remote: 'generated' });
+  const worker = new RcloneProcess(root, '/synthetic/rclone'); worker.ensureOwnership = worker.ensure = async () => {}; worker.call = async () => ({ type: 'alias', remote: 'generated' });
   worker.withFiles = async action => action(new AbortController().signal);
   const diagnostics: string[] = [];
   const runtime = new MirrorRuntime(root, db, worker, new FileStore(join(root, 'legacy')), () => state, undefined, (s, c) => diagnostics.push(s + ':' + c));
@@ -60,7 +61,7 @@ test('runtime activity covers a queued native turn until it finishes', async () 
   const held = new Promise<void>(r => { release = r; });
   try {
     f.worker.run = async () => { entered(); await held; return ''; };
-    const running = f.runtime.run(['synthetic']); await started;
+    const running = fixtureCommand(f.runtime, ['synthetic']); await started;
     assert.equal(f.runtime.activity().busy, true); assert.equal(f.runtime.activity().nativeRunning, true);
     release(); await running;
     await new Promise(r => setImmediate(r));

@@ -1,3 +1,4 @@
+import { fixtureCommand } from './native-turn.ts';
 // Opt-in local generated Linux fixtures. These exercise the actual flock/RC
 // arbiter and scoped SQLite, not a mock overlay with imaginary ownership.
 import test from 'node:test';
@@ -7,9 +8,11 @@ import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { RcloneProcess } from '../adapters/rclone-process.ts';
-import { MirrorRuntime } from '../adapters/mirror-runtime.ts';
+import { MirrorRuntime, accountFingerprint } from '../adapters/mirror-runtime.ts';
 import { FileStore } from '../adapters/file-store.ts';
-import { syncArguments } from '../adapters/rclone-cloud-provider.ts';
+import { providerFolderIdentity, RcloneCloudProvider, syncArguments } from '../adapters/rclone-cloud-provider.ts';
+import { ICloudSync } from '../core/service.ts';
+import { MemoryState } from './fakes.ts';
 import type { State } from '../core/ports.ts';
 const enabled = process.platform === 'linux' && !!process.env.RCLONE_TEST_BINARY && process.env.ICLOUD_RUNTIME_NATIVE === '1';
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -187,7 +190,7 @@ test('pause/disconnect preserve local saves; retained and changed source binding
     assert.equal((await readFile(join(f.workerRoot, 'mirrors/mirror-0/Note.md'), 'utf8')), 'A');
   } finally { await f.close(); }
 });
-test('changed local encrypted account binding refuses restart without touching acknowledged bytes', { skip: !enabled, timeout: 20000 }, async () => {
+test('changed encrypted account blocks cloud dispatch on restart while acknowledged local bytes stay readable', { skip: !enabled, timeout: 20000 }, async () => {
   const f = await fixture(1); let editor: RcloneProcess | undefined;
   try {
     const input = { mirrorId: 'mirror-0', path: 'Note.md', operationId: op(), kind: 'replace' as const, expectedHash: hash('A'), bytes: Buffer.from('B') };
@@ -197,8 +200,11 @@ test('changed local encrypted account binding refuses restart without touching a
     await editor.call('config/update', { name: 'icloud', parameters: { remote: alternate }, opt: { nonInteractive: true } });
     await editor.stop(); editor = undefined;
     const replacement = f.create();
-    await assert.rejects(replacement.start(), (e: any) => e.category === 'source_changed');
-    assert.ok(await f.runtime.overlay.receipt(input.operationId));
+    await replacement.start(); f.replace(replacement);
+    f.state.mirrors[0]!.phase = 'running';
+    await assert.rejects(replacement.run({ kind: 'ordinary', mirror: f.state.mirrors[0]! }), { category: 'source_changed' });
+    assert.equal((await replacement.read('mirror-0', 1, 'Note.md') as any).bytes.toString(), 'B');
+    assert.ok(await replacement.overlay.receipt(input.operationId));
   } finally { await editor?.stop(); await f.close(); }
 });
 test('private bounded orphan maintenance progresses while a genuine native CLI is active', { skip: !enabled, timeout: 20000 }, async () => {
@@ -212,7 +218,7 @@ test('private bounded orphan maintenance progresses while a genuine native CLI i
     assert.ok(f.db.prepare('SELECT hash FROM icloud_note_overlay_blob_catalog WHERE hash = ?').get(orphan));
     const from = join(f.root, 'generated-copy-source'), to = join(f.root, 'generated-copy-target');
     await mkdir(from); await mkdir(to); await writeFile(join(from, 'data.bin'), Buffer.alloc(24 * 1024 * 1024, 65));
-    const command = f.runtime.run(['copy', from, to]);
+    const command = fixtureCommand(f.runtime, ['copy', from, to]);
     for (let i = 0; i < 100 && (f.runtime.worker as any).children.size === 0; i++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.ok((f.runtime.worker as any).children.size > 0, 'actual native CLI is active');
     let rcFinished = false;
@@ -304,5 +310,72 @@ test('global 256-path admission cap applies fairly across all 20 mirrors in boun
     // rc/noop applies; it is not a following successful bisync and cannot retire.
     assert.equal((f.db.prepare('SELECT COUNT(*) AS count FROM icloud_note_overlay_heads').get() as { count: number }).count, 256);
     console.log(JSON.stringify({ fixture: '20-mirror-full-cap-native-arbiter', applied: seen.size, retired: 0, quanta: durations.length, maxQuantumMs: Math.round(Math.max(...durations)) }));
+  } finally { await f.close(); }
+});
+
+test('replacement preflight failure preserves identity, local access and sibling retry budgets', { skip: !enabled, timeout: 30000 }, async () => {
+  const f = await fixture(3);
+  const worker = f.runtime.worker;
+  const readAccount = worker.call.bind(worker);
+  const repository = new MemoryState(); repository.value = structuredClone(f.state);
+  const blocked = repository.value.mirrors[0]!;
+  Object.assign(blocked, { phase: 'failed', failure: 'deletion_guard', blocker: 'deletion_guard',
+    lastFault: { failure: 'deletion_guard', run: null, commandId: null,
+      evidence: { kind: 'command_exit', exitCode: 1, deletionGuard: { side: 'cloud', missing: 4, previous: 6 } } },
+  });
+  const provider = new RcloneCloudProvider(f.workerRoot, f.runtime.call.bind(f.runtime), f.runtime, async () => {}, f.runtime.stop.bind(f.runtime));
+  const sync = new ICloudSync(provider, repository, () => new Date().toISOString(), () => 'replacement', () => {});
+  f.runtime['state'] = () => sync.currentState;
+  try {
+    await sync.start();
+    const fingerprint = () => f.db.prepare('SELECT fingerprint FROM icloud_note_account').pluck().get();
+    const saved = fingerprint();
+    let reads = 0;
+    worker.call = async (method, body) => {
+      if (method === 'config/get') { reads++; throw new Error('PRIVATE_CONFIG_SENTINEL'); }
+      return readAccount(method, body);
+    };
+    await assert.rejects(sync.rebuild(blocked.id, true, f.runtime.verifyFreshMirrorSource.bind(f.runtime)), error => {
+      assert.equal((error as Error).message, 'unknown');
+      assert.doesNotMatch(JSON.stringify(error), /PRIVATE_CONFIG_SENTINEL/);
+      return true;
+    });
+    await sync.tick();
+    assert.equal(reads, 1, 'the wake must respect the account delay across all three folders');
+    assert.equal(fingerprint(), saved);
+    assert.deepEqual(repository.value.mirrors, f.state.mirrors.map((m, i) => i === 0 ? blocked : m));
+    for (const mirror of repository.value.mirrors) {
+      assert.equal((await f.runtime.read(mirror.id, 1, 'Note.md') as any).bytes.toString(), 'A');
+      assert.equal(mirror.retry, undefined);
+    }
+  } finally { await sync.stop(); await f.close(); }
+});
+
+test('a typed sync refuses an unwitnessed legacy folder or same-name replacement before dispatch', { skip: !enabled, timeout: 15000 }, async () => {
+  const f = await fixture(1);
+  try {
+    const account = { type: 'iclouddrive', apple_id: 'synthetic@example.test' };
+    f.db.prepare('UPDATE icloud_note_account SET fingerprint=?').run(accountFingerprint(account));
+    const call = f.runtime.worker.call.bind(f.runtime.worker);
+    const run = f.runtime.worker.run.bind(f.runtime.worker);
+    let observed = 'NEW_DIRECTORY#ETAG', dispatched = 0;
+    f.runtime.worker.call = async (method, body) => {
+      if (method === 'config/get') return account;
+      if (method === 'operations/stat') return { item: { IsDir: true, ID: observed } };
+      return call(method, body);
+    };
+    f.runtime.worker.run = async (...args) => { dispatched++; return run(...args); };
+    const mirror = f.state.mirrors[0]!;
+    mirror.phase = 'running';
+    const job = { kind: 'ordinary' as const, mirror };
+    await assert.rejects(f.runtime.run(job), { category: 'source_changed' });
+    assert.equal(f.runtime.hasFolderWitness(mirror), false);
+    mirror.folder.identity = providerFolderIdentity('ORIGINAL_DIRECTORY#OLD_ETAG');
+    await assert.rejects(f.runtime.run(job), { category: 'source_changed' });
+    await assert.rejects(f.runtime.call('config/create', { name: 'icloud', type: 'iclouddrive', parameters: { apple_id: 'other@example.test', password: 'PRIVATE_SENTINEL' } }), { category: 'invalid_selection' });
+    assert.equal(dispatched, 0);
+    observed = 'ORIGINAL_DIRECTORY#UPDATED_ETAG';
+    await f.runtime.run(job);
+    assert.equal(dispatched, 1);
   } finally { await f.close(); }
 });
