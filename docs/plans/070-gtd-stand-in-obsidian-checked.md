@@ -38,7 +38,7 @@ The real side is not faked anywhere in Obsidian's code, but three things around 
 - **Obsidian Desktop** is not configured, so the plugin neither downloads nor starts one.
 - **The network** is blocked for the whole file, and the check fails if anything tries it.
 
-The check needs the Obsidian plugin's dependencies installed. Without them it fails with one sentence that says so; it never skips silently. `test/host.test.ts` allows exactly one import from outside GTD's package, `real-plugin.mjs`, and its comment says why.
+The check needs the Obsidian plugin's dependencies installed. Without them it fails with one sentence that says so; it never skips silently.
 
 ## Every difference found, and what was done
 

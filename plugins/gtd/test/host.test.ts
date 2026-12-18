@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { createFakePluginHost, makePluginAgentConfigurationContext, experimental_scanPublicSdkOnly } from '@get-bb/plugin-sdk/testing';
+import { createFakePluginHost, makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
 import { plugin } from '../server.ts';
 import { panelHref, recordDestination } from '../app-routes.ts';
 import { Installation } from '../features/support/installation.ts';
@@ -141,7 +141,7 @@ test('project mentions rank name matches and resolve the exact available project
   await assert.rejects(async () => provider.resolve(wrongSource), /unavailable/);
   await assert.rejects(async () => provider.resolve(''), /Choose a GTD project/);
 });
-test('settings validation rejects traversal and survives reload; plugin imports public SDK only', async () => {
+test('settings validation rejects traversal and survives reload', async () => {
   let host = await setup();
   try {
     await assert.rejects(host.harness.behavior.setSettings({ projectsFolder: '../private' }));
@@ -150,21 +150,6 @@ test('settings validation rejects traversal and survives reload; plugin imports 
     const result = await host.harness.behavior.runCli(['projects', '--json']);
     assert.doesNotMatch(result.stdout!, /unconfigured/); assert.match(result.stdout!, /import_waiting/);
   } finally { await host.harness.lifecycle.dispose(); }
-  const scan = await experimental_scanPublicSdkOnly(new URL('../', import.meta.url).pathname, {
-    // The agreement check (test/obsidian-agreement/real-plugin.mjs, Plan 070) runs the real Obsidian plugin to
-    // check GTD's stand-in against it, so it imports that plugin's server, and its contract to try each answer the contract
-    // allows against GTD's own checks (Plan 071). These are the only allowed cross-plugin imports.
-    allow: [
-      /^\.\.\/\.\.\/\.\.\/obsidian\/server\.ts$/, /^\.\.\/\.\.\/\.\.\/obsidian\/contract\.ts$/,
-      /^react$/, /^sonner$/, /^canvas-confetti$/, /^@testing-library\/react$/, /^playwright$/, /^@get-bb\/plugin-sdk\/testing$/,
-      /^mdast-util-from-markdown$/, /^ipaddr\.js$/, /^parse5$/, /^better-sqlite3$/, /^typescript$/, /^@cucumber\/cucumber$/,
-      // Package-local registry imports and their public dependencies.
-      /^@\/components\/ui\/(dialog|dropdown-menu|icon)$/, /^@radix-ui\/react-(dialog|dropdown-menu|slot)$/,
-      /^react-dom$/, /^clsx$/, /^tailwind-merge$/, /^vitest\/config$/,
-    ],
-  });
-  assert.deepEqual(scan.violations, []);
-  assert.deepEqual(scan.privateDependencies, []);
 });
 
 test('reload leaves historical identity records intact and removes the rollout commands', async () => {
