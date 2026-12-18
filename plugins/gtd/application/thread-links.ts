@@ -163,17 +163,17 @@ export function threadLinkOperations(ports: ThreadLinkPorts) {
       changeLink(threadId, () => associate(threadId, area ? { ...area, kind: 'area' } : project ? { ...project, kind: 'project' } : null, signal,
         () => suggestions().suppress(threadId))),
     /**
-     * Link a thread to an Active Project on its agent's own initiative, as `associate` links it, unless `refusal` finds a reason
-     * against it. The check runs under the thread's lock, before GTD resolves the Project and again just before it writes, so a
-     * manual change made first always wins. Answers the refusal, or nothing once linked.
+     * Link a thread to an Active Project or an Area on its agent's own initiative, as `associate` links it, unless `refusal` finds
+     * a reason against it. The check runs under the thread's lock, before GTD resolves the target and again just before it writes,
+     * so a manual change made first always wins. Answers the refusal, or nothing once linked.
      */
-    agentLink: <R>(threadId: string, project: Ref, signal: AbortSignal, refusal: () => Promise<R | undefined>) =>
+    agentLink: <R>(threadId: string, target: Target, signal: AbortSignal, refusal: () => Promise<R | undefined>) =>
       changeLink(threadId, async () => {
         let refused: R | undefined;
         try { refused = await refusal(); }
         catch { ports.warn('GTD agent_link outcome=unconfirmed stage=check'); throw new Error(unconfirmed); }
         if (refused !== undefined) return refused;
-        await associate(threadId, { ...project, kind: 'project' }, signal, async () => {
+        await associate(threadId, target, signal, async () => {
           refused = await refusal();
           if (refused !== undefined) return false;
           signal.throwIfAborted();

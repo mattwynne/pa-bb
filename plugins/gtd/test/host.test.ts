@@ -50,7 +50,7 @@ test('ongoing work guidance reaches ordinary Personal agents, including Area-lin
     assert.match(instructions!, /six genuine user prompts.*gtd_read_thread_suggestion.*gtd_list_projects/);
     assert.match(instructions!, /An Area link or suggestion.*suggest a specific new GTD Project.*once for that outcome/);
     assert.match(instructions!, /Wait for the user to request creation, or any link other than an agent-initiated link/);
-    assert.match(instructions!, /unlinked Personal thread.*agentInitiated: true.*still comparing projects.*refusal as final/);
+    assert.match(instructions!, /unlinked Personal thread.*agentInitiated: true; link an Area that way only when.*no single project fits.*still comparing several targets.*refusal as final/);
   }
   for (const other of [
     { ...ordinary, project: { kind: 'standard' as const } },

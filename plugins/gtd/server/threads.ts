@@ -1,4 +1,4 @@
-import { threadLinkOperations } from '../application/thread-links.ts';
+import { threadLinkOperations, type ThreadLinkTarget } from '../application/thread-links.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { decideThreadSuggestionInput, linkedThreadsInput, rpcContract, reference, newThreadInput } from '../contract.ts';
@@ -24,9 +24,10 @@ const agentLinkRefusals: Record<AgentLinkRefusal, string> = {
   ineligible: `Only a visible, top-level, open thread can be linked on an agent's initiative. ${leaveIt}`,
   not_personal: `Only a thread in the Personal BB project can be linked on an agent's initiative. ${leaveIt}`,
   other_thread: 'An agent can link only its own thread on its own initiative: omit threadId. No link was changed.',
-  invalid_target: 'An agent-initiated link names one existing Project: give project, not area or null. No link was changed.',
+  invalid_target: 'An agent-initiated link names exactly one existing Project or Area: give project or area, never both or null. No link was changed.',
   not_active: `Only an Active GTD project can be linked on an agent's initiative. ${leaveIt}`,
   unknown_project: 'GTD has no Project with that exact {source,id}. Use the values gtd_list_projects returned. No link was changed.',
+  unknown_area: 'GTD has no current Area with that exact {source,id}. Use the values gtd_list_areas returned. No link was changed.',
 };
 const loggedThread = (threadId: string) => /^thr_[a-z0-9]{1,64}$/.test(threadId) ? threadId : 'unknown';
 
@@ -100,33 +101,41 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
     description: 'Create a personal conversation only when the user requests it, linked to an existing GTD Area. Supply exact source.id and Area id from gtd_list_areas, using the values exactly as returned. Optional title (240 chars) and summary (4000 chars) are context only; the new thread acknowledges readiness and waits. Retain requestId (UUID): completed duplicates return the original threadId. On uncertainty inspect threads, never automatically retry or use a new requestId. No notes or accounts are changed.',
     presentation: { label: { pending: 'Creating Area conversation', completed: 'Created Area conversation' } } },
     (input, context) => start(input, context.signal, { kind: 'area' }), plainText('Thread creation was not confirmed. Inspect threads before another attempt; do not retry automatically or use a new requestId to bypass uncertainty.'));
-  /** Why GTD will not link the calling thread to this Project on its agent's initiative, or nothing when it will. */
-  const agentLinkRefusal = async (threadId: string, ref: z.infer<typeof reference>, signal: AbortSignal): Promise<AgentLinkRefusal | undefined> => {
+  /**
+   * Why GTD will not link the calling thread to this target on its agent's initiative, or nothing when it will: a Project must be
+   * Active, and an Area one GTD lists now, by its ID or a path it has held, never a retired reference.
+   */
+  const agentLinkRefusal = async (threadId: string, target: ThreadLinkTarget, signal: AbortSignal): Promise<AgentLinkRefusal | undefined> => {
     const refused = await suggestions.agentLinkRefusal(threadId, signal);
     if (refused) return refused;
-    if (!catalog.scope()) return 'not_ready';
-    const project = localProject(ref)?.project;
+    const scope = catalog.scope();
+    if (!scope || (target.kind === 'area' && !ready.areas())) return 'not_ready';
+    if (target.kind === 'area') return target.source === scope.source && gtd.areaCatalog.filing(target.id) ? undefined : 'unknown_area';
+    const project = localProject(target)?.project;
     if (!project) return 'unknown_project';
     if (project.status !== 'active') return 'not_active';
   };
-  async function agentLink(input: { threadId?: string; project?: z.infer<typeof reference> | null; area?: unknown }, context: { threadId: string; signal: AbortSignal }) {
+  async function agentLink(input: { threadId?: string; project?: z.infer<typeof reference> | null; area?: z.infer<typeof reference> },
+    context: { threadId: string; signal: AbortSignal }) {
     const { threadId, signal } = context;
-    const project = input.project;
+    const { project, area } = input;
+    const target: ThreadLinkTarget | undefined = project && area === undefined ? { ...project, kind: 'project' }
+      : area && project === undefined ? { ...area, kind: 'area' } : undefined;
     const refused = input.threadId !== undefined && input.threadId !== threadId ? 'other_thread'
-      : input.area !== undefined || !project ? 'invalid_target'
-        : await links.agentLink(threadId, project, signal, () => agentLinkRefusal(threadId, project, signal));
+      : !target ? 'invalid_target'
+        : await links.agentLink(threadId, target, signal, () => agentLinkRefusal(threadId, target, signal));
     if (refused) {
       guarded.log.info(`GTD agent_link outcome=refused reason=${refused} thread_id=${loggedThread(threadId)}`);
       throw new ToolRefusal(agentLinkRefusals[refused]);
     }
-    guarded.log.info(`GTD agent_link outcome=linked thread_id=${loggedThread(threadId)}`);
-    return { threadId, project, threadLink: `@thread:${threadId}` };
+    guarded.log.info(`GTD agent_link outcome=linked kind=${target!.kind} thread_id=${loggedThread(threadId)}`);
+    return area ? { threadId, area, threadLink: `@thread:${threadId}` } : { threadId, project, threadLink: `@thread:${threadId}` };
   }
   answerTool(guarded, {
     name: 'gtd_link_thread', parameters: z.object({ threadId: z.string().min(1).max(128).optional(), project: reference.nullable().optional(),
       area: reference.optional().describe('An existing GTD Area, by the exact {source,id} gtd_list_areas returned. Give it instead of project.'),
-      agentInitiated: z.literal(true).optional().describe('True only when you link your own thread on your own initiative, not at the user\'s request: give project only, an Active Project from gtd_list_projects. GTD refuses when the thread is already linked, the user unlinked it or dismissed a suggestion, it is not a top-level Personal thread, or the Project is not Active. A refusal is final for this thread.') }).strict(),
-    description: 'Link one BB thread to an existing GTD project or Area, or remove its GTD link with project null, on the user\'s request or as a scheduled GTD follow-up\'s first step. Give exactly one of project or area. threadId defaults to the calling thread. Supply the exact {source,id} returned by gtd_list_projects or gtd_list_areas. A manual change supersedes any suggestion. With agentInitiated, link your own unlinked Personal thread to the one Active project its work clearly centres on, never while still comparing projects. On uncertainty inspect the thread before another change.',
+      agentInitiated: z.literal(true).optional().describe('True only when you link your own thread on your own initiative, not at the user\'s request: give exactly one of project (an Active Project from gtd_list_projects) or area (from gtd_list_areas). GTD refuses when the thread is already linked, the user unlinked it or dismissed a suggestion, it is not a top-level Personal thread, the Project is not Active, or the Area is unknown. A refusal is final for this thread.') }).strict(),
+    description: 'Link one BB thread to an existing GTD project or Area, or remove its GTD link with project null, on the user\'s request or as a scheduled GTD follow-up\'s first step. Give exactly one of project or area. threadId defaults to the calling thread. Supply the exact {source,id} returned by gtd_list_projects or gtd_list_areas. A manual change supersedes any suggestion. With agentInitiated, link your own unlinked Personal thread to the one Active project its work clearly centres on, or to an Area only when the work centres on that Area and no single project fits; never while still comparing targets. On uncertainty inspect the thread before another change.',
     presentation: { label: { pending: 'Linking thread to GTD project', completed: 'Updated GTD project link' } } },
     async (input, context) => {
       if (input.agentInitiated) return agentLink(input, context);

@@ -973,7 +973,7 @@ test('an agent links its own Personal thread to the one Active project its work 
     // Linked once, the thread keeps that link: a second attempt, even to the same project, is refused.
     assert.match((await linkTool(f, { project: acmeRef, agentInitiated: true })).refused!, /already has a GTD link/);
     assert.equal(f.linkWrites(), 1);
-    assert.deepEqual(agentLogs(f), [`info GTD agent_link outcome=linked thread_id=${threadId}`,
+    assert.deepEqual(agentLogs(f), [`info GTD agent_link outcome=linked kind=project thread_id=${threadId}`,
       `info GTD agent_link outcome=refused reason=linked thread_id=${threadId}`]);
     diagnostics(f, []);
   } finally { await f.harness.lifecycle.dispose(); }
@@ -992,8 +992,13 @@ test('an agent-initiated link is refused where a manual choice or the thread or 
     'someday project': ['not_active', /Only an Active GTD project/],
     'unknown project': ['unknown_project', /exact \{source,id\}/],
     'another thread': ['other_thread', /only its own thread/],
-    'area target': ['invalid_target', /give project, not area or null/],
-    'unlink': ['invalid_target', /give project, not area or null/],
+    'project and area': ['invalid_target', /give project or area, never both or null/],
+    'unlink': ['invalid_target', /give project or area, never both or null/],
+    'unknown area': ['unknown_area', /no current Area with that exact \{source,id\}/],
+    'retired area reference': ['unknown_area', /no current Area with that exact \{source,id\}/],
+    'area of another source': ['unknown_area', /no current Area with that exact \{source,id\}/],
+    'already linked, to an area': ['linked', /already has a GTD link/],
+    'dismissed suggestion, to an area': ['decided', /user unlinked it or dismissed a suggestion/],
   } as const;
   for (const [scenario, [reason, words]] of Object.entries(scenarios)) {
     const f = await fixture(async () => '1', [acme]);
@@ -1002,9 +1007,11 @@ test('an agent-initiated link is refused where a manual choice or the thread or 
       let input: object = { project: acmeRef, agentInitiated: true };
       let writes = 0;
       let recorded: object[] = [];
-      if (scenario === 'already linked') { f.link({ project: { source: 'vault', id: coaching.id } }); recorded = [{ kind: 'project', source: 'vault', id: coaching.id }]; }
+      const areaTarget = { source: 'vault', id: f.areaRef.id };
+      if (scenario.endsWith(', to an area')) input = { area: areaTarget, agentInitiated: true };
+      if (scenario.startsWith('already linked')) { f.link({ project: { source: 'vault', id: coaching.id } }); recorded = [{ kind: 'project', source: 'vault', id: coaching.id }]; }
       if (scenario === 'user unlinked') { await f.harness.behavior.callRpc('associate', { threadId, project: null }); writes = 1; }
-      if (scenario === 'dismissed suggestion') {
+      if (scenario.startsWith('dismissed suggestion')) {
         await f.idle();
         assert.deepEqual(await f.read(), { ...ref, title: project.title });
         await f.decide('dismiss');
@@ -1018,7 +1025,14 @@ test('an agent-initiated link is refused where a manual choice or the thread or 
         assert.equal((await f.installation.tool('gtd_change_project', { ...acmeRef, status: 'someday' })).state, 'applied');
       if (scenario === 'unknown project') input = { project: { source: 'vault', id: projectId(99) }, agentInitiated: true };
       if (scenario === 'another thread') input = { threadId: 'thr_other', project: acmeRef, agentInitiated: true };
-      if (scenario === 'area target') input = { area: { source: 'vault', id: f.areaRef.id }, agentInitiated: true };
+      if (scenario === 'project and area') input = { project: acmeRef, area: areaTarget, agentInitiated: true };
+      if (scenario === 'unknown area') input = { area: { source: 'vault', id: 'Areas/Nowhere.md' }, agentInitiated: true };
+      if (scenario === 'area of another source') input = { area: { source: 'another-vault', id: f.areaRef.id }, agentInitiated: true };
+      if (scenario === 'retired area reference') {
+        // An old reference GTD retired into a parent Area does not name a current Area.
+        f.installation.host.bb.storage.database().prepare('INSERT INTO gtd_retired_area_refs VALUES (?, ?)').run('Areas/Retired studio.md', f.areaRef.id);
+        input = { area: { source: 'vault', id: 'Areas/Retired studio.md' }, agentInitiated: true };
+      }
       if (scenario === 'unlink') input = { project: null, agentInitiated: true };
       const answer = await linkTool(f, input);
       assert.match(answer.refused ?? '', words, scenario);
@@ -1028,6 +1042,27 @@ test('an agent-initiated link is refused where a manual choice or the thread or 
       assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /Acme|Workshop|PRIVATE/);
     } finally { await f.harness.lifecycle.dispose(); }
   }
+});
+
+test('an agent links its own Personal thread to the one Area its work centres on when no single project fits', async () => {
+  const f = await fixture(async () => '0', [acme]);
+  try {
+    f.requests.splice(0, f.requests.length, request(1, 'Let’s review how the studio runs day to day.'));
+    await f.created();
+    await f.active();
+    const areaTarget = { source: 'vault', id: f.areaRef.id };
+    assert.deepEqual(await linkTool(f, { area: areaTarget, agentInitiated: true }),
+      { text: JSON.stringify({ threadId, area: areaTarget, threadLink: `@thread:${threadId}` }) });
+    assert.deepEqual(f.recorded(), [{ kind: 'area', ...areaTarget }]);
+    assert.equal(f.linkWrites(), 1);
+    assert.equal(await f.read(), null);
+    // Once linked to the Area, the thread keeps that link: an agent's own Project link is refused too.
+    assert.match((await linkTool(f, { project: acmeRef, agentInitiated: true })).refused!, /already has a GTD link/);
+    assert.deepEqual(f.recorded(), [{ kind: 'area', ...areaTarget }]);
+    assert.deepEqual(agentLogs(f), [`info GTD agent_link outcome=linked kind=area thread_id=${threadId}`,
+      `info GTD agent_link outcome=refused reason=linked thread_id=${threadId}`]);
+    assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /Studio|studio|PRIVATE/);
+  } finally { await f.harness.lifecycle.dispose(); }
 });
 
 test('a user-requested link still overrides suppression and answers the same bytes without agentInitiated', async () => {

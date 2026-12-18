@@ -25,7 +25,7 @@ type AutoAssociate = (threadId: string, target: ThreadTarget, signal: AbortSigna
 export type TrackProjectCreation = <T extends { state: string }>(context: PluginAgentToolContext, tool: string, source: string,
   run: (onCreated: (id: string) => void) => Promise<T>) => Promise<T>;
 /** Why GTD refuses an agent's own link of its thread, as a bounded category. */
-export type AgentLinkRefusal = 'not_ready' | 'linked' | 'decided' | 'ineligible' | 'not_personal' | 'other_thread' | 'invalid_target' | 'not_active' | 'unknown_project';
+export type AgentLinkRefusal = 'not_ready' | 'linked' | 'decided' | 'ineligible' | 'not_personal' | 'other_thread' | 'invalid_target' | 'not_active' | 'unknown_project' | 'unknown_area';
 export type ProposeThreadLink =(prompts: string[], candidates: ClassifierCandidate[], signal: AbortSignal) => Promise<string>;
 const eventLimit = 32;
 const requestPageSize = 100;
