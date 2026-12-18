@@ -1,3 +1,4 @@
+import { draftGuidance, mailSendBlock } from './mail-dispatch.ts';
 import type { BbPluginApi, PluginAgentToolContext } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { createConnection, type Session, type Pending, type Store } from './connection.ts';
@@ -164,7 +165,7 @@ export default async function plugin(bb: BbPluginApi, ports: { fetcher?: typeof 
           const value = await execute(input as z.infer<S>, ctx.signal, ctx), text = JSON.stringify(value, null, 2);
           return { content: [{ type: 'text' as const, text: text.length <= 48_000 ? text : `${text.slice(0, 48_000)}\n[Output truncated. Narrow the filter or page; this is not a complete inventory.]` }] };
         } catch (error) {
-          const message = failure(error, 'tool_call');
+          const message = error instanceof XeroError && error.stage === 'email_dispatch' ? error.message : failure(error, 'tool_call');
           return { content: [{ type: 'text' as const, text: error instanceof ApiRequestError ? JSON.stringify({ error: message, receipt: error.receipt }) : message }], isError: true };
         }
       },
@@ -216,6 +217,10 @@ export default async function plugin(bb: BbPluginApi, ports: { fetcher?: typeof 
     z.object({ api: z.enum(API_NAMES), name: z.string().min(1).max(200), pointer: z.string().max(1000).regex(/^(?:\/.*)?$/).default('') }).strict(), async p => readSchema(p.api, p.name, p.pointer));
   tool('xero_request', 'Call any supported Xero API family using a discovered operationId and named parameters, or an explicit relative path/method for provider additions. Supports all HTTP methods, full JSON/XML bodies, cross-currency payments, contacts/settings, invoice emailing, payroll, eInvoicing, practice and partner APIs, binary uploads, multipart Files uploads and downloads to current BB-server thread storage. Tenant is explicit; tokens/hosts are never arguments. All writes require the user’s explicit request. Raw writes are sent unchanged: follow the Xero skill, preserve exchange rates and inspect uncertain outcomes. This tool does not inherit the focused helpers’ financial verification. No automatic retries.', requestSchema,
     async (p, signal, ctx) => createApi({ connection, fetcher: ports.fetcher, signal: lifetime.signal,
+      async checkEmailDispatch(callSignal) {
+        const block = await mailSendBlock(bb, callSignal);
+        if (block) throw new XeroError('configuration', 'email_dispatch', draftGuidance(block, 'Review and send the invoice manually in Xero.'));
+      },
       async save(bytes, mimeType, name, combined) {
         const root = await threadStorage(ctx.threadId, 'download_storage', 'No download reference was returned; any requested provider change may already be saved.');
         return saveDownload(root, ctx.threadId, name, mimeType, bytes, combined);

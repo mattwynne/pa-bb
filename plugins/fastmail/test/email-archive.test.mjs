@@ -64,7 +64,9 @@ for (const pluginId of ['email', 'msgvault']) {
 }
 
 test('Email Unsubscribe binds the exact Fastmail message and submits mail with a matching JMAP identity', async () => {
+  let draftOnly = false;
   const host = createFakePluginHost({ pluginId: 'fastmail', settings: { jmapApiToken: 'SECRET_JMAP' } });
+  host.harness.sdk.stub('plugins.callRpc', () => ({ draftOnly }));
   const caller = { experimental_caller: { kind: 'plugin', pluginId: 'email-unsubscribe' } };
   const invoke = (method, input) => host.harness.behavior.callRpc(method, input, caller);
   const mime = Buffer.from('Subject: PRIVATE_UNSUBSCRIBE_MESSAGE\r\n\r\nA sample message.');
@@ -138,6 +140,10 @@ test('Email Unsubscribe binds the exact Fastmail message and submits mail with a
       { status: 'request_sent', draftMayRemain: false });
     assert.deepEqual(await invoke('sendUnsubscribeMail',
       { account: 'A1', from: 'private-alias@example.test', to: 'leave@example.test', subject: 'Unsubscribe', body: '' }), { status: 'needs_user' });
+    draftOnly = true;
+    assert.deepEqual(await invoke('sendUnsubscribeMail',
+      { account: 'A1', from: 'primary@example.test', to: 'leave@example.test', subject: 'Unsubscribe', body: '' }),
+      { status: 'needs_user', block: 'draft_only' });
     assert.deepEqual([downloaded, sent], [6, 1]);
     assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /SECRET_JMAP|PRIVATE_UNSUBSCRIBE_MESSAGE|primary@example|private-alias/);
   } finally { await host.harness.lifecycle.dispose(); }

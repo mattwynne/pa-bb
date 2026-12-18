@@ -1,3 +1,4 @@
+import { blockedSend, mailSendBlock } from './mail-dispatch.ts';
 import * as sdk from '@get-bb/plugin-sdk';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
@@ -45,7 +46,14 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
       diagnose('tool_call', error, knownTool && /^[a-zA-Z0-9_-]{1,80}$/.test(knownTool) ? knownTool : undefined);
     };
     try {
-      const result = await workspace.call(name, args, { signal: signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal });
+      const combined = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+      const upstream = workspace.tools().find(tool => tool.name === name || tool.upstream === name)?.upstream;
+      // Workspace MCP's send tool also dispatches immediate forwards.
+      if (upstream === 'send_gmail_message') {
+        const block = await mailSendBlock(bb, combined);
+        if (block) return blockedSend(block);
+      }
+      const result = await workspace.call(name, args, { signal: combined });
       if (result.isError) diagnoseCall({ workspaceCategory: 'provider_error', workspaceBoundary: 'mcp_tool' });
       return resultFor(result);
     } catch (error) {
@@ -93,7 +101,7 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
     }
   }
   const unsubscribe = gmailUnsubscribe(auth, ports.gmailFetch);
-  async function unsubscribeAccess<T>(context: ArchiveContext, stage: 'read' | 'send', run: (signal: AbortSignal) => Promise<T>) {
+  async function unsubscribeAccess<T>(context: ArchiveContext, stage: 'read' | 'send', run: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (context?.experimental_caller?.kind !== 'plugin' || context.experimental_caller.pluginId !== 'email-unsubscribe') {
       throw new sdk.experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Email Unsubscribe can request this operation.' });
     }
@@ -106,7 +114,10 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
   }
   bb.rpc.register(gmailUnsubscribeContract, {
     unsubscribeMessage: (input, context) => unsubscribeAccess(context, 'read', signal => unsubscribe.read(input, signal)),
-    sendUnsubscribeMail: (input, context) => unsubscribeAccess(context, 'send', signal => unsubscribe.send(input, signal)),
+    sendUnsubscribeMail: (input, context) => unsubscribeAccess(context, 'send', async signal => {
+      const block = await mailSendBlock(bb, signal);
+      return block ? { status: 'needs_user', block } : unsubscribe.send(input, signal);
+    }),
   }, { experimental_discoverable: false });
   const readConversation = gmailCorrespondence(auth, ports.gmailFetch);
   bb.rpc.register(gmailCorrespondenceContract, {

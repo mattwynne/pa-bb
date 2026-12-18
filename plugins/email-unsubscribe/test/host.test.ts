@@ -45,6 +45,7 @@ test('agent tool routes by provider and keeps a durable receipt for an uncertain
   ).toString('base64');
   let sends = 0;
   harness.sdk.stub('plugins.callRpc', ({ method, pluginId }: { method: string; pluginId: string }) => {
+    if (pluginId === 'pa-mode') return { draftOnly: false };
     assert.equal(pluginId, 'google-workspace');
     if (method === 'unsubscribeMessage') return { status: 'ok', mailbox: inbox, mime };
     assert.equal(method, 'sendUnsubscribeMail');
@@ -66,6 +67,30 @@ test('agent tool routes by provider and keeps a durable receipt for an uncertain
     const logs = JSON.stringify(harness.inspection.logEntries);
     assert.match(logs, /mailto send_unverified/);
     assert.doesNotMatch(logs, /PRIVATE_MAIL_BODY|SECRET_CREDENTIAL|reader@example/);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test('draft-only keeps an email unsubscribe manual and stops a reviewed send before provider access', async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'email-unsubscribe', agentSkillIds: ['email-unsubscribe'] });
+  const account = 'reader@example.test';
+  const mime = Buffer.from(`To: ${account}\r\nList-Unsubscribe: <mailto:leave@example.test>\r\n\r\nPRIVATE_BODY`).toString('base64');
+  const calls: string[] = [];
+  harness.sdk.stub('plugins.callRpc', ({ method }: { method: string }) => {
+    calls.push(method);
+    if (method === 'agentEmailPolicy') return { draftOnly: true };
+    if (method === 'unsubscribeMessage') return { status: 'ok', mailbox: account, mime };
+    assert.fail('An outbound mail RPC was called');
+  });
+  plugin(bb);
+  try {
+    const input = { provider: 'gmail', account, emailId: 'fixture' };
+    const use = async (extra = {}) => JSON.stringify(await harness.behavior.callAgentTool('email_unsubscribe', { ...input, ...extra }));
+    assert.match(await use(), /draft_only.*Use your email client/);
+    assert.deepEqual(calls, ['unsubscribeMessage', 'agentEmailPolicy']);
+    calls.length = 0;
+    assert.match(await use({ mailtoReviewId: 'cafefafa-beef-4bee-8bee-aaaaaaaaaaaa' }), /draft_only/);
+    assert.deepEqual(calls, ['agentEmailPolicy']);
+    assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /PRIVATE_BODY|reader@example/);
   } finally { await harness.lifecycle.dispose(); }
 });
 
@@ -105,6 +130,7 @@ test('Fastmail offers a signed mailto only for review and submits it once after 
   let sends = 0;
   const { bb, harness } = createFakePluginHost({ pluginId: 'email-unsubscribe', sdk: { plugins: {
     callRpc({ pluginId, input, method }) {
+      if (pluginId === 'pa-mode') return { draftOnly: false };
       assert.equal(pluginId, 'fastmail');
       if (method === 'unsubscribeMessage') return { status: 'ok', mailbox: recipient, mime };
       assert.equal(method, 'sendUnsubscribeMail');

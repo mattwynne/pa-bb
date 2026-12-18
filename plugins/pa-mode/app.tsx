@@ -4,12 +4,15 @@ import { createPortal } from 'react-dom';
 import { Header, ModeSwitch, Rail } from './navigation.tsx';
 import { findHomepageSwitchHost, mountHiding } from './selectors.ts';
 import { createWindowMode } from './window-mode.ts';
+import { AgentEmailApproval } from './agent-email-approval.tsx';
+import { approvalRenderer } from './agent-email.ts';
 import './app.css';
 
 // The BB composer SDK uses this core project ID for “Don't work in a project”.
 const personalProject = 'proj_personal';
 
 export default definePluginApp(app => {
+  app.slots.pendingInteraction({ id: approvalRenderer, component: AgentEmailApproval });
   const state = createWindowMode();
   function HomepageSwitch() {
     const anchor = useRef<HTMLSpanElement>(null);

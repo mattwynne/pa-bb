@@ -187,7 +187,7 @@ export class FastmailConnection {
       names.set(tool.name, name);
       if (!this.registered.has(name) && this.registered.size < 254 && JSON.stringify(tool.inputSchema).length <= 128 * 1024) {
         try {
-          this.register({ name, description: `Fastmail: ${tool.description || tool.name}`, parameters: tool.inputSchema });
+          this.register({ name, providerName: tool.name, description: `Fastmail: ${tool.description || tool.name}`, parameters: tool.inputSchema });
           this.registered.add(name);
         } catch { /* BB rejected this schema: the generic catalog/call path remains available. */ }
       }

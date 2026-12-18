@@ -1,5 +1,6 @@
 import { cliCommand, defineCli, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { agentEmailTool, registerAgentEmailPolicy } from './agent-email.ts';
 import { setInput, sharedMode, windowInput } from './shared-mode.ts';
 
 const getTool = 'pa_mode_get';
@@ -72,5 +73,6 @@ export default async function activate(bb: BbPluginApi) {
       content: [{ type: 'text', text: JSON.stringify({ mode: await state.set(mode) }) }],
     }),
   });
-  bb.agents.configure(() => ({ tools: [getTool, setTool], skills: ['pa-mode'] }));
+  registerAgentEmailPolicy(bb);
+  bb.agents.configure(() => ({ tools: [getTool, setTool, agentEmailTool], skills: ['pa-mode'] }));
 }

@@ -16,6 +16,8 @@ async function host(data = new Map<string, unknown>()) {
   let command!: Parameters<BbPluginApi['cli']['register']>[0];
   const failures = { read: false, write: false };
   await activate({
+    settings: { define: () => ({ get: async () => ({ draftOnlyAgentEmail: false }), onChange: () => {} }) },
+    rpc: { register: () => {} },
     cli: { register: (registration: typeof command) => { command = registration; } },
     agents: {
       registerTool: (tool: { name: string; execute: typeof tools extends Map<string, infer T> ? T : never }) =>
@@ -57,7 +59,7 @@ async function host(data = new Map<string, unknown>()) {
 test('retire old storage, default to Simple, and share mode across HTTP, CLI, agents and restart', async () => {
   const app = await host(new Map([['devices-v1', { rows: [{ mode: 'builder' }] }]]));
   assert.equal(app.data.has('devices-v1'), false);
-  assert.deepEqual(app.toolNames, ['pa_mode_get', 'pa_mode_set']);
+  assert.deepEqual(app.toolNames, ['pa_mode_get', 'pa_mode_set', 'pa_agent_email_policy']);
   assert.deepEqual(JSON.parse((await app.cli('get')).stdout!), { mode: 'simple' });
   assert.equal((await app.observe({}, '/device')).status, 404);
   assert.equal((await app.cli('set', 'invalid')).exitCode, 2);

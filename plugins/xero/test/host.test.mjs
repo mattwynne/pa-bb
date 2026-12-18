@@ -255,6 +255,35 @@ test('discovery works without login, and saving requested access does not upgrad
     await w.host.harness.behavior.setSettings({ enableAppStore: true }); assert.equal(w.calls.length, calls, 'billing enablement requests no token by itself');
   } finally { await w.close(); }
 });
+test('draft-only stops catalog and raw invoice email before authorization or Xero requests', async () => {
+  let draftOnly = false;
+  const w = await world(undefined, undefined, { sdk: { plugins: { callRpc: async ({ pluginId }) =>
+    pluginId === 'pa-mode' ? { draftOnly } : policyCatalog,
+  } } });
+  try {
+    await w.connect();
+    const use = input => w.host.harness.behavior.callAgentTool('xero_request', { tenantId: TENANT, ...input });
+    const send = { operationId: 'emailInvoice', parameters: { InvoiceID: INVOICE }, body: {} };
+    assert.notEqual((await use(send)).isError, true);
+    draftOnly = true;
+    w.age();
+    w.calls.length = 0;
+    for (const input of [
+      send,
+      { path: `/Invoices/${INVOICE}/Email`, method: 'POST', body: {} },
+      { path: '/invoices/{id}/%45mail/', pathParameters: { id: INVOICE }, method: 'POST', body: { ignored: 'PRIVATE_EMAIL_VALUE' } },
+    ]) {
+      const blocked = await use(input);
+      assert.equal(blocked.isError, true);
+      assert.match(blocked.content[0].text, /Review and send the invoice manually in Xero/);
+    }
+    assert.deepEqual(w.calls, []);
+    const logs = JSON.stringify(w.host.harness.inspection.logEntries);
+    assert.match(logs, /email_dispatch draft_only/);
+    assert.doesNotMatch(logs, /SECRET|PRIVATE_EMAIL_VALUE/);
+    assert.notEqual((await use({ path: `/Invoices/${INVOICE}`, method: 'GET' })).isError, true);
+  } finally { await w.close(); }
+});
 test('general API partial results expose a bounded receipt and safe diagnostics without raw provider errors', async () => {
   const w = await world();
   try {

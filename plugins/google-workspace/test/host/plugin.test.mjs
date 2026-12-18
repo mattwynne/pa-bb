@@ -8,7 +8,12 @@ import { SCOPES } from '../../core/auth.mjs';
 import { tools, richResult } from '../support/mcp-fixture.mjs';
 
 async function world(settings = { clientId: 'existing-web-client', clientSecret: 'SECRET_CLIENT' }, ports = {}) {
+  const { mailPolicy = () => ({ draftOnly: false }), ...providerPorts } = ports;
   const host = createFakePluginHost({ pluginId: 'google-workspace', appUrl: 'https://bb.example', settings });
+  host.harness.sdk.stub('plugins.callRpc', ({ pluginId, method }) => {
+    assert.deepEqual([pluginId, method], ['pa-mode', 'agentEmailPolicy']);
+    return mailPolicy();
+  });
   const mcp = new MemoryMcp({ tools, handler: () => richResult });
   const oauth = {
     authorizationUrl(fields) { const u = new URL('https://accounts.google.com/o/oauth2/v2/auth'); for (const [k,v] of Object.entries(fields)) u.searchParams.set(k, Array.isArray(v) ? v.join(' ') : v); return u.toString(); },
@@ -16,10 +21,10 @@ async function world(settings = { clientId: 'existing-web-client', clientSecret:
     refresh: async () => ({ access_token: 'REFRESHED_ACCESS', expires_in: 3600 }),
     identity: async () => ({ sub: 'alice-id', email: 'alice@example.test', email_verified: true }),
   };
-  await plugin(host.bb, { mcp, oauth, ...ports });
+  await plugin(host.bb, { mcp, oauth, ...providerPorts });
   const rpc = (method, input = null) => host.harness.behavior.callRpc(method, input);
   const selected = () => host.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext());
-  return { host, mcp, oauth, rpc, selected,
+  return { host, mcp: providerPorts.mcp ?? mcp, oauth, rpc, selected,
     async connect() {
       const { url } = await rpc('beginConnect');
       return host.harness.behavior.fetchHttp('GET', '/callback?state=' + new URL(url).searchParams.get('state') + '&code=SECRET_CODE');
@@ -57,6 +62,45 @@ test('Gmail write is forwarded once with no BB approval or custom planning step'
     assert.deepEqual(result.content, richResult.content.concat([{ type: 'text', text: JSON.stringify(richResult.structuredContent) }]));
     assert.deepEqual(w.mcp.calls, [{ method: 'callTool', token: 'SECRET_ACCESS', call: { name: 'send_gmail_message', arguments: { to: 'recipient@example.test', body: 'Hello' } } }]);
     assert.deepEqual(w.host.harness.inspection.pendingInteractions, []);
+  } finally { await w.close(); }
+});
+test('draft-only is checked on an already registered Gmail send and both generic names', async () => {
+  let draftOnly = false, unavailable = false;
+  const draft = { name: 'draft_gmail_message', inputSchema: { type: 'object', properties: { to: { type: 'string' }, thread_id: { type: 'string' }, forward_message_id: { type: 'string' } } } };
+  const mcp = new MemoryMcp({ tools: [...tools, draft], handler: () => richResult });
+  const w = await world(undefined, { mcp, mailPolicy() {
+    if (unavailable) throw new Error('SECRET_POLICY_CAUSE');
+    return { draftOnly };
+  } });
+  try {
+    await w.connect();
+    const registered = (await w.selected()).tools.find(tool => tool.name.startsWith('gworkspace_send_gmail_message_')).name;
+    const use = (tool, args) => w.host.harness.behavior.callAgentTool(tool, args);
+    const argumentsForSend = { account: 'alice@example.test', to: 'recipient@example.test', body: 'PRIVATE_FOLLOWUP' };
+    await use(registered, argumentsForSend);
+    assert.equal(mcp.calls.at(-1).call.name, 'send_gmail_message');
+    mcp.calls.length = 0;
+
+    draftOnly = true;
+    for (const result of [
+      await use(registered, argumentsForSend),
+      await use('gworkspace_call_tool', { name: registered, arguments: argumentsForSend }),
+      await use('gworkspace_call_tool', { name: 'send_gmail_message', arguments: { ...argumentsForSend, forward_message_id: 'forward1' } }),
+    ]) {
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /Save a draft/);
+    }
+    unavailable = true;
+    assert.match((await use(registered, argumentsForSend)).content[0].text, /could not check.*PA Mode/);
+    assert.deepEqual(mcp.calls, []);
+    const log = JSON.stringify(w.host.harness.inspection.logEntries);
+    assert.match(log, /email_dispatch draft_only.*email_dispatch mail_policy_unavailable/);
+    assert.doesNotMatch(log, /PRIVATE_FOLLOWUP|SECRET_POLICY_CAUSE|recipient@example/);
+    for (const args of [{ to: argumentsForSend.to }, { thread_id: 'reply1' }, { forward_message_id: 'forward1' }]) {
+      const result = await use('gworkspace_call_tool', { name: draft.name, arguments: { account: argumentsForSend.account, ...args } });
+      assert.equal(result.isError, undefined);
+      assert.deepEqual(mcp.calls.at(-1).call, { name: draft.name, arguments: args });
+    }
   } finally { await w.close(); }
 });
 test('generic call path has the same account routing and result contract', async () => {
@@ -384,9 +428,9 @@ test('a Gmail metadata failure stays unknown and Retry-After suppresses repeat r
 });
 
 test('Email Unsubscribe can read and send only through the selected Gmail connection', async () => {
-  let reads = 0, sends = 0;
+  let reads = 0, sends = 0, draftOnly = false;
   const mime = Buffer.from('Subject: PRIVATE_UNSUBSCRIBE_MESSAGE\r\n\r\nTest');
-  const w = await world(undefined, { gmailFetch: async (value, options) => {
+  const w = await world(undefined, { mailPolicy: () => ({ draftOnly }), gmailFetch: async (value, options) => {
     const url = new URL(value);
     assert.equal(url.origin, 'https://gmail.googleapis.com');
     assert.equal(options.headers.Authorization, 'Bearer SECRET_ACCESS');
@@ -413,6 +457,8 @@ test('Email Unsubscribe can read and send only through the selected Gmail connec
     const mail = { account: input.account, from: input.account, to: 'leave@example.test', subject: 'unsubscribe', body: '' };
     assert.deepEqual(await invoke('sendUnsubscribeMail', { ...mail, from: 'other@example.test' }), { status: 'needs_user' });
     assert.deepEqual(await invoke('sendUnsubscribeMail', mail), { status: 'request_sent' });
+    draftOnly = true;
+    assert.deepEqual(await invoke('sendUnsubscribeMail', mail), { status: 'needs_user', block: 'draft_only' });
     assert.deepEqual([reads, sends], [2, 1]);
     assert.doesNotMatch(JSON.stringify(w.host.harness.inspection.logEntries), /PRIVATE_UNSUBSCRIBE_MESSAGE|SECRET_ACCESS|alice@example/);
   } finally { await w.close(); }

@@ -7,6 +7,7 @@ import { SdkError, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/clie
 // The built plugin runs against BB's host contract, but never contacts Fastmail.
 test('fresh provider resolutions select granted dynamic tools and hide provider metadata', async () => {
   const host = createFakePluginHost({ pluginId: 'fastmail', agentSkillIds: ['fastmail-jmap'] });
+  host.harness.sdk.stub('plugins.callRpc', () => ({ draftOnly: false }));
   const db = host.bb.storage.database();
   db.prepare('CREATE TABLE fastmail_oauth (id INTEGER PRIMARY KEY, value TEXT NOT NULL)').run();
   db.prepare('INSERT INTO fastmail_oauth VALUES (1, ?)').run(JSON.stringify({ tokens: { access_token: 'synthetic' } }));
@@ -57,6 +58,55 @@ test('fresh provider resolutions select granted dynamic tools and hide provider 
     await host.harness.behavior.callRpc('disconnect', null);
     assert.deepEqual((await resolve()).tools.map(tool => tool.name), ['fastmail_archive_date_status']);
     assert.equal((await host.harness.behavior.callRpc('status', null)).defaultSendingAddress, null);
+  } finally { await host.harness.lifecycle.dispose(); }
+});
+
+test('draft-only covers Fastmail sends, forwards and draft dispatch without hiding the draft tool', async () => {
+  const host = createFakePluginHost({ pluginId: 'fastmail', agentSkillIds: ['fastmail-jmap'] });
+  const db = host.bb.storage.database();
+  db.prepare('CREATE TABLE fastmail_oauth (id INTEGER PRIMARY KEY, value TEXT NOT NULL)').run();
+  db.prepare('INSERT INTO fastmail_oauth VALUES (1, ?)').run(JSON.stringify({ tokens: { access_token: 'synthetic' } }));
+  const calls = [];
+  let policy = { draftOnly: false };
+  host.harness.sdk.stub('plugins.callRpc', ({ pluginId, method }) => {
+    assert.deepEqual([pluginId, method], ['pa-mode', 'agentEmailPolicy']);
+    return policy;
+  });
+  const sendNames = ['send_email', 'forward_email', 'send_draft', 'send_email_draft'];
+  const tool = name => ({ name, inputSchema: { type: 'object', properties: { body: { type: 'string' } } } });
+  let catalog = [...sendNames, 'draft_email', 'rsvp_event'].map(tool);
+  const connect = () => ({
+    client: { connect: async () => {}, close: async () => {}, request: async () => ({ tools: catalog }),
+      callTool: async call => { calls.push(call); return { content: [{ type: 'text', text: 'Synthetic result' }] }; } },
+    transport: { close: async () => {} },
+  });
+  try {
+    await plugin(host.bb, connect);
+    const use = (name, args) => host.harness.behavior.callAgentTool(name, args);
+    const direct = (await host.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext())).tools
+      .find(tool => tool.name.startsWith('fastmail_send_email_')).name;
+    await use(direct, {});
+    assert.equal(calls.pop().name, 'send_email');
+    policy = { draftOnly: true };
+    for (const result of [
+      await use(direct, { body: 'PRIVATE_MESSAGE' }),
+      ...await Promise.all(sendNames.map(name => use('fastmail_call_tool', { name, arguments: {} }))),
+    ]) {
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /Save a draft/);
+    }
+    assert.deepEqual(calls, []);
+    catalog = [tool('draft_email'), tool('rsvp_event')];
+    await host.harness.behavior.callRpc('refresh', null);
+    assert.match((await use(direct, {})).content[0].text, /Save a draft/);
+    assert.deepEqual(calls, []);
+    for (const mode of ['new', 'reply', 'forward']) {
+      await use('fastmail_call_tool', { name: 'draft_email', arguments: { mode } });
+      assert.deepEqual(calls.pop(), { name: 'draft_email', arguments: { mode } });
+    }
+    await use('fastmail_call_tool', { name: 'rsvp_event', arguments: {} });
+    assert.equal(calls.pop().name, 'rsvp_event');
+    assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /PRIVATE_MESSAGE/);
   } finally { await host.harness.lifecycle.dispose(); }
 });
 

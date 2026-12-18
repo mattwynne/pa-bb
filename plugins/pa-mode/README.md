@@ -50,3 +50,11 @@ review, set `BB_REVIEW_APP_ROOT` to an installed BB app package and
 `BB_REVIEW_CHROME` to a Chromium executable, then run `npm run review`. It
 starts a disposable BB instance with a synthetic Git project and agent.
 `BB_REVIEW_ARTIFACTS` selects where to save the screenshots.
+
+## Draft-only agent email
+
+In **Settings → Plugins → PA Mode → Configuration**, turn on **Draft-only agent email** to let agents save Gmail and Fastmail drafts, including replies and forwards, for manual sending. The same switch blocks immediate sends and forwards, delivery of existing drafts where the provider offers it, unsubscribe by email, and Xero invoice email. Agents can read or change this setting with `pa_agent_email_policy`. To re-enable sending from chat, approve **Allow sending** in BB.
+
+The setting starts off. The PA mail tools check it before each send. If PA Mode is missing, disabled, or unreachable, PA mail dispatch pauses until the tools can check the setting. Drafts and reads remain available. A request already admitted for sending can finish.
+
+The setting covers PA's Google Workspace, Fastmail, Email Unsubscribe and Xero tools. It leaves calendar invitations and RSVP replies, sharing notifications, web unsubscribe, and manual sending in your email client available. Separate connectors such as Codex Apps Gmail and other agent access outside the PA tools have their own controls.

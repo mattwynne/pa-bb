@@ -1,3 +1,4 @@
+import { blockedSend, mailSendBlock } from './mail-dispatch.ts';
 import { projectCorrespondence, projectProjectionAccount, projectProjectionContract } from './project-projection.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { completionHistoryJobs } from './inbox-zero-completion.ts';
@@ -116,12 +117,16 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     parameters: z.strictObject({}),
     execute: () => JSON.stringify({ status: archiveDates }),
   });
-  const connection = new FastmailConnection({ store, redirect, connect, diagnose: (message: string) => diagnose('connection', message), register: ({ name, description, parameters }: { name: string; description: string; parameters: Record<string, unknown> }) => {
+  const sendsMail = /^(?:send|forward|reply)(?:$|[_-])|^(?:email|mail|message|draft)[_-](?:send|submit|dispatch)(?:$|[_-])/i;
+  const connection = new FastmailConnection({ store, redirect, connect, diagnose: (message: string) => diagnose('connection', message), register: ({ name, providerName, description, parameters }: { name: string; providerName: string; description: string; parameters: Record<string, unknown> }) => {
     bb.agents.registerTool({ name, description, parameters, async execute(args, ctx) {
       try {
+        if (sendsMail.test(providerName)) {
+          const block = await mailSendBlock(bb, AbortSignal.any([ctx.signal, lifetime.signal]));
+          if (block) return blockedSend(block);
+        }
         const result = await connection.call(name, args as Record<string, unknown>, ctx.signal);
-        const providerName = connection.list().find((tool: { id: string }) => tool.id === name)?.name;
-        if (providerName) emailUrlSources.observe(providerName, args as Record<string, unknown>, result, connection.revision);
+        emailUrlSources.observe(providerName, args as Record<string, unknown>, result, connection.revision);
         if (result.isError) diagnose('direct_call', 'provider_error_result');
         return resultFor(result);
       } catch (error) {
@@ -137,6 +142,10 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
     parameters: z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}) }),
     async execute({ name, arguments: args }, ctx) {
       try {
+        if (sendsMail.test(name)) {
+          const block = await mailSendBlock(bb, AbortSignal.any([ctx.signal, lifetime.signal]));
+          if (block) return blockedSend(block);
+        }
         const result = await connection.callByName(name, args, ctx.signal);
         emailUrlSources.observe(name, args, result, connection.revision);
         if (result.isError) diagnose('fallback_call', 'provider_error_result');
@@ -663,7 +672,10 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
         return identities.filter(row => !row.email.includes('*') && row.email.toLowerCase() === alias.toLowerCase()).length === 1;
       } : undefined,
     }, input)),
-    sendUnsubscribeMail: (input, context) => unsubscribeAccess(context, 'send', (token, options) => fastmailSendUnsubscribe(token, options, input)),
+    sendUnsubscribeMail: (input, context) => unsubscribeAccess(context, 'send', async (token, options) => {
+      const block = await mailSendBlock(bb, options.signal);
+      return block ? { status: 'needs_user' as const, block } : fastmailSendUnsubscribe(token, options, input);
+    }),
   }, { experimental_discoverable: false });
   bb.rpc.register(rpcContract, {
     async status() { return { connected: connection.ready, pending: Boolean(store.get().pending), tools: connection.toolNames().length, defaultSendingAddress: await connection.getDefaultSendingAddress(), archiveDates }; },

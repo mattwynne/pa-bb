@@ -240,3 +240,34 @@
   background: var(--destructive);
   color: var(--destructive-foreground);
 }
+
+.pa-mode-email-approval > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.pa-mode-email-approval button {
+  min-height: 2.75rem;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  color: var(--foreground);
+  background: var(--background);
+}
+
+.pa-mode-email-approval button:last-child {
+  color: var(--primary-foreground);
+  background: var(--primary);
+}
+
+.pa-mode-email-approval button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.pa-mode-email-approval button:disabled {
+  opacity: 0.5;
+}

@@ -31,6 +31,8 @@
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "13.0.3",
+    "cron-parser": "5.5.0",
     "hono": "^4.11.9",
     "jsdom": "^29.0.0",
     "playwright": "^1.60.0",
@@ -38,9 +40,10 @@
   },
   "private": true,
   "scripts": {
-    "test": "node --test test/*.test.ts",
+    "test": "node ../../scripts/sync-mail-dispatch.mjs --check && node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "build": "bb plugin build",
-    "review": "node test/rendered-review.mjs"
+    "review": "node test/rendered-review.mjs",
+    "review:email": "node test/rendered-email-review.mjs"
   }
 }
