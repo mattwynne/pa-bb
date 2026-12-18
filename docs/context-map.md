@@ -10,18 +10,18 @@ Inbox Zero and GTD are the PA bounded contexts shown here. Dashed outlines mark 
 
 | Context | Depends on | Relationship | What crosses the boundary |
 | --- | --- | --- | --- |
-| Inbox Zero | Fastmail | Upstream / downstream | Messages and mailbox membership for each Topic, plus an archive request and its outcome. |
+| Inbox Zero | Fastmail | Upstream / downstream | Messages and mailbox membership for each Review, plus an archive request and its outcome. |
 | Inbox Zero | GTD | Upstream / downstream | Project or Area references and captured follow-up Actions. |
-| Inbox Zero | BB | Upstream / downstream | Threads where a Topic's Plan is prepared and carried out, with its steps and progress displayed by the Checklist extension. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail) |
+| Inbox Zero | BB | Upstream / downstream | Threads where a Review's Plan is prepared and carried out, with its steps and progress displayed by the Checklist extension. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail) |
 | GTD | BB | Upstream / downstream | Thread references for Projects and Areas, and requests to start work on an Action in a thread. [Thread associations](../plugins/gtd/README.md#sidebar-and-thread-associations) · [Start a thread](../plugins/gtd/README.md#actions) |
 | GTD | Fastmail | Upstream / downstream | Verified thread identity, mail metadata, and the opt-in project label projection. |
 | GTD | Gmail | Upstream / downstream | Verified conversation links and live correspondence metadata, including unread state. |
 | GTD | MsgVault | Upstream / downstream | Archived mail search results used to find a conversation to attach. |
 | GTD | Obsidian | Upstream / downstream | People profiles from notes, and project and Action state, role associations, and saved correspondence projected into notes. |
 
-BB owns agent threads, their conversation history, and their lifecycle. It supports questions, pending interactions, and attention indicators. BB hosts the Inbox Zero threads where a Topic's Plan is prepared and carried out, and the Checklist extension displays the Plan's steps and progress. Inbox Zero owns each Topic, its Plan, and the Approval of that exact Plan. GTD can link Projects and Areas to BB threads and start work on an Action in a thread. GTD owns the tracked Projects, Areas, and Actions and records changes to them through its own operations. [BB thread history](references/bb-configuration.md#thread-timeline-window)
+BB owns agent threads, their conversation history, and their lifecycle. It supports questions, pending interactions, and attention indicators. The Checklist extension displays proposed steps and progress in the Review's BB Thread. GTD can link Projects and Areas to BB threads and start work on an Action in a thread. GTD owns the tracked Projects, Areas, and Actions and records changes to them through its own operations. [BB thread history](references/bb-configuration.md#thread-timeline-window)
 
-- **Live mail and Inbox Zero.** The live provider owns messages, unread state, and mailbox membership. Inbox Zero owns each Topic, its evidence, Plan, Approval, and completion. Inbox Zero captures Fastmail email into GTD and helps clarify it. A Topic can be done once its follow-up is captured in GTD and the approved steps are complete, while the GTD Action stays open. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail) · [Review guidance](../plugins/inbox-zero/skills/inbox-review/SKILL.md)
+- **Live mail and Inbox Zero.** The live provider owns messages, unread state, and mailbox membership. The [current implementation](../plugins/inbox-zero/deck-registration.ts) calls a group on the board a Topic. In the [agreed language](lexicon.md#inbox-zero), each such decision is a Review. Inbox Zero groups whole Conversations for a Review, uses other mail as evidence and limits Approval to the displayed Plan and exact covered messages. A Review can finish while a captured GTD Action stays open. [Inbox Zero review](../plugins/inbox-zero/README.md#review-fastmail) · [Review guidance](../plugins/inbox-zero/skills/inbox-review/SKILL.md)
 - **GTD and correspondence.** GTD owns project and Action tracking and each project's saved correspondence state. Archiving correspondence moves a saved conversation to Archived in the project. Archiving a message changes its mailbox membership at the provider. PA searches archived copies in MsgVault and uses the originating mail provider to verify a conversation link when needed. [GTD Actions](../plugins/gtd/README.md#actions) · [Project correspondence](../plugins/gtd/docs/project-email-correspondence.md) · [Archive contract](../plugins/gtd/core/correspondence-tools.ts) · [MsgVault](../plugins/msgvault/README.md)
 - **GTD and Obsidian.** The vault keeps the notes. Documented GTD-owned records, such as project and Action state, have views in Obsidian. [GTD note views](../plugins/gtd/docs/design-heuristics.md)
 - **People and roles.** People notes own the profiles. GTD displays a copy with fields such as name, organisation, bio, and photo. GTD owns the role associations for its Projects and Areas. A Project or Area's Relationships section links to People profiles. From a Person, GTD can look up the Projects and Areas that record a role for them. [GTD role associations](../plugins/gtd/README.md#people-and-roles) · [Profile copies and navigation](../plugins/gtd/README.md#people-bios-and-photos) · [Reverse lookup contract](../plugins/gtd/server/people.ts)
@@ -37,6 +37,12 @@ GTD supports assigning Actions to an Area or project and tagging them with ordin
 Thick outlines mark the PA models in this design. Dashed arrows point toward the context or system supplying the information or operation.
 
 ![Intended design. Email intake and a directly supplied PDF use one Filing rule. Filing saves files to Google Drive or transcript notes to an Obsidian vault. A future index looks up links and metadata. GTD Projects open Person profiles, which look up active and completed Projects and draw on Obsidian People notes.](context-map-intended.svg)
+
+### Inbox Zero and GTD
+
+A Topic can span many Reviews. Finishing a Review leaves the Topic available for later correspondence. Related Topics can be reviewed together with independent Plans and Approvals.
+
+Before planning, Inbox Zero should automatically associate a Topic with the unambiguous existing GTD Project or Area that represents it, respecting owner corrections and removals. GTD remains authoritative. An Area can explain why an Uncaptured Topic matters while the specific outcome still needs a Project. An Association alone creates no work, files no correspondence and changes no BB Thread link. The [iteration 009 proposal](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md) tests these distinctions with synthetic mail.
 
 ### Filing and Reference
 
