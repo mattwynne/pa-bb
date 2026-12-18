@@ -1,4 +1,3 @@
-import { blockReason, draftGuidance, type BlockReason } from './mail-dispatch.ts';
 import { z } from 'zod';
 import { formDiagnosticsSchema, type FormDiagnostics } from './form-diagnostics.ts';
 import { exactSenderSite, inspectPage, isWebsiteOperation, mailboxAddress, mailtoRequest, renderMessage, signatureIssues, verifyOneClick, type SignatureIssue } from './message.ts';
@@ -19,7 +18,7 @@ export const messageSchema = z.discriminatedUnion('status', [
     contextualRecipient: z.union([mailboxAddress, z.literal('identity_unavailable')]).optional() }),
   z.object({ status: z.enum(['account_missing', 'missing', 'ineligible', 'too_large']) }),
 ]);
-export const mailResultSchema = z.object({ status: z.enum(['request_sent', 'needs_user', 'unverified']), draftMayRemain: z.boolean().optional(), block: blockReason.optional() });
+export const mailResultSchema = z.object({ status: z.enum(['request_sent', 'needs_user', 'unverified']), draftMayRemain: z.boolean().optional() });
 export type Method = 'one_click' | 'web_link' | 'web_form' | 'browser' | 'mailto' | 'reviewed_web';
 export type Status = 'confirmed' | 'request_sent' | 'needs_user' | 'unavailable' | 'unverified' | 'in_progress' | 'page_opened';
 const httpResponseClasses = ['informational', 'success', 'redirect', 'client_error', 'server_error'] as const;
@@ -66,17 +65,11 @@ type Ports = {
   failure(stage: string, category: string): void;
 };
 
-export function mailPolicyOutcome(block: BlockReason): Result {
-  return { status: 'needs_user', method: 'mailto', reason: block,
-    guidance: draftGuidance(block, 'Use your email client to unsubscribe from this message.') };
-}
-
 export async function sendUnsubscribeMail(mail: UnsubscribeMail, send: Sender, failure: Ports['failure'], signal: AbortSignal): Promise<Result> {
   const method = 'mailto';
   signal.throwIfAborted();
   try {
-    const { status, draftMayRemain, block } = await send(mail, signal);
-    if (block) return mailPolicyOutcome(block);
+    const { status, draftMayRemain } = await send(mail, signal);
     return { status, method, reason: status === 'request_sent' ? 'email_sent' : status === 'needs_user' ? 'send_unavailable' : 'send_unverified', ...(draftMayRemain ? { draftMayRemain } : {}) };
   } catch {
     failure(method, 'send_unverified');

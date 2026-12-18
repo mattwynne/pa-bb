@@ -18,7 +18,7 @@ export function AgentEmailApproval({ submit, cancel }: PluginPendingInteractionP
     }
   }
   return <div className="pa-mode-email-approval">
-    <p>Turn off Draft-only agent email for all PA tools. Agents will be able to send through Gmail, Fastmail, and Xero.</p>
+    <p>Turn off Draft-only agent email. Agents will be able to send email through Gmail and Fastmail and email invoices through Xero.</p>
     <div>
       <button type="button" disabled={busy} onClick={() => void choose(false)}>Keep draft-only</button>
       <button type="button" disabled={busy} onClick={() => void choose(true)}>Allow sending</button>

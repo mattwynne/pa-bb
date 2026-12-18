@@ -672,10 +672,7 @@ export async function plugin(bb: BbPluginApi, connect?: () => { client: any; tra
         return identities.filter(row => !row.email.includes('*') && row.email.toLowerCase() === alias.toLowerCase()).length === 1;
       } : undefined,
     }, input)),
-    sendUnsubscribeMail: (input, context) => unsubscribeAccess(context, 'send', async (token, options) => {
-      const block = await mailSendBlock(bb, options.signal);
-      return block ? { status: 'needs_user' as const, block } : fastmailSendUnsubscribe(token, options, input);
-    }),
+    sendUnsubscribeMail: (input, context) => unsubscribeAccess(context, 'send', (token, options) => fastmailSendUnsubscribe(token, options, input)),
   }, { experimental_discoverable: false });
   bb.rpc.register(rpcContract, {
     async status() { return { connected: connection.ready, pending: Boolean(store.get().pending), tools: connection.toolNames().length, defaultSendingAddress: await connection.getDefaultSendingAddress(), archiveDates }; },

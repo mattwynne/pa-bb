@@ -1,4 +1,3 @@
-import { blockReason } from './mail-dispatch.ts';
 import { z } from 'zod';
 import { readGmailJson } from './email-archive.js';
 
@@ -18,7 +17,7 @@ export const gmailUnsubscribeContract = {
       subject: z.string().max(256).regex(/^[\x20-\x7e]*$/),
       body: z.string().max(2048).regex(/^[\x20-\x7e\r\n]*$/),
     }).strict(),
-    output: z.object({ status: z.enum(['request_sent', 'needs_user', 'unverified']), block: blockReason.optional() }),
+    output: z.object({ status: z.enum(['request_sent', 'needs_user', 'unverified']) }),
   },
 };
 

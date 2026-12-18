@@ -1,10 +1,9 @@
-import { mailSendBlock } from './mail-dispatch.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { BbPluginApi, PluginAgentToolContext } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { mailtoRequest, renderMessage, verifyListIdentity, verifyOneClick } from './message.ts';
 import { browserThreads } from './browser-thread.ts';
-import { mailPolicyOutcome, mailResultSchema, mailtoReviewId, manualGuidance, messageSchema, resultSchema, sendUnsubscribeMail, targetSchema,
+import { mailResultSchema, mailtoReviewId, manualGuidance, messageSchema, resultSchema, sendUnsubscribeMail, targetSchema,
   unsubscribeMessage, type Browser, type Result, type Sender, type Target } from './unsubscribe.ts';
 import { listChoiceApproval, pageReviewApproval, pageReviewRenderer, recoveryApproval, redirectApproval, type PageReview } from './page-review-contract.ts';
 import { hostedUnsubscribe, linkCategory } from './provider-web.ts';
@@ -208,14 +207,10 @@ export default function plugin(bb: BbPluginApi, ports: {
       return { error: { status: 'needs_user', reason: 'message_read_unavailable' } };
     }
   }
-  const sender = (target: Target): Sender => async (mail, signal) => {
-    const block = await mailSendBlock(bb, signal);
-    if (block) return { status: 'needs_user', block };
-    return bb.sdk.plugins.callRpc({
-      pluginId: providerPlugin(target), method: 'sendUnsubscribeMail', input: { account: target.account, ...mail },
-      outputSchema: mailResultSchema, signal,
-    });
-  };
+  const sender = (target: Target): Sender => (mail, signal) => bb.sdk.plugins.callRpc({
+    pluginId: providerPlugin(target), method: 'sendUnsubscribeMail', input: { account: target.account, ...mail },
+    outputSchema: mailResultSchema, signal,
+  });
   async function withReceipt(loaded: ExactMessage, signal: AbortSignal, attempt: (stillReserved: () => boolean) => Promise<Result>, options: {
     prior?: Receipt; page?: boolean; evidence?: AttemptEvidence;
     redirect?: () => Receipt['redirect'];
@@ -464,8 +459,6 @@ export default function plugin(bb: BbPluginApi, ports: {
         { message: 'Choose one operation for this message.' }),
     async execute({ mailtoReviewId: reviewId, receiptOnly, resumeApprovedWebsite, ...target }, context) {
       const signal = signalFor(context.signal);
-      const block = reviewId ? await mailSendBlock(bb, signal) : undefined;
-      if (block) return { content: [{ type: 'text' as const, text: JSON.stringify(mailPolicyOutcome(block)) }] };
       const original = await load(target, signal, true);
       const loaded = 'error' in original ? original : withApprovedContext(original);
       let outcome: Result | ReturnType<typeof inspectReceipt>;

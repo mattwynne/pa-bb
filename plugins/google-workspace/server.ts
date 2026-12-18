@@ -116,10 +116,7 @@ export default async function plugin(bb: BbPluginApi, ports: any = {}) {
   }
   bb.rpc.register(gmailUnsubscribeContract, {
     unsubscribeMessage: (input, context) => unsubscribeAccess(context, 'read', signal => unsubscribe.read(input, signal)),
-    sendUnsubscribeMail: (input, context) => unsubscribeAccess(context, 'send', async signal => {
-      const block = await mailSendBlock(bb, signal);
-      return block ? { status: 'needs_user', block } : unsubscribe.send(input, signal);
-    }),
+    sendUnsubscribeMail: (input, context) => unsubscribeAccess(context, 'send', signal => unsubscribe.send(input, signal)),
   }, { experimental_discoverable: false });
   const readConversation = gmailCorrespondence(auth, ports.gmailFetch);
   bb.rpc.register(gmailCorrespondenceContract, {

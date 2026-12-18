@@ -45,7 +45,6 @@ test('agent tool routes by provider and keeps a durable receipt for an uncertain
   ).toString('base64');
   let sends = 0;
   harness.sdk.stub('plugins.callRpc', ({ method, pluginId }: { method: string; pluginId: string }) => {
-    if (pluginId === 'pa-mode') return { draftOnly: false };
     assert.equal(pluginId, 'google-workspace');
     if (method === 'unsubscribeMessage') return { status: 'ok', mailbox: inbox, mime };
     assert.equal(method, 'sendUnsubscribeMail');
@@ -70,30 +69,6 @@ test('agent tool routes by provider and keeps a durable receipt for an uncertain
   } finally { await harness.lifecycle.dispose(); }
 });
 
-test('draft-only keeps an email unsubscribe manual and stops a reviewed send before provider access', async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'email-unsubscribe', agentSkillIds: ['email-unsubscribe'] });
-  const account = 'reader@example.test';
-  const mime = Buffer.from(`To: ${account}\r\nList-Unsubscribe: <mailto:leave@example.test>\r\n\r\nPRIVATE_BODY`).toString('base64');
-  const calls: string[] = [];
-  harness.sdk.stub('plugins.callRpc', ({ method }: { method: string }) => {
-    calls.push(method);
-    if (method === 'agentEmailPolicy') return { draftOnly: true };
-    if (method === 'unsubscribeMessage') return { status: 'ok', mailbox: account, mime };
-    assert.fail('An outbound mail RPC was called');
-  });
-  plugin(bb);
-  try {
-    const input = { provider: 'gmail', account, emailId: 'fixture' };
-    const use = async (extra = {}) => JSON.stringify(await harness.behavior.callAgentTool('email_unsubscribe', { ...input, ...extra }));
-    assert.match(await use(), /draft_only.*Use your email client/);
-    assert.deepEqual(calls, ['unsubscribeMessage', 'agentEmailPolicy']);
-    calls.length = 0;
-    assert.match(await use({ mailtoReviewId: 'cafefafa-beef-4bee-8bee-aaaaaaaaaaaa' }), /draft_only/);
-    assert.deepEqual(calls, ['agentEmailPolicy']);
-    assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /PRIVATE_BODY|reader@example/);
-  } finally { await harness.lifecycle.dispose(); }
-});
-
 const parentId = 'thr_parent';
 const childId = 'thr_child';
 const projectId = 'proj_example';
@@ -103,7 +78,7 @@ const recipient = 'reader@example.com';
 const url = 'https://mail.example.com/leave?token=PRIVATE_LINK_TOKEN';
 const child = makeThreadResponse({ id: childId, parentThreadId: parentId, projectId, status: 'active' });
 
-test('Fastmail offers a signed mailto only for review and submits it once after exact approval', async () => {
+test('reviewed mailto keeps exact approval and works independently of the draft-only setting', async () => {
   const { generateKeyPairSync } = await import('node:crypto');
   const { dkimSign } = await import('mailauth');
   const { verifyListIdentity, verifyOneClick } = await import('../message.ts');
@@ -127,10 +102,13 @@ test('Fastmail offers a signed mailto only for review and submits it once after 
     return Buffer.concat([Buffer.from(signatures), unsigned]).toString('base64');
   }
   let mime = unsigned.toString('base64');
-  let sends = 0;
+  let sends = 0, policyUnavailable = false;
   const { bb, harness } = createFakePluginHost({ pluginId: 'email-unsubscribe', sdk: { plugins: {
     callRpc({ pluginId, input, method }) {
-      if (pluginId === 'pa-mode') return { draftOnly: false };
+      if (pluginId === 'pa-mode') {
+        if (policyUnavailable) throw new Error('Synthetic policy unavailable');
+        return { draftOnly: true };
+      }
       assert.equal(pluginId, 'fastmail');
       if (method === 'unsubscribeMessage') return { status: 'ok', mailbox: recipient, mime };
       assert.equal(method, 'sendUnsubscribeMail');
@@ -169,11 +147,13 @@ test('Fastmail offers a signed mailto only for review and submits it once after 
     assert.equal((await use()).reviewedMailto, undefined);
     assert.equal(sends, 0);
     mime = approvedMime;
+    policyUnavailable = true;
     const applied = await use(approval);
     assert.deepEqual(applied, { status: 'request_sent', method: 'mailto', reason: 'email_sent' });
     assert.deepEqual(await use(approval), applied);
     assert.deepEqual(await use(), applied);
     assert.equal(sends, 1);
+    assert.ok(harness.inspection.sdk.callsTo('plugins.callRpc').every(call => !JSON.stringify(call).includes('agentEmailPolicy')));
     assert.deepEqual(harness.inspection.sdk.callsTo('threads.spawn'), []);
     assert.doesNotMatch(JSON.stringify(harness.inspection.logEntries), /PRIVATE_LINK_TOKEN|SYNTHETIC_MAIL_BODY|example\.com/);
   } finally { await harness.lifecycle.dispose(); }

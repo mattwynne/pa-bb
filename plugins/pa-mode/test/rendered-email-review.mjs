@@ -78,6 +78,7 @@ await withPreview(async ({ browser, base, cli, root, app, env }) => {
       await page.goto(base + '/settings/plugins/pa-mode');
       const toggle = page.getByRole('switch', { name: 'Draft-only agent email', exact: true });
       await toggle.waitFor();
+      await page.getByText(/Email Unsubscribe keeps its existing approvals/).waitFor();
       assert.equal(await toggle.getAttribute('aria-checked'), 'false');
       await toggle.focus();
       assert.ok(await toggle.evaluate(element => element.matches(':focus-visible')));

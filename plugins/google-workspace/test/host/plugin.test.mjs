@@ -428,9 +428,12 @@ test('a Gmail metadata failure stays unknown and Retry-After suppresses repeat r
 });
 
 test('Email Unsubscribe can read and send only through the selected Gmail connection', async () => {
-  let reads = 0, sends = 0, draftOnly = false;
+  let reads = 0, sends = 0, policyUnavailable = false;
   const mime = Buffer.from('Subject: PRIVATE_UNSUBSCRIBE_MESSAGE\r\n\r\nTest');
-  const w = await world(undefined, { mailPolicy: () => ({ draftOnly }), gmailFetch: async (value, options) => {
+  const w = await world(undefined, { mailPolicy() {
+    if (policyUnavailable) throw new Error('Synthetic policy unavailable');
+    return { draftOnly: true };
+  }, gmailFetch: async (value, options) => {
     const url = new URL(value);
     assert.equal(url.origin, 'https://gmail.googleapis.com');
     assert.equal(options.headers.Authorization, 'Bearer SECRET_ACCESS');
@@ -456,10 +459,14 @@ test('Email Unsubscribe can read and send only through the selected Gmail connec
     await assert.rejects(invoke('unsubscribeMessage', input), /Gmail unsubscribe provider request/);
     const mail = { account: input.account, from: input.account, to: 'leave@example.test', subject: 'unsubscribe', body: '' };
     assert.deepEqual(await invoke('sendUnsubscribeMail', { ...mail, from: 'other@example.test' }), { status: 'needs_user' });
+    await assert.rejects(w.rpc('sendUnsubscribeMail', mail), { code: 'forbidden' });
+    await assert.rejects(w.host.harness.behavior.callRpc('sendUnsubscribeMail', mail,
+      { experimental_caller: { kind: 'plugin', pluginId: 'other' } }), { code: 'forbidden' });
+    assert.equal(sends, 0);
     assert.deepEqual(await invoke('sendUnsubscribeMail', mail), { status: 'request_sent' });
-    draftOnly = true;
-    assert.deepEqual(await invoke('sendUnsubscribeMail', mail), { status: 'needs_user', block: 'draft_only' });
-    assert.deepEqual([reads, sends], [2, 1]);
+    policyUnavailable = true;
+    assert.deepEqual(await invoke('sendUnsubscribeMail', mail), { status: 'request_sent' });
+    assert.deepEqual([reads, sends], [2, 2]);
     assert.doesNotMatch(JSON.stringify(w.host.harness.inspection.logEntries), /PRIVATE_UNSUBSCRIBE_MESSAGE|SECRET_ACCESS|alice@example/);
   } finally { await w.close(); }
 });

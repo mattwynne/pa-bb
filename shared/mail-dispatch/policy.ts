@@ -2,8 +2,7 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 
 const policy = z.object({ draftOnly: z.boolean() }).strict();
-export const blockReason = z.enum(['draft_only', 'mail_policy_unavailable']);
-export type BlockReason = z.infer<typeof blockReason>;
+type BlockReason = 'draft_only' | 'mail_policy_unavailable';
 
 export function draftGuidance(reason: BlockReason, manual = 'Save a draft for the owner to review and send in their email client.') {
   const explanation = reason === 'draft_only'

@@ -10,7 +10,7 @@ export function registerAgentEmailPolicy(bb: BbPluginApi) {
   const settings = bb.settings.define({
     draftOnlyAgentEmail: {
       type: 'boolean', label: 'Draft-only agent email', default: false,
-      description: 'Let agents save Gmail and Fastmail drafts. Block direct sends, email unsubscribes, and Xero invoice emails through PA tools.',
+      description: 'Let agents save Gmail and Fastmail drafts. Block direct sends and Xero invoice emails through PA tools. Email Unsubscribe keeps its existing approvals.',
     },
   });
   let revision = 0;

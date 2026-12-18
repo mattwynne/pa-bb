@@ -64,9 +64,12 @@ for (const pluginId of ['email', 'msgvault']) {
 }
 
 test('Email Unsubscribe binds the exact Fastmail message and submits mail with a matching JMAP identity', async () => {
-  let draftOnly = false;
+  let policyUnavailable = false;
   const host = createFakePluginHost({ pluginId: 'fastmail', settings: { jmapApiToken: 'SECRET_JMAP' } });
-  host.harness.sdk.stub('plugins.callRpc', () => ({ draftOnly }));
+  host.harness.sdk.stub('plugins.callRpc', () => {
+    if (policyUnavailable) throw new Error('Synthetic policy unavailable');
+    return { draftOnly: true };
+  });
   const caller = { experimental_caller: { kind: 'plugin', pluginId: 'email-unsubscribe' } };
   const invoke = (method, input) => host.harness.behavior.callRpc(method, input, caller);
   const mime = Buffer.from('Subject: PRIVATE_UNSUBSCRIBE_MESSAGE\r\n\r\nA sample message.');
@@ -135,16 +138,17 @@ test('Email Unsubscribe binds the exact Fastmail message and submits mail with a
     submissionAvailable = true;
     junk = true;
     assert.deepEqual(await invoke('unsubscribeMessage', input), { status: 'ineligible' });
-    assert.deepEqual(await invoke('sendUnsubscribeMail',
-      { account: 'A1', from: 'primary@example.test', to: 'leave@example.test', subject: 'Unsubscribe', body: '' }),
-      { status: 'request_sent', draftMayRemain: false });
+    const request = { account: 'A1', from: 'primary@example.test', to: 'leave@example.test', subject: 'Unsubscribe', body: '' };
+    await assert.rejects(host.harness.behavior.callRpc('sendUnsubscribeMail', request), { code: 'forbidden' });
+    await assert.rejects(host.harness.behavior.callRpc('sendUnsubscribeMail', request,
+      { experimental_caller: { kind: 'plugin', pluginId: 'other' } }), { code: 'forbidden' });
+    assert.equal(sent, 0);
+    assert.deepEqual(await invoke('sendUnsubscribeMail', request), { status: 'request_sent', draftMayRemain: false });
     assert.deepEqual(await invoke('sendUnsubscribeMail',
       { account: 'A1', from: 'private-alias@example.test', to: 'leave@example.test', subject: 'Unsubscribe', body: '' }), { status: 'needs_user' });
-    draftOnly = true;
-    assert.deepEqual(await invoke('sendUnsubscribeMail',
-      { account: 'A1', from: 'primary@example.test', to: 'leave@example.test', subject: 'Unsubscribe', body: '' }),
-      { status: 'needs_user', block: 'draft_only' });
-    assert.deepEqual([downloaded, sent], [6, 1]);
+    policyUnavailable = true;
+    assert.deepEqual(await invoke('sendUnsubscribeMail', request), { status: 'request_sent', draftMayRemain: false });
+    assert.deepEqual([downloaded, sent], [6, 2]);
     assert.doesNotMatch(JSON.stringify(host.harness.inspection.logEntries), /SECRET_JMAP|PRIVATE_UNSUBSCRIBE_MESSAGE|primary@example|private-alias/);
   } finally { await host.harness.lifecycle.dispose(); }
 });
