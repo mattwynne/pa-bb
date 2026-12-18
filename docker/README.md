@@ -164,6 +164,15 @@ Runtime tools in that home follow BB's native update controls, just as with
 Ansible: rebuilding the image does not overwrite a persistent home's installed
 tools. Rebuild/recreate to update OS dependencies and `/opt/pa-bb` plugin source;
 use native controls for existing home tools (or a new volume for a clean install).
+
+BB's in-app updater installs each new version under `~/.bb/app-versions` and
+leaves the image's npm seed package in `~/.local` alone, so `~/.local/bin/bb`
+stays at the seed version. Once BB has started it writes its own launcher,
+`~/.bb/bin/bb`, for the version it is running. The image puts `~/.bb/bin` ahead
+of `~/.local/bin` on `PATH`, so `bb` follows updates while `bb-app` (the server
+launcher) remains the seed. Startup plugin registration uses the same launcher
+when BB's marker is present. If that launcher reports that bb has moved, start
+BB once to rewrite it.
 An existing home can still run an older BB even after the image is updated. The MsgVault plugin
 requires BB 0.50.1 or later; use BB's native update controls for that installation,
 with backups and the pause/drain precautions below. Do not discard its data volume
@@ -185,7 +194,7 @@ node --test docker/test_email_smoke.mjs
 # Checks a new disposable installation, not the existing pa-bb container:
 python3 docker/smoke_test.py pa-bb
 docker inspect --format '{{.State.Health.Status}}' pa-bb
-docker exec pa-bb node /home/bb/.local/lib/node_modules/bb-app/host-daemon/dist/bb plugin list --json
+docker exec pa-bb bb plugin list --json
 ```
 
 A healthy HTTP endpoint is not proof of provider sign-in or a working browser.

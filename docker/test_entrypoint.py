@@ -99,6 +99,36 @@ class StartupTests(unittest.TestCase):
             self.assertNotIn('PRIVATE', str(error.exception))
             self.assertNotIn('SECRET', str(error.exception))
 
+    def write_launcher(self, home, text, mode=0o755):
+        launcher = Path(home) / '.bb/bin/bb'
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text(text)
+        launcher.chmod(mode)
+        return launcher
+
+    def test_cli_uses_seed_before_bb_has_written_its_launcher(self):
+        with tempfile.TemporaryDirectory() as home:
+            with patch.object(entrypoint, 'LAUNCHER', Path(home) / '.bb/bin/bb'):
+                self.assertEqual(entrypoint.cli_argv(), entrypoint.SEED_CLI)
+
+    def test_cli_follows_bbs_own_launcher_for_the_running_version(self):
+        with tempfile.TemporaryDirectory() as home:
+            launcher = self.write_launcher(home, '#!/bin/sh\n# ' + entrypoint.LAUNCHER_MARKER + '\nexec true\n')
+            with patch.object(entrypoint, 'LAUNCHER', launcher):
+                self.assertEqual(entrypoint.cli_argv(), [str(launcher)])
+                with patch.object(entrypoint.subprocess, 'run', return_value=
+                                  __import__('subprocess').CompletedProcess([], 0, '{"plugins": []}', '')) as run:
+                    entrypoint.cli('plugin', 'list', '--json')
+                self.assertEqual(run.call_args.args[0], [str(launcher), 'plugin', 'list', '--json'])
+
+    def test_cli_ignores_unmarked_or_non_executable_launcher(self):
+        for text, mode in [('#!/bin/sh\nexec true\n', 0o755),
+                           ('#!/bin/sh\n# ' + entrypoint.LAUNCHER_MARKER + '\n', 0o644)]:
+            with self.subTest(mode=oct(mode)), tempfile.TemporaryDirectory() as home:
+                launcher = self.write_launcher(home, text, mode)
+                with patch.object(entrypoint, 'LAUNCHER', launcher):
+                    self.assertEqual(entrypoint.cli_argv(), entrypoint.SEED_CLI)
+
 
 if __name__ == '__main__':
     unittest.main()

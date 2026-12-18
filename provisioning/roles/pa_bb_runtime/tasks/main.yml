@@ -65,7 +65,7 @@
     - { path: '{{ pa_bb_prefix }}/bin', mode: '0755' }
     - { path: '{{ pa_bb_home }}/.pi', mode: '0700' }
     - { path: '{{ pa_bb_home }}/.pi/agent', mode: '0700' }
-    - { path: '{{ pa_bb_home }}/.bb', mode: '0700' }
+    - { path: '{{ pa_bb_data_dir }}', mode: '0700' }
 
 - name: Keep global npm tools user-owned
   become: true
@@ -82,7 +82,7 @@
   ansible.builtin.include_tasks: tool.yml
   loop:
     - { binary: pi, package: '@earendil-works/pi-coding-agent', version: '{{ pa_bb_pi_seed }}', flags: ['--ignore-scripts'] }
-    - { binary: bb-app, package: bb-app, version: '{{ pa_bb_bb_seed }}', flags: [], version_argv: "{{ pa_bb_cli_argv + ['--version'] }}" }
+    - { binary: bb-app, package: bb-app, version: '{{ pa_bb_bb_seed }}', flags: [], version_argv: "{{ pa_bb_seed_cli_argv + ['--version'] }}" }
   loop_control:
     loop_var: pa_bb_tool
     label: '{{ pa_bb_tool.binary }}'
@@ -107,7 +107,7 @@
   become: true
   become_user: '{{ pa_bb_user }}'
   ansible.builtin.command:
-    argv: [python3, -c, 'import json,sys; print(json.load(open(sys.argv[1])).get("config",{}).get("BB_APP_URL", ""))', '{{ pa_bb_home }}/.bb/config.json']
+    argv: [python3, -c, 'import json,sys; print(json.load(open(sys.argv[1])).get("config",{}).get("BB_APP_URL", ""))', '{{ pa_bb_data_dir }}/config.json']
   register: pa_bb_url_before
   check_mode: false
   changed_when: false
@@ -161,6 +161,11 @@
       - pa_bb_running.json.currentVersion is version('0.49.0', '>=')
     fail_msg: Stock BB 0.49 or later must actually be serving. Use native updates for existing installations.
   when: not ansible_check_mode
+
+- name: Select the bb command for the version BB is running
+  ansible.builtin.import_tasks: cli.yml
+  become: true
+  become_user: '{{ pa_bb_user }}'
 
 - name: Provision Codex and inspect native voice readiness
   ansible.builtin.import_tasks: codex.yml

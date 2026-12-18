@@ -121,6 +121,61 @@ class RuntimeContractTests(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout)
 
+    def test_bbs_own_launcher_precedes_the_npm_seed_on_every_path(self):
+        runtime = yaml.safe_load((RUNTIME / 'defaults/main.yml').read_text())
+        self.assertEqual(runtime['pa_bb_data_dir'], '{{ pa_bb_home }}/.bb')
+        self.assertEqual(runtime['pa_bb_cli_launcher'], '{{ pa_bb_data_dir }}/bin/bb')
+        self.assertTrue(runtime['pa_bb_user_path'].startswith('{{ pa_bb_data_dir }}/bin:{{ pa_bb_prefix }}/bin:'))
+        browser = yaml.safe_load((ROOT / 'roles/pa_bb_browser_automation/defaults/main.yml').read_text())
+        self.assertTrue(browser['pa_bb_user_path'].startswith(
+            '{{ pa_bb_data_dir | default(pa_bb_home ~ "/.bb") }}/bin:{{ pa_bb_prefix | default(pa_bb_home ~ "/.local") }}/bin:'))
+        self.assertEqual(browser['pa_bb_cli_argv'], runtime['pa_bb_cli_argv'])
+        # The service launcher itself stays the npm seed; only `bb` follows updates.
+        self.assertIn('ExecStart={{ pa_bb_prefix }}/bin/bb-app ', (RUNTIME / 'templates/bb.service.j2').read_text())
+
+    def test_launcher_is_selected_after_bb_runs_and_seed_checks_stay_on_the_seed(self):
+        browser_cli = ROOT / 'roles/pa_bb_browser_automation/tasks/cli.yml'
+        self.assertEqual(browser_cli.read_text(), (RUNTIME / 'tasks/cli.yml').read_text())
+        names = [t['name'] for t in yaml.safe_load((RUNTIME / 'tasks/main.yml').read_text())]
+        select = names.index('Select the bb command for the version BB is running')
+        self.assertLess(names.index('Verify the running installation, not just the launcher'), select)
+        self.assertLess(select, names.index('Provision Codex and inspect native voice readiness'))
+        source = (RUNTIME / 'tasks/main.yml').read_text()
+        self.assertIn("version_argv: \"{{ pa_bb_seed_cli_argv + ['--version'] }}\"", source)
+        browser = yaml.safe_load((ROOT / 'roles/pa_bb_browser_automation/tasks/main.yml').read_text())
+        block = [t.get('name') for t in browser[1]['block']]
+        self.assertLess(block.index('Select the bb command for the version BB is running'),
+                        block.index('Read installed plugin state without exposing configuration'))
+
+    @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires ansible-core')
+    def test_actual_ansible_uses_only_bbs_marked_launcher(self):
+        marker = '# Written by bb: runs the bb command of the bb installed on this computer.\n'
+        cases = {'absent': None, 'marked': (marker, 0o755), 'unmarked': ('# other\n', 0o755),
+                 'not-executable': (marker, 0o644)}
+        for role in ['pa_bb_runtime', 'pa_bb_browser_automation']:
+            for case, launcher in cases.items():
+                with self.subTest(role=role, case=case), tempfile.TemporaryDirectory(prefix='pa-bb-cli-') as home:
+                    path = Path(home) / '.bb/bin/bb'
+                    if launcher:
+                        path.parent.mkdir(parents=True)
+                        path.write_text('#!/bin/sh\n' + launcher[0] + 'exec true\n')
+                        path.chmod(launcher[1])
+                    expected = [str(path)] if case == 'marked' else ['/usr/bin/node', home + '/.local/lib/node_modules/bb-app/host-daemon/dist/bb']
+                    play = [{'hosts': 'all', 'connection': 'local', 'gather_facts': False,
+                             'vars': {'ansible_python_interpreter': sys.executable, 'pa_bb_home': home},
+                             'tasks': [
+                                 {'ansible.builtin.include_role': {'name': role, 'tasks_from': 'cli.yml', 'public': True}},
+                                 {'ansible.builtin.assert': {'that': [
+                                     'pa_bb_cli_argv == ' + repr(expected),
+                                     "pa_bb_user_path.split(':')[:2] == " + repr([home + '/.bb/bin', home + '/.local/bin']),
+                                 ]}}]}]
+                    playbook = Path(home) / 'play.yml'
+                    playbook.write_text(yaml.safe_dump(play))
+                    result = subprocess.run(['ansible-playbook', '-i', 'localhost,', str(playbook)],
+                                            env=dict(os.environ, ANSIBLE_NOCOLOR='1', ANSIBLE_ROLES_PATH=str(ROOT / 'roles')),
+                                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_read_only_manifest_script_never_fetches_or_mutates_git(self):
         source = (ROOT / 'roles/pa_bb_plugins/files/manifest.py').read_text()
         for command in ["'fetch'", "'pull'", "'reset'", "'checkout'", "'switch'", "'stash'", "'merge'"]:

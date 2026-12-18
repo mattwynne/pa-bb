@@ -40,6 +40,9 @@
       check_mode: false
       failed_when: pa_bb_browser_npm.rc != 0 or not (pa_bb_browser_npm.stdout is version('9.5.0', '>='))
 
+    - name: Select the bb command for the version BB is running
+      ansible.builtin.import_tasks: cli.yml
+
     - name: Read installed plugin state without exposing configuration
       ansible.builtin.command:
         argv: "{{ pa_bb_cli_argv + ['plugin', 'list', '--json'] }}"

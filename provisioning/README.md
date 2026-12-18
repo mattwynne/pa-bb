@@ -132,8 +132,13 @@ add this play **after BB installation and service startup**:
 Private inventory must supply `pa_bb_user` (existing, non-root service user),
 `pa_bb_home` (its absolute home), and, if needed, `pa_bb_cli_argv` (a list,
 for example `["/usr/bin/node", "/opt/bb/cli.js"]`) and `pa_bb_user_path`.
-Defaults use Node with the user-local stock BB CLI entry and include the
-user-local bin directory in PATH. Override these for a different existing layout.
+By default the role uses BB's own launcher, `<data dir>/bin/bb`, once BB has
+written it (it carries a "Written by bb" marker and follows in-app updates), and
+otherwise Node with the user-local npm seed CLI entry. The default PATH lists
+`<data dir>/bin` before the user-local bin directory for the same reason. The
+data directory defaults to `.bb` in the home; set `pa_bb_data_dir` if yours
+differs. Override these for a different existing layout, but avoid pinning the
+seed CLI: it stays at the bootstrap version after in-app updates.
 The CLI must resolve to this user's existing server; keep connection configuration
 in that user's protected BB
 configuration. Run this role once per BB server, not once per enrolled worker.

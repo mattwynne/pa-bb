@@ -1,0 +1,24 @@
+---
+# BB's updater installs new versions under its data directory and leaves the npm
+# seed package alone. Once BB has started it writes a stable launcher there for
+# the version it is running. Use that launcher only when BB's marker proves it is
+# BB's own; before the first start, fall back to the seed CLI.
+- name: Inspect BB's own command launcher
+  ansible.builtin.stat:
+    path: '{{ pa_bb_cli_launcher }}'
+    follow: false
+  register: pa_bb_cli_launcher_stat
+  check_mode: false
+
+- name: Read BB's command launcher marker
+  ansible.builtin.slurp:
+    src: '{{ pa_bb_cli_launcher }}'
+  register: pa_bb_cli_launcher_source
+  check_mode: false
+  when: pa_bb_cli_launcher_stat.stat.isreg | default(false) and pa_bb_cli_launcher_stat.stat.xusr | default(false)
+
+- name: Prefer BB's launcher for the running version over the npm seed CLI
+  ansible.builtin.set_fact:
+    pa_bb_cli_launcher_ready: >-
+      {{ pa_bb_cli_launcher_source.content is defined and
+         'Written by bb: runs the bb command of the bb installed on this computer.' in (pa_bb_cli_launcher_source.content | b64decode) }}

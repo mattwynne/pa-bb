@@ -167,6 +167,20 @@ class DockerfileTests(unittest.TestCase):
         self.assertRegex(DOCKERFILE, r'ARG NPM_VERSION=\d+\.\d+\.\d+\n')
         self.assertIn('npm install -g "npm@$NPM_VERSION"', DOCKERFILE)
 
+    def test_image_path_puts_bbs_own_launcher_first_like_ansible(self):
+        # BB's updater leaves the npm seed CLI behind; its own launcher in the data
+        # directory follows the running version, so it must win over ~/.local/bin.
+        path = re.search(r'^\s+PATH=(\S+)$', DOCKERFILE, re.MULTILINE)[1]
+        self.assertEqual(path.split(':')[:2], ['/home/bb/.bb/bin', '/home/bb/.local/bin'])
+        for role in ['pa_bb_runtime', 'pa_bb_browser_automation']:
+            with self.subTest(role=role):
+                template = scalar((ROLES / role / 'defaults/main.yml').read_text(), 'pa_bb_user_path')
+                rendered = re.sub(r'\{\{ pa_bb_data_dir[^}]*\}\}', '/home/bb/.bb', template)
+                rendered = re.sub(r'\{\{ pa_bb_prefix[^}]*\}\}', '/home/bb/.local', rendered)
+                self.assertNotIn('{{', rendered)
+                self.assertEqual(rendered, path)
+        self.assertIn('mkdir -p .local/bin .bb ', DOCKERFILE)
+
     def test_node_base_without_ansible(self):
         self.assertIn('FROM node:24-bookworm-slim\n', DOCKERFILE)
         self.assertNotIn('ansible-playbook', DOCKERFILE)

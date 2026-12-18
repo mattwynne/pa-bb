@@ -23,7 +23,8 @@ Private inventory defines `bb_hosts`, `pa_bb_user` and `pa_bb_home`. Optional in
 | `pa_bb_require_home_mount` | `false`; enable when the home itself must be a mount |
 | `pa_bb_app_url` | Unchanged unless supplied |
 | `pa_bb_pi_settings` | Private bootstrap defaults; existing settings are never overwritten |
-| `pa_bb_cli_argv`, `pa_bb_user_path` | User-local stock BB CLI and tool PATH |
+| `pa_bb_data_dir` | The user's `.bb` directory (BB's data directory) |
+| `pa_bb_cli_argv`, `pa_bb_user_path` | BB's own `bb` launcher once BB has started, else the npm seed CLI; tool PATH with BB's launcher first |
 | `pa_bb_version_url` | The local stock BB version endpoint |
 | `pa_bb_dev_mode` | `true`; persistent native watchers for enabled PA plugins |
 | `pa_bb_allow_service_start` | `false` for a stopped existing installation |
@@ -52,6 +53,25 @@ existing executable is refused, not overwritten. Working versions, native BB
 updates, account grants and runtime configuration remain under their existing
 controls. The checksum-pinned Workspace launcher is also installed only when
 absent. No account sign-in is performed. Existing Pi settings are preserved.
+
+### Which `bb` runs
+
+BB's in-app updater installs each new version under `<data dir>/app-versions`
+and never touches the npm seed package in the user's `.local` prefix, so the
+seed's `bb` stays at the bootstrap version. Once BB has started it writes its own
+launcher, `<data dir>/bin/bb`, which runs the `bb` command of the version BB is
+running. `pa_bb_user_path` lists `<data dir>/bin` before the prefix's `bin`, so
+`bb.service`, plugin services and provisioning tasks resolve `bb` to that
+launcher. The service itself still starts the seed's `bb-app` with in-app
+updates. Provisioning's own `pa_bb_cli_argv` uses the launcher when it exists,
+is executable and carries BB's "Written by bb" marker; on a first install,
+before BB has started, it falls back to the seed CLI. The seed's version check
+during bootstrap always uses the seed CLI. If you override `pa_bb_cli_argv` in
+inventory, the override wins; remove a seed-path override so it follows updates.
+
+Interactive shells and other wrappers that set their own `PATH` should also put
+`<data dir>/bin` ahead of the `.local/bin` directory. Otherwise `bb` outside a BB
+thread (where `BB_CLI` is unset) runs the stale seed CLI against a newer server.
 
 Codex provisioning installs the distribution's `bubblewrap` package and checks
 that `bwrap` is available on the application user's PATH. For an existing

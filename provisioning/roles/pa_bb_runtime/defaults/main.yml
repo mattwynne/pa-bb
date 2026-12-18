@@ -7,8 +7,13 @@ pa_bb_service_name: bb
 pa_bb_require_home_mount: false
 pa_bb_allow_service_start: false
 pa_bb_node: /usr/bin/node
-pa_bb_cli_argv: ['{{ pa_bb_node }}', '{{ pa_bb_prefix }}/lib/node_modules/bb-app/host-daemon/dist/bb']
-pa_bb_user_path: '{{ pa_bb_prefix }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+pa_bb_data_dir: '{{ pa_bb_home }}/.bb'
+# The npm seed CLI never moves past the bootstrap version. BB writes its own
+# launcher for the version it is running once it has started; prefer that.
+pa_bb_seed_cli_argv: ['{{ pa_bb_node }}', '{{ pa_bb_prefix }}/lib/node_modules/bb-app/host-daemon/dist/bb']
+pa_bb_cli_launcher: '{{ pa_bb_data_dir }}/bin/bb'
+pa_bb_cli_argv: "{{ [pa_bb_cli_launcher] if pa_bb_cli_launcher_ready | default(false) | bool else pa_bb_seed_cli_argv }}"
+pa_bb_user_path: '{{ pa_bb_data_dir }}/bin:{{ pa_bb_prefix }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 # Bootstrap only: subsequent updates belong to the native runtime controls.
 pa_bb_pi_seed: '1.8.0'
 pa_bb_bb_seed: '0.50.1'

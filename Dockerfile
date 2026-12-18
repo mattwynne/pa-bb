@@ -82,7 +82,7 @@ RUN set -eu; \
     env -u MSGVAULT_VERSION msgvault version
 
 ENV HOME=/home/bb \
-    PATH=/home/bb/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    PATH=/home/bb/.bb/bin:/home/bb/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 USER bb
 WORKDIR /home/bb
 RUN set -eu; \

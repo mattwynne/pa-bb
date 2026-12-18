@@ -11,7 +11,21 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 ROOT = Path('/opt/pa-bb')
-CLI = ['node', str(Path.home() / '.local/lib/node_modules/bb-app/host-daemon/dist/bb')]
+SEED_CLI = ['node', str(Path.home() / '.local/lib/node_modules/bb-app/host-daemon/dist/bb')]
+LAUNCHER = Path.home() / '.bb/bin/bb'
+LAUNCHER_MARKER = 'Written by bb: runs the bb command of the bb installed on this computer.'
+
+
+def cli_argv():
+    # The in-app updater installs new versions under ~/.bb and leaves the npm seed
+    # package behind. Once started, BB writes its own launcher for the running
+    # version; use it when its marker proves it is BB's, else the seed CLI.
+    try:
+        if LAUNCHER.is_file() and os.access(LAUNCHER, os.X_OK) and LAUNCHER_MARKER in LAUNCHER.read_text(errors='replace'):
+            return [str(LAUNCHER)]
+    except OSError:
+        pass
+    return SEED_CLI
 
 
 def inventory():
@@ -33,7 +47,7 @@ def inventory():
 
 def cli(*args):
     # Do not expose installed-plugin metadata or account details in Docker logs.
-    result = subprocess.run(CLI + list(args), capture_output=True, text=True, timeout=300)
+    result = subprocess.run(cli_argv() + list(args), capture_output=True, text=True, timeout=300)
     if result.returncode:
         raise RuntimeError('BB plugin command failed; inspect BB before retrying startup.')
     return json.loads(result.stdout)
