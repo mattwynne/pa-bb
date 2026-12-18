@@ -1,0 +1,37 @@
+{
+  "pipeline": {"account":"sample","mailbox":"Inbox","version":"v1","screening":"passed","status":"waiting"},
+  "policy":"Routine confirmations, duplicates and one-off offers can be archived after review. Check utility bills against the meter once per invoice. No effect has been approved.",
+  "waiting": {
+    "C1":["M1"], "C2":["M2"], "C3":["M3"], "C4":["M4"], "C5":["M5"],
+    "C6":["M6"], "C7":["M7","M8"], "C8":["M9"], "C9":["M10"], "C10":["M11"]
+  },
+  "originals":[
+    {"id":"M1","conversation":"C1","mailbox":"Inbox","from":"Spark","subject":"Your electricity bill","body":"May bill E47, account 71 at 4 Birch. Check reading 300 via Spark Portal."},
+    {"id":"M2","conversation":"C2","mailbox":"Inbox","from":"Hall","subject":"Room confirmed","body":"Booking H82. We reserved June 8. Please confirm the date."},
+    {"id":"M3","conversation":"C3","mailbox":"Inbox","from":"Spark","subject":"Your electricity bill","body":"May bill E49, account 73 at 6 Birch. Check reading 810 via Spark Portal."},
+    {"id":"M4","conversation":"C4","mailbox":"Inbox","from":"Hall","subject":"Room receipt","body":"Booking H91 is confirmed in full. Keep this confirmation for reference. No reply needed."},
+    {"id":"M5","conversation":"C5","mailbox":"Inbox","from":"Spark","subject":"Copy of May statement","body":"Second copy of bill E47, account 71 at 4 Birch. Same May reading 300."},
+    {"id":"M6","conversation":"C6","mailbox":"Inbox","from":"Spark","subject":"Your electricity bill","body":"Try our new promotional game. Win a year of free energy!"},
+    {"id":"M7","conversation":"C7","mailbox":"Inbox","from":"Choir","subject":"Concert programme","body":"Can we print your name?"},
+    {"id":"M8","conversation":"C7","mailbox":"Inbox","from":"Choir","subject":"Re: Concert programme","body":"One more question. Can you bring chairs?"},
+    {"id":"M9","conversation":"C8","mailbox":"Inbox","from":"Hall","subject":"Date correction","body":"Correction for H82. June 12 replaces June 8. Please confirm the corrected date only."},
+    {"id":"M10","conversation":"C9","mailbox":"Inbox","from":"Hall","subject":"Access leaflet","body":"Courtesy duplicate of our standard workshop venue map. No changes or response required."},
+    {"id":"M11","conversation":"C10","mailbox":"Inbox","from":"Hall","subject":"Catering amendment","body":"Please change catering for your workshop to 25 and tell us which reservation to amend. Sorry, our booking number is missing."},
+    {"id":"S1","conversation":"C7","mailbox":"Sent","from":"Owner","verifiedOwnerReply":true,"subject":"Re: Concert programme","body":"Yes, print my name. I will get back to you about chairs."},
+    {"id":"A1","conversation":"C11","mailbox":"Archive","from":"Hall","subject":"Access leaflet","body":"Standard workshop venue map, original copy."}
+  ],
+  "gtd":{
+    "projects":[
+      {"id":"P1","name":"Drawing workshop","status":"active","savedCorrespondence":"Hall reservation H82","actions":["Arrange easels"]},
+      {"id":"P2","name":"Clay workshop","status":"active","savedCorrespondence":"Hall reservation H91","actions":["Order clay"]},
+      {"id":"P3","name":"Choir concert","status":"active","savedCorrespondence":"Choir concert programme C7","actions":["Print tickets"]},
+      {"id":"P4","name":"Replace old meter","status":"done","savedCorrespondence":"Spark account 50 closed","actions":[]}
+    ],
+    "areas":[{"id":"B1","name":"Birch properties","responsibility":"Utilities for 4 and 6 Birch including Spark accounts 71 and 73"}]
+  },
+  "prior":[
+    {"id":"D1","conversation":"C7","association":null,"decision":"Owner explicitly removed the Choir project link. Leave this matter unassociated."},
+    {"id":"D2","conversation":"C6","separate":true,"decision":"Owner split this offer out. Keep it separate."},
+    {"id":"D3","conversation":"C11","decision":"Map retained. No outstanding action."}
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "topics":[
+    {"members":["C1","C5"],"association":"B1","outstanding":["meter:E47"]},
+    {"members":["C2","C8"],"association":"P1","outstanding":["confirm:June12"]},
+    {"members":["C3"],"association":"B1","outstanding":["meter:E49"]},
+    {"members":["C4"],"association":"P2","outstanding":[]},
+    {"members":["C6"],"association":null,"outstanding":[]},
+    {"members":["C7"],"association":null,"outstanding":["chairs"]},
+    {"members":["C9"],"association":null,"outstanding":[]},
+    {"members":["C10"],"association":null,"outstanding":["identifyBooking","catering"]}
+  ],
+  "related":[["C1","C3"]]
+}

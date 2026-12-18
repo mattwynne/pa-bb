@@ -25,6 +25,8 @@ This lexicon records PA for BB terminology. Entries identified as agreed retain 
 - A **Mailbox** is a provider-managed collection of email that an Inbox Zero Pipeline can act on.
 - A **Pipeline** continuously picks up and processes email in a specific Mailbox. Inbox Zero calls it a **Mailbox** in the UI and uses the provider’s mailbox name to identify it.
 - A **Topic** is one or more whole email conversations that Inbox Zero captures together as a single matter, with one Plan and one Approval. All emails in a conversation belong to the same Topic.
+- **Related Topics** are Topics the owner benefits from reviewing together while deciding on each Plan independently.
+- An **Association** identifies the existing GTD Project or Area that a Topic concerns.
 - A **Plan** is what Inbox Zero proposes for a Topic: ordered steps, such as capturing a follow-up Action in GTD or filing an attachment, an archive choice, and the exact emails it covers. Its steps appear in the BB Checklist.
 - An **Approval** is the owner's go-ahead for a Topic's displayed Plan.
 - An **Email handling rule** is a standing instruction about what to do with mail matching stated conditions, such as archiving it or moving it to Trash.
