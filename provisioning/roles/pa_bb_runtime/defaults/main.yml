@@ -17,7 +17,7 @@ pa_bb_user_path: '{{ pa_bb_data_dir }}/bin:{{ pa_bb_prefix }}/bin:/usr/local/sbi
 # Bootstrap only: subsequent updates belong to the native runtime controls.
 pa_bb_pi_seed: '1.8.0'
 pa_bb_bb_seed: '0.50.1'
-pa_bb_codex_seed: '0.163.0'
+pa_bb_codex_seed: '0.179.0'
 pa_bb_claude_seed: '2.1.319'
 pa_bb_hermes_seed: '0.23.3'
 # Review the tagged installer and its digest together when changing the seed.
