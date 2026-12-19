@@ -33,7 +33,7 @@
   },
   "devDependencies": {
     "@cucumber/cucumber": "13.2.1",
-    "@get-bb/plugin-sdk": "0.6.157",
+    "@get-bb/plugin-sdk": "0.6.255",
     "@types/better-sqlite3": "7.6.13",
     "@types/node": "22.20.5",
     "@types/react": "19.2.7",
@@ -43,7 +43,7 @@
     "hono": "4.13.13",
     "react": "19.2.0",
     "react-dom": "19.2.0",
-    "tailwind-merge": "^3.7.0",
+    "tailwind-merge": "^3.7.3",
     "typescript": "5.9.3"
   }
 }

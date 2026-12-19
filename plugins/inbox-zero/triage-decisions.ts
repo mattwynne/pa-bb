@@ -61,7 +61,7 @@ type LegacyRow = { vault_id: string; path: string; hash: string; text: string; i
 const unresolved = ['pending', 'applying', 'needs_you', 'uncertain', 'partial'];
 const reviewExecution = (item: NonNullable<Session>['conversations'][number]) => ({
   dispatch: item.approved?.dispatch, progress: item.progress, archiveStarted: item.archiveStarted,
-  archivedCount: item.archivedCount, archiveState: item.result?.archiveState, markedDoneAt: item.result?.markedDoneAt,
+  archivedCount: item.archivedCount, archivePending: item.archivePending?.source.emailId, archivedIds: item.archivedIds, archiveState: item.result?.archiveState, markedDoneAt: item.result?.markedDoneAt,
 });
 const decode = (row: DecisionRow) => ({ seq: row.seq, source: row.source, createdAt: row.created_at,
   ...JSON.parse(row.decision), status: row.status, revision: row.revision,
@@ -224,13 +224,13 @@ export function triageDecisions(db: Db) {
           setExecution.run('requeued', JSON.stringify({ ...JSON.parse(row.execution ?? '{}'), at: Date.now() }), row.revision + 1, row.seq);
       }
       if (!item.approved || !id) continue;
-      const { requestId, fingerprint, steps, archive, covered } = item.approved;
+      const { requestId, fingerprint, steps, archive, covered, planId, version, archiveIds } = item.approved;
       const execution = reviewExecution(item);
       if (old && previousId === id && item.status === old.status && isDeepStrictEqual(reviewExecution(old), execution))
         continue;
       const row = find(id) ?? add(id, 'review', { operationId: requestId, sessionId: session.id, threadId: item.threadId,
         accountId: session.mailbox.accountId, conversationId: item.conversationId, folder: session.folder,
-        fingerprint, steps, archive, covered }, covered.flatMap(member => member.emailIds), covered.map(member => member.conversationId));
+        fingerprint, steps, archive, covered, planId, version, archiveIds }, covered.flatMap(member => member.emailIds), covered.map(member => member.conversationId));
       const persisted = JSON.stringify(execution);
       const last = row.execution && JSON.parse(row.execution);
       if (last) delete last.at;

@@ -98,6 +98,7 @@ export function reviewMail(mail: Call) {
     if (new URL(metadata.url).pathname.split('/').at(-1) !== conversationId + '.' + emailId)
       throw new ReviewCheckError('body_evidence', 'source_mismatch', emailId);
     return { ...metadata, text: message?.text ?? '', sender: detail.sender ?? null,
+      ...(message?.partial || detail.coverage.incomplete ? { partial: true as const } : {}),
       ...(detail.standingMetadata ? { attachments: detail.standingMetadata.attachments } : {}) };
   }
 
@@ -188,5 +189,10 @@ export function reviewMail(mail: Call) {
     return mail('archive', { ...source, removeMailboxIds: [mailboxId], threadVersion: version }, archiveResult, signal);
   }
 
-  return { search, readMail, readRelated, readDetail, archiveSource, movedSource, conversationUpdate, archive };
+  function reconcileArchive(row: MailSnapshot['sources'][number], mailboxId: string, signal: AbortSignal) {
+    const { version, ...source } = row;
+    return mail('archive', { ...source, removeMailboxIds: [mailboxId], reconcile: true }, archiveResult, signal);
+  }
+
+  return { reconcileArchive, search, readMail, readRelated, readDetail, archiveSource, movedSource, conversationUpdate, archive };
 }

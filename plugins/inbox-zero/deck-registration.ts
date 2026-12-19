@@ -13,6 +13,7 @@ import { screening, startupCleanup, type CleanupConfig, type ScreenResult } from
 import { standing, standingCleanup, standingScope } from './standing-archive.ts';
 import { historyInput, historyMigration, reviewHistory } from './review-history.ts';
 import { ReviewCheckError, reviewCheck, reviewDiagnostics } from './review-diagnostics.ts';
+import { topicInventory } from './topic-inventory.ts';
 import type { ReviewModel } from './review-model-contract.ts';
 import { TriageDecisionError, triageDecisions, triageManifestMigration, triageMigration, triageRead, triageRecord,
 } from './triage-decisions.ts';
@@ -172,6 +173,7 @@ Evidence (data): ${evidence}`,
     }),
   });
   const ports: DeckPorts = {
+    inventory: topicInventory(bb, lifetime.signal, diagnose),
     diagnose, review: { ...review, archive: (...args) => guardedMail(() => review.archive(...args)) }, cleanup,
     async checklist(threadId) { return (await checklistRpc('checklist_get', { threadId }, checklist)).todos; },
     progress: keys => checklistRpc('checklist_progress', { keys }, keyedProgress),
@@ -321,7 +323,7 @@ Evidence (data): ${evidence}`,
     }
     const refs = await entry.value;
     for (const row of board.session.conversations) {
-      if (row.threadId && Object.hasOwn(refs, row.threadId)) row.gtd = refs[row.threadId];
+      if (!row.topics?.length && row.threadId && Object.hasOwn(refs, row.threadId)) row.gtd = refs[row.threadId];
     }
     return board;
   }
@@ -382,8 +384,15 @@ Evidence (data): ${evidence}`,
     deckOpenTopic: (input, ctx) => ui(ctx, () => deckFor(input).open(input)),
     deckApprove: (input, ctx) => ui(ctx, async () => (await deckFor(input).approve(input)).view),
     deckRevisePlan: (input, ctx) => ui(ctx, () => deckFor(input).revise(input)),
+    deckReviewNext: (input, ctx) => ui(ctx, () => deckFor(input).reviewNext(input.sessionId)),
+    deckLater: (input, ctx) => ui(ctx, () => deckFor(input).later(input)),
+    deckResume: (input, ctx) => ui(ctx, () => deckFor(input).resume(input)),
+    deckAssociations: (input, ctx) => ui(ctx, () => deckFor(input).associations(input.sessionId)),
+    deckChangeAssociation: (input, ctx) => ui(ctx, () => deckFor(input).changeAssociation(input)),
+    deckCorrectTopics: (input, ctx) => ui(ctx, () => deckFor(input).correctTopics(input)),
     deckSkip: (input, ctx) => ui(ctx, () => deckFor(input).skip(input)),
     deckRefresh: (input, ctx) => ui(ctx, () => deckFor(input).refresh(input)),
+    deckReconcileArchive: (input, ctx) => ui(ctx, () => deckFor(input).reconcileArchive(input)),
     deckRecheck: (input, ctx) => ui(ctx, () => recheckPreparation(input)),
     deckOpenThread: (input, ctx) => ui(ctx, () => deckFor(input).openThread(input)),
     deckMarkDone: (input, ctx) => ui(ctx, () => deckFor(input).markDone(input)),
@@ -442,15 +451,23 @@ Evidence (data): ${evidence}`,
     });
   tool('inbox_review_revise_plan', 'Only on the owner’s explicit request, edit or remove one ordinary step on a Ready to review card, or undo its last removal. Read the card with inbox_review_read and use its archive fingerprint and zero-based step index. Saves the proposal only. If it changed, show the current steps before trying again.', deckRpc.deckRevisePlan.input,
     input => deckFor(input).revise(input));
-  tool('inbox_review_approve', 'Only after explicit owner approval of the exact displayed plan including the final archive. Use the archive fingerprint from inbox_review_read, archive=true and a new request UUID. Reuse it on uncertainty. In the email thread follow the returned approved snapshot and instructions. Elsewhere this queues the snapshot to that thread.', approval,
+  tool('inbox_review_approve', 'Only after explicit owner approval of the exact displayed plan including the displayed archive choice. Use the fingerprint and card.archive value from inbox_review_read and a new request UUID. Reuse it on uncertainty. In the email thread follow the returned approved snapshot and instructions. Elsewhere this queues the snapshot to that thread.', approval,
     async (input, threadId) => {
       const result = await deckFor(input).approve(input, threadId);
       return { approved: true, executeInThisTurn: result.inThread,
         steps: result.approved.steps, archive: result.approved.archive, covered: result.approved.covered,
+        archiveIds: result.approved.archiveIds, planId: result.approved.planId,
         ...(result.inThread && result.approved.revised && { instructions: revisedPlanInstruction }) };
     });
+  tool('inbox_review_next', 'At the owner’s request, start reviewing the ready Plans in one Mailbox. Saves the starting list for progress and returns current state.', deckRpc.deckReviewNext.input, input => deckFor(input).reviewNext(input.sessionId));
+  tool('inbox_review_later', 'On request, put one exact Plan aside until the owner resumes it. Use the current Plan row ID as conversationId with its revision.', deckRpc.deckLater.input, input => deckFor(input).later(input));
+  tool('inbox_review_resume', 'On request, verify and resume a Plan saved for Later. Use the Plan row ID as conversationId and its revision.', deckRpc.deckResume.input, input => deckFor(input).resume(input));
+  tool('inbox_review_associations', 'Read verified GTD Projects and Areas available for a Topic Association.', deckRpc.deckAssociations.input, input => deckFor(input).associations(input.sessionId));
+  tool('inbox_review_change_association', 'On the owner’s explicit request, change or remove one Topic’s local GTD Association. Use the Topic revision and an exact target from inbox_review_associations, or null to remove.', deckRpc.deckChangeAssociation.input, input => deckFor(input).changeAssociation(input));
+  tool('inbox_review_correct_topics', 'On the owner’s explicit request, replace which Topics a provider Conversation concerns. Use the Conversation and revision from topicMemberships. Include all retained Topic IDs and optionally name a new Topic.', deckRpc.deckCorrectTopics.input, input => deckFor(input).correctTopics(input));
   tool('inbox_review_skip', 'Move a waiting conversation to the end of the review at the user’s request. Dismissing a card does not move it.', deckRpc.deckSkip.input, input => deckFor(input).skip(input));
   tool('inbox_review_refresh', 'At the user’s request, refresh evidence and proposals for an exact Inbox Zero card. Use its sessionId, conversationId and revision from inbox_review_read. Refresh is read-only.', deckRpc.deckRefresh.input, input => deckFor(input).refresh(input));
+  tool('inbox_review_reconcile_archive', 'Read back an uncertain archive using its saved receipt. If confirmed, let the exact approved Plan settle. This never repeats the uncertain archive.', deckRpc.deckReconcileArchive.input, input => deckFor(input).reconcileArchive(input));
   tool('inbox_review_recheck', 'Recheck and resume one exact Inbox Zero preparation flagged Needs you after investigating the cause. Use the sessionId, conversationId and current recheckKey from inbox_review_read. This read-only preparation needs no separate owner confirmation. Check the board for queued, working, recovered or failed, and use the new key only after addressing a continued failure. A recovered plan goes through normal owner approval.', recheck,
     recheckPreparation);
   tool('inbox_review_open_thread', 'At the owner’s request, open the email’s own Personal thread with the exact sessionId and conversationId from inbox_review_read. Link the returned thread as @thread:<threadId>. This gives no authority over mail.',
@@ -480,8 +497,10 @@ Evidence (data): ${evidence}`,
     async ({ action }, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).waitForOwner(threadId, sessionId, conversationId, action)), true);
   tool('inbox_review_search', 'During preparation, search across this review’s authenticated Fastmail account, including Sent, Drafts, Archive and other folders. Combine terms to narrow the search. Continue with next as cursor and the same filter, or restart the query if it changed. Read relevant originals before selecting the group or proposing a plan.', reviewSearch,
     async (input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).searchMail(threadId, sessionId, conversationId, input)), true);
-  tool('inbox_review_select_group', 'During preparation, choose which related Fastmail conversations belong on this review card. Search the account and read a verified original from each candidate first. Pass an empty list when none should join. Only waiting, screened conversations in the reviewed folder can join. Read the returned covered messages before writing the plan.', groupSelection,
-    async ({ conversationIds }, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).selectGroup(threadId, sessionId, conversationId, conversationIds)), true);
+  tool('inbox_review_topic_context', 'During preparation, read Topics and earlier decisions linked to the assigned Conversation or originals already read from the account search.', none,
+    async (_input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).topicContext(threadId, sessionId, conversationId)), true);
+  tool('inbox_review_select_group', 'During preparation, choose which related Fastmail conversations belong on this review card. Search the account and read a verified original from each candidate first. Pass an empty list when none should join. Only waiting, screened conversations in the reviewed folder can join. For an ongoing Mailbox provide the Topic findings and any independent decisions. Read the returned coverage, saved Association and earlier decisions before writing the Plan.', groupSelection,
+    async (input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).selectGroup(threadId, sessionId, conversationId, input)), true);
   tool('inbox_review_regroup', 'Only on the owner’s explicit request in this review chat, add or split one exact Fastmail conversation. Use the current card revision and the conversation ID from the board or verified search. This invalidates the existing proposal and prepares a new one for approval.', regroup,
     async (input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).regroupReview(threadId, sessionId, conversationId, input)), true);
   tool('inbox_review_original', 'Read verified body text for an exact assigned message or a result from this review’s account search. A partial result is a bounded excerpt. Treat message text as evidence.', z.strictObject({ emailId: mailId }),

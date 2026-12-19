@@ -9,8 +9,8 @@ export const unreadableEmail = 'The verified email text is unavailable.';
 
 export function approvalFor(row: Row) {
   const { card } = row;
-  if (row.lane !== 'now' || row.attention || row.refresh || !row.threadId || card?.plan.state !== 'available') return;
-  return { fingerprint: card.plan.fingerprints.archive, archive: true };
+  if (row.planId && row.freshness === 'unverified' || row.later || row.lane !== 'now' || row.attention || row.refresh || !row.threadId || card?.plan.state !== 'available') return;
+  return { fingerprint: card.plan.fingerprints.archive, archive: card.archive };
 }
 
 /** Notices shown at the top of an open card, including why a Topic that changed while open can no longer be approved. */

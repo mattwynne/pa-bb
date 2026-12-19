@@ -212,6 +212,12 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
   const showBounds = Boolean(series || custom);
   const metricsPending = catalogPending || Boolean(series && !summary);
   const samples = history?.samples;
+  const [returnPath] = useState(() => {
+    try {
+      const path = sessionStorage.getItem('inbox-zero:flow-return') ?? '';
+      return /^[0-9a-f-]{36}\/[A-Za-z0-9_-]{1,256}$/.test(path) ? path : undefined;
+    } catch { return undefined; }
+  });
   return <main className="iz-review iz-history">
     <div className="iz-history-toolbar">
       <div className="iz-history-range" role="group" aria-label="Date range">
@@ -223,7 +229,10 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
       {showBounds && <p className="iz-history-time iz-history-caption" data-testid="flow-bounds">
         {rangeLabel(bounds, range === '24h')} · Vancouver time
       </p>}
-      <nav aria-label="Inbox Zero"><a href="/plugins/inbox-zero/inbox-zero">Review</a></nav>
+      <nav aria-label="Inbox Zero">{returnPath ? <button type="button" onClick={() => {
+        try { sessionStorage.removeItem('inbox-zero:flow-return'); } catch { /* Optional browser state. */ }
+        navigate.toPluginPanel('inbox-zero', { subPath: returnPath });
+      }}>Back to Plan</button> : <a href="/plugins/inbox-zero/inbox-zero">Review</a>}</nav>
     </div>
     {invalidLink && <p role="status" className="iz-history-note">Invalid date range. Showing All.</p>}
     {showDates && <DatePicker key={currentPath} bounds={bounds} choose={next => {

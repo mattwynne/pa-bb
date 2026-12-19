@@ -42,7 +42,7 @@ const url = z.string().max(2048).refine(value => {
 // Reasons Fastmail gives when it cannot read a body as text. Standing rules use them; cards do not read bodies.
 export const bodyUnavailable = z.enum(['no_visible_html', 'incomplete_html', 'body_fetch_limit', 'text_limit', 'body_parts_limit', 'no_readable_body']);
 const message = z.object({
-  id: mailId, subject: z.string().max(400), url, receivedAt: z.iso.datetime({ offset: true }),
+  id: mailId, subject: z.string().max(400), url, receivedAt: z.iso.datetime({ offset: true }), sender: z.email().optional(),
 });
 export const reviewMessage = message;
 /** Card metadata. The quote comes from the preparing agent's excerpt. */
@@ -75,9 +75,38 @@ export const emailDetail = message.extend({
   sender: z.email().nullable(), text: z.string(), partial: z.literal(true).optional(),
   attachments: z.array(z.object({ name: z.string().nullable() })).optional(),
 });
+export const association = reviewReference.extend({
+  kind: z.enum(['project', 'area']), title: z.string().min(1).max(400),
+});
+const explanation = z.string().trim().min(1).max(600);
+export const topicClaim = z.strictObject({
+  topicId: id.optional(), title: z.string().trim().min(1).max(400), question: explanation,
+  reason: explanation, evidenceIds: z.array(mailId).max(25),
+  conversationIds: z.array(mailId).min(1).max(25).optional(),
+  screening: z.strictObject({ handling: explanation, routing: explanation, responsible: explanation, remaining: explanation }),
+  areaContext: z.string().trim().min(1).max(400).optional(),
+  uncaptured: z.boolean().optional(),
+});
+const topic = z.object({
+  id, title: z.string(), revision: id, association: association.optional(),
+  associationState: z.enum(['automatic', 'owner', 'removed', 'unresolved', 'uncaptured']),
+  areaContext: z.string().optional(),
+});
+export const fileScope = z.array(message);
 const row = z.object({
   conversationId: mailId, subject: z.string().max(400), status: conversationStatus,
   lane: z.enum(lanes).nullable(),
+  archiveUncertain: z.literal(true).optional(),
+  planId: mailId.optional(), later: z.literal(true).optional(),
+  question: z.string().optional(), topics: z.array(topic).optional(), relatedTopics: z.array(topic.extend({ reason: z.string() })).optional(),
+  topicMemberships: z.array(z.object({ conversationId: mailId, revision: id, topics: z.array(topic) })).optional(),
+  evidence: z.array(message).optional(), reason: z.string().optional(), screening: topicClaim.shape.screening.optional(),
+  completedWork: z.array(z.string()).optional(),
+  previousApproval: z.object({ steps: z.array(z.string()), covered: z.array(z.object({ conversationId: mailId, emailIds: z.array(mailId) })) }).optional(),
+  earlier: z.array(z.object({ brief: z.string(), steps: z.array(z.string()), outcome: z.string().optional() })).optional(),
+  originals: z.array(z.object({ conversationId: mailId, messages: z.array(message) })).optional(),
+  archiveScope: fileScope.optional(),
+  held: z.array(z.object({ emailId: mailId, plans: z.array(mailId), others: z.array(z.string()).optional() })).optional(),
   work: z.enum(['queued', 'running', 'archive']).optional(),
   attention: z.object({ reason: z.string(), nextStep: z.string(), thread: attentionThread }).optional(),
   chatArchive: z.enum(['checking', 'busy', 'dependent', 'unconfirmed', 'archived']).optional(),
@@ -124,6 +153,10 @@ const view = z.object({
     emailCounts: laneCounts.optional(),
     parentThreadId: z.string().optional(),
     current: mailId.nullable(),
+    topicsEnabled: z.literal(true).optional(),
+    topicCatalog: z.array(topic).optional(),
+    observations: z.array(z.object({ at: z.number(), total: z.number() })).optional(),
+    reviewProgress: z.object({ total: z.number(), approved: z.number(), newReady: z.number() }).optional(),
     attentionCount: z.number().int().nonnegative(),
     counts: z.object({ total: z.number().int().nonnegative(), finished: z.number().int().nonnegative(),
       automatic: z.number().int().nonnegative(), moved: z.number().int().nonnegative(), complete: z.boolean() }),
@@ -163,10 +196,15 @@ export const reviewSearchPage = z.discriminatedUnion('status', [
     inFolder: z.boolean(), sender: z.email().nullable(), roles: z.array(z.enum(['inbox', 'archive', 'sent', 'drafts', 'trash', 'junk'])),
   })).max(25), next: searchCursor.nullable() }),
 ]);
-export const groupSelection = z.strictObject({ conversationIds: z.array(mailId).max(25) });
+export const groupSelection = z.strictObject({
+  conversationIds: z.array(mailId).max(25),
+  topic: topicClaim.optional(), independent: z.array(topicClaim).max(4).optional(),
+  related: z.array(z.strictObject({ topicId: id, reason: explanation })).max(8).optional(),
+});
 export const regroup = z.strictObject({ action: z.enum(['add', 'split']), conversationId: mailId, revision: id });
 const resultKey = z.hash('sha256');
 const resultArchiveOutput = z.object({ view, outcome: z.enum(['archived', 'busy', 'dependent', 'unconfirmed']) });
+const deckOpenOutput = z.object({ view, outcome: z.enum(['current', 'unverified', 'moved', 'requeued', 'keeps_changing', 'skipped']) });
 export const deckRpc = {
   deckFolders: { input: z.null(), output: catalog },
   deckMailboxes: { input: z.null(), output: mailboxList },
@@ -180,12 +218,21 @@ export const deckRpc = {
   deckEmail: { input: refresh.extend({ emailId: mailId }), output: emailDetail },
   deckOpenTopic: {
     input: skip,
-    output: z.object({ view, outcome: z.enum(['current', 'unverified', 'moved', 'requeued', 'keeps_changing', 'skipped']) }),
+    output: deckOpenOutput,
   },
   deckApprove: { input: approval, output: view },
   deckRevisePlan: { input: revisePlan, output: view },
   deckSkip: { input: skip, output: view },
+  deckReviewNext: { input: mailboxSelection, output: view },
+  deckLater: { input: refresh, output: view },
+  deckResume: { input: refresh, output: deckOpenOutput },
+  deckAssociations: { input: mailboxSelection, output: z.array(association) },
+  deckChangeAssociation: { input: mailboxSelection.extend({ topicId: id, revision: id,
+    target: association.pick({ kind: true, source: true, id: true }).nullable() }), output: view },
+  deckCorrectTopics: { input: mailboxSelection.extend({ conversationId: mailId, revision: id,
+    topicIds: z.array(id).max(25), newTitle: topicClaim.shape.title.optional() }), output: view },
   deckRefresh: { input: refresh, output: view },
+  deckReconcileArchive: { input: skip, output: view },
   deckRecheck: { input: recheck, output: z.object({ status: recheckStatus, view }) },
   deckOpenThread: {
     input: skip,

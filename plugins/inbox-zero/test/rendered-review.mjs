@@ -23,6 +23,19 @@ const accountId = 'u12345678';
 const subject = 'Spring workshop venue';
 const relatedSubject = 'Venue confirmation from the workshop coordinator';
 const otherSubject = 'March venue newsletter';
+const topicsQuestion = 'Record the agreed studio layout for 14 March?';
+const layoutSteps = [
+  'Record the agreed studio layout.', 'Add the maximum occupancy to the venue notes.',
+  'Record the agreed arrival time.', 'Record the step-free entrance location.',
+  'Record where the projector is stored.', 'Record the room key collection point.',
+  'Record the agreed seating arrangement.', 'Record how to access the workshop supplies.',
+  'Record the room reset instructions.', 'Record the coordinator’s contact details.',
+  'Add the layout confirmation to the workshop records.',
+];
+const layoutStep = layoutSteps[0];
+const renewalStep = 'Draft a reply about venue membership renewal.';
+const renewalTitle = 'Venue membership renewal';
+const renewalQuestion = 'Draft a renewal reply?';
 const newsletterStep = 'Save the venue newsletter to the workshop reference folder.';
 const movedSubject = 'Venue deposit receipt';
 const repliedSubject = 'Workshop catering update';
@@ -94,7 +107,7 @@ async function agent() {
       let result = {};
       if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: {} };
       if (method === 'session/new') {
-        bridge = params.mcpServers.find(server => server.name === 'bb-bridge');
+        bridge = params.mcpServers?.find(server => server.name === 'bb-bridge');
         result = { sessionId: randomUUID(), models: { currentModelId: fallbackModel,
           availableModels: [{ modelId: fallbackModel, name: 'Synthetic Fable 5.2' },
             { modelId: chosenModel, name: 'Synthetic alternate' }] } };
@@ -115,7 +128,34 @@ async function agent() {
             return { emailId: row.emailId, kind: rule.action, ruleId: rule.id };
           }) });
         } else if (assignment) {
-          const { emailIds, refreshId, recheckKey, newMail, ownerReply } = JSON.parse(assignment[1]);
+          const { emailIds, refreshId, recheckKey, newMail, ownerReply, discovery } = JSON.parse(assignment[1]);
+          if (process.argv.includes('--topics')) {
+            await waitForFile(argument('--prepare'));
+            const independent = discovery?.assigned?.title === renewalTitle;
+            const topic = { title: independent ? renewalTitle : subject,
+              question: independent ? renewalQuestion : topicsQuestion,
+              reason: 'Dana confirmed the room and asked separately about membership renewal.',
+              evidenceIds: ['Mvenue', 'Mprevious'],
+              screening: { handling: 'Review the room confirmation.', routing: 'Keep the current routing.',
+                responsible: 'The owner confirms the venue.', remaining: independent ? renewalStep : layoutStep } };
+            await json(bridge, 'inbox_review_search', { filter: { text: 'venue' } });
+            for (const emailId of [...new Set([...emailIds, 'Mvenue', 'Mprevious', ...(independent ? [] : ['Mrelay'])])])
+              await json(bridge, 'inbox_review_original', { emailId });
+            const group = await json(bridge, 'inbox_review_select_group', {
+              conversationIds: independent ? [] : ['Trelay'], topic,
+              ...(!independent && { independent: [{ ...topic, title: renewalTitle, question: renewalQuestion,
+                conversationIds: ['Tvenue'], screening: { ...topic.screening, remaining: renewalStep } }] }),
+            });
+            for (const member of group.covered) for (const emailId of member.emailIds)
+              await json(bridge, 'inbox_review_original', { emailId });
+            await tool(bridge, 'todo_write', { todos: list(independent ? [renewalStep] : layoutSteps) });
+            await json(bridge, 'inbox_review_plan_ready', { brief: independent ?
+              'Dana asked whether to renew the venue membership. The reply can be drafted separately.' :
+              'Dana confirmed that the studio is free on 14 March and fits all 24 people. The coordinator sent the layout separately.',
+              ...(refreshId && { refreshId }), ...(recheckKey && { recheckKey }) });
+            write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+            continue;
+          }
           const venueMail = emailIds.includes('Mvenue');
           await waitForFile(argument('--prepare'));
           if (newMail) await waitForFile(argument('--requeued'));
@@ -150,7 +190,9 @@ async function agent() {
           });
         } else if (approved) {
           const plan = JSON.parse(approved[1]);
-          if (prompt.includes('revised plan supersedes')) {
+          if (process.argv.includes('--topics')) {
+            await tool(bridge, 'todo_write', { todos: list(plan.steps, plan.steps.map(() => 'completed')) });
+          } else if (prompt.includes('revised plan supersedes')) {
             assert.deepEqual(plan, { steps: [], archive: true });
             await tool(bridge, 'todo_write', { todos: [] });
           } else if (plan.steps.length) {
@@ -244,6 +286,7 @@ async function renderedReview() {
   const checklist = process.env.BB_REVIEW_CHECKLIST_ROOT;
   const updateKind = process.env.BB_REVIEW_UPDATE ?? 'incoming';
   assert.ok(['incoming', 'owner', 'uncertain'].includes(updateKind));
+  const topicsOnly = process.argv.includes('--topics') || process.argv.length === 2;
   const historyOnly = process.argv.includes('--history');
   const mailboxesOnly = process.argv.includes('--mailboxes');
   const updatesOnly = process.argv.includes('--updates');
@@ -343,6 +386,7 @@ const handlers = {
   inboxZeroReviewPage: ({ mailboxId }) => {
     const eligible = mailboxId === 'empty' ? [] : rows.filter(row => !gone(row.emailId) &&
       (!${updatesOnly} || row.emailId === 'Mupdate') &&
+      (!${topicsOnly} || ['Mvenue', 'Mrelay', 'M-archive', 'M-trash'].includes(row.emailId)) &&
       (row.emailId === 'Mmodel') === (mailboxId === 'model-check'));
     return { status: 'page', state: 'fixed', total: eligible.length, rows: eligible };
   },
@@ -389,7 +433,7 @@ const handlers = {
   },
   archive: async ({ emailId, threadVersion, removeMailboxIds, identity }) => {
     const stage = { Mvenue: 'archive', Mrelay: 'archive-related', Mnews: 'archive-news' }[emailId];
-    if (!stage || emailId !== 'Mnews' && !drafted || archived.has(emailId) || identity !== hash(emailId) ||
+    if (!stage || !${topicsOnly} && emailId !== 'Mnews' && !drafted || archived.has(emailId) || identity !== hash(emailId) ||
       threadVersion !== hash(members(emailId)) || removeMailboxIds.join() !== 'screener') return 'changed';
     await effect(stage);
     archived.add(emailId);
@@ -451,7 +495,12 @@ export default bb => {
     }));
     await writeFile(join(directory, 'server.js'), `
 import { z } from 'zod';
-export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(), output: z.unknown() } }, {
+const methods = ['readReviewReferences', 'browseInventory', 'inventoryRevision', 'readCorrespondence'];
+export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [method, { input: z.unknown(), output: z.unknown() }])), {
+  inventoryRevision: () => 'b588cf30-6bbe-4da1-b20e-3785b7191a67:1',
+  browseInventory: () => ({ projects: { source: { id: 'synthetic' }, projects: [{ id: 'project-fixture', title: 'Spring workshop venue' }], complete: true },
+    areas: { source: { id: 'synthetic' }, areas: [{ id: 'area-fixture', title: 'Workshops' }], complete: true } }),
+  readCorrespondence: () => ({ active: { links: [] }, archived: { links: [] }, snoozed: { links: [] } }),
   readReviewReferences: ({ rows }) => Object.fromEntries(rows.map(row => [row.threadId, row.project ? {
     areas: [{ title: 'Workshops', href: '/plugins/gtd/areas/area_fixture' }],
     project: { title: 'Spring workshop', href: '/plugins/gtd/projects/project_fixture' },
@@ -493,7 +542,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
       args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner, '--requeued', requeued,
-        ...(updatesOnly ? ['--updates'] : []), ...(currentOnly ? ['--current'] : [])],
+        ...(updatesOnly ? ['--updates'] : []), ...(currentOnly ? ['--current'] : []), ...(topicsOnly ? ['--topics'] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
     await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
@@ -531,14 +580,19 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
 
     const deck = page.locator('.deck');
     const panel = deck.getByRole('region', { name: 'Review board' });
-    const modal = deck.getByRole('dialog');
+    const nativeChecks = currentOnly || updatesOnly || threadReturnOnly;
+    const modal = nativeChecks ? deck.locator('.topic-focus') : deck.getByRole('dialog');
     const lane = stage => panel.locator('.deck-lane').filter({ has: page.getByRole('heading', { name: new RegExp('^' + stage) }) });
     const cardButton = name => lane('Ready to review').getByRole('button', { name, exact: true });
     const openCard = async name => {
       await panel.waitFor();
       if (await modal.getByRole('heading', { name }).isVisible()) return;
-      if (await modal.isVisible()) await modal.getByRole('button', { name: /^(Review later|Close)$/ }).click();
-      await cardButton(name).click();
+      if (await modal.isVisible()) await modal.getByRole('button', { name: nativeChecks ? 'Topics' : /^(Review later|Close)$/ }).click();
+      if (nativeChecks) {
+        const row = (await board()).conversations.find(item => item.subject === name && item.lane === 'now');
+        assert.ok(row, 'The requested Plan is ready');
+        await panel.locator(`button[data-conversation="${row.conversationId}"]`).click();
+      } else await cardButton(name).click();
       await modal.getByRole('heading', { name }).waitFor();
     };
     async function addMailbox(id) {
@@ -585,6 +639,97 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
     };
     const configuration = base + '/settings/plugins/inbox-zero';
     const reviewPage = base + '/plugins/inbox-zero/inbox-zero';
+    if (topicsOnly) {
+      const modelInput = join(root, 'topic-model.json');
+      await waitFor(() => cli('provider', 'models', 'acp-inbox-review', '--json')
+        .then(catalog => catalog.includes(JSON.stringify(chosenModel)), () => false), 'The synthetic review model is not available');
+      await writeFile(modelInput, JSON.stringify({ providerId: 'acp-inbox-review', model: chosenModel, reasoningLevel: 'medium' }));
+      await cli('plugin', 'rpc', 'call', 'inbox-zero', 'reviewModelSave', '--input-file', modelInput, '--json');
+      await page.goto(reviewPage);
+      await page.getByText('Add a Fastmail mailbox to start reviewing email.').waitFor();
+      await screenshot('first-run');
+      await addMailbox('screener');
+      await deck.getByRole('heading', { name: 'No Plans ready' }).waitFor();
+      await screenshot('preparing');
+      await writeFile(prepare, '');
+      await waitFor(async () => (await board()).conversations.filter(row => row.status === 'ready').length === 2,
+        'The two independent venue Plans did not get ready');
+      for (const width of [1280, 390, 320]) {
+        await page.setViewportSize({ width, height: width === 320 ? 568 : width === 390 ? 844 : 920 });
+        await deck.getByRole('heading', { name: 'Topics', exact: true }).waitFor();
+        await page.screenshot({ path: join(artifacts, `topics-${width}.png`) });
+        await deck.getByRole('button', { name: /^(Review next|Continue reviewing)$/ }).press('Enter');
+        const focus = deck.locator('.topic-focus');
+        await focus.getByRole('heading', { name: topicsQuestion }).waitFor();
+        await focus.getByRole('button', { name: 'Approve plan' }).waitFor();
+        assert.ok(await deck.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+        assert.deepEqual(await focus.getByRole('list', { name: 'Emails to archive' }).getByRole('link').allTextContents(), [relatedSubject]);
+        const lastStep = focus.getByRole('button', { name: layoutSteps.at(-1) });
+        await lastStep.scrollIntoViewIfNeeded();
+        const stepBox = await lastStep.boundingBox();
+        const footerBox = await focus.locator('footer').boundingBox();
+        assert.ok(stepBox.y + stepBox.height <= footerBox.y + 1);
+        await focus.getByRole('heading', { name: topicsQuestion }).scrollIntoViewIfNeeded();
+        await page.screenshot({ path: join(artifacts, `decision-${width}.png`) });
+        await focus.getByText('Why?', { exact: true }).click();
+        if (width === 320) await page.screenshot({ path: join(artifacts, 'why-320.png') });
+        await focus.getByRole('button', { name: 'Read 2 emails' }).press('Enter');
+        await deck.getByRole('heading', { name: '2 emails', exact: true }).waitFor();
+        await page.screenshot({ path: join(artifacts, `emails-${width}.png`) });
+        await deck.getByRole('button', { name: new RegExp(relatedSubject) }).focus();
+        await page.keyboard.press('k');
+        await deck.getByRole('button', { name: new RegExp('^' + subject) }).and(page.locator(':focus')).waitFor();
+        await page.keyboard.press('j');
+        await deck.getByRole('button', { name: new RegExp(relatedSubject) }).and(page.locator(':focus')).waitFor();
+        await page.keyboard.press('Enter');
+        await deck.getByText('Venue layout.pdf').waitFor();
+        await deck.getByRole('button', { name: 'Emails', exact: true }).click();
+        await deck.getByRole('button', { name: 'Back to Plan' }).click();
+        await focus.getByRole('button', { name: 'Read 2 emails' }).and(page.locator(':focus')).waitFor();
+        await focus.getByText('Remaining work', { exact: true }).waitFor();
+        await focus.getByText('Why?', { exact: true }).click();
+        await focus.getByRole('button', { name: 'Topics', exact: true }).click();
+      }
+      await deck.getByRole('button', { name: new RegExp(renewalQuestion.replace('?', '')) }).click();
+      await deck.getByRole('button', { name: 'Later', exact: true }).click();
+      await deck.getByRole('heading', { name: topicsQuestion }).waitFor();
+      await deck.getByRole('button', { name: 'Approve plan' }).click();
+      await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tvenue')?.status === 'done',
+        'The layout Plan did not finish');
+      assert.equal((await board()).reviewProgress.approved, 1);
+      const previousEffects = (await readFile(effects, 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.ok(previousEffects.includes('archive-related'));
+      assert.ok(!previousEffects.includes('archive'));
+      const mailboxes = await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckMailboxes', '--json').then(JSON.parse);
+      const count = (mailboxes.result ?? mailboxes).mailboxes[0];
+      assert.equal(count.total - count.counts.done, 1);
+      await deck.getByText(/^Later · 1$/).click();
+      await deck.getByRole('button', { name: 'Resume Plan' }).click();
+      await deck.getByRole('heading', { name: renewalQuestion }).waitFor();
+      await deck.getByRole('list', { name: 'Emails to archive' }).getByRole('link', { name: subject }).waitFor();
+      const draftBox = await deck.locator('.topic-step-preview').getByText(renewalStep).boundingBox();
+      const archiveBox = await deck.getByRole('list', { name: 'Emails to archive' }).boundingBox();
+      assert.ok(draftBox && archiveBox && draftBox.y >= 0 && archiveBox.y + archiveBox.height < 568);
+      await page.screenshot({ path: join(artifacts, 'last-plan-320.png') });
+      await deck.getByRole('button', { name: 'Approve plan' }).click();
+      await waitFor(async () => (await board()).conversations.some(row => row.question === renewalQuestion && row.status === 'done'),
+        'The renewal Plan did not finish');
+      const applied = (await readFile(effects, 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.equal(applied.filter(stage => stage === 'archive').length, 1);
+      assert.equal(applied.filter(stage => stage === 'archive-related').length, 1);
+      await deck.getByRole('button', { name: /^Activity/ }).click();
+      await panel.getByText('Archived by Workshop digests.', { exact: true }).waitFor();
+      await page.screenshot({ path: join(artifacts, 'activity-320.png') });
+      await waitFor(async () => (await board()).observations.length > 1, 'Expected a second real Mailbox observation', 95_000);
+      await deck.getByRole('button', { name: / emails?/ }).first().click();
+      await deck.getByRole('img', { name: /Observed Mailbox email counts/ }).waitFor();
+      await page.screenshot({ path: join(artifacts, 'trend-320.png') });
+      await page.setViewportSize({ width: 1280, height: 920 });
+      await page.screenshot({ path: join(artifacts, 'trend-1280.png') });
+      assert.deepEqual(errors, []);
+      console.log('Rendered Topics, shared-email approval and automatic archive passed. Screenshots: ' + artifacts);
+      return;
+    }
     const approve = modal.getByRole('button', { name: 'Approve plan', exact: true });
     async function checkConversationUpdate() {
       // The conversation is prepared again and still needs approval.
@@ -595,9 +740,11 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
       const notice = update + '.';
       await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tupdate').notice === notice,
         'The replied conversation was not sent back to preparation');
+      await deck.getByRole('button', { name: /^Activity/ }).click();
       await panel.getByRole('status').filter({ hasText: notice }).waitFor();
       await screenshot('requeued');
       await writeFile(requeued, '');
+      await deck.getByRole('button', { name: 'Topics', exact: true }).click();
       await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tupdate').status === 'ready',
         'The replied conversation was not prepared again');
       await openCard(repliedSubject);
@@ -608,7 +755,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
         await card.getByText(refundStep, { exact: true }).waitFor();
       }
       await page.setViewportSize({ width: 390, height: 844 });
-      await modal.getByRole('button', { name: 'Review later' }).focus();
+      await modal.getByRole('button', { name: 'Later', exact: true }).focus();
       await page.keyboard.press('Tab');
       await approve.and(page.locator(':focus-visible')).waitFor();
       assert.equal(await deck.getByText('Needs you', { exact: true }).count(), 0);
@@ -626,7 +773,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
         .then(catalog => catalog.includes(JSON.stringify(chosenModel)), () => false), 'The synthetic review model is not available');
       await writeFile(modelInput, JSON.stringify({ providerId: 'acp-inbox-review', model: chosenModel, reasoningLevel: 'medium' }));
       await cli('plugin', 'rpc', 'call', 'inbox-zero', 'reviewModelSave', '--input-file', modelInput, '--json');
-      await page.goto(reviewPage, { waitUntil: 'domcontentloaded' });
+      await page.goto(reviewPage);
       if (currentOnly) {
         const notice = text => modal.locator('.deck-notice').filter({ hasText: text });
         const changed = 'This email changed. Review is updating the Plan.';
@@ -644,25 +791,26 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
 
         // A Fastmail rule labels the email while the card is open. Reading it states the change without a retry.
         await writeFile(labelled, '');
-        await modal.locator('.deck-email > summary').press('Enter');
-        // The reason shows in the email disclosure until the next board read replaces the card with its notice.
-        await modal.getByText(changed).first().waitFor();
-        assert.equal(await modal.getByRole('button', { name: 'Retry' }).count(), 0);
+        await modal.getByRole('button', { name: 'Read 2 emails' }).press('Enter');
+        await deck.getByRole('button', { name: new RegExp('^' + subject) }).click();
+        await deck.getByText(/The verified message text is unavailable/).waitFor();
+        assert.equal(await deck.getByRole('button', { name: 'Retry' }).count(), 0);
         await screenshot('current-read-changed');
+        await deck.getByRole('button', { name: 'Emails', exact: true }).click();
+        await deck.getByRole('button', { name: 'Back to Plan' }).click();
         await notice(changed).waitFor();
         assert.equal(await approve.count(), 0, 'a changed Topic offers no Approval');
-        assert.equal(await modal.getByText('Read email', { exact: true }).count(), 0);
+        assert.equal(await modal.getByRole('button', { name: /Read .* emails?/ }).count(), 0);
         await screenshot('current-preparing');
-        await modal.getByRole('button', { name: 'Close', exact: true }).click();
+        await modal.getByRole('button', { name: 'Topics', exact: true }).click();
         await writeFile(requeued, '');
         await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tvenue').status === 'ready',
           'The relabelled venue email was not prepared again');
 
         // Every email in the Topic left the Mailbox before the owner opened it again.
         await writeFile(departed, '');
-        await cardButton(subject).click();
+        await openCard(subject);
         await notice('Already moved out of Screener.').waitFor();
-        await modal.getByText('Done', { exact: true }).waitFor();
         assert.equal(await approve.count(), 0, 'a moved Topic offers no Approval');
         assert.equal(await modal.getByRole('heading', { name: 'Proposed plan' }).count(), 0);
         await modal.getByRole('button', { name: 'Open thread' }).focus();
@@ -672,7 +820,9 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
         assert.deepEqual((await readFile(effects, 'utf8').catch(() => '')).trim().split('\n')
           .filter(line => line && !line.includes('standing-')), [], 'nothing in the Topic was archived or carried out');
         await modal.getByRole('button', { name: 'Close', exact: true }).press('Enter');
-        await lane('Done').getByText('Already moved out of Screener.', { exact: true }).waitFor();
+        await deck.getByRole('button', { name: /^Activity/ }).click();
+        await lane('Outcomes').getByText('Already moved out of Screener.', { exact: true }).waitFor();
+        await deck.getByRole('button', { name: 'Topics', exact: true }).click();
 
         // Fastmail cannot be reached when the owner opens the newsletter card.
         await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tnews')?.status === 'ready',
@@ -683,7 +833,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
         assert.equal(await approve.getAttribute('aria-disabled'), 'false');
         await screenshot('current-unverified');
         await rm(offline);
-        await modal.getByRole('button', { name: 'Review later' }).click();
+        await modal.getByRole('button', { name: 'Topics', exact: true }).click();
 
         const logs = await cli('plugin', 'logs', 'inbox-zero', '-n', '80');
         assert.match(logs, /stage=prepare_open_check reason=unavailable outcome=uncertain/);
@@ -734,7 +884,7 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
         await modal.getByText(updatedStep, { exact: true }).waitFor();
 
         // Put another mailbox in the selected state before following the thread link.
-        await modal.getByRole('button', { name: 'Review later' }).click();
+        await modal.getByRole('button', { name: 'Topics', exact: true }).click();
         await openMailbox('Empty folder');
         assert.notEqual((await board()).id, session.id);
         await chat.setViewportSize({ width: 390, height: 844 });
@@ -745,11 +895,11 @@ export default bb => bb.rpc.register({ readReviewReferences: { input: z.unknown(
         await back.and(chat.locator(':focus-visible')).waitFor();
         await chat.screenshot({ path: join(artifacts, 'review-return-narrow.png') });
         await chat.keyboard.press('Enter');
-        const returned = chat.getByRole('dialog', { name: subject });
+        const returned = chat.getByRole('region', { name: subject });
         await returned.getByRole('heading', { name: subject }).and(chat.locator(':focus')).waitFor();
         await returned.getByText(updatedStep, { exact: true }).waitFor();
         assert.equal(await returned.getByRole('button', { name: 'Approve plan' }).getAttribute('aria-disabled'), 'false');
-        await chat.waitForURL(url => url.pathname.endsWith('/' + session.id));
+        await chat.waitForURL(url => url.pathname.endsWith('/' + session.id + '/' + row.conversationId));
         await chat.screenshot({ path: join(artifacts, 'review-return-card-narrow.png') });
 
         const openThread = returned.getByRole('button', { name: 'Open thread' });

@@ -101,7 +101,7 @@ Then('Review prepares the conversation again in the same thread without archivin
   assert.equal(f.email().attention, undefined);
   assert.equal(f.email().threadId, f.threadId);
   assert.deepEqual(f.writes, []);
-  await f.until(() => f.sends.some(text => text.includes('This conversation changed after the earlier approved plan')));
+  await f.until(() => f.sends.some(text => text.includes('This conversation changed. Read the earlier Approval')));
 });
 When('the venue email leaves the folder before the plan has finished', function () { this.review.control.member = false; });
 When('a new message in the same conversation arrives in the folder', function () {

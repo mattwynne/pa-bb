@@ -226,3 +226,26 @@ Then('the agent sees the venue Topic is Done', function () {
 Then('the agent is told the email changed and the Plan is being updated', function () {
   assert.equal(this.agent.error, changedNotice);
 });
+
+Given('a discovered venue Topic is Ready to review', async function () {
+  this.topic = topicFixture();
+  const f = this.topic;
+  f.world.add({ id: emails.venue, thread: venue, subject: 'Spring workshop venue', from: people.dana });
+  await f.start();
+  await f.prepare(venue, { topic: {
+    title: 'Spring workshop venue', question: 'Confirm the studio for 14 March?',
+    evidenceIds: [emails.venue], reason: 'Dana has confirmed the studio is available.',
+    screening: { handling: 'Review', routing: 'Keep the current routing', responsible: 'Owner', remaining: 'Confirm the studio.' },
+  } });
+  this.approval = f.decision(venue);
+});
+
+Then('the Plan keeps its exact archive scope and waits for a verified read', async function () {
+  const f = this.topic;
+  const row = f.row(venue);
+  assert.ok(row.planId);
+  assert.deepEqual(row.archiveScope.map(message => message.id), [emails.venue]);
+  assert.equal(approvalFor(row), undefined);
+  await assert.rejects(f.deck.approve(this.approval), /plan changed/);
+  assert.deepEqual(f.world.writes, []);
+});

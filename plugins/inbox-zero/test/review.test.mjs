@@ -347,7 +347,7 @@ test('a reply from someone else prepares the conversation again in the same thre
   assert.equal(f.email().result, undefined);
   assert.equal(f.email().threadId, f.threadId);
   assert.deepEqual(f.writes, []);
-  await f.until(() => f.sends.some(text => text.includes('This conversation changed after the earlier approved plan')));
+  await f.until(() => f.sends.some(text => text.includes('This conversation changed. Read the earlier Approval')));
   const prompt = f.sends.findLast(text => text.includes('Review assignment (data)'));
   assert.match(prompt, /"emailIds":\["Mvenue","Mreply"\]/);
   assert.match(prompt, /"newMail":true/);

@@ -1,6 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { z } from 'zod';
-import { DeckError, decisionDeck, deckVersion, pipelineSummary, type DeckPorts, type DeckState } from './deck.ts';
+import { DeckError, decisionDeck, deckVersion, coverageOf, pipelineSummary, type DeckPorts, type DeckState } from './deck.ts';
 import type { mailbox } from './deck-contract.ts';
 import { triageTransaction } from './triage-decisions.ts';
 
@@ -33,11 +33,42 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
   const adding = new Map<string, Promise<ReturnType<Deck['view']>>>();
   let disposed = false;
 
-  const fromRow = (row: unknown): DeckState => row ? JSON.parse((row as { body: string }).body) : { revision: 0, session: null };
+  type StoredRow = Session['conversations'][number] & { topicStatus?: Session['conversations'][number]['status'] };
+  type StoredSession = Session & { topicPipeline?: true; conversations: StoredRow[] };
+  const fromRow = (row: unknown): DeckState => {
+    if (!row) return { revision: 0, session: null };
+    const state = JSON.parse((row as { body: string }).body) as { revision: number; session: StoredSession | null };
+    const session = state.session;
+    if (session?.topicPipeline) {
+      session.permanent = true;
+      delete session.topicPipeline;
+    }
+    for (const item of session?.conversations ?? []) {
+      if (item.topicStatus && item.status === 'blocked') item.status = item.topicStatus;
+      delete item.topicStatus;
+    }
+    return state;
+  };
+  const stored = (state: DeckState, session: Session) => {
+    if (!session.topics && !session.conversations.some(item => item.later || item.approved?.archiveIds)) return state;
+    // An earlier build cannot execute a scoped Approval or release a Plan put
+    // aside for Later. Leave the saved state and receipts readable by that build
+    // while pausing discovery and hiding its old Approve controls for these rows.
+    const body: StoredSession = { ...session, conversations: session.conversations.map(item => {
+      const owned = item.planId || item.later || item.approved?.archiveIds;
+      return owned && ['ready', 'applying', 'preparing'].includes(item.status) ?
+        { ...item, status: 'blocked', topicStatus: item.status } : item;
+    }) };
+    if (body.permanent) {
+      delete body.permanent;
+      body.topicPipeline = true;
+    }
+    return { ...state, session: body };
+  };
   const selected = () => (selection.get() as { id: string } | undefined)?.id ?? null;
   const putState = (state: DeckState) => {
     const session = state.session!;
-    put.run(session.id, session.mailbox.accountId, session.mailbox.mailboxId, JSON.stringify(state));
+    put.run(session.id, session.mailbox.accountId, session.mailbox.mailboxId, JSON.stringify(stored(state, session)));
   };
 
   // Import the former singleton once. A one-off review grants no permission to
@@ -59,6 +90,40 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
     }
   });
 
+  const activeClaims = (session: Session) => session.conversations.filter(row =>
+    !row.coveredBy && !['done', 'moved'].includes(row.status));
+  const coveredIds = (row: Session['conversations'][number]) => coverageOf(row).flatMap(member => member.emailIds);
+  const accountPeers = (session: Session) => all.all().flatMap(row => {
+    const peer = fromRow(row).session;
+    return peer && peer.id !== session.id && peer.mailbox.accountId === session.mailbox.accountId ? [peer] : [];
+  });
+  const otherPlans = (session: Session, emailId: string) => accountPeers(session).flatMap(peer =>
+    activeClaims(peer).filter(row => coveredIds(row).includes(emailId)).map(row => row.conversationId));
+
+  const dispatchIds = (row: Session['conversations'][number]) => row.archivePending ?
+    [row.archivePending.source.emailId] : row.archiveStarted && !row.approved?.archiveIds ? coveredIds(row) : [];
+
+  // Called inside the same SQLite write transaction as the dispatch checkpoint.
+  // Recheck across all Mailboxes so an independent runtime cannot save overlapping
+  // new work after the archive was reserved, or reserve it behind such work.
+  function guardArchive(before: Session | null, after: Session) {
+    const peers = accountPeers(after);
+    if (!peers.length) return;
+    const old = new Map(before?.conversations.map(row => [row.conversationId, row]));
+    const active = activeClaims(after);
+    for (const row of active) {
+      const previous = old.get(row.conversationId);
+      const pending = dispatchIds(row).filter(id => !previous || !dispatchIds(previous).includes(id));
+      if (pending.length && peers.some(peer => activeClaims(peer).some(other => coveredIds(other).some(id => pending.includes(id)))))
+        throw new DeckError('Another Mailbox still needs this email.');
+      const previousIds = previous && !previous.coveredBy && !['done', 'moved'].includes(previous.status) ? coveredIds(previous) : [];
+      const added = coveredIds(row).filter(id => !previousIds.includes(id));
+      if (added.length && peers.some(peer => activeClaims(peer).some(other =>
+        dispatchIds(other).some(id => added.includes(id)))))
+        throw new DeckError('Fastmail is settling an earlier archive for this email.');
+    }
+  }
+
   function make(initialId?: string) {
     let id = initialId;
     return decisionDeck({
@@ -66,13 +131,16 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
       save(state) {
         const session = state.session!;
         triageTransaction(db, () => {
-          events.record(fromRow(id ? read.get(id) : undefined).session, session);
+          const previous = fromRow(id ? read.get(id) : undefined);
+          if (id && previous.revision !== state.revision - 1) throw new DeckError('The Mailbox changed. Read it again.');
+          guardArchive(previous.session, session);
+          events.record(previous.session, session);
           putState(state);
           if (!id) saveSelection.run(session.id);
         });
         id = session.id;
       },
-    }, ports, { managed: true, discoveryInterval });
+    }, ports, { managed: true, discoveryInterval, otherPlans });
   }
   function get(id: string) {
     const deck = decks.get(id);

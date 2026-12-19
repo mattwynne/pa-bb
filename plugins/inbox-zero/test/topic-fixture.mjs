@@ -181,7 +181,7 @@ export function topicFixture(world = mailWorld()) {
     return item?.status === 'preparing' && item.prep === 'sent' && threads.get(threadOf(conversationId))?.busy;
   };
   /** The conversation's agent searches, chooses the group, reads every covered message and marks its plan ready. */
-  async function prepare(conversationId, { steps = defaultSteps, join = [] } = {}) {
+  async function prepare(conversationId, { steps = defaultSteps, join = [], topic } = {}) {
     await until(() => asked(conversationId), `a preparation request for ${conversationId}`);
     const sessionId = view().id;
     const threadId = threadOf(conversationId);
@@ -190,7 +190,9 @@ export function topicFixture(world = mailWorld()) {
       const first = [...world.emails.values()].find(email => email.threadId === other);
       await deck.reviewOriginal(threadId, sessionId, conversationId, first.id);
     }
-    const { covered } = await deck.selectGroup(threadId, sessionId, conversationId, join);
+    if (topic) for (const emailId of topic.evidenceIds) await deck.reviewOriginal(threadId, sessionId, conversationId, emailId);
+    const { covered } = await deck.selectGroup(threadId, sessionId, conversationId,
+      topic ? { conversationIds: join, topic } : join);
     for (const { emailIds } of covered) for (const id of emailIds) await deck.reviewOriginal(threadId, sessionId, conversationId, id);
     threads.get(threadId).todos = steps.map(content => ({ content, status: 'pending' }));
     await deck.ready(threadId, sessionId, conversationId, planReady.parse({ brief: 'Dana asked to confirm 14 March for the spring workshop.' }));
