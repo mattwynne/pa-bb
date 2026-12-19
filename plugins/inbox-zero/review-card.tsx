@@ -31,7 +31,7 @@ export function planPreview(row: Row) {
 function ReceivedDate({ value, full = false }: { value: string; full?: boolean }) {
   const at = Date.parse(value);
   return <time dateTime={value}>{shortVancouverDate(at, full)}
-    {full && <> · {shortVancouverTime(at)} Vancouver time</>}</time>;
+    {full && <> · {shortVancouverTime(at)}</>}</time>;
 }
 export function RowMetadata({ row }: { row: Row }) {
   const { sender, receivedAt } = { sender: row.mail?.sender ?? row.skim?.sender,
@@ -87,13 +87,14 @@ function StepEditor({ draft, busy, stale = false, invalid, change, finish }: {
   </div>;
 }
 
-export function FocusedPlan({ row, busy, checking = false, resume, error, close, approve, revise, refresh, open, context, progress, later, mailFlow, emails, remember, related, folder, trend, topicUrl }: {
-  context?: (position: ReviewPosition, update: (whyOpen: boolean) => void) => React.ReactNode; progress?: React.ReactNode; folder?: string;
-  topicUrl?: string;
+export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, error, close, approve, revise, refresh, open, context, progress, later, mailFlow, emails, remember, related, folder, trend, holding, retry, next, topicUrl }: {
+  context?: (part: 'project' | 'why', position: ReviewPosition, update: (whyOpen: boolean) => void) => React.ReactNode; progress?: React.ReactNode; folder?: string;
+  topicUrl?: string; holding: (ids: string[]) => string;
+  retry: () => void; next?: () => void;
   trend?: (open: () => void) => React.ReactNode;
   later?: () => void; related?: React.ReactNode; remember?: (position: ReviewPosition) => void;
   emails?: (position: ReviewPosition) => void; mailFlow?: (position: ReviewPosition) => void;
-  row: Row; busy: boolean; checking?: boolean; resume?: ReviewPosition; error: string;
+  row: Row; busy: boolean; checking?: boolean; checkFailed?: boolean; resume?: ReviewPosition; error: string;
   close: () => void; approve: (fingerprint: string, archive: boolean) => void; refresh: () => void;
   revise: (fingerprint: string, change: PlanChange) => Promise<boolean>;
   open: (position: ReviewPosition) => void;
@@ -124,7 +125,7 @@ export function FocusedPlan({ row, busy, checking = false, resume, error, close,
     }
   }, []);
   const { card } = row;
-  const approval = approvalFor(row);
+  const approval = checkFailed ? undefined : approvalFor(row);
   const notices = reviewNotices(row);
   const plan = card?.plan.state === 'available' ? card.plan : undefined;
   const stale = Boolean(draft && plan?.fingerprints.archive !== draft.fingerprint);
@@ -175,41 +176,89 @@ export function FocusedPlan({ row, busy, checking = false, resume, error, close,
     (resume?.focusThread ? threadButton.current ?? title.current : resume?.focusEmail ? emailButton.current ?? title.current : title.current)?.focus({ preventScroll: true });
     restoreScroll();
   }, [resume, restoreScroll]);
+  const options = useRef<HTMLDetailsElement>(null);
+  useLayoutEffect(() => {
+    const dismiss = (event: Event) => {
+      const menu = options.current;
+      if (!menu?.open) return;
+      if (event instanceof KeyboardEvent) {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+      } else if (menu.contains(event.target as Node)) return;
+      menu.open = false;
+      menu.querySelector('summary')?.focus({ preventScroll: true });
+    };
+    document.addEventListener('pointerdown', dismiss, true);
+    document.addEventListener('keydown', dismiss, true);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss, true);
+      document.removeEventListener('keydown', dismiss, true);
+    };
+  }, []);
+  const [overflow, setOverflow] = useState(false);
+  const [atSteps, setAtSteps] = useState(false);
+  useLayoutEffect(() => {
+    const pane = scroller.current;
+    const panel = checklist.current;
+    if (!pane || !panel) return;
+    const measure = () => {
+      const top = panel.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+      setOverflow(top + pane.scrollTop + panel.offsetHeight - (pane.querySelector<HTMLElement>('.topic-plan-jump')?.offsetHeight ?? 0) > pane.clientHeight + 1);
+      const actions = panel.querySelector('footer')?.getBoundingClientRect();
+      setAtSteps(top <= 48 || Boolean(pane.scrollTop > 0 && actions && actions.bottom <= pane.getBoundingClientRect().bottom + 1));
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(pane);
+    observer.observe(panel);
+    observer.observe(pane.firstElementChild!);
+    pane.addEventListener('scroll', measure);
+    measure();
+    return () => { observer.disconnect(); pane.removeEventListener('scroll', measure); };
+  }, [Boolean(plan)]);
+  const contextPart = (part: 'project' | 'why') => context?.(part, position.current, whyOpen => {
+    position.current.whyOpen = whyOpen;
+    remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
+  });
+  const topic = row.topics?.[0]?.title;
+  const scope = row.archiveScope ?? [];
+  const unverified = checkFailed || row.freshness === 'unverified';
   return <section className="topic-focus" aria-labelledby={titleId}>
-    <div className="topic-bar topic-focus-nav">
-      <button type="button" onClick={close} disabled={busy || Boolean(draft)}><Icon name="ChevronLeft" aria-hidden="true" /> Topics</button>
-      <span className="deck-muted"><bdi>{folder}</bdi></span>
-    </div>
     <div ref={scroller} className="topic-plan-scroll" onScroll={() => {
       if (pendingScroll.current === undefined) remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
     }} onPointerDown={() => { pendingScroll.current = undefined; }}
       onKeyDown={() => { pendingScroll.current = undefined; }}>
-      {trend?.(() => mailFlow?.({ ...position.current, draft, scrollTop: scroller.current?.scrollTop ?? 0 }))}
-      <header className="topic-plan-head">
-        <div className="topic-plan-title">
-          <p className="deck-muted topic-kicker">{topicUrl && row.topics?.[0] ?
-            <UrlLink href={topicUrl}>{row.topics[0].title}</UrlLink> : row.topics?.[0]?.title ?? subjectOf(row)}</p>
+      <div className="topic-plan-content">
+        <div className="topic-bar topic-focus-nav">
+          <button type="button" onClick={close} disabled={busy || Boolean(draft)}><Icon name="ChevronLeft" aria-hidden="true" /> Topics</button>
+          <bdi>{topicUrl ? <UrlLink href={topicUrl}>{topic}</UrlLink> : topic ?? folder}</bdi>
+          {row.threadId && <button ref={threadButton} type="button" aria-label="Open thread" aria-disabled={busy}
+            onPointerDown={event => { if (draft) event.preventDefault(); }} onClick={() => {
+            if (!busy) open({ ...position.current, draft, scrollTop: scroller.current?.scrollTop ?? 0 });
+          }}><Icon name="MessageSquare" aria-hidden="true" /> Thread</button>}
+        </div>
+        {trend?.(() => mailFlow?.({ ...position.current, draft, scrollTop: scroller.current?.scrollTop ?? 0 }))}
+        {card && <div className="topic-bar topic-source-nav">
+          {contextPart('project')}
+          <button ref={emailButton} className="deck-secondary" type="button" disabled={busy}
+            onPointerDown={event => { if (draft) event.preventDefault(); }}
+            onClick={() => emails?.({ ...position.current, focusEmail: true, scrollTop: scroller.current?.scrollTop ?? 0 })}>
+            <Icon name="Mail" aria-hidden="true" /> Read {row.emailCount} {row.emailCount === 1 ? 'email' : 'emails'}
+          </button>
+        </div>}
+        <header className="topic-plan-title">
           <h2 id={titleId} ref={title} tabIndex={-1}><bdi>{row.question ?? subjectOf(row)}</bdi></h2>
           <RowMetadata row={row} />
-        </div>
-      </header>
-      <div className="topic-plan-content">
+        </header>
         {notices.map((notice, index) => <p key={index} className="deck-notice" role="status">{notice}</p>)}
         {checking && <p className="deck-muted" role="status">Checking for changes in Fastmail…</p>}
+        {unverified && !checking && <div className="topic-bar">
+          <span role="status">{checkFailed && 'Could not verify this plan. '}Check the messages and mailbox again before approving.</span>
+          <button type="button" className="deck-secondary" disabled={busy} onClick={() => { title.current?.focus(); retry(); }}>Check again</button>
+        </div>}
         {row.refresh?.status === 'failed' && <p className="deck-error" role="alert">{row.refresh.message}</p>}
         {error && <p className="deck-error" role="alert">{error}</p>}
         {card && <>
-          <div className="topic-bar topic-source-nav">
-            {context?.(position.current, whyOpen => {
-              position.current.whyOpen = whyOpen;
-              remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
-            })}
-            <button ref={emailButton} className="deck-secondary" type="button" disabled={busy}
-              onPointerDown={event => { if (draft) event.preventDefault(); }}
-              onClick={() => emails?.({ ...position.current, focusEmail: true, scrollTop: scroller.current?.scrollTop ?? 0 })}>
-              <Icon name="Mail" aria-hidden="true" /> Read {row.emailCount} {row.emailCount === 1 ? 'email' : 'emails'}
-            </button>
-          </div>
           {row.earlier && row.earlier.length > 0 && <details className="topic-earlier" open={resume?.earlierOpen} onToggle={event => {
             position.current.earlierOpen = event.currentTarget.open;
             remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
@@ -229,10 +278,25 @@ export function FocusedPlan({ row, busy, checking = false, resume, error, close,
             <p>Earlier scope · {row.previousApproval.covered.reduce((total, item) => total + item.emailIds.length, 0)} emails</p>
           </details>}
           {Boolean(row.completedWork?.length) && <details><summary>Completed work</summary><PlanSteps steps={row.completedWork!} /></details>}
+          {contextPart('why')}
           {related}
-          {plan ? <section className="deck-checklist" ref={checklist} aria-label="Proposed plan">
+          {plan && overflow && <button type="button" className="topic-plan-jump" onClick={() => {
+            const target = atSteps ? title.current : checklist.current;
+            target?.scrollIntoView({ block: 'start' });
+            (atSteps ? title.current : checklist.current?.querySelector<HTMLElement>('[data-focus=step]') ?? target)?.focus({ preventScroll: true });
+          }}>{atSteps ? 'Back to question' : 'View Checklist'}</button>}
+          {plan ? <section className="deck-checklist" tabIndex={-1} ref={checklist} aria-label="Proposed plan">
             <div className="deck-checklist-head">
               <h3>Proposed plan</h3>
+              <details ref={options} className="topic-tools">
+                <summary aria-label="Plan options"><Icon name="MoreHorizontal" aria-hidden="true" /></summary>
+                <button type="button" disabled={busy || refreshing || Boolean(draft)}
+                  onClick={event => { event.currentTarget.closest('details')!.open = false;
+                    options.current?.querySelector('summary')?.focus();
+                    refresh(); }}>
+                  <Icon name="RefreshCw" aria-hidden="true" /> Refresh context
+                </button>
+              </details>
               {canEdit && plan.undoIndex !== undefined && <button type="button" className="deck-plan-undo" data-focus="undo"
                 aria-disabled={busy || Boolean(draft)} onClick={() => void changeSteps({ action: 'undo' },
                   `[data-step="${plan.undoIndex}"] [data-focus="step"]`, 'Step restored.')}>Undo remove</button>}
@@ -255,6 +319,36 @@ export function FocusedPlan({ row, busy, checking = false, resume, error, close,
                 </> : <><StepMarker status={status} /><span>{content}</span></>}
               </li>)}
             </ol>
+            {!unverified && !row.refresh && <>
+              {Boolean(scope.length) && <div className="topic-archive">
+                <strong><Icon name="Archive" aria-hidden="true" /> Archive from {folder ?? 'this mailbox'}</strong>
+                <ul aria-label="Emails to archive">{scope.map(mail =>
+                  <li key={mail.id}><UrlLink href={mail.url} target="_blank" rel="noreferrer">{mail.subject || '(No subject)'}</UrlLink>
+                    <span className="deck-muted"> · <ReceivedDate value={mail.receivedAt} full /></span></li>)}</ul>
+              </div>}
+              {row.held?.map(mail => {
+                const original = row.originals?.flatMap(group => group.messages).find(message => message.id === mail.emailId);
+                return <div className="topic-archive" key={mail.emailId}>
+                  <strong><Icon name="Mail" aria-hidden="true" /> Stays in {folder} for {holding(mail.plans)}</strong>
+                  {original && <p><UrlLink href={original.url} target="_blank" rel="noreferrer">{original.subject || '(No subject)'}</UrlLink>
+                    <span className="deck-muted"> · <ReceivedDate value={original.receivedAt} full /></span></p>}
+                </div>;
+              })}
+              {(scope.length > 0 || Boolean(row.held?.length)) && <small className="deck-muted">Times shown in Vancouver time</small>}
+            </>}
+            {refreshing && <p role="status">Refreshing context…</p>}
+            <footer className="topic-plan-actions deck-controls">
+              {progress}
+              <div className="deck-controls deck-decision-actions">
+                <button type="button" aria-disabled={busy || Boolean(draft)} onClick={() => {
+                  if (!busy && !draft) (later ?? close)();
+                }}>{later ? 'Later' : 'Close'}</button>
+                {approval && <button type="button" className="deck-primary" aria-disabled={busy || checking || Boolean(draft)}
+                  onClick={() => { if (!busy && !checking && !draft) approve(approval.fingerprint, approval.archive); }}>
+                  {approval.archive ? 'Approve & archive ' + scope.length : 'Approve plan'}
+                </button>}
+              </div>
+            </footer>
           </section> :
             <p className="deck-error" role="status">Plan unavailable. Check Checklist in the BB conversation.</p>}
         </>}
@@ -265,36 +359,13 @@ export function FocusedPlan({ row, busy, checking = false, resume, error, close,
           <button type="button" className="deck-secondary" onClick={() => void finishEdit(false, true)}>Discard edit</button>
         </div>}
         <span className="deck-sr-only" role="status">{stepStatus}</span>
+
+        {!plan && <div className="topic-bar">
+          {card && <button type="button" className="deck-secondary" disabled={busy || refreshing} onClick={refresh}>Refresh context</button>}
+          {card && later && <button type="button" disabled={busy || Boolean(draft)} onClick={later}>Later</button>}
+          {!card && next && <button type="button" className="deck-secondary" disabled={busy} onClick={next}>Next topic</button>}
+        </div>}
       </div>
     </div>
-    <footer className="topic-plan-actions deck-controls">
-      <div className="topic-archive">
-        {plan && plan.todos.length === 1 && <p className="topic-step-preview">{plan.todos[0].content}</p>}
-        {plan && plan.todos.length > 1 && <button type="button" className="topic-plan-jump" onClick={() => {
-          checklist.current?.scrollIntoView({ block: 'start' });
-          checklist.current?.querySelector<HTMLElement>('[data-focus=step]')?.focus({ preventScroll: true });
-        }}>{plan.todos.length} proposed steps · View Checklist</button>}
-        {Boolean(row.archiveScope?.length) && <div>
-          <strong>Archive from {folder ?? 'this Mailbox'}</strong>
-          <ul aria-label="Emails to archive">{row.archiveScope?.map(mail =>
-            <li key={mail.id}><UrlLink href={mail.url} target="_blank" rel="noreferrer">{mail.subject || '(No subject)'}</UrlLink>
-              <span className="deck-muted"> · <ReceivedDate value={mail.receivedAt} full /></span></li>)}</ul>
-        </div>}
-
-      </div>
-      {progress}
-      {row.threadId && <button ref={threadButton} type="button" aria-disabled={busy}
-        onPointerDown={event => { if (draft) event.preventDefault(); }} onClick={() => {
-        if (!busy) open({ ...position.current, draft, scrollTop: scroller.current?.scrollTop ?? 0 });
-      }}>Open thread</button>}
-      {card && <button type="button" aria-disabled={busy || refreshing || Boolean(draft)}
-        onClick={() => { if (!busy && !refreshing && !draft) refresh(); }}>{refreshing ? 'Refreshing context…' : 'Refresh context'}</button>}
-      <div className="deck-controls deck-decision-actions">
-        <button type="button" aria-disabled={busy || Boolean(draft)} onClick={() => { if (!busy && !draft) (later && card ? later : close)(); }}>{card && later ? 'Later' : 'Close'}</button>
-        {/* A Topic that changed, moved or is being prepared again offers no Approval until its new plan is ready. */}
-        {card && <button type="button" className="deck-primary" aria-disabled={busy || Boolean(draft) || !approval}
-          onClick={() => { if (!busy && !draft && approval) approve(approval.fingerprint, approval.archive); }}>Approve plan</button>}
-      </div>
-    </footer>
   </section>;
 }

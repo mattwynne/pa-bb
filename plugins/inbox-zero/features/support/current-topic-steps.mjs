@@ -169,7 +169,7 @@ Then('the venue Topic is prepared again', async function () {
   const row = f.row(venue);
   assert.equal(row.status, 'preparing');
   assert.equal(row.lane, 'preparing');
-  assert.match(row.notice, /^(This email changed\. Review is updating the Plan\.|New email from Dana Example\.|New email arrived\. Review is updating the plan\.)$/);
+  assert.match(row.notice, /^(This email changed\. BB is updating the plan\.|New email from Dana Example\.|New email arrived\. Review is updating the plan\.)$/);
   assert.equal(approvalFor(row), undefined);
   await f.until(() => venuePrompts(f).length > this.promptsBefore, 'a new preparation request in the same thread');
   assert.equal(f.row(venue).threadId, f.threadOf(venue));

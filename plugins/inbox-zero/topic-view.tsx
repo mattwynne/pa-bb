@@ -2,8 +2,8 @@ import React, { useId, useState } from 'react';
 import { experimental_Icon as Icon, UrlLink } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { deckRpc } from './deck-contract.ts';
-import { type Row } from './review-state.ts';
-import { shortVancouverTime, vancouverDate } from './vancouver.ts';
+import { readFailure, reviewNotices, type Row } from './review-state.ts';
+import { shortVancouverDate, shortVancouverTime, vancouverDate, vancouverTime } from './vancouver.ts';
 
 type Session = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>;
 type Topic = NonNullable<Row['topics']>[number];
@@ -14,11 +14,8 @@ function associationUrl(association: Association) {
   const record = btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
   return `/plugins/gtd/${association.kind === 'project' ? 'projects' : 'areas'}/${record}`;
 }
-const associationStatus = (topic?: Topic) => topic?.associationState === 'removed' ? 'Association removed' :
-  topic?.associationState === 'uncaptured' ? 'Uncaptured Topic' : 'GTD match unresolved';
-const mailDate = (time: string) => new Intl.DateTimeFormat('en-CA', { month: 'short', day: 'numeric',
-  timeZone: 'UTC' }).format(new Date(vancouverDate(Date.parse(time)) + 'T12:00:00Z'));
-
+export const associationStatus = (topic?: Topic) => topic?.associationState === 'removed' ? 'Association removed' :
+  topic?.associationState === 'uncaptured' ? 'Uncaptured Topic' : 'Project or Area unconfirmed';
 export function MailboxTrend({ observations, open }: { observations: Session['observations']; open: () => void }) {
   const id = useId();
   const last = observations?.at(-1);
@@ -30,98 +27,133 @@ export function MailboxTrend({ observations, open }: { observations: Session['ob
   });
   const highest = Math.max(1, ...today?.map(sample => sample.total) ?? []);
   const width = Math.max(1, (last?.at ?? 0) - (first?.at ?? 0));
-  const line = today?.map((sample, index) => {
-    const continuous = index > 0 && sample.at - today[index - 1].at < 15 * 60_000;
-    return (continuous ? 'L' : 'M') + (100 * (sample.at - first!.at) / width) + ',' + (27 - 24 * sample.total / highest);
-  }).join(' ');
-  const points = today?.map(sample => ({ x: 100 * (sample.at - first!.at) / width, y: 27 - 24 * sample.total / highest }));
+  const segments: { x: number; y: number }[][] = [];
+  today?.forEach((sample, index) => {
+    if (!index || sample.at - today[index - 1].at >= 15 * 60_000) segments.push([]);
+    segments.at(-1)!.push({ x: 100 * (sample.at - first!.at) / width, y: 27 - 24 * sample.total / highest });
+  });
+  const series = segments.map((points, index) => {
+    const line = points.map(({ x, y }, i) => (i ? 'L' : 'M') + x + ',' + y).join(' ');
+    const end = points.at(-1)!;
+    return <g key={index}>
+      {expanded && <path d={line + ' V30 H' + points[0].x + ' Z'} fill="currentColor" opacity=".08" />}
+      <path d={line} fill="none" stroke="currentColor" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+      {(points.length === 1 || index === segments.length - 1) &&
+        <circle cx={end.x} cy={end.y} r={expanded ? .85 : 2} fill="currentColor" />}
+    </g>;
+  });
   return <div className="topic-trend">
-    <div className="topic-bar">
-      <button type="button" className="topic-flow-toggle" aria-controls={id} aria-expanded={expanded} onClick={() => {
-        setExpanded(!expanded);
-        try { sessionStorage.setItem('inbox-zero:trend', expanded ? 'closed' : 'open'); } catch { /* Storage can be disabled. */ }
-      }}>
-        <Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} aria-hidden="true" />
-        <Icon name="Activity" aria-hidden="true" />
-        {last ? <><strong>{last.total}</strong> {last.total === 1 ? 'email' : 'emails'}
-          {change !== undefined && <span className="deck-muted"> · {change > 0 ? '+' : ''}{change} since {shortVancouverTime(first!.at)}</span>}</>
-          : <span className="deck-muted">Mailbox count pending</span>}
-      </button>
-      {last && <small className="deck-muted topic-observed">Observed {mailDate(new Date(last.at).toISOString())} · {shortVancouverTime(last.at)} Vancouver time</small>}
+    <button type="button" className="topic-flow-toggle" aria-controls={id} aria-expanded={expanded} onClick={() => {
+      setExpanded(!expanded);
+      try { sessionStorage.setItem('inbox-zero:trend', expanded ? 'closed' : 'open'); } catch { /* Optional preference. */ }
+    }}>
+      {last ? <>
+        <span><strong>{last.total}</strong> {last.total === 1 ? 'email' : 'emails'} <small className="deck-muted">observed</small></span>
+        {change !== undefined && <span className="topic-delta" data-falling={change < 0}>
+          {change < 0 ? '↓ ' : change > 0 ? '↑ ' : ''}{Math.abs(change)} since {vancouverTime(first!.at).slice(-5)}
+        </span>}</> : <span className="deck-muted">Mailbox count pending</span>}
       {!expanded && today && today.length > 1 && <svg className="topic-trend-mini" viewBox="0 0 100 30" aria-hidden="true">
-        <path d={line} fill="none" stroke="currentColor" strokeWidth="1.4" vectorEffect="non-scaling-stroke" />
+        {series}
       </svg>}
-      <button type="button" className="deck-secondary" onPointerDown={event => event.preventDefault()} onClick={open}>Mail flow</button>
+      <Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} aria-hidden="true" />
+    </button>
+    <div id={id} hidden={!expanded} className="topic-trend-chart">
+      {today && today.length > 1 ? <svg viewBox="0 0 100 30" preserveAspectRatio="none" role="img" aria-label="Observed Mailbox email counts, with gaps where observations are missing">
+        {series}
+      </svg> : <p>More observations are needed for a trend.</p>}
+      <div className="topic-bar">
+        {last && <small className="deck-muted">Observed {shortVancouverDate(last.at)} · {first && first !== last && shortVancouverTime(first.at) + ' to '}{shortVancouverTime(last.at)} Vancouver time</small>}
+        <button type="button" className="deck-secondary" onPointerDown={event => event.preventDefault()} onClick={open}>Mail flow</button>
+      </div>
     </div>
-    {expanded && <div id={id} className="topic-trend-chart">
-      {today?.length ? <svg viewBox="0 0 100 30" preserveAspectRatio="none" role="img" aria-label="Observed Mailbox email counts, with gaps where observations are missing">
-        <path d={line} fill="none" stroke="currentColor" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
-        {points?.map((point, index) => <circle key={index} cx={point.x} cy={point.y} r=".45" fill="currentColor" />)}
-      </svg> : null}
-      <p className="deck-muted">{today && today.length > 1 ? `Observed ${shortVancouverTime(first!.at)} to ${shortVancouverTime(last!.at)} Vancouver time` :
-        'More Mailbox observations are needed for a trend.'}</p>
-    </div>}
   </div>;
 }
 
-export function TopicContext({ row, topics, load, associate, correct, whyOpen, remember }: {
-  row: Row; topics: Topic[]; whyOpen?: boolean; remember?: (open: boolean) => void;
+export function TopicContext({ part, busy, error, row, topics, load, associate, correct, whyOpen, remember }: {
+  busy: boolean; error: string; part: 'project' | 'why'; row: Row; topics: Topic[]; whyOpen?: boolean; remember?: (open: boolean) => void;
   load: () => Promise<Association[]>;
   associate: (topic: Topic, target: Association | null) => Promise<boolean>;
   correct: (membership: NonNullable<Row['topicMemberships']>[number], topicIds: string[], newTitle?: string) => Promise<boolean>;
 }) {
   const topic = row.topics?.[0];
+  const [showWhy, setShowWhy] = useState(Boolean(whyOpen));
   const [choices, setChoices] = useState<Association[]>();
   const [loading, setLoading] = useState(false);
   const [choice, setChoice] = useState('');
   const [removing, setRemoving] = useState(false);
-  const [editing, setEditing] = useState<string>();
+  const [opened, setOpened] = useState<Topic>();
+  const stale = opened && (opened.id !== topic?.id || opened.revision !== topic.revision);
+  const [editing, setEditing] = useState<NonNullable<Row['topicMemberships']>[number]>();
   const [title, setTitle] = useState('');
   const [checked, setChecked] = useState<string[]>([]);
   const association = topic?.association;
   const reference = association && associationUrl(association);
-  return <div className="topic-context">
-    {topic && <div className="topic-bar topic-association">
-      <span><Icon name="ListChecks" aria-hidden="true" />
-        {association ? <><span className="deck-muted">{association.kind === 'project' ? 'Project' : 'Area'} </span>
-          {reference ? <UrlLink href={reference}>{association.title}</UrlLink> : <strong>{association.title}</strong>}</> :
-          associationStatus(topic)}
-      </span>
-      <button type="button" disabled={loading} aria-expanded={Boolean(choices)} onClick={async () => {
-        if (choices) { setChoices(undefined); return; }
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  const trigger = React.useRef<HTMLButtonElement>(null);
+  const close = () => dialog.current?.close();
+  if (part === 'project') return <div className="topic-context">
+    <button className="topic-association" ref={trigger} type="button" disabled={!topic} aria-haspopup="dialog"
+      aria-label={'Change Project or Area · ' + (association?.title ?? associationStatus(topic))}
+      onClick={async () => {
+        if (!topic || loading) return;
+        setOpened(topic);
+        dialog.current?.showModal();
         setLoading(true);
-        try { setChoices(await load()); } finally { setLoading(false); }
-      }}>{loading ? 'Checking GTD…' : 'Change'}</button>
-      {association && <button type="button" onClick={() => setRemoving(!removing)}>Remove</button>}
-    </div>}
+        setRemoving(false);
+        try {
+          const items = await load();
+          const current = items.findIndex(item => item.kind === association?.kind && item.source === association.source && item.id === association.id);
+          setChoice(current === -1 ? '' : String(current));
+          setChoices(items);
+        } finally { setLoading(false); }
+      }}>
+      <Icon name="ListTodo" aria-hidden="true" />
+      <span>{association ? <><span className="deck-muted">{association.kind === 'project' ? 'Project' : 'Area'} </span>
+        <strong>{association.title}</strong></> : associationStatus(topic)}</span>
+      {topic && <Icon name="ChevronRight" aria-hidden="true" />}
+    </button>
     {topic?.areaContext && !association && <p className="deck-muted">Area context · {topic.areaContext}</p>}
-    {topic && removing && <div className="topic-bar">
-      <span>Remove the Association for {topic.title}?</span>
-      <button className="deck-secondary" type="button" onClick={async () => { if (await associate(topic, null)) setRemoving(false); }}>Remove Association</button>
-      <button type="button" onClick={() => setRemoving(false)}>Cancel</button>
-    </div>}
-    {topic && choices && <form className="deck-controls" onSubmit={async event => {
-      event.preventDefault();
-      if (choices[Number(choice)] && await associate(topic, choices[Number(choice)])) setChoices(undefined);
-    }}>
-      <label>Project or Area<select required value={choice} onChange={event => setChoice(event.target.value)}>
-        <option value="">Choose a Project or Area</option>
-        {choices.map((item, index) => <option key={item.kind + item.id} value={index}>
-          {item.kind === 'project' ? 'Project' : 'Area'} · {item.title}
-        </option>)}
-      </select></label>
-      <button type="submit" className="deck-secondary" disabled={!choice}>Save Association</button>
-      <button type="button" onClick={() => setChoices(undefined)}>Cancel</button>
-    </form>}
-    <details open={whyOpen} onToggle={event => remember?.(event.currentTarget.open)}>
-      <summary>Why?</summary>
+    {topic && <dialog ref={dialog} className="topic-picker" aria-label="Change Project or Area"
+      onClose={() => trigger.current?.focus({ preventScroll: true })}>
+      <h3>{topic.title}</h3>
+      {error && <p role="alert" className="deck-error">{error}</p>}
+      {association && reference && <UrlLink href={reference}>Open {association.title} in GTD</UrlLink>}
+      {stale ? <p role="alert">The topic changed. Close and reopen the picker to review the current association.</p> : removing ? <>
+        <p>Remove the association with {association?.title}?</p>
+        <button className="deck-secondary" type="button" disabled={busy} onClick={async () => { if (opened && await associate(opened, null)) close(); }}>Remove Association</button>
+      </> : loading ? <p role="status">Checking GTD…</p> : <>
+        {choices?.length ? <form onSubmit={async event => {
+          event.preventDefault();
+          if (choice && opened && await associate(opened, choices[Number(choice)])) close();
+        }}>
+          <label>Project or Area<select required value={choice} onChange={event => setChoice(event.target.value)}>
+            <option value="">Choose a Project or Area</option>
+            {choices.map((item, index) => <option key={item.kind + item.id} value={index}>
+              {item.kind === 'project' ? 'Project' : 'Area'} · {item.title}
+            </option>)}
+          </select></label>
+          <button type="submit" className="deck-secondary" disabled={!choice || busy}>Save Association</button>
+        </form> : <p role="status">No verified projects or areas available.</p>}
+        {association && <button type="button" onClick={() => setRemoving(true)}>Remove</button>}
+      </>}
+      <button type="button" onClick={close}>Cancel</button>
+    </dialog>}
+  </div>;
+  return <div className="topic-context">
+    <details open={showWhy}>
+      <summary onClick={event => {
+        // Persist before an immediate keyboard navigation can unmount this disclosure.
+        event.preventDefault();
+        setShowWhy(!showWhy);
+        remember?.(!showWhy);
+      }}>Why?</summary>
       {row.reason && <p>{row.reason}</p>}
-      {row.screening && <dl className="topic-findings">
+      {row.screening && <details><summary>Screening details</summary><dl className="topic-findings">
         <dt>Handling now</dt><dd>{row.screening.handling}</dd>
         <dt>Future routing</dt><dd>{row.screening.routing}</dd>
         <dt>Responsible</dt><dd>{row.screening.responsible}</dd>
         <dt>Remaining work</dt><dd>{row.screening.remaining}</dd>
-      </dl>}
+      </dl></details>}
       {row.evidence && row.evidence.length > 0 && <ul className="topic-originals" aria-label="Supporting evidence">
         {row.evidence.map(message => <li key={message.id}><UrlLink href={message.url} target="_blank" rel="noreferrer">{message.subject || '(No subject)'}</UrlLink></li>)}
       </ul>}
@@ -129,12 +161,14 @@ export function TopicContext({ row, topics, load, associate, correct, whyOpen, r
         <div className="topic-bar">
           <span>{row.originals?.find(original => original.conversationId === membership.conversationId)?.messages[0]?.subject || 'Conversation'}</span>
           <button type="button" className="deck-secondary" onClick={() => {
-            setEditing(membership.conversationId); setChecked(membership.topics.map(item => item.id)); setTitle('');
+            setEditing(membership); setChecked(membership.topics.map(item => item.id)); setTitle('');
           }}>Correct Topics</button>
         </div>
-        {editing === membership.conversationId && <form onSubmit={async event => {
+        {editing?.conversationId === membership.conversationId && editing.revision !== membership.revision &&
+          <p role="alert">The grouping changed. Choose Correct Topics again to review it.</p>}
+        {editing?.conversationId === membership.conversationId && editing.revision === membership.revision && <form onSubmit={async event => {
           event.preventDefault();
-          if (await correct(membership, checked, title.trim() || undefined)) setEditing(undefined);
+          if (await correct(editing, checked, title.trim() || undefined)) setEditing(undefined);
         }}>
           <fieldset><legend>Topics this Conversation concerns</legend>
             {topics.map(item => <label key={item.id}><input type="checkbox" checked={checked.includes(item.id)}
@@ -149,92 +183,138 @@ export function TopicContext({ row, topics, load, associate, correct, whyOpen, r
   </div>;
 }
 
-export function TopicEmails({ row, emailId, back, open, read }: {
-  row: Row;
+type Detail = z.output<typeof deckRpc.deckEmail.output>;
+export function TopicEmails({ row, emailId, back, open, read, folder, holding, checkFailed }: {
+  row: Row; checkFailed: boolean; folder: string; holding: (ids: string[]) => string;
   emailId?: string;
-  back: () => void;
+  back: (direct?: boolean) => void;
   open: (id: string) => void;
-  read: (id: string) => Promise<z.output<typeof deckRpc.deckEmail.output>>;
+  read: (id: string) => Promise<Detail>;
 }) {
-  const groups = row.originals ?? [];
-  const messages = groups.flatMap(group => group.messages);
-  const selected = messages.find(message => message.id === emailId);
-  const [result, setResult] = React.useState<z.output<typeof deckRpc.deckEmail.output>>();
-  const [failed, setFailed] = React.useState(false);
+  const messages = row.originals?.flatMap(group => group.messages) ?? [];
+  const index = messages.findIndex(message => message.id === emailId);
+  const selected = messages[index];
+  const [result, setResult] = React.useState<Detail>();
+  const [failure, setFailure] = React.useState<ReturnType<typeof readFailure>>();
+  const [attempt, setAttempt] = useState(0);
+  const [previews, setPreviews] = useState<Record<string, Pick<Detail, 'text' | 'sender'>>>({});
   const heading = React.useRef<HTMLHeadingElement>(null);
   const list = React.useRef<HTMLDivElement>(null);
   const saved = React.useRef<string | undefined>(undefined);
+  const unverified = checkFailed || Boolean(row.freshness);
+  const available = Boolean(row.card && row.revision && !row.refresh && !unverified);
   React.useLayoutEffect(() => {
     if (!emailId && saved.current) {
       const button = list.current?.querySelector<HTMLButtonElement>('[data-email="' + CSS.escape(saved.current) + '"]');
       (button ?? heading.current)?.focus();
       return;
     }
-    heading.current?.focus();
+    heading.current?.focus({ preventScroll: true });
+    heading.current?.closest('.deck')?.scrollTo(0, 0);
   }, [emailId]);
-  React.useEffect(() => {
-    if (!emailId || !selected) return;
-    setFailed(false);
+  const previewRevision = React.useRef(row.revision);
+  React.useLayoutEffect(() => {
     let active = true;
-    saved.current = emailId;
-    read(emailId).then(data => { if (active) { setResult(data); setFailed(false); } },
-      () => { if (active) { setResult(undefined); setFailed(true); } });
+    const reuse = available && previewRevision.current === row.revision;
+    if (!reuse) setPreviews({});
+    previewRevision.current = row.revision;
+    setResult(undefined);
+    setFailure(undefined);
+    if (!available) return;
+    if (emailId && selected) {
+      saved.current = emailId;
+      read(emailId).then(data => { if (active) setResult(data); },
+        error => { if (active) setFailure(readFailure(error)); });
+    } else if (!emailId) {
+      // Only on Read emails. Bound provider reads, keep excerpts in memory for this revision, and reverify on open.
+      void (async () => {
+        for (const { id } of messages.slice(0, 5)) {
+          if (!active) break;
+          if (reuse && previews[id]) continue;
+          try {
+            const detail = await read(id);
+            if (active && detail.id === id) setPreviews(previous => ({ ...previous,
+              [id]: { text: detail.text.slice(0, 180), sender: detail.sender } }));
+          } catch { break; }
+        }
+      })();
+    }
     return () => { active = false; };
-  }, [emailId, row.revision]);
-  const detail = result?.id === emailId ? result : undefined;
+  }, [emailId, row.revision, available, row.freshness, attempt]);
   const association = row.topics?.[0]?.association;
-  const disposition = (id: string) => row.held?.some(mail => mail.emailId === id) ? 'Held for another Plan' :
-    row.archiveScope?.some(mail => mail.id === id) ? 'In archive scope' : '';
-  const previous = selected && messages[messages.indexOf(selected) - 1];
-  const next = selected && messages[messages.indexOf(selected) + 1];
+  const disposition = (id: string) => {
+    if (!available) return '';
+    const held = row.held?.find(mail => mail.emailId === id);
+    return held ? 'Stays in ' + folder + ' for ' + holding(held.plans) :
+      row.archiveScope?.some(mail => mail.id === id) ? 'Archive from ' + folder + ' after the steps succeed' : '';
+  };
+  const topic = row.topics?.[0]?.title ?? row.subject;
+  const date = (value: string) => <time className="deck-muted" dateTime={value}>
+    {shortVancouverDate(Date.parse(value))} · {shortVancouverTime(Date.parse(value))}{emailId && ' Vancouver time'}
+  </time>;
   return <section className="topic-email-page" onKeyDown={event => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !['j', 'k'].includes(event.key)) return;
     const direction = event.key === 'j' ? 1 : -1;
     const buttons = Array.from(list.current?.querySelectorAll<HTMLButtonElement>('button[data-email]') ?? []);
     const from = buttons.findIndex(button => button === document.activeElement);
     if (selected) {
-      const next = messages[messages.indexOf(selected) + direction];
-      if (next) open(next.id);
+      const next = messages[index + direction];
+      if (available && next) open(next.id);
     } else buttons[Math.min(buttons.length - 1, Math.max(0, from + direction))]?.focus();
   }}>
     <div className="topic-bar topic-focus-nav">
-      <button type="button" onClick={back}><Icon name="ChevronLeft" aria-hidden="true" />{emailId ? 'Emails' : 'Back to Plan'}</button>
-      <span className="deck-muted">{row.topics?.[0]?.title ?? row.subject}</span>
+      <button type="button" onClick={() => back(true)} aria-label={'Back to Plan · ' + topic}>
+        <Icon name="ChevronLeft" aria-hidden="true" /> {topic || 'Back to Plan'}
+      </button>
+      {emailId && <button type="button" onClick={() => back()}>Emails</button>}
     </div>
+    {selected && available && <div className="topic-bar topic-reader-nav">
+      <span>{index + 1} of {messages.length}</span>
+      <button type="button" aria-label="Previous email" disabled={!index} onClick={() => open(messages[index - 1].id)}><Icon name="ChevronUp" aria-hidden="true" /></button>
+      <button type="button" aria-label="Next email" disabled={!messages[index + 1]} onClick={() => open(messages[index + 1].id)}><Icon name="ChevronDown" aria-hidden="true" /></button>
+    </div>}
     <div className="topic-bar topic-board-header">
       <h2 ref={heading} tabIndex={-1}>{selected ? selected.subject || '(No subject)' : `${messages.length} ${messages.length === 1 ? 'email' : 'emails'}`}</h2>
       <span className="deck-muted">{association ?
         <UrlLink href={associationUrl(association)}>{association.kind === 'project' ? 'Project' : 'Area'} · {association.title}</UrlLink> :
         associationStatus(row.topics?.[0])}</span>
     </div>
-    {emailId ? selected ? <article className="topic-original-message">
-      {detail?.sender && <p><bdi>{detail.sender}</bdi></p>}
-      <time dateTime={selected.receivedAt}>{mailDate(selected.receivedAt)} · {shortVancouverTime(Date.parse(selected.receivedAt))} Vancouver time</time>
-      {disposition(selected.id) && <p className="deck-muted">{disposition(selected.id)}</p>}
-      {detail ? <>
-        <p className="deck-email-body">{detail.text || 'Fastmail did not provide a readable body.'}</p>
-        {detail.partial && <p className="deck-muted">Fastmail provided an excerpt.</p>}
-        {detail.attachments?.map(({ name }, index) => <p key={index}>{name || 'Unnamed attachment'}</p>)}
-      </> : <p role="status">{failed ? 'The verified message text is unavailable. Return to the Plan for its current status.' : 'Reading email…'}</p>}
-      <UrlLink href={selected.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>
-      {messages.length > 1 && <div className="topic-bar">
-        <button type="button" className="deck-secondary" disabled={!previous} onClick={() => previous && open(previous.id)}>Previous email</button>
-        <button type="button" className="deck-secondary" disabled={!next} onClick={() => next && open(next.id)}>Next email</button>
-      </div>}
-    </article> : <p role="status">This email is no longer covered by the Plan.</p> :
-      <div ref={list}>{groups.map(group => <section key={group.conversationId} className="topic-conversation">
-        {groups.length > 1 && group.messages.length > 1 && <h3>{group.messages[0]?.subject || 'Conversation'}</h3>}
-        <ul className="deck-results">{group.messages.map(message => <li key={message.id}>
+    {unverified ? <div role="status">Couldn’t verify the messages in Fastmail.
+      <button className="deck-secondary" type="button" onClick={() => back(true)}>Return to plan to check again</button>
+    </div> : !available ? <p role="status">{reviewNotices(row)[0] ?? 'This email is no longer available here. Return to the plan.'}</p> :
+      emailId ? selected ? <article className="topic-original-message">
+        <div className="topic-label">
+          <strong>{result?.sender ?? selected.sender}</strong>
+          {date(selected.receivedAt)}
+          <small>{disposition(selected.id)}</small>
+        </div>
+        {result ? <>
+          <p className="deck-email-body">{result.text || 'Fastmail did not provide a readable body.'}</p>
+          {result.partial && <p className="deck-muted">Fastmail provided an excerpt.</p>}
+          {result.attachments?.map(({ name }, index) => <p key={index}>{name || 'Unnamed attachment'}</p>)}
+        </> : <div role="status">{failure?.message ?? 'Reading email…'}
+          {failure?.retry && <button type="button" className="deck-secondary" onClick={() => { heading.current?.focus(); setAttempt(value => value + 1); }}>Retry</button>}
+        </div>}
+        <UrlLink href={selected.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>
+      </article> : <p role="status">This email is no longer covered by the Plan.</p> :
+      <div ref={list}><ul className="deck-results topic-messages">{messages.map(message => {
+        const preview = previews[message.id];
+        const sender = preview?.sender ?? message.sender ?? (message.id === row.mail?.message.id ? row.mail.sender : undefined);
+        const group = row.originals?.find(group => group.messages[0]?.id === message.id);
+        return <li key={message.id}>
+          {row.originals && row.originals.length > 1 && group && row.originals.some(item => item.messages.length > 1) &&
+            <h3 className="topic-divider">Conversation · {group.messages.length} {group.messages.length === 1 ? 'email' : 'emails'}</h3>}
           <button type="button" className="topic-message-link" data-email={message.id} onClick={() => open(message.id)}>
-            <Icon name="Mail" aria-hidden="true" /><strong>{message.subject || '(No subject)'}</strong>
-            <time dateTime={message.receivedAt}>{mailDate(message.receivedAt)} · {shortVancouverTime(Date.parse(message.receivedAt))}</time>
-            <Icon name="ChevronRight" aria-hidden="true" />
+            <span className="topic-avatar" aria-hidden="true">{sender?.[0]?.toUpperCase() ?? <Icon name="Mail" />}</span>
+            <span className="topic-label">
+              <span className="topic-bar"><strong>{sender ?? 'Sender unavailable'}</strong>{date(message.receivedAt)}</span>
+              <span>{message.subject || '(No subject)'}</span>
+              {preview?.text && <span className="topic-snippet deck-muted">{preview.text}</span>}
+              <small>{disposition(message.id)}</small>
+            </span>
           </button>
-          {(message.sender ?? (message.id === row.mail?.message.id ? row.mail.sender : undefined)) &&
-            <small className="deck-muted">{message.sender ?? row.mail?.sender}</small>}
-          {disposition(message.id) && <small className="deck-muted">{disposition(message.id)}</small>}
-        </li>)}</ul>
-      </section>)}</div>}
-    {messages.length > 1 && <p className="deck-muted deck-small">Use J and K to move between emails.</p>}
+        </li>;
+      })}</ul></div>}
+    {available && messages.length > 1 && <p className="deck-muted topic-keys">Use J and K to move between emails.</p>}
   </section>;
 }

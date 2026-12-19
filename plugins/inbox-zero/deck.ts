@@ -130,7 +130,7 @@ const lookAhead = 5;
 /** Review prepares a Topic again automatically at most this many times. */
 export const requeueLimit = 3;
 const recentCheck = 60_000;
-export const changedNotice = 'This email changed. Review is updating the Plan.';
+export const changedNotice = 'This email changed. BB is updating the plan.';
 export const keepsChanging = 'This email keeps changing in Fastmail.';
 const refreshTimeout = 5 * 60_000;
 const findThreadStep = 'Open this email’s conversation and check its status, then recheck preparation.';

@@ -23,6 +23,7 @@ const subject = 'Spring workshop venue';
 const relatedSubject = 'Venue confirmation from the workshop coordinator';
 const otherSubject = 'March venue newsletter';
 const topicsQuestion = 'Record the agreed studio layout for 14 March?';
+const pair = process.argv.includes('--pair');
 const layoutSteps = [
   'Record the agreed studio layout.', 'Add the maximum occupancy to the venue notes.',
   'Record the agreed arrival time.', 'Record the step-free entrance location.',
@@ -30,7 +31,7 @@ const layoutSteps = [
   'Record the agreed seating arrangement.', 'Record how to access the workshop supplies.',
   'Record the room reset instructions.', 'Record the coordinator’s contact details.',
   'Add the layout confirmation to the workshop records.',
-];
+].slice(0, pair ? 2 : 11);
 const layoutStep = layoutSteps[0];
 const renewalStep = 'Draft a reply about venue membership renewal.';
 const renewalTitle = 'Venue membership renewal';
@@ -296,7 +297,7 @@ async function renderedReview() {
   const checklist = process.env.BB_REVIEW_CHECKLIST_ROOT;
   const updateKind = process.env.BB_REVIEW_UPDATE ?? 'incoming';
   assert.ok(['incoming', 'owner', 'uncertain'].includes(updateKind));
-  const topicsOnly = process.argv.includes('--topics') || process.argv.length === 2;
+  const topicsOnly = pair || process.argv.includes('--topics') || process.argv.length === 2;
   const historyOnly = process.argv.includes('--history');
   const mailboxesOnly = process.argv.includes('--mailboxes');
   const updatesOnly = process.argv.includes('--updates');
@@ -548,14 +549,14 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
       args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner, '--requeued', requeued,
-        ...(updatesOnly ? ['--updates'] : []), ...(currentOnly ? ['--current'] : []), ...(topicsOnly ? ['--topics'] : [])],
+        ...(updatesOnly ? ['--updates'] : []), ...(currentOnly ? ['--current'] : []), ...(topicsOnly ? ['--topics'] : []), ...(pair ? ['--pair'] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
     await cli('settings', 'general', 'onboardingCompletedAt', new Date().toISOString());
     if (useChecklist) await cli('thread-list', 'prefs', 'set', 'showRowMetadata', 'true', '--json');
     browser = await chromium.launch({ headless: true, executablePath: chrome, args: ['--no-sandbox'] });
-    const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
-    page.setDefaultTimeout(65000);
+    const page = await browser.newPage({ hasTouch: pair, viewport: { width: 1280, height: 960 } });
+    page.setDefaultTimeout(120000);
     const errors = [];
     page.on('pageerror', error => {
       errors.push(error.message);
@@ -647,48 +648,159 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await writeFile(prepare, '');
       await waitFor(async () => {
         const rows = (await board()).conversations;
+        const stopped = rows.find(row => row.status === 'blocked');
+        assert.ok(!stopped, 'Synthetic preparation blocked for ' + stopped?.conversationId + ' · ' + stopped?.detail);
         return [topicsQuestion, renewalQuestion].every(question => rows.some(row => row.question === question && row.status === 'ready'));
       }, 'The two independent venue Plans did not get ready');
-      for (const width of [1280, 390, 320]) {
-        await page.setViewportSize({ width, height: width === 320 ? 568 : width === 390 ? 844 : 920 });
-        await deck.getByRole('heading', { name: 'Topics', exact: true }).waitFor();
-        await page.screenshot({ path: join(artifacts, `topics-${width}.png`) });
-        await deck.getByRole('button', { name: /^(Review next|Continue reviewing)$/ }).press('Enter');
+      assert.equal((await board()).conversations.find(row => row.question === topicsQuestion).emailCount, 2);
+      for (const width of [390, 751, 1280, 320]) {
+        const height = width === 320 ? 568 : width === 390 ? 844 : width === 751 ? 805 : 920;
+        await page.setViewportSize({ width, height });
+        const shot = name => page.screenshot({ path: join(artifacts, `${name}-${width}.png`) });
+        const activate = locator => pair ? locator.tap() : locator.press('Enter');
+        const first = deck.locator('button[data-conversation=Tvenue]');
+        await first.waitFor();
+        await shot('topics');
+        if (width === 390) await activate(first);
+        else await activate(deck.getByRole('button', { name: /^(Review next|Continue reviewing)$/ }));
         const focus = deck.locator('.topic-focus');
-        await focus.getByRole('heading', { name: topicsQuestion }).waitFor();
-        await focus.getByRole('button', { name: 'Approve plan' }).waitFor();
+        const question = focus.getByRole('heading', { name: topicsQuestion });
+        await question.waitFor();
+
+        const primary = focus.getByRole('button', { name: 'Approve & archive 1' });
+        await primary.waitFor();
+        await focus.getByText('Checking for changes in Fastmail…').waitFor({ state: 'detached' });
+        const pane = focus.locator('.topic-plan-scroll');
+        const lastStep = focus.locator('[data-focus=step]').last();
+        const archive = focus.getByRole('list', { name: 'Emails to archive' });
+        await shot('entry');
+        assert.equal(await focus.getByText('Screening details', { exact: true }).isVisible(), false);
+        assert.equal(await pane.evaluate(node => node.scrollTop), 0);
         assert.ok(await deck.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
-        assert.deepEqual(await focus.getByRole('list', { name: 'Emails to archive' }).getByRole('link').allTextContents(), [relatedSubject]);
-        const lastStep = focus.getByRole('button', { name: layoutSteps.at(-1) });
+        assert.deepEqual(await archive.getByRole('link').allTextContents(), [relatedSubject]);
+        await focus.getByText(/Stays in Screener for Venue membership renewal/).waitFor();
+        assert.equal(await focus.locator('[data-focus=step]').count(), layoutSteps.length);
+        if (pair && width !== 320) {
+          for (const target of [question, focus.locator('.deck-advice'), focus.locator('[data-focus=step]').first(), lastStep, archive,
+            focus.locator('.topic-archive').last(), primary]) {
+            assert.ok(await target.evaluate(node => {
+              const rect = node.getBoundingClientRect();
+              const pane = node.closest('.topic-plan-scroll').getBoundingClientRect();
+              return rect.y >= pane.y && rect.bottom <= pane.bottom + 1 && rect.bottom <= innerHeight;
+            }), width + ' first frame clips ' + await target.innerText());
+          }
+          assert.equal(await focus.locator('.topic-plan-jump').count(), 0);
+        }
+        if (!pair && width === 390) await activate(focus.getByRole('button', { name: 'View Checklist' }));
         await lastStep.scrollIntoViewIfNeeded();
         const stepBox = await lastStep.boundingBox();
         const footerBox = await focus.locator('footer').boundingBox();
-        assert.ok(stepBox.y + stepBox.height <= footerBox.y + 1);
-        await focus.getByRole('heading', { name: topicsQuestion }).scrollIntoViewIfNeeded();
-        await page.screenshot({ path: join(artifacts, `decision-${width}.png`) });
-        await focus.getByText('Why?', { exact: true }).click();
-        if (width === 320) await page.screenshot({ path: join(artifacts, 'why-320.png') });
-        await focus.getByRole('button', { name: 'Read 2 emails' }).press('Enter');
+        assert.ok(stepBox.y + stepBox.height <= Math.min(height, footerBox.y) + 1);
+        await primary.scrollIntoViewIfNeeded();
+        if (width === 320) await focus.getByRole('button', { name: 'Back to question' }).waitFor();
+        await shot('decision');
+        if (pair && width === 390) {
+          const options = focus.getByLabel('Plan options');
+          await options.tap();
+          await focus.getByText('Refresh context').waitFor();
+          await page.keyboard.press('Escape');
+          await options.and(page.locator(':focus')).waitFor();
+          await options.tap();
+          await question.tap();
+          assert.equal(await focus.getByText('Refresh context').isVisible(), false);
+          await focus.getByLabel('Change Project or Area').first().tap();
+          await focus.getByRole('dialog').getByRole('combobox').waitFor();
+          await shot('change');
+          await page.keyboard.press('Escape');
+          await focus.getByRole('button', { name: 'Edit step 1' }).tap();
+          await shot('edit');
+          await page.keyboard.press('Escape');
+          await focus.getByRole('button', { name: 'Remove step 2' }).tap();
+          await focus.getByRole('button', { name: 'Undo remove' }).tap();
+          await focus.getByText(layoutSteps[1], { exact: true }).waitFor();
+        }
+        await activate(focus.getByText('Why?', { exact: true }));
+        await focus.getByText('Screening details', { exact: true }).waitFor();
+        await shot('why');
+        await activate(focus.getByRole('button', { name: 'Read 2 emails' }));
         await deck.getByRole('heading', { name: '2 emails', exact: true }).waitFor();
-        await page.screenshot({ path: join(artifacts, `emails-${width}.png`) });
-        await deck.getByRole('button', { name: new RegExp(relatedSubject) }).focus();
+        await deck.locator('.topic-snippet').last().waitFor();
+        await deck.getByText(/Synthetic venue detail 1/).waitFor();
+        await shot('emails');
+        const relay = deck.locator('button[data-email=Mrelay]');
+        await relay.focus();
         await page.keyboard.press('k');
-        await deck.getByRole('button', { name: new RegExp('^' + subject) }).and(page.locator(':focus')).waitFor();
+        await deck.locator('button[data-email=Mvenue]:focus').waitFor();
         await page.keyboard.press('j');
-        await deck.getByRole('button', { name: new RegExp(relatedSubject) }).and(page.locator(':focus')).waitFor();
-        await page.keyboard.press('Enter');
+        await relay.and(page.locator(':focus')).waitFor();
+        await activate(relay);
         await deck.getByText('Venue layout.pdf').waitFor();
-        await deck.getByRole('button', { name: 'Emails', exact: true }).click();
-        await deck.getByRole('button', { name: 'Back to Plan' }).click();
+        await shot('read');
+        await page.keyboard.press('k');
+        await deck.getByText('Can you confirm 14 March?', { exact: true }).waitFor();
+        await page.keyboard.press('j');
+        await deck.getByText('Venue layout.pdf').waitFor();
+        if (width === 320) await activate(deck.getByRole('button', { name: 'Emails', exact: true }));
+        await activate(deck.getByRole('button', { name: 'Back to Plan' }));
         await focus.getByRole('button', { name: 'Read 2 emails' }).and(page.locator(':focus')).waitFor();
-        await focus.getByText('Remaining work', { exact: true }).waitFor();
-        await focus.getByText('Why?', { exact: true }).click();
+        await focus.getByText('Screening details', { exact: true }).waitFor();
+        await shot('returned');
+        await activate(focus.getByText('Why?', { exact: true }));
+        await focus.getByText('Screening details', { exact: true }).waitFor({ state: 'hidden' });
+        await activate(focus.getByRole('button', { name: 'Topics', exact: true }));
+      }
+      if (pair) {
+        // Keep the real page and RPC reads. Inject concurrent changes into its next board poll.
+        await page.setViewportSize({ width: 390, height: 844 });
+        await deck.locator('button[data-conversation=Tvenue]').tap();
+        const focus = deck.locator('.topic-focus');
+        const options = focus.getByLabel('Plan options');
+        await options.press('Enter');
+        const session = await board();
+        const row = session.conversations.find(item => item.conversationId === 'Tvenue');
+        const respond = route => route.fulfill({ json: { ok: true, result: { revision: 10000, session } } });
+        await page.route('**/rpc/deckRefresh', respond, { times: 1 });
+        await focus.getByRole('button', { name: 'Refresh context' }).press('Enter');
+        await options.and(page.locator(':focus-visible')).waitFor();
+        const picker = focus.locator('.topic-association');
+        await picker.press('Enter');
+        const dialog = focus.getByRole('dialog');
+        await dialog.getByRole('button', { name: 'Remove', exact: true }).press('Enter');
+        await dialog.getByText('Remove Association', { exact: true }).waitFor();
+        await page.route('**/rpc/deckRead', respond);
+        row.topics[0].revision = randomUUID();
+        await dialog.getByText(/topic changed/).waitFor({ timeout: 15000 });
+        assert.equal(await dialog.getByText('Remove Association', { exact: true }).count(), 0);
+        await page.keyboard.press('Escape');
+        await picker.and(page.locator(':focus')).waitFor();
+        await picker.press('Enter');
+        await dialog.getByRole('combobox').waitFor();
+        row.topics[0].revision = randomUUID();
+        await dialog.getByText(/topic changed/).waitFor({ timeout: 15000 });
+        assert.equal(await dialog.getByText('Save Association').count(), 0);
+        await page.keyboard.press('Escape');
+        await focus.getByText('Why?', { exact: true }).press('Enter');
+        await focus.getByText('Correct Topics', { exact: true }).first().press('Enter');
+        await focus.getByText('Save Topics').waitFor();
+        row.topicMemberships[0].revision = randomUUID();
+        await focus.getByText(/grouping changed/).waitFor({ timeout: 15000 });
+        assert.equal(await focus.getByText('Save Topics').count(), 0);
+        await focus.getByRole('button', { name: 'Read 2 emails' }).press('Enter');
+        await deck.locator('.topic-snippet').first().waitFor();
+        row.freshness = 'unverified';
+        await deck.getByText('Return to plan to check again').waitFor({ timeout: 15000 });
+        assert.equal(await deck.locator('.topic-snippet').count(), 0);
+        assert.doesNotMatch(await deck.innerText(), /Archive from|Stays in/);
+        await page.unroute('**/rpc/deckRead');
+        await page.reload();
+        await deck.getByRole('button', { name: 'Back to Plan' }).click();
         await focus.getByRole('button', { name: 'Topics', exact: true }).click();
       }
-      await deck.getByRole('button', { name: new RegExp(renewalQuestion.replace('?', '')) }).click();
+      await page.setViewportSize({ width: 320, height: 568 });
+      await deck.getByRole('button', { name: new RegExp(renewalTitle) }).click();
       await deck.getByRole('button', { name: 'Later', exact: true }).click();
       await deck.getByRole('heading', { name: topicsQuestion }).waitFor();
-      await deck.getByRole('button', { name: 'Approve plan' }).click();
+      await deck.getByRole('button', { name: /^Approve (plan|& archive \d+)$/ }).click();
       await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tvenue')?.status === 'done',
         'The layout Plan did not finish');
       assert.equal((await board()).reviewProgress.approved, 1);
@@ -698,15 +810,23 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       const mailboxes = await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckMailboxes', '--json').then(JSON.parse);
       const count = (mailboxes.result ?? mailboxes).mailboxes[0];
       assert.equal(count.total - count.counts.done, 1);
-      await deck.getByText(/^Later · 1$/).click();
+      await deck.getByText('1 left for later').waitFor();
+      await deck.getByText('1 of 2 plans approved').waitFor();
+      await page.screenshot({ path: join(artifacts, 'later-320.png') });
       await deck.getByRole('button', { name: 'Resume Plan' }).click();
       await deck.getByRole('heading', { name: renewalQuestion }).waitFor();
       await deck.getByRole('list', { name: 'Emails to archive' }).getByRole('link', { name: subject }).waitFor();
-      const draftBox = await deck.locator('.topic-step-preview').getByText(renewalStep).boundingBox();
+      const draftBox = await deck.locator('.deck-todos').getByText(renewalStep).boundingBox();
       const archiveBox = await deck.getByRole('list', { name: 'Emails to archive' }).boundingBox();
-      assert.ok(draftBox && archiveBox && draftBox.y >= 0 && archiveBox.y + archiveBox.height < 568);
+      assert.ok(draftBox && archiveBox && draftBox.y + draftBox.height <= archiveBox.y);
+      const lastApproval = deck.getByRole('button', { name: 'Approve & archive 1' });
+      await deck.getByText('Checking for changes in Fastmail…').waitFor({ state: 'detached' });
+      await lastApproval.scrollIntoViewIfNeeded();
+      await deck.getByRole('button', { name: 'Back to question' }).waitFor();
+      assert.ok(await lastApproval.evaluate(button => button.getBoundingClientRect().bottom <=
+        button.closest('.topic-plan-scroll').getBoundingClientRect().bottom + 1));
       await page.screenshot({ path: join(artifacts, 'last-plan-320.png') });
-      await deck.getByRole('button', { name: 'Approve plan' }).click();
+      await deck.getByRole('button', { name: /^Approve (plan|& archive \d+)$/ }).click();
       await waitFor(async () => (await board()).conversations.some(row => row.question === renewalQuestion && row.status === 'done'),
         'The renewal Plan did not finish');
       const applied = (await readFile(effects, 'utf8')).trim().split('\n').map(JSON.parse);
@@ -714,9 +834,13 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       assert.equal(applied.filter(stage => stage === 'archive-related').length, 1);
       await deck.getByRole('button', { name: /^Activity/ }).click();
       await panel.getByText('Archived by Workshop digests.', { exact: true }).waitFor();
+      await panel.getByText('Archived the email.', { exact: true }).waitFor();
+      await deck.evaluate(node => node.scrollTo(0, 0));
       await page.screenshot({ path: join(artifacts, 'activity-320.png') });
       await waitFor(async () => (await board()).observations.length > 1, 'Expected a second real Mailbox observation', 95_000);
-      await deck.getByRole('button', { name: / emails?/ }).first().click();
+      await deck.locator('.topic-trend-mini').waitFor();
+      await page.screenshot({ path: join(artifacts, 'spark-320.png') });
+      await deck.locator('.topic-flow-toggle').click();
       await deck.getByRole('img', { name: /Observed Mailbox email counts/ }).waitFor();
       await page.screenshot({ path: join(artifacts, 'trend-320.png') });
       await page.setViewportSize({ width: 1280, height: 920 });
@@ -725,7 +849,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       console.log('Rendered Topics, shared-email approval and automatic archive passed. Screenshots: ' + artifacts);
       return;
     }
-    const approve = modal.getByRole('button', { name: 'Approve plan', exact: true });
+    const approve = modal.getByRole('button', { name: /^Approve (plan|& archive \d+)$/ });
     async function checkConversationUpdate() {
       // The conversation is prepared again and still needs approval.
       await openCard(repliedSubject);
@@ -772,7 +896,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await page.goto(reviewPage);
       if (currentOnly) {
         const notice = text => modal.locator('.deck-notice').filter({ hasText: text });
-        const changed = 'This email changed. Review is updating the Plan.';
+        const changed = 'This email changed. BB is updating the plan.';
         await writeFile(prepare, '');
         await addMailbox('screener');
         await waitFor(async () => (await board()).current === 'Tvenue', 'The venue plan was not prepared');
@@ -786,9 +910,10 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         await screenshot('current-open');
 
         // A Fastmail rule labels the email while the card is open. Reading it states the change without a retry.
-        await writeFile(labelled, '');
         await modal.getByRole('button', { name: 'Read 2 emails' }).press('Enter');
-        await deck.getByRole('button', { name: new RegExp('^' + subject) }).click();
+        await deck.locator('button[data-email=Mvenue] .topic-snippet').waitFor();
+        await writeFile(labelled, '');
+        await deck.locator('button[data-email=Mvenue]').click();
         await deck.getByText(changed, { exact: true }).waitFor();
         assert.equal(await deck.getByRole('button', { name: 'Retry' }).count(), 0);
         await screenshot('current-read-changed');
@@ -797,6 +922,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         await notice(changed).waitFor();
         assert.equal(await approve.count(), 0, 'a changed Topic offers no Approval');
         assert.equal(await modal.getByRole('button', { name: /Read .* emails?/ }).count(), 0);
+        assert.equal(await modal.locator('.topic-archive').count(), 0);
         await screenshot('current-preparing');
         await modal.getByRole('button', { name: 'Topics', exact: true }).click();
         await writeFile(requeued, '');
@@ -812,6 +938,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         const backToTopics = modal.getByRole('button', { name: 'Topics', exact: true });
         await backToTopics.focus();
         await backToTopics.and(page.locator(':focus')).waitFor();
+        assert.equal(await modal.locator('.topic-archive').count(), 0);
         await screenshot('current-moved');
         assert.deepEqual((await readFile(effects, 'utf8').catch(() => '')).trim().split('\n')
           .filter(line => line && !line.includes('standing-')), [], 'nothing in the Topic was archived or carried out');
@@ -829,6 +956,9 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         assert.equal(await approve.count(), 0);
         await screenshot('current-unverified');
         await rm(offline);
+        await modal.getByRole('button', { name: 'Check again' }).press('Enter');
+        await modal.getByRole('heading', { name: otherSubject }).and(page.locator(':focus-visible')).waitFor();
+        await approve.waitFor();
         await modal.getByRole('button', { name: 'Topics', exact: true }).click();
 
         const logs = await cli('plugin', 'logs', 'inbox-zero', '-n', '80');
@@ -894,7 +1024,8 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         const returned = chat.getByRole('region', { name: subject });
         await returned.getByRole('heading', { name: subject }).and(chat.locator(':focus')).waitFor();
         await returned.getByText(updatedStep, { exact: true }).waitFor();
-        assert.equal(await returned.getByRole('button', { name: 'Approve plan' }).getAttribute('aria-disabled'), 'false');
+        await returned.getByText('Checking for changes in Fastmail…').waitFor({ state: 'detached' });
+        assert.equal(await returned.getByRole('button', { name: /^Approve (plan|& archive \d+)$/ }).getAttribute('aria-disabled'), 'false');
         await chat.waitForURL(url => url.pathname.includes('/' + session.id + '/'));
         await chat.screenshot({ path: join(artifacts, 'review-return-card-narrow.png') });
 
@@ -917,11 +1048,11 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
           if (stage === 'applying') {
             const applying = chat.locator('[data-stage=applying] [data-review-row=Tvenue]');
             await applying.and(chat.locator(':focus')).getByText(subject, { exact: true }).waitFor();
-          } else await chat.getByRole('alert').filter({ hasText: 'This review is no longer on this board.' }).waitFor();
+          } else await chat.getByRole('alert').filter({ hasText: 'This plan is no longer available. Choose another topic.' }).waitFor();
           await chat.waitForURL(url => url.pathname.endsWith('/' + session.id));
           const boardView = chat.locator('.deck');
           assert.equal(await boardView.getByRole('dialog').count(), 0);
-          assert.equal(await boardView.getByRole('button', { name: 'Approve plan' }).count(), 0);
+          assert.equal(await boardView.getByRole('button', { name: /^Approve (plan|& archive \d+)$/ }).count(), 0);
           await chat.unroute('**/rpc/deckRead');
         }
         assert.deepEqual(errors, []);
@@ -939,8 +1070,10 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
     throw new Error('Use --topics, --current, --updates, --thread-return, --mailboxes, --history or --unsubscribe.');
   } catch (error) {
     if (process.env.BB_REVIEW_DEBUG) {
-      for (const page of browser?.contexts().flatMap(context => context.pages()) ?? [])
+      for (const page of browser?.contexts().flatMap(context => context.pages()) ?? []) {
+        await page.screenshot({ path: join(artifacts, 'failure.png'), timeout: 5000 }).catch(() => {});
         console.log('PAGE', page.url(), (await page.locator('body').innerText({ timeout: 1000 }).catch(() => '')).slice(-1600));
+      }
       console.log('LOGS', await cli('plugin', 'logs', 'inbox-zero', '-n', '40').catch(e => String(e)));
     }
     throw error;
