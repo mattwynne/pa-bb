@@ -99,6 +99,8 @@ It does not receive tool calls, tool results, agent reasoning, subagent output o
 
 The call has no tools: no shell, file access, web, apps, MCP servers or sub-agents, and none of your Codex configuration, skills, rules or memories. Codex adds a global `AGENTS.md` or `AGENTS.override.md` to every call, so if its home contains one, GTD does not ask and logs `helper_not_isolated`. GTD stops a call that attempts anything other than an answer.
 
+This needs a recent Codex CLI: it is tested with 0.179.0. One too old for these settings, such as 0.163.0, refuses to start, and GTD logs `helper_failed`.
+
 A call has 60 seconds. All the checks that fall due together have 270. If the helper times out, fails or is unsure, no card appears, and GTD does not ask another model. The log names only a category, such as `helper_timeout`, `helper_rate_limited`, `helper_not_found` or `helper_failed`. With more than 500 active projects and Areas in total, GTD makes no suggestion and logs `too_many_candidates`.
 
 `node --import tsx test/thread-suggestion-eval.ts` measures the helper on synthetic conversations. It calls the model, so it is not part of `npm test`.
