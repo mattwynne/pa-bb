@@ -40,10 +40,13 @@ Correcting which Topics a Conversation concerns can reveal a separate, possibly 
 
 A missing Association alone does not mean a Topic is uncaptured. You may have removed the Association, or Inbox Zero may still be checking GTD.
 
+One email can call for independent decisions. Each Plan can cover that email, but Inbox Zero counts it once. Citing an email as evidence alone creates no work.
+
+Only the last outstanding Plan for a shared email offers to archive it. Inbox Zero keeps the email until the other Plans are done and all other steps in the last Plan have succeeded. It then archives the email once under that Plan’s explicit Approval and verifies the result before marking the Plan done.
+
 ## Open Questions
 
 - When should Inbox Zero ask you to confirm that several whole Conversations belong together in one Plan? [Iteration 009](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md#what-to-decide-before-planning) proposes grouping them when a correction in any of them would change the same decision.
-- What if a venue confirms a conference layout and asks about membership renewal in the same email? For independent decisions, we recommend letting both Plans cite the email. Inbox Zero would count it once and keep it in the Mailbox until you decide on the last outstanding Plan. It would then ask you to explicitly approve archiving the email.
 
 # GTD
 
