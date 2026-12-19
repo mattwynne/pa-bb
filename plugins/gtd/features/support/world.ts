@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import Database from 'better-sqlite3';
@@ -31,6 +31,15 @@ import { sqliteConversationStore, type SqliteConversations } from '../../adapter
 import { correspondenceOperations } from '../../application/correspondence-operations.ts';
 import { conversationId } from '../../core/correspondence-tools.ts';
 import type { MailStatus } from '../../core/correspondence.ts';
+
+// Each scenario's databases are thrown away with it, so they are kept in memory where the system has room for them there.
+// On a disk, each waits for it a dozen times from opening to closing, and when the disk is busy the waits can outlast a
+// step's time limit. The SDK's fake host keeps its database in the temporary directory.
+const memory = '/dev/shm';
+if (existsSync(memory)) {
+  const directory = process.env.TMPDIR = mkdtempSync(join(memory, 'gtd-specs-'));
+  process.on('exit', () => rmSync(directory, { recursive: true, force: true }));
+}
 
 export const layout = { source: 'vault', root: '', projectsFolder: 'Projects', areasFolder: 'Areas' };
 export const areaId = (title: string) => `Areas/${title}.md`;
