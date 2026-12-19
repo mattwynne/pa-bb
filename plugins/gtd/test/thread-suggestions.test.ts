@@ -1028,7 +1028,7 @@ test('diagnostics redact history, unknown classifier errors and publish failures
   } finally { await publish.harness.lifecycle.dispose(); }
 });
 
-test('the real helper invocation distinguishes its deadline from an unrelated SIGKILL', { timeout: 20_000 }, async t => {
+test('the real helper invocation distinguishes its 20-second deadline from an unrelated SIGKILL, and other callers keep 12', { timeout: 40_000 }, async t => {
   const bin = await mkdtemp(join(tmpdir(), 'gtd-test-helper-'));
   t.after(() => rm(bin, { recursive: true, force: true }));
   const path = process.env.PATH;
@@ -1046,7 +1046,16 @@ test('the real helper invocation distinguishes its deadline from an unrelated SI
     const f = await fixture(null);
     try {
       f.requests.pop();
-      await f.created(); await f.idle(); await f.idle();
+      const start = performance.now();
+      const seconds = () => Math.floor((performance.now() - start) / 1000);
+      const other = category === 'helper_timeout' && assert.rejects(chooseProjectEmoji('Garden', new AbortController().signal)).then(seconds);
+      await f.created(); await f.idle();
+      if (other) {
+        assert.ok(seconds() >= 20);
+        const limit = await other;
+        assert.ok(limit >= 12 && limit < 20);
+      }
+      await f.idle();
       assert.equal(await f.read(), null);
       diagnostics(f, [`stage=classification category=${category} thread_id=${threadId} prompt_count=1`]);
     } finally { await f.harness.lifecycle.dispose(); }

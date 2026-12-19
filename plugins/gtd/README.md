@@ -89,7 +89,7 @@ When the agent finishes its first turn in a new, visible, top-level BB conversat
 
 If the check finds nothing, GTD checks again after the second and third prompts. In Personal conversations it then checks at six, nine, twelve and every three prompts after that. Each check runs once.
 
-The helper chooses by meaning, so the prompt need not share a word with the title. It is Claude Code with Haiku 4.5, tools disabled, and a 12-second timeout, using the existing Claude account on the BB server. Each check is one call against that account's usage limit. The helper receives:
+The helper chooses by meaning, so the prompt need not share a word with the title. It is Claude Code with Haiku 4.5, tools disabled, and a 20-second timeout, using the existing Claude account on the BB server. Each check is one call against that account's usage limit. The helper receives:
 
 - your prompts, up to 1,200 characters each: at most the first three, or the latest six for the later checks
 - the title of every active project and every Area, marked if a completed agent reply in those prompts named it in full
