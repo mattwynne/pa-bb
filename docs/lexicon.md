@@ -10,7 +10,7 @@ This lexicon records PA for BB terminology. Entries identified as agreed retain 
 
 # BB
 
-**Host platform used today.** BB owns agent Threads, their history and lifecycle, and pending interactions with the owner. Inbox Zero can use a BB Thread to prepare and carry out a Review's Plan. A GTD Project or Area can link to a BB Thread while continuing to own the work tracked in GTD.
+**Host platform used today.** BB owns agent Threads, their history and lifecycle, and pending interactions with the owner. Inbox Zero can use a BB Thread to prepare a Plan and carry it out after Approval. A GTD Project or Area can link to a BB Thread while continuing to own the work tracked in GTD.
 
 - A **BB Thread** is a conversation with an agent in BB, with its own history and lifecycle. BB calls it a **Thread**.
 - A **BB Project** groups Threads and can give them a working context, such as a code checkout.
@@ -22,26 +22,32 @@ This lexicon records PA for BB terminology. Entries identified as agreed retain 
 
 **Observed PA context.** Inbox Zero helps the owner decide how to handle mail and capture work in GTD. The provider owns messages and Mailbox membership. GTD owns Projects, Areas and Actions.
 
-**Agreed language.** The distinction between Topic and Review guides [Inbox Zero iteration 009](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md). Today's [Review tools](context-map.md#observed-today) still use Topic for the mail grouped in a Review. Finishing a Review leaves the Topic open to later correspondence.
+Today the [Inbox Zero tools](../plugins/inbox-zero/deck-registration.ts) call a group of mail on the board a Topic.
+
+**Agreed language.** You review a Topic. You approve a Plan. A Conversation can concern several Topics, and a Topic can span many Conversations. The same Topic can lead to several Plans over time. Each later Plan needs its own Approval.
 
 - A **Mailbox** is a provider-managed collection of email that an Inbox Zero Pipeline can act on.
 - A **Pipeline** continuously picks up and processes email in a specific Mailbox. Inbox Zero calls it a **Mailbox** in the UI and uses the provider’s mailbox name to identify it.
-- A **Topic** is an enduring subject of correspondence that a GTD Project or Area may already represent.
-- An **Association** identifies the existing GTD Project or Area that represents a Topic.
+- A **Topic** is an enduring subject of correspondence.
+- An **Association** links a Topic to the one existing GTD Project or Area that represents it, if any.
 - An **Uncaptured Topic** is a Topic with no established GTD representation.
-- A **Review** is an occasion to decide how to handle correspondence about a Topic, with its own exact covered mail, Plan, Approval and completion.
-- **Related Topics** are Topics the owner benefits from reviewing together while deciding on each Plan independently.
-- A **Plan** is the ordered set of steps Inbox Zero proposes for a Review's covered mail, including the final archive choice.
-- An **Approval** is the owner's go-ahead for the exact displayed Plan and covered messages of one Review.
+- **Related Topics** are Topics you benefit from reviewing together while deciding on each Plan independently.
+- A **Plan** sets out the steps Inbox Zero proposes for one decision, in order, including the exact messages affected and any archive choice.
+- **Approval** is the owner’s permission to carry out only the displayed version of a Plan, with the exact messages and archive choice shown.
 - An **Email handling rule** is a standing instruction about what to do with mail matching stated conditions, such as archiving it or moving it to Trash.
+
+Correcting which Topics a Conversation concerns can reveal a separate, possibly Uncaptured Topic without changing the original Topic’s Association. Changing the Association changes which GTD Project or Area represents the Topic.
+
+A missing Association alone does not mean a Topic is uncaptured. You may have removed the Association, or Inbox Zero may still be checking GTD.
 
 ## Open Questions
 
-- When should Inbox Zero ask the owner to confirm that several whole provider Conversations need one Review? The [009 grouping rule](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md#what-to-decide-before-planning) groups them when a correction would change the same decision.
+- When should Inbox Zero ask you to confirm that several whole Conversations belong together in one Plan? [Iteration 009](../plugins/inbox-zero/docs/iterations/009-topic-discovery/spec.md#what-to-decide-before-planning) proposes grouping them when a correction in any of them would change the same decision.
+- What if a venue confirms a conference layout and asks about membership renewal in the same email? For independent decisions, we recommend letting both Plans cite the email. Inbox Zero would count it once and keep it in the Mailbox until you decide on the last outstanding Plan. It would then ask you to explicitly approve archiving the email.
 
 # GTD
 
-**Observed PA context.** GTD owns Areas, Projects, Actions, and a person's involvement in particular work. A Review can finish while its Topic continues and an Action captured in GTD stays open. In the intended design, GTD can link its work to People and Communities and use the time supplied by Calendar when an Action explicitly follows a meeting.
+**Observed PA context.** GTD owns Areas, Projects, Actions, and a person's involvement in particular work. Once Inbox Zero carries out a Plan, the Topic can continue and an Action captured in GTD can stay open. In the intended design, GTD can link its work to People and Communities and use the time supplied by Calendar when an Action explicitly follows a meeting.
 
 GTD owns the links between Projects and Correspondence Threads, along with each Project’s correspondence state. The external service owns the conversation and its messages.
 
@@ -70,7 +76,7 @@ Correspondence Thread is the agreed term for the external exchange. GTD saves li
 
 # Provider Email
 
-**External model used today.** The live provider supplies message identity, Conversation membership, Mailbox membership, and read state. MsgVault retains searchable archived copies. Inbox Zero groups whole Conversations within a Review and distinguishes the exact messages it covers from those used only as context. A Fastmail or Gmail Conversation can serve as a Correspondence Thread for a GTD Project.
+**External model used today.** The live provider supplies message identity, Conversation membership, Mailbox membership, and read state. MsgVault retains searchable archived copies. Inbox Zero groups whole Conversations and distinguishes the exact messages a Plan affects from those used only as context. A Fastmail or Gmail Conversation can serve as a Correspondence Thread for a GTD Project.
 
 - An **Email message** is one email identified in a provider account.
 - A **Conversation** is the group of email messages the provider associates as one thread within an account.
@@ -120,7 +126,7 @@ Placement of the Decision record remains an [open question](#open-questions-on-c
 
 # Correspondence
 
-**Intended PA context.** Correspondence supplies source evidence across channels such as email and messaging. The source service owns its original messages and its email Conversations. Inbox Zero recognises the Topic across exchanges and decides which whole Conversations to consider in each Review. GTD owns a Project's saved link and its state, and the external exchange it points to is a Correspondence Thread in GTD's language.
+**Intended PA context.** Correspondence supplies source evidence across channels such as email and messaging. The source service owns its original messages and its email Conversations. Inbox Zero recognises Topics across exchanges and decides which Conversations to consider when preparing a Plan. GTD owns a Project's saved link and its state, and the external exchange it points to is a Correspondence Thread in GTD's language.
 
 - **Correspondence** is an exchange with people through one or more communication channels that the PA can refer to as evidence.
 - A **Channel** is a medium or service through which people exchange messages, such as email or chat.
