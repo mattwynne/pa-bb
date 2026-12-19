@@ -116,9 +116,12 @@ role checks the archive's presence/mode, not its recoverability: the operator
 must verify that. Local source folders are never deleted. Do not restore old
 sync databases against newer files without separate compatibility review.
 
-Missing dependencies are installed with `npm ci` only for absent or disabled
-plugins. Provisioning refuses to replace dependencies under an enabled plugin.
-It does not explicitly rebuild or reload correct existing registrations.
+For installed, enabled plugins, provisioning checks runtime npm dependencies.
+An intentional production-only install passes when its runtime dependencies
+are present and valid. If the check fails, provisioning stops before replacing
+dependencies. For absent or disabled plugins, provisioning also checks
+development dependencies and uses `npm ci --include=dev` when needed.
+Correct existing registrations need no explicit rebuild or reload.
 An active BB is never automatically restarted when its unit changes: the change
 is staged and reported. A stopped existing BB requires explicit startup approval,
 because startup itself can apply working-copy code.

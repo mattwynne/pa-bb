@@ -6,7 +6,11 @@
     HOME: '{{ pa_bb_home }}'
     PATH: '{{ pa_bb_user_path }}'
   ansible.builtin.command:
-    argv: [npm, ls, --depth=0, --include=dev, --offline, --json]
+    # An explicit include overrides npm configuration that would include dev or omit prod.
+    argv: >-
+      {{ ['npm', 'ls', '--depth=0', '--offline', '--json'] +
+         (['--omit=dev', '--include=prod'] if pa_bb_plugin.installed and pa_bb_plugin.enabled
+          else ['--include=dev']) }}
     chdir: '{{ pa_bb_plugin.path }}'
   register: pa_bb_dependencies
   check_mode: false

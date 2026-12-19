@@ -150,7 +150,24 @@ else: sys.exit(2)
 ''')
         cli.chmod(0o755)
         npm = self.path / 'npm'
-        npm.write_text('#!/bin/sh\nif [ -f "' + str(self.path / 'bad-deps') + '" ]; then echo PRIVATE-account-token-note-sentinel; exit 1; fi\necho "{}"\n')
+        npm.write_text('''#!''' + sys.executable + '''
+import json, pathlib, sys
+root = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+with (root / 'npm-calls').open('a') as log:
+    log.write(json.dumps(args) + '\\n')
+missing_dev = root / 'missing-dev-deps'
+if args[0] == 'ls':
+    checks_dev = '--omit=dev' not in args or '--include=dev' in args
+    if (root / 'missing-runtime-deps').exists() or (checks_dev and missing_dev.exists()):
+        print('PRIVATE-account-token-note-sentinel')
+        sys.exit(1)
+elif args[0] == 'ci' and '--include=dev' in args:
+    missing_dev.unlink(missing_ok=True)
+else:
+    sys.exit(2)
+print('{}')
+''')
         npm.chmod(0o755)
         self.variables = {
             'pa_bb_user': getpass.getuser(), 'pa_bb_group': grp.getgrgid(os.getgid()).gr_name,
@@ -175,15 +192,24 @@ else: sys.exit(2)
         calls = self.path / 'calls'
         return [a for a in map(json.loads, calls.read_text().splitlines()) if a[:2] != ['plugin', 'list']] if calls.exists() else []
 
+    def npm_installs(self):
+        calls = (self.path / 'npm-calls').read_text().splitlines()
+        return [args for args in map(json.loads, calls) if args[0] == 'ci']
+
     def test_fresh_then_repeat_is_zero_changes_and_no_reinstall(self):
+        (self.path / 'missing-dev-deps').touch()
         self.run_role()
+        self.assertEqual(self.npm_installs(), [['ci', '--include=dev', '--no-audit', '--no-fund']])
         self.assertEqual(len(self.mutations()), 1)
         self.assertIn('changed=0', self.run_role())
+        self.assertEqual(len(self.npm_installs()), 1)
         self.assertEqual(len(self.mutations()), 1)
 
     def test_disabled_registration_and_private_state_are_preserved(self):
         self.state.write_text(json.dumps([self.installed(enabled=False)]))
+        (self.path / 'missing-dev-deps').touch()
         self.run_role()
+        self.assertEqual(self.npm_installs(), [['ci', '--include=dev', '--no-audit', '--no-fund']])
         self.assertEqual(self.mutations(), [])
         self.assertEqual(json.loads(self.state.read_text())[0]['private'], SENTINEL)
         self.assertFalse(json.loads(self.state.read_text())[0]['enabled'])
@@ -208,10 +234,18 @@ else: sys.exit(2)
         self.assertEqual(self.mutations(), [['plugin', 'remove', 'retired', '--json']])
         self.assertIn('changed=0', self.run_role())
 
-    def test_dependency_change_under_running_plugin_is_refused(self):
+    def test_running_plugin_accepts_a_production_only_dependency_tree(self):
         self.state.write_text(json.dumps([self.installed()]))
-        (self.path / 'bad-deps').touch()
-        self.run_role(success=False)
+        (self.path / 'missing-dev-deps').touch()
+        self.run_role()
+        self.assertEqual(self.npm_installs(), [])
+        self.assertEqual(self.mutations(), [])
+
+    def test_missing_runtime_dependency_under_running_plugin_is_refused(self):
+        self.state.write_text(json.dumps([self.installed()]))
+        (self.path / 'missing-runtime-deps').touch()
+        self.assertIn('A running plugin needs dependency changes', self.run_role(success=False))
+        self.assertEqual(self.npm_installs(), [])
         self.assertEqual(self.mutations(), [])
 
     def test_failed_inventory_read_is_bounded_and_does_not_mutate(self):
