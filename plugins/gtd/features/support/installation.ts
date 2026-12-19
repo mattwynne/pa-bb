@@ -192,9 +192,12 @@ export class Installation implements StandInVault {
     for (let attempt = 0; attempt < 400; attempt++) {
       const status = await this.cli('catalog', 'status');
       // A held Standard waits for the owner, not for the projection.
-      const standards = status.areas?.standards, conversations = status.conversations;
+      const areas = status.areas, standards = areas?.standards, conversations = status.conversations;
+      // So does an Area held for something in Obsidian, such as the note of one that was only a folder.
+      const heldAreas = (areas?.notUpdated ?? []).reduce((sum: number, row: { count: number }) => sum + row.count, 0);
       const held = (standards?.notUpdated ?? []).length;
-      if (status.awaitingObsidian === 0 && !status.people?.awaitingObsidian && (standards?.awaitingObsidian ?? 0) <= held &&
+      if (status.awaitingObsidian === 0 && (areas?.awaitingObsidian ?? 0) <= heldAreas && !status.people?.awaitingObsidian &&
+          (standards?.awaitingObsidian ?? 0) <= held &&
           (conversations?.awaitingObsidian ?? 0) <= (conversations?.notUpdated ?? []).length) return status;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
