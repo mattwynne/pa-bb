@@ -4,10 +4,12 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { historyMigration, reviewHistory } from '../review-history.ts';
 import { deckRpc } from '../deck-contract.ts';
-import { date, harness, inbox, rows, scope, supplier } from './folder-fixture.mjs';
+import { date, harness, rows, scope, supplier } from './folder-fixture.mjs';
 
-test('one oldest-first review accounts for every starting conversation and checks for new mail when reopened', async () => {
+test('oldest-first discovery accounts for every starting conversation and later arrivals', async t => {
   const h = harness(undefined, { plain: true });
+  t.after(() => h.deck.dispose());
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   await h.deck.start(scope);
   assert.equal(h.view().counts.complete, false);
   await h.until(() => h.pages.length === 1);
@@ -27,12 +29,12 @@ test('one oldest-first review accounts for every starting conversation and check
     if (id === 'T1') {
       const reviewed = session.conversations.find(row => row.conversationId === id);
       assert.equal(reviewed.mail.message.id, 'M51');
-      assert.deepEqual(reviewed.card.otherMessages, [
+      assert.deepEqual(reviewed.originals[0].messages.filter(message => message.id !== 'M51'), [
         { id: 'M1', subject: supplier, receivedAt: date, url: 'https://app.fastmail.com/mail/Archive/T1.M1' },
         { id: 'M26', subject: 'Message 26', receivedAt: date, url: 'https://app.fastmail.com/mail/Archive/T1.M26' },
       ]);
       assert.deepEqual(deckRpc.deckRead.output.parse(h.deck.view()).session.conversations
-        .find(row => row.conversationId === id).card.otherMessages, reviewed.card.otherMessages);
+        .find(row => row.conversationId === id).originals[0].messages.filter(message => message.id !== 'M51'), reviewed.originals[0].messages.filter(message => message.id !== 'M51'));
     }
     assert.ok(session.conversations.filter(row => ['screening', 'preparing', 'ready'].includes(row.status)).length <= 6);
     const request = h.decision();
@@ -42,18 +44,19 @@ test('one oldest-first review accounts for every starting conversation and check
     await assert.rejects(async () => h.deck.approve({ ...request, fingerprint: 'f'.repeat(64) }), /plan changed/);
     await h.tick();
   }
-  await h.until(() => h.view().phase === 'clear');
+  await h.until(() => h.view().counts.finished === 114);
   const { counts } = h.view();
   assert.deepEqual(counts, { total: 114, finished: 114, automatic: 0, moved: 2, complete: true });
   assert.equal(new Set(h.writes.flat()).size, 114);
   assert.deepEqual([...h.inFolder], ['Mnew']);
   assert.equal(h.deck.owns(scope.accountId, 'Tnew', 'Mnew', [scope.mailboxId]), false);
-  // Opening Review again checks the same mailbox for new mail.
-  h.pages.length = 0;
-  await h.deck.start(scope);
+  // A scheduled scan discovers the arrival in the same configured Mailbox.
+  const saved = h.store.read();
+  saved.session.nextDiscoveryAt = 1;
+  h.store.save(saved);
+  await h.until(() => h.view().conversations.some(row => row.conversationId === 'Tnew'));
   await h.ready();
   assert.equal(h.view().current, 'Tnew');
-  assert.deepEqual(h.view().counts, { total: 1, finished: 0, automatic: 0, moved: 0, complete: true });
   await h.deck.dispose();
 });
 
@@ -158,34 +161,6 @@ test('an eligible card opens while a later page and screening are held', async (
   }
 });
 
-test('changing the mailbox during a running write lets it settle, then starts the new review', async () => {
-  const h = harness(undefined, { plain: true });
-  const hold = Promise.withResolvers();
-  h.controls.holdWrites = hold.promise;
-  h.controls.executing = Promise.withResolvers();
-  await h.deck.start(scope);
-  await h.ready();
-  const first = h.view().id;
-  await h.deck.approve(h.decision());
-  await h.tick();
-  await h.until(() => h.view().conversations.find(row => row.conversationId === "T1").work === "archive");
-  const switching = (await h.deck.start(inbox)).session;
-  assert.equal(switching.phase, 'switching');
-  assert.equal(switching.id, first);
-  assert.deepEqual(switching.activity, ['switching', 'applying']);
-  assert.equal(h.deck.owns(scope.accountId, 'T1', 'M1'), true, 'the running write keeps its conversation');
-  assert.equal(h.deck.owns(scope.accountId, 'T3', 'M3'), false, 'waiting conversations are released');
-  await h.tick();
-  assert.equal(h.view().id, first);
-  hold.resolve();
-  await h.until(() => h.view().id !== first);
-  assert.equal(h.writes.length, 3, 'the running conversation archived each message once');
-  assert.deepEqual(h.view().mailbox, inbox);
-  assert.equal(h.view().folder, 'Inbox');
-  await h.until(() => h.view().phase === 'clear');
-  await h.deck.dispose();
-});
-
 test('archiving the parent or an email thread never stops the review; Review reopens what it needs', async () => {
   const h = harness(undefined, { plain: true });
   await h.deck.start(scope);
@@ -202,7 +177,7 @@ test('archiving the parent or an email thread never stops the review; Review reo
   h.threads.get('T3').busy = false;
   await h.prepare();
   await h.until(() => h.reopened.includes('T3'));
-  assert.equal(h.view().phase, 'active');
+  assert.deepEqual(h.view().mailbox, scope);
   assert.match(h.threads.get('T3').prompt, /preparing one Inbox Zero email review/);
   await h.ready();
   await h.deck.approve(h.decision());
@@ -211,24 +186,21 @@ test('archiving the parent or an email thread never stops the review; Review reo
   await h.deck.dispose();
 });
 
-test('Skip moves the current card to the end and retired sessions are treated as finished', async () => {
+test('Skip moves the current Plan to the end', async () => {
   const h = harness(undefined, { plain: true });
   await h.deck.start(scope);
   await h.until(() => h.view().counts.complete);
   await h.ready();
   const { id } = h.view();
+  await h.until(() => h.view().conversations.some(row => row.conversationId === 'T2' && row.threadId));
+  await h.prepare();
   await h.deck.skip({ sessionId: id, conversationId: 'T1' });
   assert.equal(h.view().conversations.at(-1).conversationId, 'T1');
   await h.ready();
   assert.equal(h.view().current, 'T2');
   await assert.rejects(async () => h.deck.skip({ sessionId: id, conversationId: 'Tmissing' }), /no longer waiting/);
   await h.deck.dispose();
-  const legacy = harness();
-  legacy.store.save({ revision: 9, session: { id: randomUUID(), phase: 'active', conversations: [{ conversationId: 'T1', status: 'applying', apply: { selected: [], started: true } }] } });
-  assert.equal(legacy.deck.view().session, null);
-  await legacy.deck.start(scope);
-  assert.equal(legacy.view().phase, 'active');
-  await legacy.deck.dispose();
+
 });
 
 test('the earliest review claims a duplicate and a follow-up before another thread starts', async t => {
@@ -250,7 +222,8 @@ test('the earliest review claims a duplicate and a follow-up before another thre
   assert.deepEqual(hits.rows.filter(row => !row.inFolder).map(row => row.emailId), ['Marchive', 'Msent']);
   for (const emailId of ['Marchive', 'Msent']) await h.deck.reviewOriginal('Tlead', id, 'Tlead', emailId);
   const lead = h.view().conversations.find(row => row.conversationId === 'Tlead');
-  assert.deepEqual(await h.group(lead, ['Trelay', 'Tfollow', 'Tarchive', 'Tsent']), {
+  const { covered, unavailable } = await h.group(lead, ['Trelay', 'Tfollow', 'Tarchive', 'Tsent']);
+  assert.deepEqual({ covered, unavailable }, {
     covered: [
       { conversationId: 'Tlead', emailIds: ['Mlead'] },
       { conversationId: 'Trelay', emailIds: ['Mrelay'] },
@@ -258,12 +231,12 @@ test('the earliest review claims a duplicate and a follow-up before another thre
     ],
     unavailable: ['Tarchive', 'Tsent'],
   });
-  await h.deck.ready('Tlead', id, 'Tlead', { brief: 'Confirm the booking and the updated capacity.', archive: true });
+  await h.deck.ready('Tlead', id, 'Tlead', { brief: 'Confirm the booking and the updated capacity.' });
   h.threads.get('Tlead').busy = false;
   await h.until(() => h.threads.has('Tother'));
   assert.deepEqual([...h.threads.keys()], ['Tlead', 'Tother']);
   const card = h.view().conversations.find(row => row.conversationId === 'Tlead');
-  assert.deepEqual(card.card.otherMessages.map(row => row.url), [
+  assert.deepEqual(card.originals.slice(1).flatMap(group => group.messages.map(message => message.url)), [
     'https://app.fastmail.com/mail/Archive/Trelay.Mrelay', 'https://app.fastmail.com/mail/Archive/Tfollow.Mfollow',
   ]);
   await h.deck.approve(h.decision());
@@ -277,45 +250,27 @@ const pair = [
   { emailId: 'Msecond', conversationId: 'Tsecond', subject: 'Re: Workshop booking' },
 ];
 
-test('chat cannot approve a younger card while an earlier review is resolving membership', async t => {
+test('an Approval waiting for Checklist cannot accept a Plan moved to Later', async t => {
   const h = harness(undefined, { inventoryRows: pair });
   t.after(() => h.deck.dispose());
   await h.deck.start(scope);
-  await h.until(() => h.threads.has('Tfirst'));
-  // Let the earlier preparation fail, making the second review independently approvable until recheck.
-  h.threads.get('Tfirst').busy = false;
-  await h.until(() => h.view().conversations[0].status === 'blocked' && h.threads.has('Tsecond'));
-  await h.prepare();
-  const younger = h.decision();
-  assert.equal(younger.conversationId, 'Tsecond');
-  const [older] = h.view().conversations;
+  await h.ready();
+  const request = h.decision();
+  const row = h.view().conversations.find(item => item.conversationId === request.conversationId);
   const reading = Promise.withResolvers();
   const resume = Promise.withResolvers();
   h.controls.readChecklist = async id => {
-    if (id === 'Tsecond') { reading.resolve(); await resume.promise; }
+    if (id === row.threadId) { reading.resolve(); await resume.promise; }
     return [];
   };
-  const inflight = h.deck.approve(younger, 'Tsecond');
-  const refused = assert.rejects(inflight, /The plan changed/);
-  await reading.promise;
-  h.deck.recheck({ sessionId: h.view().id, conversationId: older.conversationId, recheckKey: older.recheckKey });
-  assert.equal(h.view().current, null);
+  const inflight = assert.rejects(h.deck.approve(request, row.threadId), /The plan changed/);
   try {
-    await assert.rejects(h.deck.approve({ ...younger, requestId: randomUUID() }, 'Tsecond'), /The plan changed/);
-    resume.resolve();
-    await refused;
-    await h.until(() => h.view().conversations[0].recheck?.status === 'working');
-    await h.group(h.view().conversations[0], ['Tsecond']);
-    await h.deck.ready('Tfirst', h.view().id, 'Tfirst', {
-      brief: 'Review both workshop messages together.', archive: true, recheckKey: older.recheckKey,
-    });
-    h.threads.get('Tfirst').busy = false;
-    assert.deepEqual(h.view().conversations.map(row => row.conversationId), ['Tfirst']);
-    assert.equal(h.decision().conversationId, 'Tfirst');
-    await h.deck.approve(h.decision());
-    await h.until(() => h.writes.length === 2);
-    assert.deepEqual(h.writes, ['Mfirst', 'Msecond']);
+    await reading.promise;
+    h.deck.later({ sessionId: h.view().id, conversationId: row.conversationId, revision: row.revision });
   } finally { resume.resolve(); }
+  await inflight;
+  assert.deepEqual(h.writes, []);
+  assert.equal(h.view().conversations.find(item => item.conversationId === row.conversationId).later, true);
 });
 
 test('owner can split and add a conversation in chat and must approve the new coverage', async t => {

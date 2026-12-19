@@ -1,3 +1,5 @@
+import { seed009 } from './pipeline-seed.mjs';
+import { syntheticTopic } from './synthetic-topic.mjs';
 // A synthetic Fastmail account at the Inbox Zero RPC boundary, an in-process Review board on top of it, and the
 // registered plugin for agent tools. Every message, address and identifier here is synthetic.
 import assert from 'node:assert/strict';
@@ -161,7 +163,7 @@ export function topicFixture(world = mailWorld()) {
     diagnose: reviewDiagnostics(message => logs.push(message)),
     review: reviewMail(mail),
   };
-  const deck = decisionDeck(store, ports, { managed: true, discoveryInterval: 0 });
+  const deck = decisionDeck(store, ports, { discoveryInterval: 0 });
   const view = () => {
     const value = deck.view();
     assert.deepEqual(value, JSON.parse(JSON.stringify(value)), 'BB RPC returns JSON');
@@ -190,9 +192,9 @@ export function topicFixture(world = mailWorld()) {
       const first = [...world.emails.values()].find(email => email.threadId === other);
       await deck.reviewOriginal(threadId, sessionId, conversationId, first.id);
     }
-    if (topic) for (const emailId of topic.evidenceIds) await deck.reviewOriginal(threadId, sessionId, conversationId, emailId);
-    const { covered } = await deck.selectGroup(threadId, sessionId, conversationId,
-      topic ? { conversationIds: join, topic } : join);
+    const claim = topic ?? syntheticTopic(saved_(conversationId).subject, [saved_(conversationId).emailIds[0]]);
+    for (const emailId of claim.evidenceIds) await deck.reviewOriginal(threadId, sessionId, conversationId, emailId);
+    const { covered } = await deck.selectGroup(threadId, sessionId, conversationId, { conversationIds: join, topic: claim });
     for (const { emailIds } of covered) for (const id of emailIds) await deck.reviewOriginal(threadId, sessionId, conversationId, id);
     threads.get(threadId).todos = steps.map(content => ({ content, status: 'pending' }));
     await deck.ready(threadId, sessionId, conversationId, planReady.parse({ brief: 'Dana asked to confirm 14 March for the spring workshop.' }));
@@ -212,8 +214,7 @@ export function topicFixture(world = mailWorld()) {
 /** The registered Inbox Zero plugin on a fake BB host, sharing the board saved by a fixture and its synthetic Fastmail. */
 export async function registeredPlugin(fixture) {
   const db = new DatabaseSync(':memory:');
-  db.exec('CREATE TABLE decision_deck_v1 (id INTEGER PRIMARY KEY, body TEXT NOT NULL);');
-  db.prepare('INSERT INTO decision_deck_v1 VALUES (1, ?)').run(JSON.stringify(fixture.store.read()));
+  seed009(db, fixture.store.read());
   const sessionId = fixture.view().id;
   const tools = new Map();
   const warnings = [];

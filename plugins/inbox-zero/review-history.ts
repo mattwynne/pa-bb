@@ -52,8 +52,6 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     if (register.run(session.id, at, session.parentThreadId ?? null).changes) emit(session.id, 'opened', { state: 'started' });
     if (session.parentThreadId && session.parentThreadId !== previous?.parentThreadId)
       updateParent.run(session.parentThreadId, session.id);
-    if (session.phase !== previous?.phase || session.round !== previous?.round)
-      emit(session.id, 'phase', { state: session.phase });
     const archivedCleanup = new Set(previous && cleanupResults(previous.cleanup).filter(row => row.resultArchived).map(row => row.emailId));
     for (const row of cleanupResults(session.cleanup)) {
       if (row.resultArchived && !archivedCleanup.has(row.emailId))
@@ -80,11 +78,11 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
       if (item.brief && !item.approved &&
           (item.revision !== old?.revision || !isDeepStrictEqual(steps, previousSteps) || issue !== previousIssue))
         add(old?.brief ? 'plan_revised' : 'plan_ready', {
-          state: issue ?? 'available', steps, archive: true,
+          state: issue ?? 'available', steps,
           revision: item.ownerPlan?.revision ?? item.revision, previousRevision: old?.ownerPlan?.revision ?? old?.revision,
         });
       if (item.approved && item.approved.requestId !== old?.approved?.requestId)
-        add('plan_approved', { fingerprint: item.approved.fingerprint, steps: item.approved.steps, archive: item.approved.archive });
+        add('plan_approved', { fingerprint: item.approved.fingerprint, steps: item.approved.steps, archive: item.approved.archive, archiveIds: item.approved.archiveIds });
       if (item.approved && steps && old?.approved && !isDeepStrictEqual(steps, previousSteps) &&
           (!isDeepStrictEqual(steps, item.approved.steps) || previousSteps && !isDeepStrictEqual(previousSteps, item.approved.steps)))
         add('plan_changed', { approved: item.approved.steps, current: steps });
@@ -116,5 +114,10 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     return { sessions: rows.slice(0, limit), nextBefore: rows.length > limit ? rows[limit - 1].seq : null };
   }
 
-  return { record, read, observeLegacy };
+  function preserve(sessionId: string, details: object) {
+    register.run(sessionId, Date.now(), null);
+    insert.run(sessionId, JSON.stringify({ at: Date.now(), event: 'retired_review_evidence', ...details }));
+  }
+
+  return { record, read, observeLegacy, preserve };
 }

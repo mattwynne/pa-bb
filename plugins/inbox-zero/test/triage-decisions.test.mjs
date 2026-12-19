@@ -1,3 +1,4 @@
+import { seed009 } from './pipeline-seed.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,6 +18,8 @@ function fixture(t, { state, sessionId, checklist } = {}) {
   const warnings = [];
   const calls = [];
   const tools = new Map();
+  let member = true;
+  const source = state?.session.conversations[0]?.source;
   const thread = { originPluginId: 'inbox-zero', status: 'active' };
   let dispose;
   let configure;
@@ -32,10 +35,15 @@ function fixture(t, { state, sessionId, checklist } = {}) {
           if (pluginId === 'checklist' && method === 'checklist_progress')
             return Object.fromEntries(args.keys.map(key => [key, { total: checklist.length, done: checklist.filter(todo => todo.status === 'completed').length }]));
           if (pluginId === 'fastmail' && method === 'inboxZeroReviewMetadata') return {
-            rows: args.emailIds.map(emailId => ({ emailId, conversationId: 'Tvenue', inFolder: false })),
+            rows: args.emailIds.map(emailId => ({ emailId, conversationId: 'Tvenue', inFolder: member })),
           };
           if (pluginId === 'fastmail' && method === 'inboxZeroReviewConversation') return { rows: [] };
-          if (pluginId === 'gtd' && method === 'readReviewReferences') return {};
+          if (pluginId === 'fastmail' && source) {
+            const row = source.sources[0];
+            if (method === 'inboxZeroOriginal') return { ...row, original: source.mail.message };
+            if (method === 'readMailConversation') return { ...row, conversationId: 'Tvenue', memberIds: ['Mvenue'] };
+            if (method === 'previewArchive') return { ...row, conversationId: 'Tvenue' };
+          }
           throw new Error('SYNTHETIC_PRIVATE_PAYLOAD');
         } },
         threads: {
@@ -52,13 +60,13 @@ function fixture(t, { state, sessionId, checklist } = {}) {
     }, async () => null);
   }
   if (state) {
-    db.exec('CREATE TABLE decision_deck_v1 (id INTEGER PRIMARY KEY, body TEXT NOT NULL);');
-    db.prepare('INSERT INTO decision_deck_v1 VALUES (1, ?)').run(JSON.stringify(state));
+    seed009(db, state);
   }
   start();
   t.after(async () => { await dispose(); db.close(); });
   return { db, warnings, calls, thread, context: metadata => configure({ pluginMetadata: metadata }),
     rpc: (name, input) => rpc[name](input, { experimental_caller: { kind: 'client' } }),
+    leaveMailbox() { member = false; },
     async restart() { await dispose(); start(); },
     async tool(name, input, threadId = 'synthetic-manual') {
       const tool = tools.get(name);
@@ -91,7 +99,7 @@ test('board and agent revise the same proposal and the agent receives only the n
   assert.equal(approved.archive, true);
   assert.match(approved.instructions, /supersedes every earlier proposal/);
   assert.deepEqual(plan.control.todos.map(todo => todo.content), venue);
-  assert.ok(f.calls.every(call => ['checklist', 'gtd'].includes(call.pluginId)));
+  assert.ok(f.calls.every(call => ['checklist', 'gtd', 'fastmail'].includes(call.pluginId)));
 });
 
 test('manual triage confirms a pending decision before effects and recovers by UUID across restart', async t => {
@@ -235,6 +243,7 @@ test('Review approval and the shared decision commit together before the approve
   assert.equal((await approve(input)).executeInThisTurn, false);
   assert.deepEqual((await decisions()).entries, [entry]);
   for (const todo of plan.control.todos) todo.status = 'completed';
+  f.leaveMailbox();
   f.thread.status = 'idle';
   const deadline = Date.now() + 3500;
   let settled;

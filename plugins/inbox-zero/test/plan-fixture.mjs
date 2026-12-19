@@ -1,3 +1,4 @@
+import { syntheticTopic } from './synthetic-topic.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
@@ -28,7 +29,7 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
   const reads = [];
   const host = { busy: true, pending: [], interaction: false };
   const control = {
-    todos: [], checklistIssue: null, summaryIssue: null, member: true, identity: 'original',
+    todos: [], checklistIssue: null, summaryIssue: null, member: true, identity: 'a'.repeat(64),
     archive: 'confirmed', spawn: true, binding: true, spawns: 0,
     // Conversation update evidence, or null if the conversation is unchanged.
     newMail: null,
@@ -66,17 +67,20 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
     diagnose: reviewDiagnostics(value => logs.push(value)),
     review: {
       search: async () => ({ status: 'page', rows: [], next: null }),
-      readRelated: async () => ({ text: 'Could you confirm 14 March?' }),
-      readMail: async () => ({ sources: [{ emailId, identity: control.identity }], mail }),
+      readRelated: async (_account, { emailId: id }) => ({ ...mail.message, id, text: 'Could you confirm 14 March?' }),
+      readMail: async target => ({ sources: target.emailIds.map(emailId => ({ accountId: mailbox.accountId, mailboxIds: [mailbox.mailboxId], version: 'b'.repeat(64), emailId, identity: control.identity })),
+        messages: target.emailIds.map(id => ({ ...mail.message, id })), memberIds: target.emailIds, mail }),
       archiveSource: async (_target, before, after) => before.sources[0].identity !== after.sources[0].identity ? { status: 'changed' } :
         control.newMail ? { status: 'new_mail', ...control.newMail } : { status: 'unchanged' },
       conversationUpdate: async () => {
         if (control.updateError) throw control.updateError;
         return control.newMail ?? {};
       },
-      archive: async () => {
+      archive: async ({ emailId }) => {
         writes.push(emailId);
-        return typeof control.archive === 'function' ? control.archive() : control.archive;
+        const outcome = typeof control.archive === 'function' ? await control.archive() : control.archive;
+        if (outcome === 'confirmed') control.gone.add(emailId);
+        return outcome;
       },
     },
   };
@@ -104,7 +108,9 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
     const preparation = saved.refresh?.status === 'sent' ? saved.refresh.id : saved.preparationId;
     if (saved.groupChecked !== preparation) {
       await deck.searchMail(threadId, view().id, conversationId, { filter: { subject } });
-      await deck.selectGroup(threadId, view().id, conversationId, []);
+      const cited = (saved.refresh?.emailIds ?? saved.emailIds)[0];
+      await deck.reviewOriginal(threadId, view().id, conversationId, cited);
+      await deck.selectGroup(threadId, view().id, conversationId, { conversationIds: [], topic: syntheticTopic(subject, [cited]) });
       for (const id of saved.refresh?.emailIds ?? saved.emailIds)
         await deck.reviewOriginal(threadId, view().id, conversationId, id);
     }

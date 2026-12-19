@@ -23,24 +23,23 @@ type Receipt = z.infer<typeof receipt>;
 type Mail = <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>, schema: T) => Promise<z.output<T>>;
 type Scope = z.infer<typeof standingScope>;
 
+export function importStandingReceipts(db: ReturnType<BbPluginApi['storage']['database']>, input: unknown) {
+  const { sources } = z.object({ sources: z.record(z.string(), z.record(z.string(), z.object({
+    standing: receipt.optional(),
+  }))).default({}) }).parse(input);
+  const insert = db.prepare('INSERT OR IGNORE INTO standing_archive_v1 VALUES (?, ?)');
+  for (const entries of Object.values(sources))
+    for (const { standing } of Object.values(entries))
+      if (standing) insert.run(standing.plan.emailId, JSON.stringify(standing));
+}
+
 export function standingCleanup(db: ReturnType<BbPluginApi['storage']['database']>, mail: Mail,
   owns: (accountId: string, conversationId: string, emailId: string, mailboxIds?: string[], except?: string) => boolean, reviewMail = mail) {
   const query = db.prepare('SELECT body FROM standing_archive_v1 WHERE email_id = ?');
   const save = db.prepare('INSERT INTO standing_archive_v1 VALUES (?, ?) ON CONFLICT(email_id) DO UPDATE SET body = excluded.body');
-  function previous(emailId: string, includeLegacy = true): Receipt | undefined {
+  function previous(emailId: string): Receipt | undefined {
     const row = query.get(emailId) as { body: string } | undefined;
-    if (row) return receipt.parse(JSON.parse(row.body));
-    if (!includeLegacy) return;
-    // Retain guarded-standing receipts from the former Review database. Its other data stays untouched.
-    const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decision_review_v1'").get();
-    if (!table) return;
-    const legacy = db.prepare('SELECT body FROM decision_review_v1 WHERE id = 1').get() as { body: string } | undefined;
-    if (!legacy) return;
-    const { sources } = JSON.parse(legacy.body) as { sources: Record<string, Record<string, { standing?: unknown }>> };
-    for (const entries of Object.values(sources)) {
-      const candidate = entries['mail:' + emailId]?.standing;
-      if (candidate !== undefined) return receipt.parse(candidate);
-    }
+    return row && receipt.parse(JSON.parse(row.body));
   }
   async function dispatch(prior: Receipt, reconcile: boolean) {
     save.run(prior.plan.emailId, JSON.stringify({ ...prior, status: 'pending' }));
@@ -116,7 +115,7 @@ export function standingCleanup(db: ReturnType<BbPluginApi['storage']['database'
   return Object.assign(move, {
     async readEvidence(input: Scope) { return readEvidence(await source(input)); },
     async reviewReceipt(accountId: string, mailboxId: string, emailId: string) {
-      const prior = previous(emailId, false);
+      const prior = previous(emailId);
       if (!prior?.journal || prior.plan.accountId !== accountId ||
           prior.plan.expectedMailboxIds.length !== 1 || prior.plan.expectedMailboxIds[0] !== mailboxId) return;
       const { status } = prior.status === 'pending' || prior.status === 'uncertain'

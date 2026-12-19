@@ -54,7 +54,7 @@ for (const [scenario, steps] of [
 ]) test(`${scenario} needs approval and completion before Fastmail archives`, async t => {
   const f = fixture(t);
   await f.prepare();
-  await f.ready(steps, { brief: 'Keep the venue email with the related work.', archive: true });
+  await f.ready(steps, { brief: 'Keep the venue email with the related work.', });
   await f.tick();
   assert.equal(f.email().status, 'ready');
   assert.deepEqual(f.email().card.plan.todos, steps.map(content => ({ content, status: 'pending' })));
@@ -63,7 +63,8 @@ for (const [scenario, steps] of [
   await f.deck.approve(f.decision());
   await f.until(() => f.sends.some(text => text.includes('Approved plan (data)')));
   const approved = f.sends.find(text => text.includes('Approved plan (data)'));
-  assert.deepEqual(JSON.parse(/^Approved plan \(data\): (.+)$/m.exec(approved)[1]), { steps, archive: true });
+  assert.deepEqual(JSON.parse(/^Approved plan \(data\): (.+)$/m.exec(approved)[1]), { steps, archive: true,
+    covered: [{ conversationId: f.conversationId, emailIds: ['Mvenue'] }], planId: f.email().planId, archiveIds: ['Mvenue'] });
 
   f.host.busy = false;
   await f.until(() => f.email().attention?.reason.includes('idle with unfinished steps'));
@@ -126,7 +127,8 @@ test('a saved owner edit survives refresh and only the final ordered list can co
   await f.until(() => f.sends.some(text => text.includes('Approved plan (data)')));
   const prompt = f.sends.find(text => text.includes('Approved plan (data)'));
   assert.match(prompt, /revised plan supersedes every earlier proposal/);
-  assert.deepEqual(JSON.parse(/^Approved plan \(data\): (.+)$/m.exec(prompt)[1]), { steps, archive: true });
+  assert.deepEqual(JSON.parse(/^Approved plan \(data\): (.+)$/m.exec(prompt)[1]), { steps, archive: true,
+    covered: [{ conversationId, emailIds: ['Mvenue'] }], planId: f.email().planId, archiveIds: ['Mvenue'] });
   f.steps(venue, 'completed');
   f.host.busy = false;
   await f.until(() => f.email().attention);
@@ -159,24 +161,6 @@ test('removing every ordinary step still requires a new approval and checks alre
   f.steps([]);
   await f.until(() => f.email().status === 'done');
   assert.equal(f.email().result.archiveState, 'already_moved');
-  assert.deepEqual(f.writes, []);
-});
-
-test('a historical approval with archive off retains its receipt and outcome', async t => {
-  const f = fixture(t);
-  await f.prepare();
-  await f.ready([]);
-  const input = f.decision(false);
-  const state = f.store.read();
-  const item = state.session.conversations[0];
-  const snapshot = { requestId: input.requestId, fingerprint: input.fingerprint, archive: false,
-    steps: [], covered: [{ conversationId: input.conversationId, emailIds: item.emailIds }], dispatch: 'sent' };
-  Object.assign(item, { status: 'applying', approved: snapshot });
-  f.store.save(state);
-  await f.restart();
-  assert.deepEqual((await f.deck.approve(input, f.threadId)).approved, snapshot);
-  await f.until(() => f.email().status === 'done');
-  assert.equal(f.email().result.archiveState, 'not_run');
   assert.deepEqual(f.writes, []);
 });
 
@@ -287,8 +271,8 @@ test('Checklist validation bounds the full list and safely handles active-form t
   assert.equal(checklist.safeParse({ todos: [] }).success, false);
 });
 
-for (const [name, change, reason] of [
-  ['source', f => { f.control.identity = 'changed'; }, 'source_changed'],
+for (const [name, change] of [
+  ['source', f => { f.control.identity = 'changed'; }],
 ]) test('archive holds when ' + name + ' changes', async t => {
   const f = fixture(t);
   await f.prepare();
@@ -298,10 +282,10 @@ for (const [name, change, reason] of [
   change(f);
   f.steps(venue, 'completed');
   f.host.busy = false;
-  await f.until(() => f.email().status === 'needs_you');
-  assert.equal(f.email().result.archiveState, 'not_run');
+  await f.until(() => f.email().status === 'preparing');
+  assert.deepEqual(f.email().completedWork, venue);
   assert.deepEqual(f.writes, []);
-  assert.match(f.logs.join('\n'), new RegExp('stage=plan_archive reason=' + reason));
+  assert.match(f.logs.join('\n'), /stage=plan_requeue reason=changed/);
 });
 
 test('a conversation that already left the folder finishes as Done without an archive', async t => {
@@ -368,7 +352,7 @@ test('a reply from someone else prepares the conversation again in the same thre
   f.host.busy = false;
   await f.until(() => f.email().status === 'done');
   assert.equal(f.email().result.archiveState, 'confirmed');
-  assert.deepEqual(f.writes, ['Mvenue']);
+  assert.deepEqual(f.writes, ['Mvenue', 'Mreply']);
 });
 
 test('a reply that arrives during the steps waits for them to finish before preparing again', async t => {
@@ -465,7 +449,7 @@ test('similar mail in other conversations never holds the archive', async t => {
   assert.deepEqual(f.writes, ['Mvenue']);
 });
 
-test('a partial move out of the folder still needs the owner', async t => {
+test('a partial move out of the folder requires a fresh Plan before archive', async t => {
   const f = fixture(t, { rows: [venueRow, { ...venueRow, emailId: 'Mvenue2' }] });
   await f.prepare();
   assert.equal(f.email().emailCount, 2);
@@ -474,10 +458,10 @@ test('a partial move out of the folder still needs the owner', async t => {
   await f.deck.approve(f.decision(), f.threadId);
   f.control.gone.add('Mvenue');
   f.host.busy = false;
-  await f.until(() => f.email().status === 'needs_you');
-  assert.equal(f.email().result.archiveState, 'not_run');
+  await f.until(() => f.email().status === 'preparing');
+  await f.until(() => f.email().emailCount === 1);
   assert.deepEqual(f.writes, []);
-  assert.match(f.logs.join('\n'), /stage=plan_archive reason=membership_changed/);
+  assert.match(f.logs.join('\n'), /stage=plan_requeue reason=changed/);
 });
 
 test('uncertain archive is kept for manual verification and never replayed', async t => {
@@ -537,7 +521,7 @@ test('registration retires a saved 006 review without replay and preserves legac
   db.exec(`CREATE TABLE decision_deck_v1 (id INTEGER PRIMARY KEY, body TEXT NOT NULL); ${historyMigration}`);
   const sessionId = randomUUID();
   db.prepare('INSERT INTO decision_deck_v1 VALUES (1, ?)').run(JSON.stringify({ revision: 2,
-    session: { id: sessionId, version: 6, phase: 'active', conversations: [{ status: 'applying', archiveStarted: true }] } }));
+    session: { id: sessionId, version: 6, phase: 'active', conversations: [{ status: 'done', emailIds: ['Mretired'], conversationId: 'Tretired' }] } }));
   db.prepare('INSERT INTO iz_review_sessions (session, started) VALUES (?, 1)').run(sessionId);
   db.prepare('INSERT INTO iz_review_history (session, body) VALUES (?, ?)').run(sessionId,
     JSON.stringify({ event: 'approval', proposalId: 'legacy-row' }));

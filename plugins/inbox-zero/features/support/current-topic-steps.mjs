@@ -124,7 +124,7 @@ Then('the venue Plan is shown with a note that it couldn\'t be checked', functio
   assert.equal(this.opened.outcome, 'unverified');
   assert.equal(row.card.plan.state, 'available');
   assert.deepEqual(reviewNotices(row), [unverifiedNote]);
-  assert.ok(approvalFor(row), 'the Plan can still be approved; Review checks Fastmail again before archiving');
+  assert.equal(approvalFor(row), undefined, 'approval requires verified Fastmail evidence');
   // The diagnostic names the failed boundary without Fastmail's error or any account content.
   assert.ok(f.logs.some(line => /stage=prepare_open_check reason=unavailable outcome=uncertain/.test(line)), f.logs.join('\n'));
   assert.ok(!f.logs.some(line => line.includes(sentinel) || line.includes('example.test')));

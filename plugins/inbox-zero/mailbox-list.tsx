@@ -20,7 +20,7 @@ export function MailboxList({ list, busy, open }: { list: Mailboxes; busy: boole
       const remaining = `${emailCount(row.total - row.counts.done)} remaining`;
       const allCounts = revealed?.row === row.id && !revealed.stage;
       const description = 'deck-counts-' + row.id;
-      const health = !row.enabled ? 'Earlier review' : row.discovery === 'retrying' ? 'Reconnecting' :
+      const health = row.discovery === 'retrying' ? 'Reconnecting' :
         row.discovery === 'loading' ? 'Checking for email…' : 'Running';
       return <li key={row.id} className="deck-mailbox-row" onKeyDown={event => {
         if (event.key === 'Escape' && revealed?.row === row.id) setRevealed(undefined);

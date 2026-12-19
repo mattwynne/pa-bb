@@ -1,3 +1,4 @@
+import { syntheticTopic } from './synthetic-topic.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
@@ -69,7 +70,9 @@ export function harness(cleanup, { plain = false, inventoryRows = rows, contextI
       },
       readRelated: async (_account, candidate) => {
         evidence.push(candidate.emailId);
-        return { text: 'The supplier confirmed AC-724 shipped.' };
+        return { id: candidate.emailId, subject: inventory.get(candidate.emailId).subject, receivedAt: date,
+          url: 'https://app.fastmail.com/mail/Archive/' + candidate.conversationId + '.' + candidate.emailId,
+          text: 'The supplier confirmed AC-724 shipped.' };
       },
       archiveSource: async (target, before, after) => controls.newMail.get(target.conversationId) ??
         ({ status: JSON.stringify(before) === JSON.stringify(after) ? 'unchanged' : 'changed' }),
@@ -115,7 +118,10 @@ export function harness(cleanup, { plain = false, inventoryRows = rows, contextI
       const candidate = [...inventory.values()].find(row => row.conversationId === id);
       await deck.reviewOriginal(row.threadId, session.id, row.conversationId, candidate.emailId);
     }
-    const selection = await deck.selectGroup(row.threadId, session.id, row.conversationId, ids);
+    const cited = store.read().session.conversations.find(item => item.conversationId === row.conversationId).emailIds[0];
+    await deck.reviewOriginal(row.threadId, session.id, row.conversationId, cited);
+    const selection = await deck.selectGroup(row.threadId, session.id, row.conversationId,
+      { conversationIds: ids, topic: syntheticTopic(row.subject, [cited]) });
     for (const { emailIds } of selection.covered) {
       for (const emailId of emailIds) await deck.reviewOriginal(row.threadId, session.id, row.conversationId, emailId);
     }
@@ -129,7 +135,7 @@ export function harness(cleanup, { plain = false, inventoryRows = rows, contextI
       const savedRow = store.read().session.conversations.find(item => item.conversationId === row.conversationId);
       if (savedRow.groupChecked !== savedRow.preparationId) await group(row);
       const recheck = savedRow.recheck?.status === 'working' ? { recheckKey: savedRow.recheck.key } : {};
-      await deck.ready(row.threadId, session.id, row.conversationId, { brief: 'Synthetic plan.', archive: true, ...recheck });
+      await deck.ready(row.threadId, session.id, row.conversationId, { brief: 'Synthetic plan.', ...recheck });
       thread.busy = false;
     }
     await tick();
@@ -138,7 +144,7 @@ export function harness(cleanup, { plain = false, inventoryRows = rows, contextI
   const decision = () => {
     const session = view();
     const row = session.conversations.find(row => row.conversationId === session.current);
-    return { sessionId: session.id, conversationId: row.conversationId, fingerprint: row.card.plan.fingerprints.archive, archive: true, requestId: randomUUID() };
+    return { sessionId: session.id, conversationId: row.conversationId, fingerprint: row.card.plan.fingerprints.archive, archive: row.card.archive, requestId: randomUUID() };
   };
   return { get deck() { return deck; }, ports, store, view, tick, until, prepare, group, ready, decision, threads, controls, evidence,
     writes, pages, inFolder, inventory, reopened, archived, parents,

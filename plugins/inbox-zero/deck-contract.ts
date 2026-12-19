@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { reviewReference, reviewReferences } from './review-reference-contract.ts';
 
 export const mailId = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const id = z.uuid();
@@ -17,8 +16,6 @@ export const keyedProgress = z.record(z.string(), progress);
 export const planReady = z.strictObject({
   brief: z.string().trim().min(1).max(4000),
   excerpt: z.string().trim().min(1).max(600).optional(),
-  archive: z.boolean().default(true).describe('Legacy input. Review always adds the final archive.'),
-  project: reviewReference.optional(), area: reviewReference.optional(),
   refreshId: id.optional(),
   recheckKey: fingerprint.optional(),
 });
@@ -75,13 +72,14 @@ export const emailDetail = message.extend({
   sender: z.email().nullable(), text: z.string(), partial: z.literal(true).optional(),
   attachments: z.array(z.object({ name: z.string().nullable() })).optional(),
 });
-export const association = reviewReference.extend({
+export const association = z.strictObject({
+  source: z.string().min(1).max(1100), id: z.string().min(1).max(1024),
   kind: z.enum(['project', 'area']), title: z.string().min(1).max(400),
 });
 const explanation = z.string().trim().min(1).max(600);
 export const topicClaim = z.strictObject({
   topicId: id.optional(), title: z.string().trim().min(1).max(400), question: explanation,
-  reason: explanation, evidenceIds: z.array(mailId).max(25),
+  reason: explanation, evidenceIds: z.array(mailId).min(1).max(25),
   conversationIds: z.array(mailId).min(1).max(25).optional(),
   screening: z.strictObject({ handling: explanation, routing: explanation, responsible: explanation, remaining: explanation }),
   areaContext: z.string().trim().min(1).max(400).optional(),
@@ -117,9 +115,7 @@ const row = z.object({
   recheck: z.object({ status: recheckStatus }).optional(),
   archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
   mail: mailCard.optional(), skim: skim.optional(), sourceUrl: url.optional(), revision: id.optional(),
-  gtd: reviewReferences.optional(),
   card: z.object({ brief: z.string(), excerpt: z.string().optional(), archive: z.boolean(),
-    otherMessages: z.array(message).optional(),
     plan: z.discriminatedUnion('state', [
       z.object({ state: z.literal('available'), todos, fingerprints: z.object({ archive: fingerprint }),
         undoIndex: z.number().int().min(0).max(49).optional() }),
@@ -149,11 +145,9 @@ const view = z.object({
   revision: z.number(),
   session: z.object({
     id, mailbox, folder: z.string(),
-    phase: z.enum(['active', 'switching', 'clear']),
     emailCounts: laneCounts.optional(),
     parentThreadId: z.string().optional(),
     current: mailId.nullable(),
-    topicsEnabled: z.literal(true).optional(),
     topicCatalog: z.array(topic).optional(),
     observations: z.array(z.object({ at: z.number(), total: z.number() })).optional(),
     reviewProgress: z.object({ total: z.number(), approved: z.number(), newReady: z.number() }).optional(),
@@ -161,7 +155,7 @@ const view = z.object({
     counts: z.object({ total: z.number().int().nonnegative(), finished: z.number().int().nonnegative(),
       automatic: z.number().int().nonnegative(), moved: z.number().int().nonnegative(), complete: z.boolean() }),
     discovery: z.enum(['loading', 'retrying', 'verified']),
-    activity: z.array(z.enum(['rules', 'discovering', 'screening', 'preparing', 'applying', 'switching'])),
+    activity: z.array(z.enum(['rules', 'discovering', 'screening', 'preparing', 'applying'])),
     cleanup: z.object({ archives: z.array(cleanupResult), trashes: z.array(cleanupResult).optional(),
       archived: z.number().int().nonnegative(),
       ambiguous: z.number().int().nonnegative(), blocked: z.number().int().nonnegative(),
@@ -198,7 +192,7 @@ export const reviewSearchPage = z.discriminatedUnion('status', [
 ]);
 export const groupSelection = z.strictObject({
   conversationIds: z.array(mailId).max(25),
-  topic: topicClaim.optional(), independent: z.array(topicClaim).max(4).optional(),
+  topic: topicClaim, independent: z.array(topicClaim).max(4).optional(),
   related: z.array(z.strictObject({ topicId: id, reason: explanation })).max(8).optional(),
 });
 export const regroup = z.strictObject({ action: z.enum(['add', 'split']), conversationId: mailId, revision: id });

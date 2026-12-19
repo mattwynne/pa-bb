@@ -1,3 +1,4 @@
+import { syntheticTopic } from './synthetic-topic.mjs';
 // Run after building Fastmail and installing Inbox Zero's test dependencies.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -91,11 +92,12 @@ test('Fastmail account churn during preview and the original body read still yie
   await until(() => view().conversations[0]?.threadId === 'thread');
   const sessionId = view().id;
   await deck.searchMail('thread', sessionId, conversationId, { filter: { subject: message.subject } });
-  await deck.selectGroup('thread', sessionId, conversationId, []);
+  await deck.reviewOriginal('thread', sessionId, conversationId, emailId);
+  await deck.selectGroup('thread', sessionId, conversationId, { conversationIds: [], topic: syntheticTopic(message.subject, [emailId]) });
   const body = await deck.reviewOriginal('thread', sessionId, conversationId, emailId);
   assert.equal(body.text, 'The venue is available on Saturday.');
   assert.equal(bodyReads, 1);
-  await deck.ready('thread', sessionId, conversationId, { brief: 'Venue availability confirmed.', excerpt: body.text, archive: true });
+  await deck.ready('thread', sessionId, conversationId, { brief: 'Venue availability confirmed.', excerpt: body.text });
   await until(() => view().current === conversationId);
   const [card] = view().conversations;
   assert.equal(card.status, 'ready');

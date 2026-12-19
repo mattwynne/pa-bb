@@ -5,14 +5,13 @@ import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 import type { z } from 'zod';
 import type { deckRpc, Todo } from './deck-contract.ts';
-import { RecordReference } from './record-reference.tsx';
-import { approvalFor, readFailure, reviewNotices, type Row } from './review-state.ts';
+import { approvalFor, reviewNotices, type Row } from './review-state.ts';
 import { shortVancouverDate, shortVancouverTime } from './vancouver.ts';
 
 export { approvalFor, type Row };
 export type Email = z.output<typeof deckRpc.deckEmail.output>;
 type PlanChange = z.input<typeof deckRpc.deckRevisePlan.input>['change'];
-export type ReviewPosition = { conversationId: string; scrollTop: number; emailOpen: boolean; emailId?: string;
+export type ReviewPosition = { conversationId: string; scrollTop: number;
   focusThread?: boolean; focusEmail?: boolean; draft?: Draft; whyOpen?: boolean; earlierOpen?: boolean };
 export const subjectOf = (row: Row) => row.subject || '(No subject)';
 
@@ -29,28 +28,6 @@ export function planPreview(row: Row) {
     (card.archive ? archiveStep(row) : 'Shared email stays in the Mailbox');
 }
 
-function fitVisualViewport(dialog: HTMLDialogElement) {
-  const viewport = window.visualViewport;
-  if (!viewport) return;
-  const update = () => {
-    // Like BB's shell, let the browser handle pinch zoom.
-    if (viewport.scale === 1) {
-      dialog.style.setProperty('--deck-viewport-top', `${viewport.offsetTop}px`);
-      dialog.style.setProperty('--deck-viewport-height', `${viewport.height}px`);
-    } else {
-      dialog.style.removeProperty('--deck-viewport-top');
-      dialog.style.removeProperty('--deck-viewport-height');
-    }
-  };
-  update();
-  viewport.addEventListener('resize', update);
-  viewport.addEventListener('scroll', update);
-  return () => {
-    viewport.removeEventListener('resize', update);
-    viewport.removeEventListener('scroll', update);
-  };
-}
-
 function ReceivedDate({ value, full = false }: { value: string; full?: boolean }) {
   const at = Date.parse(value);
   return <time dateTime={value}>{shortVancouverDate(at, full)}
@@ -62,13 +39,8 @@ export function RowMetadata({ row }: { row: Row }) {
   return <div className="deck-meta">
     {sender && <bdi>{sender}</bdi>}
     {receivedAt && <ReceivedDate value={receivedAt} />}
-    <RecordReference main={row.gtd?.project} />
   </div>;
 }
-export function RowArea({ row }: { row: Row }) {
-  return <RecordReference areas={row.gtd?.areas} />;
-}
-
 const adviceLinks = (url: string) => /[\x00-\x20\\]/.test(url) ? undefined
   : /^(?:https?:\/\/|\/(?!\/))/i.test(url) ? url : undefined;
 
@@ -115,85 +87,16 @@ function StepEditor({ draft, busy, stale = false, invalid, change, finish }: {
   </div>;
 }
 
-function ReadEmail({ row, read, position, restoreScroll }: {
-  row: Row; read: (emailId: string) => Promise<Email>;
-  position: React.RefObject<ReviewPosition>; restoreScroll: () => void;
-}) {
-  const pickerId = useId();
-  const defaultEmail = row.mail?.message;
-  const messages = defaultEmail ? [defaultEmail, ...(row.card?.otherMessages ?? [])] : [];
-  const [id, setId] = useState(() => messages.find(message => message.id === position.current.emailId)?.id ?? defaultEmail?.id);
-  const [initiallyOpen] = useState(() => position.current.emailOpen);
-  const [detail, setDetail] = useState<Email>();
-  const [failed, setFailed] = useState<ReturnType<typeof readFailure>>();
-  const attempt = useRef(0);
-  const selected = messages.find(row => row.id === id);
-  const load = (emailId: string) => {
-    const token = ++attempt.current;
-    setDetail(undefined);
-    setFailed(undefined);
-    void read(emailId).then(value => { if (token === attempt.current) setDetail(value); },
-      error => { if (token === attempt.current) setFailed(readFailure(error)); });
-  };
-  useLayoutEffect(() => {
-    if (detail || failed) restoreScroll();
-  }, [detail, failed, restoreScroll]);
-  if (!selected) return null;
-  return <details className="deck-email" open={initiallyOpen} onToggle={event => {
-    const open = event.currentTarget.open;
-    position.current.emailOpen = open;
-    if (open && !attempt.current) load(selected.id);
-  }}>
-    <summary><Icon name="Mail" aria-hidden="true" /><span>{row.originals?.length && messages.length > 1 ? `Read ${messages.length} emails` : 'Read email'}</span>
-      <Icon name="ChevronRight" className="deck-email-chevron" aria-hidden="true" /></summary>
-    <div className="deck-email-content">
-      {messages.length > 1 && <div className="deck-field"><label htmlFor={pickerId}>Reviewed email</label>
-        <select id={pickerId} value={selected.id} onChange={event => {
-          position.current.emailId = event.target.value;
-          setId(event.target.value);
-          load(event.target.value);
-        }}>
-          {row.originals?.length ? row.originals.map(group =>
-            <optgroup key={group.conversationId} label={group.messages[0]?.subject || 'Conversation'}>
-              {group.messages.map(message => <option key={message.id} value={message.id}>
-                {message.subject || '(No subject)'} · {shortVancouverDate(Date.parse(message.receivedAt))}
-              </option>)}
-            </optgroup>) : messages.map(message => <option key={message.id} value={message.id}>
-              {message.subject || '(No subject)'} · {shortVancouverDate(Date.parse(message.receivedAt))}
-            </option>)}
-        </select>
-      </div>}
-      <div className="deck-email-header">
-        {(detail?.sender ?? (selected.id === defaultEmail?.id ? row.mail?.sender : undefined)) &&
-          <bdi>{detail?.sender ?? row.mail?.sender}</bdi>}
-        <ReceivedDate value={selected.receivedAt} full />
-      </div>
-      {failed ? <><p role="status">{failed.message}</p>
-        {selected.id === defaultEmail?.id && row.card?.excerpt && <blockquote>{row.card.excerpt}</blockquote>}
-        {failed.retry && <button type="button" className="deck-secondary" onClick={() => load(selected.id)}>Retry</button>}</> :
-        detail ? <>
-          {detail.text ? <div className="deck-email-body">{detail.text}</div> : <p>Fastmail did not provide a readable body.</p>}
-          {detail.partial && <p className="deck-muted">Fastmail provided an excerpt.</p>}
-          {Boolean(detail.attachments?.length) && <ul className="deck-attachments" aria-label="Attachments">
-            {detail.attachments!.map(({ name }, index) => <li key={index}><Icon name="Paperclip" aria-hidden="true" />{name || 'Unnamed attachment'}</li>)}
-          </ul>}
-        </> : <p className="deck-muted" role="status">Reading email…</p>}
-      <UrlLink href={selected.url} target="_blank" rel="noreferrer">Open original in Fastmail</UrlLink>
-    </div>
-  </details>;
-}
-
-export function ReviewDialog({ row, stage, busy, checking = false, approved, entering, resume, error, close, approve, revise, refresh, open, read, dialog, focused, context, progress, later, mailFlow, emails, remember, related, folder, trend, topicUrl }: {
-  focused?: boolean; context?: (position: ReviewPosition, update: (whyOpen: boolean) => void) => React.ReactNode; progress?: React.ReactNode; folder?: string;
+export function FocusedPlan({ row, busy, checking = false, resume, error, close, approve, revise, refresh, open, context, progress, later, mailFlow, emails, remember, related, folder, trend, topicUrl }: {
+  context?: (position: ReviewPosition, update: (whyOpen: boolean) => void) => React.ReactNode; progress?: React.ReactNode; folder?: string;
   topicUrl?: string;
   trend?: (open: () => void) => React.ReactNode;
   later?: () => void; related?: React.ReactNode; remember?: (position: ReviewPosition) => void;
   emails?: (position: ReviewPosition) => void; mailFlow?: (position: ReviewPosition) => void;
-  row: Row; stage: string; busy: boolean; checking?: boolean; approved: boolean; entering: boolean; resume?: ReviewPosition; error: string;
+  row: Row; busy: boolean; checking?: boolean; resume?: ReviewPosition; error: string;
   close: () => void; approve: (fingerprint: string, archive: boolean) => void; refresh: () => void;
   revise: (fingerprint: string, change: PlanChange) => Promise<boolean>;
   open: (position: ReviewPosition) => void;
-  read: (emailId: string) => Promise<Email>; dialog: React.RefObject<HTMLDialogElement | null>;
 }) {
   const title = useRef<HTMLHeadingElement>(null);
   const emailButton = useRef<HTMLButtonElement>(null);
@@ -210,7 +113,7 @@ export function ReviewDialog({ row, stage, busy, checking = false, approved, ent
   const [stepStatus, setStepStatus] = useState('');
   const [focusStep, setFocusStep] = useState<string>();
   const saving = useRef(false);
-  const position = useRef<ReviewPosition>({ conversationId: row.conversationId, scrollTop: 0, emailOpen: false, ...resume });
+  const position = useRef<ReviewPosition>({ conversationId: row.conversationId, scrollTop: 0, ...resume });
   const pendingScroll = useRef(resume?.scrollTop);
   const titleId = useId();
   // When the disclosure is open, wait for its verified text to restore the full scroll range.
@@ -226,7 +129,7 @@ export function ReviewDialog({ row, stage, busy, checking = false, approved, ent
   const plan = card?.plan.state === 'available' ? card.plan : undefined;
   const stale = Boolean(draft && plan?.fingerprints.archive !== draft.fingerprint);
   const refreshing = row.refresh?.status === 'working';
-  const canEdit = Boolean(approval && !approved);
+  const canEdit = Boolean(approval);
   useLayoutEffect(() => {
     if (busy || draft || !focusStep) return;
     const target = checklist.current?.querySelector<HTMLElement>(focusStep);
@@ -269,53 +172,34 @@ export function ReviewDialog({ row, stage, busy, checking = false, approved, ent
     }
   }
   useLayoutEffect(() => {
-    const node = dialog.current;
-    if (!node && !focused) return;
-    const stopFitting = node && fitVisualViewport(node);
-    node?.showModal();
     (resume?.focusThread ? threadButton.current ?? title.current : resume?.focusEmail ? emailButton.current ?? title.current : title.current)?.focus({ preventScroll: true });
-    if (scroller.current && resume) scroller.current.scrollTop = resume.scrollTop;
-    if (!resume?.emailOpen || !row.mail) restoreScroll();
-    return () => { stopFitting?.(); if (node?.open) node.close(); };
-  }, [dialog, focused, resume, restoreScroll]);
-  useLayoutEffect(() => {
-    if (!entering || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    const animation = dialog.current?.animate?.([{ transform: 'translateX(-32px)', opacity: 0 },
-      { transform: 'translateX(0)', opacity: 1 }], { duration: 180, easing: 'ease-out' });
-    return () => animation?.cancel();
-  }, [dialog, entering]);
-  const content = <>
-    {focused && <>
-      <div className="topic-bar topic-focus-nav">
-        <button type="button" onClick={close} disabled={busy || Boolean(draft)}><Icon name="ChevronLeft" aria-hidden="true" /> Topics</button>
-        <span className="deck-muted"><bdi>{folder}</bdi></span>
-      </div>
-    </>}
-    <div ref={scroller} className="deck-modal-scroll" onScroll={() => {
-      if (focused && pendingScroll.current === undefined) remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
+    restoreScroll();
+  }, [resume, restoreScroll]);
+  return <section className="topic-focus" aria-labelledby={titleId}>
+    <div className="topic-bar topic-focus-nav">
+      <button type="button" onClick={close} disabled={busy || Boolean(draft)}><Icon name="ChevronLeft" aria-hidden="true" /> Topics</button>
+      <span className="deck-muted"><bdi>{folder}</bdi></span>
+    </div>
+    <div ref={scroller} className="topic-plan-scroll" onScroll={() => {
+      if (pendingScroll.current === undefined) remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
     }} onPointerDown={() => { pendingScroll.current = undefined; }}
       onKeyDown={() => { pendingScroll.current = undefined; }}>
-      {focused && trend?.(() => mailFlow?.({ ...position.current, draft, scrollTop: scroller.current?.scrollTop ?? 0 }))}
-      <header className="deck-modal-head">
-        <div className="deck-modal-title">
-          {!focused && <RowArea row={row} />}
-          {focused && <p className="deck-muted topic-kicker">{topicUrl && row.topics?.[0] ?
-            <UrlLink href={topicUrl}>{row.topics[0].title}</UrlLink> : row.topics?.[0]?.title ?? subjectOf(row)}</p>}
-          <h2 id={titleId} ref={title} tabIndex={-1}><bdi>{focused ? row.question ?? subjectOf(row) : subjectOf(row)}</bdi></h2>
+      {trend?.(() => mailFlow?.({ ...position.current, draft, scrollTop: scroller.current?.scrollTop ?? 0 }))}
+      <header className="topic-plan-head">
+        <div className="topic-plan-title">
+          <p className="deck-muted topic-kicker">{topicUrl && row.topics?.[0] ?
+            <UrlLink href={topicUrl}>{row.topics[0].title}</UrlLink> : row.topics?.[0]?.title ?? subjectOf(row)}</p>
+          <h2 id={titleId} ref={title} tabIndex={-1}><bdi>{row.question ?? subjectOf(row)}</bdi></h2>
           <RowMetadata row={row} />
         </div>
-        {!focused && <div className="deck-modal-tools"><span className="deck-badge">{stage}</span>
-          <button type="button" className="deck-secondary" aria-label="Close email details" aria-disabled={busy || Boolean(draft)}
-            onClick={() => { if (!busy && !draft) close(); }}><Icon name="X" aria-hidden="true" /></button>
-        </div>}
       </header>
-      <div className="deck-modal-content">
+      <div className="topic-plan-content">
         {notices.map((notice, index) => <p key={index} className="deck-notice" role="status">{notice}</p>)}
         {checking && <p className="deck-muted" role="status">Checking for changes in Fastmail…</p>}
         {row.refresh?.status === 'failed' && <p className="deck-error" role="alert">{row.refresh.message}</p>}
         {error && <p className="deck-error" role="alert">{error}</p>}
         {card && <>
-          {focused && <div className="topic-bar topic-source-nav">
+          <div className="topic-bar topic-source-nav">
             {context?.(position.current, whyOpen => {
               position.current.whyOpen = whyOpen;
               remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
@@ -325,8 +209,8 @@ export function ReviewDialog({ row, stage, busy, checking = false, approved, ent
               onClick={() => emails?.({ ...position.current, focusEmail: true, scrollTop: scroller.current?.scrollTop ?? 0 })}>
               <Icon name="Mail" aria-hidden="true" /> Read {row.emailCount} {row.emailCount === 1 ? 'email' : 'emails'}
             </button>
-          </div>}
-          {focused && row.earlier && row.earlier.length > 0 && <details className="topic-earlier" open={resume?.earlierOpen} onToggle={event => {
+          </div>
+          {row.earlier && row.earlier.length > 0 && <details className="topic-earlier" open={resume?.earlierOpen} onToggle={event => {
             position.current.earlierOpen = event.currentTarget.open;
             remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
           }}>
@@ -339,14 +223,13 @@ export function ReviewDialog({ row, stage, busy, checking = false, approved, ent
               remarkPlugins={[remarkGfm, remarkBreaks]} urlTransform={adviceLinks} components={{ a: ({ href, children }) =>
                 href ? <UrlLink href={href}>{children}</UrlLink> : <>{children}</> }}>{card.brief}</Markdown>
           </div>
-          {focused && row.previousApproval && <details>
+          {row.previousApproval && <details>
             <summary>Earlier Approval for this Plan</summary>
             <PlanSteps steps={row.previousApproval.steps} />
             <p>Earlier scope · {row.previousApproval.covered.reduce((total, item) => total + item.emailIds.length, 0)} emails</p>
           </details>}
-          {focused && Boolean(row.completedWork?.length) && <details><summary>Completed work</summary><PlanSteps steps={row.completedWork!} /></details>}
-          {focused && related}
-          {!focused && <ReadEmail key={row.revision} row={row} read={read} position={position} restoreScroll={restoreScroll} />}
+          {Boolean(row.completedWork?.length) && <details><summary>Completed work</summary><PlanSteps steps={row.completedWork!} /></details>}
+          {related}
           {plan ? <section className="deck-checklist" ref={checklist} aria-label="Proposed plan">
             <div className="deck-checklist-head">
               <h3>Proposed plan</h3>
@@ -354,7 +237,6 @@ export function ReviewDialog({ row, stage, busy, checking = false, approved, ent
                 aria-disabled={busy || Boolean(draft)} onClick={() => void changeSteps({ action: 'undo' },
                   `[data-step="${plan.undoIndex}"] [data-focus="step"]`, 'Step restored.')}>Undo remove</button>}
             </div>
-            {!focused && <p className="deck-muted">{plan.todos.filter(todo => todo.status === 'completed').length} of {plan.todos.length + Number(card.archive)} done</p>}
             <ol className="deck-todos">
               {plan.todos.map(({ content, status }, index) => <li key={index} data-status={status} data-step={index}>
                 {draft?.index === index && !stale ? <><StepMarker status={status} />
@@ -372,7 +254,6 @@ export function ReviewDialog({ row, stage, busy, checking = false, approved, ent
                   </div>
                 </> : <><StepMarker status={status} /><span>{content}</span></>}
               </li>)}
-              {!focused && card.archive && <li data-status="pending"><StepMarker status="pending" /><span>{archiveStep(row)}</span></li>}
             </ol>
           </section> :
             <p className="deck-error" role="status">Plan unavailable. Check Checklist in the BB conversation.</p>}
@@ -386,8 +267,8 @@ export function ReviewDialog({ row, stage, busy, checking = false, approved, ent
         <span className="deck-sr-only" role="status">{stepStatus}</span>
       </div>
     </div>
-    <footer className="deck-modal-actions deck-controls">
-      {focused && <div className="topic-archive">
+    <footer className="topic-plan-actions deck-controls">
+      <div className="topic-archive">
         {plan && plan.todos.length === 1 && <p className="topic-step-preview">{plan.todos[0].content}</p>}
         {plan && plan.todos.length > 1 && <button type="button" className="topic-plan-jump" onClick={() => {
           checklist.current?.scrollIntoView({ block: 'start' });
@@ -400,26 +281,20 @@ export function ReviewDialog({ row, stage, busy, checking = false, approved, ent
               <span className="deck-muted"> · <ReceivedDate value={mail.receivedAt} full /></span></li>)}</ul>
         </div>}
 
-      </div>}
-      {focused && progress}
-      {row.threadId && <button ref={threadButton} type="button" aria-disabled={busy || !focused && Boolean(draft)}
-        onPointerDown={event => { if (focused && draft) event.preventDefault(); }} onClick={() => {
-        if (!busy && (focused || !draft)) open({ ...position.current, draft, scrollTop: scroller.current?.scrollTop ?? 0 });
+      </div>
+      {progress}
+      {row.threadId && <button ref={threadButton} type="button" aria-disabled={busy}
+        onPointerDown={event => { if (draft) event.preventDefault(); }} onClick={() => {
+        if (!busy) open({ ...position.current, draft, scrollTop: scroller.current?.scrollTop ?? 0 });
       }}>Open thread</button>}
       {card && <button type="button" aria-disabled={busy || refreshing || Boolean(draft)}
         onClick={() => { if (!busy && !refreshing && !draft) refresh(); }}>{refreshing ? 'Refreshing context…' : 'Refresh context'}</button>}
       <div className="deck-controls deck-decision-actions">
-        <button type="button" aria-disabled={busy || Boolean(draft)} onClick={() => { if (!busy && !draft) (focused && later && card ? later : close)(); }}>{card ? focused && later ? 'Later' : 'Review later' : 'Close'}</button>
+        <button type="button" aria-disabled={busy || Boolean(draft)} onClick={() => { if (!busy && !draft) (later && card ? later : close)(); }}>{card && later ? 'Later' : 'Close'}</button>
         {/* A Topic that changed, moved or is being prepared again offers no Approval until its new plan is ready. */}
-        {(card || approved) && <button type="button" className="deck-primary" aria-disabled={busy || Boolean(draft) || !approval}
-          onClick={() => { if (!busy && !draft && approval) approve(approval.fingerprint, approval.archive); }}>{approved ? 'Approved' : 'Approve plan'}</button>}
+        {card && <button type="button" className="deck-primary" aria-disabled={busy || Boolean(draft) || !approval}
+          onClick={() => { if (!busy && !draft && approval) approve(approval.fingerprint, approval.archive); }}>Approve plan</button>}
       </div>
-      <span className="deck-sr-only" role="status">{approved || entering ? 'Plan approved.' : ''}</span>
     </footer>
-  </>;
-  return focused ? <section className="topic-focus" aria-labelledby={titleId}>{content}</section> :
-    <dialog ref={dialog} className="deck-modal" aria-labelledby={titleId}
-      onCancel={event => { event.preventDefault(); if (draft) void finishEdit(false, true); else if (!busy) close(); }}>
-      {content}
-    </dialog>;
+  </section>;
 }

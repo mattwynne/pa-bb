@@ -9,7 +9,7 @@ export const unreadableEmail = 'The verified email text is unavailable.';
 
 export function approvalFor(row: Row) {
   const { card } = row;
-  if (row.planId && row.freshness === 'unverified' || row.later || row.lane !== 'now' || row.attention || row.refresh || !row.threadId || card?.plan.state !== 'available') return;
+  if (row.freshness === 'unverified' || row.later || row.lane !== 'now' || row.attention || row.refresh || !row.threadId || card?.plan.state !== 'available') return;
   return { fingerprint: card.plan.fingerprints.archive, archive: card.archive };
 }
 

@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { CutoverRefused, migrateTopics, topicsMigration } from '../migrate-topics.ts';
+import { historyMigration, reviewHistory } from '../review-history.ts';
+import { syntheticTopic } from './synthetic-topic.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,10 +17,9 @@ const emails = [
   { emailId: 'Mextra', conversationId: 'Textra', subject: 'Related message' },
   { emailId: 'Mother', conversationId: 'Tother', subject: 'Second mailbox' },
 ];
-function fixture(t, { legacy, screenerRows = emails.slice(0, 3), cleanup, discoveryInterval = 0, independentThreads, inventory, inboxRows = emails.slice(3), configureReview } = {}) {
+function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInterval = 0, independentThreads, inventory, inboxRows = emails.slice(3), configureReview } = {}) {
   const db = new DatabaseSync(':memory:');
-  db.exec(`CREATE TABLE decision_deck_v1 (id INTEGER PRIMARY KEY, body TEXT NOT NULL); ${pipelineMigration}`);
-  if (legacy) db.prepare('INSERT INTO decision_deck_v1 VALUES (1, ?)').run(JSON.stringify(legacy));
+  db.exec(pipelineMigration);
   const h = harness(cleanup, { inventoryRows: [...screenerRows, ...inboxRows] });
   const recorded = [];
   const seen = [];
@@ -41,9 +44,7 @@ function fixture(t, { legacy, screenerRows = emails.slice(0, 3), cleanup, discov
     skim: async (_mailbox, ids) => [...h.inventory.values()].filter(row => ids.includes(row.emailId)).map(row =>
       ({ ...row, inFolder: true, skim: { sender: 'member@example.test', receivedAt: date } })),
   };
-  const make = () => mailboxPipelines(db, ports, { record: (before, after) => recorded.push([before, after]),
-    importLegacy() {},
-    retireLegacy: () => assert.fail('fixture has no unsupported legacy state') }, discoveryInterval);
+  const make = () => mailboxPipelines(db, ports, { record: (before, after) => recorded.push([before, after]) }, discoveryInterval);
   let manager = make();
   t.after(async () => { await manager.dispose(); await h.deck.dispose(); db.close(); });
   const tick = async () => { await manager.wake(); await setImmediate(); };
@@ -60,11 +61,14 @@ function fixture(t, { legacy, screenerRows = emails.slice(0, 3), cleanup, discov
     const row = board(id).conversations.find(row => row.conversationId === subject);
     await deck.searchMail(row.threadId, id, subject, { filter: { text: 'fixture' } });
     for (const candidate of group) await deck.reviewOriginal(row.threadId, id, subject, screenerRows.find(row => row.conversationId === candidate).emailId);
-    const { covered } = await deck.selectGroup(row.threadId, id, subject, group);
+    const cited = [...inventories.values()].flat().find(item => item.conversationId === subject).emailId;
+    await deck.reviewOriginal(row.threadId, id, subject, cited);
+    const { covered } = await deck.selectGroup(row.threadId, id, subject,
+      { conversationIds: group, topic: syntheticTopic(row.subject, [cited]) });
     for (const member of covered) {
       for (const emailId of member.emailIds) await deck.reviewOriginal(row.threadId, id, subject, emailId);
     }
-    await deck.ready(row.threadId, id, subject, { brief: 'An update.\n\nReview the project.', archive: true, recheckKey });
+    await deck.ready(row.threadId, id, subject, { brief: 'An update.\n\nReview the project.', recheckKey });
     h.threads.get(row.threadId).busy = false;
   }
   return { get manager() { return manager; }, board, tick, until, prepare, seen, recorded, inventories, h, db,
@@ -206,33 +210,6 @@ test('exact mailbox keys, durable selection, background discovery and grouped un
   assert.deepEqual(f.h.writes, ['Mlead', 'Mlead2', 'Mextra']);
 });
 
-test('legacy import retains the existing board without enabling its pending mailbox switch or starting discovery', async t => {
-  const h = harness(undefined, { inventoryRows: emails.slice(0, 3) });
-  await h.deck.start(scope);
-  await h.until(() => h.threads.size === 1);
-  const old = h.store.read();
-  await h.deck.dispose();
-  old.session.phase = 'switching';
-  old.session.next = { mailbox: inbox, projectId: 'personal', folder: 'Inbox', inbox: true };
-  // Use a stable saved result so there is no synthetic preparation to settle.
-  old.session.conversations = old.session.conversations.slice(0, 1).map(row => ({
-    ...row, threadId: undefined, status: 'done', prep: undefined, result: { status: 'done', sentence: 'Earlier review finished.' },
-  }));
-  const f = fixture(t, { legacy: old });
-  await f.tick();
-  assert.deepEqual(f.seen, []);
-  assert.equal(f.manager.view().session.id, old.session.id);
-  assert.equal(f.manager.list().mailboxes[0].enabled, false);
-  assert.deepEqual(f.recorded, []);
-  await f.restart();
-  assert.equal(f.manager.view().session.id, old.session.id);
-  assert.equal(f.manager.list().mailboxes.length, 1);
-  assert.equal((await f.manager.add(scope)).session.id, old.session.id);
-  await f.until(() => f.seen.includes('screener'));
-  assert.equal(f.manager.list().mailboxes[0].enabled, true);
-  assert.ok(!f.seen.includes('inbox'));
-});
-
 const layout = 'Conference layout';
 const renewal = 'Venue membership renewal';
 const sharedId = 'Mvenue';
@@ -287,7 +264,7 @@ function alignedVenue(t, options = {}) {
     const result = await deck.selectGroup(threadId, sessionId, rowId, { conversationIds: [], topic, ...extra });
     for (const member of result.covered) for (const emailId of member.emailIds)
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
-    await deck.ready(threadId, sessionId, rowId, { brief: 'Venue update.', archive: true });
+    await deck.ready(threadId, sessionId, rowId, { brief: 'Venue update.' });
     f.h.threads.get(threadId).busy = false;
     return result;
   }
@@ -437,32 +414,164 @@ test('a verified Topic remembers an earlier decision, late GTD capture and owner
   await f.restart();
   assert.equal(f.board(id).topicCatalog[0].associationState, 'removed');
   assert.equal(f.board(id).topicCatalog[0].association, undefined);
-  const membership = f.board(id).conversations.find(row => row.conversationId === 'T2').topicMemberships[0];
-  f.manager.get(id).correctTopics({ sessionId: id, conversationId: membership.conversationId, revision: membership.revision,
+  const getRow = () => f.board(id).conversations.find(row => row.conversationId === 'T2');
+  const membership = getRow().topicMemberships[0];
+  const deck = f.manager.get(id);
+  const oldFingerprint = getRow().card.plan.fingerprints.archive;
+  deck.correctTopics({ sessionId: id, conversationId: membership.conversationId, revision: membership.revision, topicIds: [] });
+  assert.equal(getRow().card.plan.state, 'unavailable');
+  assert.deepEqual(getRow().topicMemberships[0].topics, []);
+  await assert.rejects(deck.approve({ sessionId: id, conversationId: 'T2', fingerprint: oldFingerprint,
+    requestId: randomUUID(), archive: true }), /The plan changed/);
+  deck.correctTopics({ sessionId: id, conversationId: membership.conversationId, revision: getRow().topicMemberships[0].revision,
     topicIds: [], newTitle: 'Separate maintenance programme' });
   await f.restart();
   assert.equal(f.board(id).conversations.find(row => row.conversationId === 'T2').topics[0].title, 'Separate maintenance programme');
   assert.equal(f.board(id).topicCatalog.find(topic => topic.id === topicId).associationState, 'removed');
 });
 
-test('downgrade pauses Topic discovery and forbids an older build from running scoped checkpoints', async t => {
+function setupCutover(db) {
+  db.exec(`CREATE TABLE decision_deck_v1 (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+    CREATE TABLE decision_review_v1 (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+    CREATE TABLE standing_archive_v1 (email_id TEXT PRIMARY KEY, body TEXT NOT NULL);
+    ${historyMigration} ${topicsMigration}`);
+  const history = reviewHistory(db);
+  return {
+    history,
+    migrate: () => migrateTopics(db, { observeLegacy: history.observeLegacy, preserve: history.preserve,
+      retireLegacy: session => history.record(session, null), recordApprovals() {} }),
+  };
+}
+
+test('mixed upgrade keeps exact 009 approvals and Later and routes legacy blocks to Recheck', async t => {
   const f = alignedVenue(t);
   const id = (await f.manager.add(scope)).session.id;
   await f.prepare(id);
+  const layoutPlan = f.row(id, layout);
   const renewalPlan = f.row(id, renewal);
   f.manager.get(id).later({ sessionId: id, conversationId: renewalPlan.conversationId, revision: renewalPlan.revision });
-  f.h.threads.get(f.row(id, layout).threadId).busy = true;
+  f.h.threads.get(layoutPlan.threadId).busy = true;
   const { approved } = await f.approve(id, layout);
-  const { session } = JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(id).body);
-  assert.equal(session.permanent, undefined, 'old runtime does not start continuous discovery');
-  assert.equal(session.conversations.find(row => row.planId === renewalPlan.planId).status, 'blocked');
-  assert.equal(session.conversations.find(row => row.approved?.requestId === approved.requestId).status, 'blocked');
-  assert.deepEqual(session.receipts[approved.requestId].approval.archiveIds, [annexEmail]);
+  const { db } = f;
+  const { migrate, history } = setupCutover(db);
+  const get = db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
+  const state = JSON.parse(get.get(id).body);
+  const { session } = state;
+  assert.equal(session.version, 8);
+  const savedRenewal = session.conversations.find(row => row.planId === renewalPlan.planId);
+  const fingerprint009 = createHash('sha256').update(JSON.stringify([
+    id, savedRenewal.conversationId, savedRenewal.revision,
+    [{ conversationId: savedRenewal.providerConversationId, emailIds: savedRenewal.emailIds }],
+    [savedRenewal.source.sources], savedRenewal.todos.map(todo => todo.content), false, savedRenewal.planId, [],
+  ])).digest('hex');
+  assert.equal(renewalPlan.card.plan.fingerprints.archive, fingerprint009);
+  session.version = 7;
+  session.topicPipeline = true;
+  for (const row of session.conversations.filter(row => ['ready', 'applying'].includes(row.status))) {
+    row.topicStatus = row.status;
+    row.status = 'blocked';
+  }
+  const legacyId = randomUUID();
+  const dormant = { ...session, id: legacyId, mailbox: { ...scope, mailboxId: 'unused' },
+    topicPipeline: undefined, phase: 'switching', next: { mailbox: inbox },
+    conversations: [{ conversationId: 'Tdormant', emailIds: ['Mdormant'], status: 'ready', threadId: 'historical-thread' }],
+    receipts: {} };
+  db.prepare('INSERT INTO decision_deck_v1 VALUES (1, ?)').run(JSON.stringify({ revision: 3, session: dormant }));
+  const oldProposal = ['Mlegacy1', 'Mlegacy2'].map((emailId, index) => ({
+    conversationId: 'Tlegacy' + index, subject: 'Earlier subject', emailIds: [emailId],
+    startingIds: [emailId], status: index ? 'ready' : 'blocked', screened: 1,
+    threadId: 'historical-thread-' + index, separate: true,
+    ownerPlan: { revision: randomUUID(), todos: [{ content: 'Saved owner edit', status: 'pending' }] },
+  }));
+  session.conversations.push(...oldProposal);
+  db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(state), id);
+
+  migrate();
+  const saved = get.get(id).body;
+  migrate();
+  assert.equal(get.get(id).body, saved);
+  assert.deepEqual(JSON.parse(saved).session.screenedEmailIds, ['Mlegacy1', 'Mlegacy2']);
+  assert.deepEqual(JSON.parse(saved).session.separateConversations, ['Tlegacy0', 'Tlegacy1']);
+  assert.ok(!JSON.parse(saved).session.conversations.some(row => row.conversationId === 'Tlegacy1'));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'decision_%_v1'").get().n, 0);
+  const retired = history.read({ sessionId: id, limit: 100 }).events;
+  assert.equal(retired.filter(row => row.event === 'retired_review_evidence').length, 2);
+  assert.equal(retired.find(row => row.threadId === 'historical-thread-1').evidence.ownerPlan.todos[0].content, 'Saved owner edit');
+  assert.ok(history.read({ sessionId: legacyId, limit: 100 }).events.some(row => row.state === 'cutover'));
   await f.restart();
+  assert.equal(f.manager.list().selected, id);
+  assert.equal(f.manager.list().mailboxes.length, 1);
   assert.equal(f.row(id, layout).status, 'applying');
+  assert.deepEqual((await f.manager.get(id).approve({ sessionId: id, conversationId: layoutPlan.conversationId,
+    requestId: approved.requestId, fingerprint: approved.fingerprint, archive: approved.archive })).approved, approved);
   assert.equal(f.row(id, renewal).later, true);
+  assert.equal(f.row(id, renewal).card.plan.fingerprints.archive, fingerprint009);
+  const blocked = f.board(id).conversations.find(row => row.conversationId === 'Tlegacy0');
+  assert.ok(blocked.attention && blocked.recheckKey);
+  assert.equal(blocked.threadId, undefined);
+  assert.equal(blocked.card, undefined);
+  assert.ok(!f.manager.get(id).threadReview(blocked.conversationId, 'historical-thread-0'));
+  assert.throws(() => f.manager.get(legacyId), /Mailbox is unavailable/);
   assert.deepEqual(f.h.writes, []);
 });
+
+test('cutover rediscovers withdrawn proposals without repeating standing screening or losing a split', async t => {
+  const rows = queueRows(9);
+  const screened = [];
+  const f = fixture(t, { screenerRows: rows, discoveryInterval: 60_000, cleanup: {
+    load: async () => ({ rules: [{ action: 'archive' }, { action: 'trash' }] }),
+    async screen(target, _rules, _signal, _offset, report) {
+      screened.push(...target.rows.map(row => row.emailId));
+      report({ screened: target.rows.length });
+    },
+  } });
+  const { db } = f;
+  const { migrate } = setupCutover(db);
+  const id = randomUUID();
+  const previous = { version: 7, id, mailbox: scope, folder: 'Screener', projectId: 'personal', permanent: true,
+    discovery: { before: date, total: 1, slots: ['Mqueue1'] },
+    cleanup: { archived: 0, archives: [], ambiguous: 0, blocked: 0, uncertain: 0 },
+    conversations: [{ conversationId: 'Tqueue1', subject: rows[0].subject, status: 'ready',
+      startingIds: ['Mqueue1'], emailIds: ['Mqueue1'], separate: true, screened: 1, revision: randomUUID() }] };
+  db.prepare('INSERT INTO iz_pipelines VALUES (?, ?, ?, ?)').run(id, scope.accountId, scope.mailboxId,
+    JSON.stringify({ revision: 6, session: previous }));
+  migrate();
+  await f.restart();
+  await f.until(() => f.board(id).conversations.some(row => row.conversationId === 'Tqueue1' && row.threadId));
+  await f.until(() => screened.length === 5);
+  assert.deepEqual(screened, rows.slice(1, 6).map(row => row.emailId));
+  assert.equal(f.h.threads.size, 1);
+  assert.equal(f.board(id).conversations.filter(row => row.status === 'found').length, 3);
+  const [lead] = JSON.parse(db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(id).body).session.conversations;
+  assert.equal(lead.separate, true);
+  assert.equal(lead.planId, undefined);
+  assert.deepEqual(f.h.writes, []);
+  await assert.rejects(f.manager.get(id).ready(lead.threadId, id, lead.conversationId, { brief: 'Obsolete proposal.' }),
+    /needs a verified Topic/);
+  await assert.rejects(f.manager.get(id).selectGroup(lead.threadId, id, lead.conversationId, []), /verified Topic/);
+  await f.prepare(id, lead.conversationId, ['Tqueue2']);
+  const ready = f.board(id).conversations.find(row => row.conversationId === lead.conversationId);
+  assert.deepEqual(ready.archiveScope.map(row => row.id), ['Mqueue1'], 'the owner’s split remains in force');
+});
+
+for (const status of ['applying', 'needs_you']) {
+  test(`cutover refuses an unresolved legacy effect in ${status} and leaves all saved state intact`, t => {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    db.exec(pipelineMigration);
+    const { migrate, history } = setupCutover(db);
+    const id = randomUUID();
+    const old = JSON.stringify({ revision: 1, session: { id, version: 7, mailbox: scope,
+      conversations: [{ conversationId: 'Tlegacy', emailIds: ['Mlegacy'], status,
+        approved: { requestId: randomUUID(), archive: true, dispatch: 'sent' }, archiveStarted: true }] } });
+    db.prepare('INSERT INTO decision_deck_v1 VALUES (1, ?)').run(old);
+    assert.throws(migrate, error => error instanceof CutoverRefused &&
+      error.reason === (status === 'applying' ? 'active_approval' : 'unresolved_effect'));
+    assert.equal(db.prepare('SELECT body FROM decision_deck_v1').get().body, old);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM iz_topics_cutover').get().n, 0);
+    assert.deepEqual(history.read({ limit: 100 }).sessions, []);
+  });
+}
 
 test('a later Plan with a reply stays resumable across restart and requires a new Approval', async t => {
   const f = alignedVenue(t);

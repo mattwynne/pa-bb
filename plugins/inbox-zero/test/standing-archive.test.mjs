@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { standingCleanup } from '../standing-archive.ts';
+import { importStandingReceipts, standingCleanup } from '../standing-archive.ts';
 
 const plan = {
   accountId: 'synthetic', emailId: 'Msibling', mailboxIds: ['screener', 'inbox'], expectedMailboxIds: ['screener'],
@@ -73,12 +73,11 @@ test('standalone standing cleanup exposes an exact excerpt but withholds every p
 
 test('pending standing cleanup receipts from the old Review store still reconcile', async () => {
   const db = createDb();
-  db.exec('CREATE TABLE decision_review_v1 (id INTEGER PRIMARY KEY, body TEXT NOT NULL)');
-  db.prepare('INSERT INTO decision_review_v1 VALUES (1, ?)').run(JSON.stringify({
+  importStandingReceipts(db, {
     sources: { 'mail:synthetic': { 'mail:Msibling': {
       standing: { operationId: input.operationId, paths: input.paths, status: 'pending', plan: { ...plan, filing: 'standing' } },
     } } },
-  }));
+  });
   try {
     const archive = standingCleanup(db, async (operation, value) => {
       assert.equal(operation, 'archive');

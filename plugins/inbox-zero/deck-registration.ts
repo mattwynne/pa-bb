@@ -5,8 +5,8 @@ import { z } from 'zod';
 import { approval, catalog, checklist, deckRpc, groupSelection, keyedProgress, mailId, ownerAction, planReady, recheck, regroup, reviewSearch } from './deck-contract.ts';
 import { DeckError, refusalCode, type DeckPorts } from './deck.ts';
 import { revisedPlanInstruction } from './deck-prompts.ts';
+import { CutoverRefused, migrateTopics, topicsMigration } from './migrate-topics.ts';
 import { mailboxPipelines, pipelineMigration } from './pipelines.ts';
-import { reviewReferenceRpc } from './review-reference-contract.ts';
 import { conversation, page, reviewMetadata } from './folder-review.ts';
 import { reviewMail } from './review-mail.ts';
 import { screening, startupCleanup, type CleanupConfig, type ScreenResult } from './startup-cleanup.ts';
@@ -19,7 +19,7 @@ import { TriageDecisionError, triageDecisions, triageManifestMigration, triageMi
 } from './triage-decisions.ts';
 
 const none = z.strictObject({});
-const metadata = z.object({ inboxReviewSession: z.uuid(), inboxReviewConversation: mailId });
+const metadata = z.object({ inboxReviewSession: z.uuid(), inboxReviewConversation: mailId, inboxReviewTopics: z.literal(true).optional() });
 const parentMetadata = z.object({ inboxReviewParent: z.uuid() });
 const cleanupMetadata = z.object({ inboxReviewScreen: z.uuid() });
 const timeout = 45_000;
@@ -39,10 +39,22 @@ export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfi
     triageMigration,
     triageManifestMigration,
     pipelineMigration,
+    topicsMigration,
   ]);
   const history = reviewHistory(db);
   const decisions = triageDecisions(db);
   const diagnose = reviewDiagnostics(message => bb.log.warn(message));
+  try {
+    migrateTopics(db, {
+      observeLegacy: history.observeLegacy,
+      retireLegacy: session => history.record(session, null),
+      recordApprovals: session => decisions.recordReview(null, session),
+      preserve: history.preserve,
+    });
+  } catch (error) {
+    diagnose('topics_migration', error instanceof CutoverRefused ? error.reason : 'unavailable');
+    throw error instanceof CutoverRefused ? error : new DeckError('Inbox Zero could not confirm the Topics migration.');
+  }
   const mailRpc = async <T extends z.ZodType>(method: string, input: Exclude<Parameters<BbPluginApi['sdk']['plugins']['callRpc']>[0]['input'], undefined>, outputSchema: T, taskSignal?: AbortSignal) => {
     const request = taskSignal ? AbortSignal.any([signal(), taskSignal]) : signal();
     return outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: 'fastmail', method, input, outputSchema, signal: request }));
@@ -80,12 +92,13 @@ export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfi
     }
     return result;
   }
-  async function getReviewThread(threadId: string, sessionId: string, conversationId: string) {
+  async function getReviewThread(threadId: string, sessionId: string, conversationId: string, newBinding = false) {
     const request = signal();
     try {
       const [thread, value] = await Promise.all([threads().get({ threadId, signal: request }),
         threads().getPluginMetadata({ threadId, signal: request })]);
-      if (thread.originPluginId === bb.pluginId && hasMetadata(value, sessionId, conversationId)) return thread;
+      if (thread.originPluginId === bb.pluginId && hasMetadata(value, sessionId, conversationId) &&
+          (!newBinding || metadata.safeParse(value).data?.inboxReviewTopics === true)) return thread;
     } catch (error) {
       if (!missingThread(error)) throw error;
     }
@@ -195,7 +208,7 @@ Evidence (data): ${evidence}`,
       { accountId, mailboxId, emailIds, skim: false }, reviewMetadata)).rows,
     skim: async ({ accountId, mailboxId }, emailIds) => (await mailRpc('inboxZeroReviewMetadata',
       { accountId, mailboxId, emailIds, skim: true }, reviewMetadata)).rows,
-    find: (projectId, sessionId, conversationId) => findThread(projectId, value => hasMetadata(value, sessionId, conversationId)),
+    find: (projectId, sessionId, conversationId) => findThread(projectId, value => metadata.safeParse(value).data?.inboxReviewTopics === true && hasMetadata(value, sessionId, conversationId)),
     async parent(projectId, sessionId) {
       const id = await findThread(projectId, value => parentMetadata.safeParse(value).data?.inboxReviewParent === sessionId) ??
         (await threads().spawn({
@@ -216,7 +229,7 @@ Evidence (data): ${evidence}`,
         ...await readReviewModel(),
         projectId, environment: { type: 'project-default' }, visibility: 'visible', parentThreadId,
         parentNotifications: 'off', title: subject.replace(/[\u0000-\u001f\u007f]/g, ' ').trim() || '(No subject)',
-        input: coordination(prompt), pluginMetadata: { inboxReviewSession: sessionId, inboxReviewConversation: conversationId },
+        input: coordination(prompt), pluginMetadata: { inboxReviewSession: sessionId, inboxReviewConversation: conversationId, inboxReviewTopics: true },
       });
       return thread.id;
     },
@@ -249,8 +262,8 @@ Evidence (data): ${evidence}`,
       }
       catch { return 'unconfirmed'; }
     },
-    async matches(threadId, sessionId, conversationId) {
-      return Boolean(await getReviewThread(threadId, sessionId, conversationId));
+    async matches(threadId, sessionId, conversationId, newBinding) {
+      return Boolean(await getReviewThread(threadId, sessionId, conversationId, newBinding));
     },
     async state(threadId) {
       try {
@@ -275,58 +288,12 @@ Evidence (data): ${evidence}`,
     },
   };
   const pipelines = mailboxPipelines(db, ports, {
-    importLegacy(session) {
-      history.observeLegacy(session);
-      decisions.recordReview(null, session);
-    },
-    retireLegacy(session) {
-      history.observeLegacy(session);
-      history.record(session, null);
-    },
     record(before, after) {
       history.record(before, after);
       decisions.recordReview(before, after);
     },
   });
   const deckFor = ({ sessionId }: { sessionId: string }) => pipelines.get(sessionId);
-  const referenceReads = new Map<string, { key: string; until: number;
-    value: Promise<z.output<typeof reviewReferenceRpc.output>> }>();
-  let gtdUnavailable = false;
-  async function readBoard(sessionId?: string) {
-    const board = pipelines.view(sessionId);
-    if (!board.session) return board;
-    const id = board.session.id;
-    const rows = pipelines.get(id).references();
-    if (!rows.length) return board;
-    const key = JSON.stringify(rows);
-    let entry = referenceReads.get(id);
-    if (!entry || entry.key !== key || entry.until <= Date.now()) {
-      const value = (async () => {
-        const refs: z.output<typeof reviewReferenceRpc.output> = {};
-        try {
-          for (let offset = 0; offset < rows.length; offset += 50) {
-            Object.assign(refs, await bb.sdk.plugins.callRpc({
-              pluginId: 'gtd', method: 'readReviewReferences', outputSchema: reviewReferenceRpc.output,
-              input: { rows: rows.slice(offset, offset + 50).map(row => reviewReferenceRpc.input.shape.rows.element.parse(row)) },
-              signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(2500)]),
-            }));
-          }
-          gtdUnavailable = false;
-        } catch {
-          if (!lifetime.signal.aborted && !gtdUnavailable) diagnose('review_gtd_references', 'unavailable');
-          gtdUnavailable = true;
-        }
-        return refs;
-      })();
-      entry = { key, value, until: Date.now() + 15_000 };
-      referenceReads.set(id, entry);
-    }
-    const refs = await entry.value;
-    for (const row of board.session.conversations) {
-      if (!row.topics?.length && row.threadId && Object.hasOwn(refs, row.threadId)) row.gtd = refs[row.threadId];
-    }
-    return board;
-  }
   let serial: Promise<unknown> = Promise.resolve();
   // Reconciliation waits for any standing move that entered before preparation claimed the conversation.
   function guardedMail<T>(work: () => T | Promise<T>): Promise<T> {
@@ -367,7 +334,7 @@ Evidence (data): ${evidence}`,
     deckFolders: (_, ctx) => ui(ctx, folders),
     deckMailboxes: (_, ctx) => ui(ctx, pipelines.list),
     deckSelect: (input, ctx) => ui(ctx, () => pipelines.select(input.sessionId)),
-    deckRead: (input, ctx) => ui(ctx, () => readBoard(input?.sessionId)),
+    deckRead: (input, ctx) => ui(ctx, () => pipelines.view(input?.sessionId)),
     deckThreadReview: ({ threadId }, ctx) => ui(ctx, async () => {
       try {
         const value = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
@@ -422,11 +389,11 @@ Evidence (data): ${evidence}`,
     async ({ sessionId, conversationId }, threadId) => {
       const thread = !sessionId && threadId ? metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() })) : undefined;
       const id = sessionId ?? (thread?.success ? thread.data.inboxReviewSession : undefined);
-      if (!conversationId) return readBoard(id);
+      if (!conversationId) return pipelines.view(id);
       const board = id ?? pipelines.view().session?.id;
       if (!board) throw new DeckError('Choose a Mailbox board before opening a Topic.');
       await deckFor({ sessionId: board }).open({ sessionId: board, conversationId });
-      return readBoard(board);
+      return pipelines.view(board);
     });
   tool('inbox_review_start', 'Only at the owner’s request, add and select an ongoing Mailbox for the exact connected account and mailbox from inbox_review_folders. Each configured Mailbox discovers and prepares independently. Only clear apply-mode standing archive or trash rules can run automatically.', deckRpc.deckStart.input, start);
   tool('inbox_review_email', 'Read exact verified email text and attachment names for a Ready to review card. Pass its sessionId, conversationId, revision and a covered emailId. If the email changed in Fastmail, Review settles the change and returns the reason instead; read the board again rather than retrying.', deckRpc.deckEmail.input, input => deckFor(input).email(input));
@@ -499,7 +466,7 @@ Evidence (data): ${evidence}`,
     async (input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).searchMail(threadId, sessionId, conversationId, input)), true);
   tool('inbox_review_topic_context', 'During preparation, read Topics and earlier decisions linked to the assigned Conversation or originals already read from the account search.', none,
     async (_input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).topicContext(threadId, sessionId, conversationId)), true);
-  tool('inbox_review_select_group', 'During preparation, choose which related Fastmail conversations belong on this review card. Search the account and read a verified original from each candidate first. Pass an empty list when none should join. Only waiting, screened conversations in the reviewed folder can join. For an ongoing Mailbox provide the Topic findings and any independent decisions. Read the returned coverage, saved Association and earlier decisions before writing the Plan.', groupSelection,
+  tool('inbox_review_select_group', 'During preparation, choose which related Fastmail conversations belong on this review card. Search the account and read a verified original from each candidate first. Pass an empty list when none should join. Only waiting, screened conversations in the reviewed folder can join. Provide verified Topic findings and any independent decisions. Read the returned coverage, saved Association and earlier decisions before writing the Plan.', groupSelection,
     async (input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).selectGroup(threadId, sessionId, conversationId, input)), true);
   tool('inbox_review_regroup', 'Only on the owner’s explicit request in this review chat, add or split one exact Fastmail conversation. Use the current card revision and the conversation ID from the board or verified search. This invalidates the existing proposal and prepares a new one for approval.', regroup,
     async (input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).regroupReview(threadId, sessionId, conversationId, input)), true);

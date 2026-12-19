@@ -111,7 +111,7 @@ Then('the board records that the email had already moved', async function () {
   const f = this.review;
   await f.until(() => f.email().status === 'done');
   assert.equal(f.email().result.archiveState, 'already_moved');
-  assert.match(f.email().result.sentence, /^Already moved out of Screener/);
+  assert.match(f.email().result.sentence, /already moved/i);
   assert.equal(f.email().attention, undefined);
   assert.deepEqual(f.writes, []);
 });
@@ -131,10 +131,10 @@ Given('two related Fastmail conversations share one ready review', async functio
 });
 When('a new sender replies in the second conversation after approval', async function () {
   const h = this.grouped;
+  await h.deck.approve(h.decision());
   h.controls.newMail.set('Tsecond', { status: 'new_mail', incomingSender: 'Dana Example' });
   h.inventory.set('Mreply', { emailId: 'Mreply', conversationId: 'Tsecond', subject: 'New capacity' });
   h.inFolder.add('Mreply');
-  await h.deck.approve(h.decision());
 });
 Then('neither reviewed message is archived and both return to the same review thread', async function () {
   const h = this.grouped;

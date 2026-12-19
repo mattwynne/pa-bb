@@ -156,9 +156,7 @@ export function TopicEmails({ row, emailId, back, open, read }: {
   open: (id: string) => void;
   read: (id: string) => Promise<z.output<typeof deckRpc.deckEmail.output>>;
 }) {
-  const mail = row.mail?.message;
-  const groups = row.originals?.length ? row.originals : mail ? [{ conversationId: row.conversationId,
-    messages: [mail, ...(row.card?.otherMessages ?? [])] }] : [];
+  const groups = row.originals ?? [];
   const messages = groups.flatMap(group => group.messages);
   const selected = messages.find(message => message.id === emailId);
   const [result, setResult] = React.useState<z.output<typeof deckRpc.deckEmail.output>>();
