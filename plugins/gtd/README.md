@@ -83,6 +83,22 @@ Each tool shares its panel method (`newThread` or `newAreaThread`) and its durab
 
 Follow every `nextCursor` with the same filter (or omit the filter on continuation). Only `coverage=complete` confirms totals. Project pages report `totalProjects`, `matchedProjects` and per-status `counts`; area pages report `totalAreas`. Partial pages have null totals and warnings; the CLI exits 2. Errors are not empty lists. An empty partial project list does not establish that there are no projects.
 
+## Project and Area suggestions for a conversation
+
+When the agent finishes its first turn in a new, visible, top-level BB conversation with no GTD link, GTD checks whether the conversation belongs to an active project or an Area. If it finds one, a card above the composer offers the link. Nothing is linked until you accept. Dismissing the card ends suggestions for that conversation.
+
+If the check finds nothing, GTD checks again after the second and third prompts. In Personal conversations it then checks at six, nine, twelve and every three prompts after that. Each check runs once.
+
+The helper chooses by meaning, so the prompt need not share a word with the title. It is Claude Code with Haiku 4.5, tools disabled, and a 12-second timeout, using the existing Claude account on the BB server. Each check is one call against that account's usage limit. The helper receives:
+
+- your prompts, up to 1,200 characters each: at most the first three, or the latest six for the later checks
+- the title of every active project and every Area, marked if a completed agent reply in those prompts named it in full
+- in the first three checks, up to the first 300 characters of the agent's first completed reply
+
+It does not receive tool calls, tool results, reasoning, subagent output or text from later replies. GTD does not store or log the excerpt. If the helper times out, is unavailable or is unsure, no card appears. With more than 500 active projects and Areas in total, GTD makes no suggestion and logs `too_many_candidates`.
+
+`node --import tsx test/thread-suggestion-eval.ts` measures the helper on synthetic conversations. It calls the model, so it is not part of `npm test`.
+
 ## Project title emojis
 
 GTD prefixes new project names with one title-derived emoji after a confirmed

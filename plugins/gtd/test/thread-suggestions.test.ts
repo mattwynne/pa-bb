@@ -8,7 +8,7 @@ import test from 'node:test';
 import { makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { Installation } from '../features/support/installation.ts';
-import { chooseSuggestion, earlyPrompts, type ProposeThreadLink } from '../core/thread-suggestions.ts';
+import { chooseSuggestion, earlyPrompts, firstReplyLimit, type ProposeThreadLink } from '../core/thread-suggestions.ts';
 import { chooseProjectEmoji } from '../core/project-emoji.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 
@@ -47,9 +47,15 @@ const turn = (prompt: Request, items: Item[], options: { status?: 'completed' | 
   ];
 };
 
+/** What the helper is offered: the fixture's Projects in ID order, then its Area. */
+const offered = (titles: string[] = [], mentioned: string[] = []) => [coaching.title, project.title, ...titles, area.title].map((title, i, all) =>
+  ({ number: i + 1, title, kind: i === all.length - 1 ? 'area' : 'project', ...(mentioned.includes(title) && { mentionedInAssistantReply: true }) }));
+/** A classifier that picks a title, and abstains until it has the given number of prompts. */
+const pick = (title: string, from = 1): ProposeThreadLink => async (prompts, candidates) =>
+  prompts.length < from ? '0' : String(candidates.find(candidate => candidate.title === title)?.number ?? 0);
 /** Projects beyond the two every fixture has; the catalog lists Projects in ID order. */
 type Extra = { title: string, status?: 'done' };
-async function fixture(answer: ProposeThreadLink | null = async () => '1', extra: Extra[] = []) {
+async function fixture(answer: ProposeThreadLink | null = pick(project.title), extra: Extra[] = []) {
   let thread = makeThreadResponse({ id: threadId, projectId: personalId, createdAt: Date.now() });
   let metadata: Record<string, unknown> = {};
   let historyFailure = false;
@@ -200,17 +206,127 @@ test('counts genuine groups only and bounds user-visible text', () => {
   assert.deepEqual(earlyPrompts([request(1, 'agent seed', { initiator: 'agent' }), ...entries.slice(1)]).prompts, []);
 });
 
-test('new thread evaluates at two, deduplicates, and links only after explicit acceptance through agent parity', async () => {
-  const f = await fixture();
+const garden = { title: 'Plan garden redesign' };
+const gardenRef = { ...ref, id: projectId(10) };
+/** A new thread whose first prompt names the garden Project, with the agent's one reply. */
+async function startGarden(f: Awaited<ReturnType<typeof fixture>>, options?: Parameters<typeof turn>[2]) {
+  const first = request(1, 'help me plan the garden redesign');
+  f.requests.splice(0, 2, first);
+  await f.created();
+  await f.active();
+  f.replyEvents.push(...turn(first, [assistant(`Here are some ideas for ${garden.title}.`)], options));
+}
+
+test('the first completed reply yields a suggestion that links only once accepted', async () => {
+  const f = await fixture(pick(garden.title), [garden]);
+  try {
+    await startGarden(f);
+    await f.idle();
+    assert.deepEqual(f.classifications.map(([prompts, candidates]) => [prompts, candidates]), [
+      [['help me plan the garden redesign'], offered([garden.title], [garden.title])],
+    ]);
+    assert.deepEqual(await f.read(), { ...gardenRef, title: garden.title });
+    assert.deepEqual(f.recorded(), []);
+    assert.equal(f.linkWrites(), 0);
+    await f.decide('accept', gardenRef);
+    assert.deepEqual(f.recorded(), [gardenRef]);
+    diagnostics(f, []);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('abstention at one leaves the checks at two and three, each tried once across duplicate idles and a reload', async () => {
+  const f = await fixture(async () => '0', [garden]);
+  let active = f.harness;
+  try {
+    await startGarden(f);
+    await Promise.all([f.idle(), f.idle()]);
+    await f.idle();
+    assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [1]);
+    await f.installation.restart();
+    active = f.installation.host.harness;
+    const event = { thread: makeThreadResponse({ id: threadId, projectId: personalId, createdAt: Date.now() }), lastAssistantText: null };
+    await active.behavior.emitThreadEvent('thread.created', event);
+    await active.behavior.emitThreadEvent('thread.idle', event);
+    assert.equal(f.classifications.length, 1);
+    for (const n of [20, 40]) {
+      f.requests.push(request(n, 'Which garden plants suit shade?'));
+      await active.behavior.emitThreadEvent('thread.idle', event);
+      await active.behavior.emitThreadEvent('thread.idle', event);
+    }
+    assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [1, 2, 3]);
+    assert.equal(f.linkWrites(), 0);
+  } finally { await active.lifecycle.dispose(); }
+});
+
+test('three prompts steered into the first turn are checked in order when it completes', async () => {
+  const f = await fixture(async () => '0', [garden]);
+  try {
+    const first = request(1, 'help me plan the garden redesign');
+    const steered = [20, 40].map(n => request(n, 'Keep the pond.', { target: { kind: 'steer', expectedTurnId: 'turn-1' } }));
+    f.requests.splice(0, 2, first, ...steered);
+    f.replyEvents.push(...turn(first, [assistant('Looking now.')], { status: 'open' }),
+      ...steered.flatMap(prompt => turn(prompt, [], { turnId: 'turn-1' }).slice(1, 2)),
+      ...turn(request(50, ''), [assistant(project.title)], { turnId: 'turn-1' }).slice(2));
+    await f.created(); await f.idle(); await f.idle();
+    // Only the check at three has the reply that followed the third prompt, as a mention and as the first turn's reply.
+    assert.deepEqual(f.classifications.map(([prompts, candidates]) => [prompts.length, candidates.filter(item => item.mentionedInAssistantReply).map(({ title }) => title)]),
+      [[1, []], [2, []], [3, [project.title]]]);
+    assert.deepEqual(f.classifications.map(([, , , firstReply]) => firstReply), ['Looking now.', 'Looking now.', project.title]);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('a failed or interrupted first turn supplies no reply evidence', async () => {
+  for (const status of ['failed', 'interrupted'] as const) {
+    const f = await fixture(pick(garden.title), [garden]);
+    try {
+      await startGarden(f, { status });
+      await f.idle();
+      assert.deepEqual(f.classifications.map(([, candidates, , firstReply]) => [candidates, firstReply]), [[offered([garden.title]), undefined]], status);
+      assert.equal(f.linkWrites(), 0);
+    } finally { await f.harness.lifecycle.dispose(); }
+  }
+});
+
+test('a dismissal after the first reply is final', async () => {
+  const f = await fixture(pick(garden.title), [garden]);
+  try {
+    await startGarden(f);
+    await f.idle();
+    await f.decide('dismiss', gardenRef);
+    for (let n = 20; n <= 120; n += 20) {
+      f.requests.push(request(n, 'More on the garden redesign plan.'));
+      await f.created(); await f.idle();
+    }
+    assert.equal(await f.read(), null);
+    assert.equal(f.classifications.length, 1);
+    assert.deepEqual(f.recorded(), []);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('a row enrolled before the first-reply check keeps prompt one as checked and continues at two', async () => {
+  for (const suppressed of [0, 1]) {
+    const f = await fixture(pick(garden.title), [garden]);
+    try {
+      f.installation.host.bb.storage.database()
+        .prepare('INSERT INTO thread_suggestions (thread_id, suppressed) VALUES (?, ?)').run(threadId, suppressed);
+      await startGarden(f);
+      await f.idle();
+      assert.equal(f.classifications.length, 0);
+      f.requests.push(request(20, 'Keep the pond.'));
+      await f.idle();
+      assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), suppressed ? [] : [2]);
+      assert.deepEqual(await f.read(), suppressed ? null : { ...gardenRef, title: garden.title });
+    } finally { await f.harness.lifecycle.dispose(); }
+  }
+});
+
+test('a new thread with two prompts evaluates both, deduplicates, and links only after explicit acceptance through agent parity', async () => {
+  const f = await fixture(pick(project.title, 2));
   try {
     await f.idle(); assert.equal(f.classifications.length, 0);
     await f.created();
-    const second = f.requests.pop()!;
-    await f.idle(); assert.equal(f.classifications.length, 0);
-    f.requests.push(second);
     await Promise.all([f.idle(), f.idle(), f.idle()]);
-    assert.equal(f.classifications.length, 1);
-    assert.deepEqual(f.classifications[0]![1], [{ number: 1, title: project.title, kind: 'project' }, { number: 2, title: area.title, kind: 'area' }]);
+    assert.deepEqual(f.classifications.map(([prompts, candidates]) => [prompts.length, candidates]), [[1, offered()], [2, offered()]]);
     assert.deepEqual(await f.read(), { ...ref, title: project.title });
     assert.deepEqual(f.metadata(), {});
     assert.doesNotMatch(JSON.stringify(f.classifications), /PRIVATE/);
@@ -324,8 +440,8 @@ async function startCoaching(f: Awaited<ReturnType<typeof fixture>>) {
   return second;
 }
 
-test('Elena notes followed by confirmed native action saves link the exact project without a classifier', async () => {
-  const f = await fixture(async () => assert.fail('classifier called for a confirmed link'));
+test('Elena notes followed by confirmed native action saves link the exact project without another classification', async () => {
+  const f = await fixture(async prompts => prompts.length === 1 ? '0' : assert.fail('classifier called for a confirmed link'));
   try {
     const second = await startCoaching(f);
     const add = await f.action(coachingTarget);
@@ -338,7 +454,7 @@ test('Elena notes followed by confirmed native action saves link the exact proje
     assert.equal(await f.read(), null);
     assert.equal(f.linkWrites(), 1);
     assert.ok(f.harness.experimental_rpcInvalidations.some(tags => tags?.includes(`thread-link:${threadId}`)));
-    assert.equal(f.classifications.length, 0);
+    assert.equal(f.classifications.length, 1);
     diagnostics(f, []);
   } finally { await f.harness.lifecycle.dispose(); }
 });
@@ -393,7 +509,7 @@ test('an automatic link that would follow an explicit change still being written
 test('insufficient action evidence retains the suggestion and requires an explicit acceptance', async () => {
   for (const scenario of ['private text only', 'multiple projects', 'project and Area', 'missing receipt',
     'foreign tool', 'nested tool', 'failed turn', 'inactive project', 'delete only', 'standard thread'] as const) {
-    const f = await fixture();
+    const f = await fixture(pick(coaching.title, 2));
     try {
       if (scenario === 'standard thread') f.setThread({ projectId: 'standard' });
       const second = await startCoaching(f);
@@ -429,7 +545,7 @@ test('a new confirmed action can link while an older fallback classifier is stil
   let began!: () => void, finish!: () => void;
   const started = new Promise<void>(resolve => { began = resolve; });
   const wait = new Promise<void>(resolve => { finish = resolve; });
-  const f = await fixture(async () => { began(); await wait; return '1'; });
+  const f = await fixture(async prompts => { if (prompts.length === 1) return '0'; began(); await wait; return '1'; });
   try {
     await startCoaching(f);
     const evaluating = f.idle();
@@ -450,7 +566,7 @@ test('manual links, unlinks and dismissals win during automatic revalidation', a
     let began!: () => void, finish!: () => void;
     const started = new Promise<void>(resolve => { began = resolve; });
     const wait = new Promise<void>(resolve => { finish = resolve; });
-    const f = await fixture();
+    const f = await fixture(pick(coaching.title, 2));
     try {
       await startCoaching(f);
       await f.idle();
@@ -474,7 +590,7 @@ test('manual links, unlinks and dismissals win during automatic revalidation', a
 });
 
 test('an automatic link whose copy to BB fails is consumed once and is still GTD\'s link', async () => {
-  const f = await fixture();
+  const f = await fixture(async () => '0');
   try {
     const second = await startCoaching(f);
     f.replyEvents.push(...turn(second, [await f.action(coachingTarget)]));
@@ -487,7 +603,7 @@ test('an automatic link whose copy to BB fails is consumed once and is still GTD
     assert.deepEqual(f.recorded(), [{ kind: 'project', source: 'vault', id: coaching.id }]);
     assert.deepEqual(await f.harness.behavior.callRpc('readThreadLinks', { threadIds: [threadId] }),
       { [threadId]: { project: { source: 'vault', id: coaching.id } } });
-    assert.equal(f.classifications.length, 0);
+    assert.equal(f.classifications.length, 1);
     assert.ok(f.harness.inspection.logEntries.some(entry => entry.message === 'GTD thread_link_copy unconfirmed'));
     assert.ok(!f.harness.inspection.logEntries.some(entry => entry.message === 'GTD association unconfirmed'));
     diagnostics(f, []);
@@ -495,7 +611,7 @@ test('an automatic link whose copy to BB fails is consumed once and is still GTD
 });
 
 test('an existing suggestion cannot turn a plugin dispatch into automatic link evidence', async () => {
-  const f = await fixture();
+  const f = await fixture(pick(coaching.title, 2));
   try {
     await startCoaching(f);
     await f.idle();
@@ -513,35 +629,47 @@ test('an existing suggestion cannot turn a plugin dispatch into automatic link e
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
-test('the first completed reply supports the second prompt and only sends a candidate marker to the helper', async t => {
+test('the helper gets prompts, titles, markers and a bounded excerpt of the first reply, and nothing else', async t => {
   const bin = await mkdtemp(join(tmpdir(), 'gtd-test-reply-helper-'));
   t.after(() => rm(bin, { recursive: true, force: true }));
   const helperInput = join(bin, 'input');
-  await writeFile(join(bin, 'claude'), '#!/bin/sh\n/bin/cat > "${0%/*}/input"\nprintf 1\n', { mode: 0o700 });
+  // Abstains while there is one prompt, so the check at two is seen as well.
+  await writeFile(join(bin, 'claude'), '#!/bin/sh\nd="${0%/*}"\n[ -e "$d/input-1" ] && n=2 || n=1\n/bin/cat > "$d/input-$n"\nprintf "$((n - 1))"\n', { mode: 0o700 });
   const path = process.env.PATH;
   process.env.PATH = bin;
   t.after(() => { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; });
 
-  // A second Elena project makes the existing single-name fallback ambiguous.
-  const competing = { title: 'Schedule a visit with Elena Chen' };
-  const f = await fixture(null, [competing]);
+  const f = await fixture(null);
   try {
     const [first, second] = [request(1, coachingPrompts[0]!), request(20, coachingPrompts[1]!)];
     f.requests.splice(0, 2, first);
-    f.replyEvents.push(...turn(first, [assistant(`PRIVATE-BEFORE I found your notes under **${coaching.title}**. PRIVATE-AFTER`)]));
+    const reply = `I found your notes under **${coaching.title}**. ${'They cover several topics. '.repeat(40)}PRIVATE-TAIL`;
+    f.replyEvents.push(...turn(first, [
+      assistant('PRIVATE-PROGRESS Looking for them.'),
+      { type: 'commandExecution', id: 'tool', command: 'PRIVATE-COMMAND', cwd: '/', status: 'completed', approvalStatus: null, aggregatedOutput: 'PRIVATE-RESULT' },
+      { type: 'reasoning', id: 'reasoning', summary: ['PRIVATE-REASONING'], content: [] },
+      assistant(reply),
+      assistant('PRIVATE-SUBAGENT', { parentToolCallId: 'tool' }),
+      assistant('PRIVATE-SUPPRESSED', { presentation: { label: { pending: 'Hidden', completed: 'Hidden' }, icon: { glyph: 'EyeOff' }, suppress: true } }),
+    ]));
     await f.created(); await f.idle();
     assert.equal(await f.read(), null);
-    assert.equal(f.replyReads(), 0);
     f.requests.push(second);
+    f.replyEvents.push(...turn(second, [assistant('PRIVATE-LATER-REPLY')]));
     await f.idle();
-    const payload = await readFile(helperInput, 'utf8');
-    assert.deepEqual(JSON.parse(payload), { prompts: coachingPrompts, candidates: [
-      { number: 1, title: coaching.title, kind: 'project', mentionedInAssistantReply: true },
-      { number: 2, title: competing.title, kind: 'project' },
-    ] });
-    assert.doesNotMatch(payload, /PRIVATE|I found your notes/);
+    for (const count of [1, 2]) {
+      const payload = await readFile(`${helperInput}-${count}`, 'utf8');
+      const { firstReply, ...rest } = JSON.parse(payload);
+      assert.deepEqual(rest, { prompts: coachingPrompts.slice(0, count), candidates: offered([], [coaching.title]) });
+      assert.ok(reply.startsWith(firstReply));
+      assert.ok(firstReply.length > firstReplyLimit - 30 && firstReply.length <= firstReplyLimit);
+      assert.doesNotMatch(payload, /PRIVATE/);
+    }
     assert.deepEqual(await f.read(), { ...coachingTarget, title: coaching.title });
     assert.deepEqual(f.metadata(), {});
+    // Neither the database nor the log keeps the excerpt.
+    assert.doesNotMatch(JSON.stringify(f.installation.host.bb.storage.database().prepare('SELECT * FROM thread_suggestions').all()), /I found/);
+    assert.doesNotMatch(JSON.stringify(f.harness.inspection.logEntries), /I found/);
     diagnostics(f, []);
   } finally { await f.harness.lifecycle.dispose(); }
 });
@@ -549,7 +677,7 @@ test('the first completed reply supports the second prompt and only sends a cand
 test('only visible completed replies from accepted inputs in the current prompt window provide evidence', async () => {
   const hidden = ['Command output', 'Suppressed text', 'Nested output', 'Nested response', 'Retry answer',
     'Failed answer', 'Internal answer', 'Unaccepted input', 'Fourth prompt', 'Partial stream'].map(title => ({ title }));
-  const f = await fixture(async prompts => prompts.length === 2 ? '0' : '2', hidden);
+  const f = await fixture(pick(project.title, 3), hidden);
   try {
     const [first, second, third, fourth] = [request(1, 'Find my session notes.'), request(20, 'Turn them into actions.'),
       request(100, 'Where should I put these?'), request(130, 'More follow-up.')];
@@ -572,10 +700,11 @@ test('only visible completed replies from accepted inputs in the current prompt 
     f.replyEvents.push({ ...item, seq: 4, id: 'partial', type: 'item/started', data: { ...item.data, item: assistant('Partial stream') } });
     f.replyEvents.sort((a, b) => a.seq - b.seq);
     await f.created(); await f.idle();
-    assert.deepEqual(f.classifications.map(([, candidates]) => candidates), [
-      [{ number: 1, title: coaching.title, kind: 'project', mentionedInAssistantReply: true }],
-      [{ number: 1, title: coaching.title, kind: 'project', mentionedInAssistantReply: true },
-        { number: 2, title: project.title, kind: 'project', mentionedInAssistantReply: true }],
+    const titles = hidden.map(({ title }) => title);
+    assert.deepEqual(f.classifications.map(([, candidates, , firstReply]) => [candidates, firstReply]), [
+      [offered(titles, [coaching.title]), coaching.title],
+      [offered(titles, [coaching.title]), coaching.title],
+      [offered(titles, [coaching.title, project.title]), coaching.title],
     ]);
     assert.deepEqual(await f.read(), { ...ref, title: project.title });
     assert.equal(f.replyReads(), 1);
@@ -583,31 +712,25 @@ test('only visible completed replies from accepted inputs in the current prompt 
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
-test('assistant-only evidence requires a full distinctive title and preserves duplicate rejection and abstention', async () => {
+test('only a full distinctive title in a reply is marked as mentioned', async () => {
   const candidate = { ...coachingTarget, kind: 'project' as const, title: coaching.title };
-  const competing = { ...areaRef, kind: 'area' as const, title: area.title };
-  const duplicate = { ...candidate, id: 'Projects/duplicate.md', title: coaching.title.toLowerCase() };
-  const prompts = ['Find my notes.', 'Turn them into actions.'];
-  const signal = new AbortController().signal;
-  const choose = (replies: string[], catalog = [candidate], answer: ProposeThreadLink = async () => '1') =>
-    chooseSuggestion(prompts, catalog, answer, signal, replies);
-  for (const replies of [['Career coaching'], ['Career coaching notes with Elena Vale'],
-    ['Career coaching with', 'Elena Vale'], ['Career coaching with Elena Valeria']]) {
-    assert.equal(await choose(replies, [candidate], async () => assert.fail('partial title shortlisted')), undefined);
+  const marked = async (reply: string, title = candidate.title) => {
+    let mark: true | undefined;
+    await chooseSuggestion(['Find my notes.'], [{ ...candidate, title }], async (_prompts, [only]) => {
+      mark = only!.mentionedInAssistantReply;
+      return '0';
+    }, new AbortController().signal, [reply]);
+    return mark;
+  };
+  for (const reply of ['Career coaching', 'Career coaching notes with Elena Vale', 'Career coaching with Elena Valeria']) {
+    assert.equal(await marked(reply), undefined);
   }
-  assert.equal(await choose(['Coaching'], [{ ...candidate, title: 'Coaching' }], async () => assert.fail('weak title shortlisted')), undefined);
-  assert.equal(await choose([coaching.title], [candidate, duplicate]), undefined);
-  assert.deepEqual(await choose([`**${coaching.title}**`]), coachingTarget);
-  const abstained = await chooseSuggestion(prompts, [candidate, competing], async (_prompts, candidates) => {
-    assert.ok(candidates.every(candidate => candidate.mentionedInAssistantReply));
-    assert.equal(candidates.length, 2);
-    return '0';
-  }, signal, [`I looked in ${coaching.title} and ${area.title}.`]);
-  assert.equal(abstained, undefined);
+  assert.equal(await marked('Coaching', 'Coaching'), undefined);
+  assert.equal(await marked(`**${coaching.title}**`), true);
 });
 
 test('grouped and steered inputs cannot leak later replies into an earlier attempt', async () => {
-  const f = await fixture(async prompts => prompts.length === 2 ? '0' : '1');
+  const f = await fixture(pick(coaching.title, 3));
   try {
     const first = request(1, 'Find my session notes.');
     const grouped = request(20, '', { inputGroups: [[text('Draft some actions.')], [text('Check the wording.')]] });
@@ -618,8 +741,8 @@ test('grouped and steered inputs cannot leak later replies into an earlier attem
     f.replyEvents.push(...turn(first, [assistant(coaching.title)], { status: 'open' }), started!, accepted!, reply!,
       laterEvents[1]!, laterEvents[2]!, { ...completed!, seq: 44 });
     await f.created(); await f.idle();
-    assert.deepEqual(f.classifications.map(([prompts, candidates]) => [prompts.length, candidates]), [
-      [3, [{ number: 1, title: coaching.title, kind: 'project', mentionedInAssistantReply: true }]],
+    assert.deepEqual(f.classifications.map(([prompts, candidates, , firstReply]) => [prompts.length, candidates, firstReply]), [
+      [1, offered(), undefined], [2, offered(), undefined], [3, offered([], [coaching.title]), coaching.title],
     ]);
     assert.deepEqual(await f.read(), { ...coachingTarget, title: coaching.title });
     diagnostics(f, []);
@@ -637,34 +760,42 @@ test('a reply-history failure keeps prompt-only matching and logs a bounded diag
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
-test('a unique name supports the selected project at two prompts and requires acceptance', async () => {
-  // A finished Project with the same name is not a candidate.
-  const f = await fixture(undefined, [{ title: `${coaching.title}!`, status: 'done' }]);
+test('a finished Project is not a candidate, even with the same name', async () => {
+  const f = await fixture(pick(coaching.title), [{ title: `${coaching.title}!`, status: 'done' }]);
   try {
-    f.requests.splice(0, 2, request(1, coachingPrompts[0]!), request(2, coachingPrompts[1]!));
+    f.requests.splice(0, 2, request(1, coachingPrompts[0]!));
     await f.created(); await f.idle();
-    assert.deepEqual(f.classifications[0]?.[1], [{ number: 1, title: coaching.title, kind: 'project' }]);
+    assert.deepEqual(f.classifications[0]?.[1], offered());
     assert.deepEqual(await f.read(), { ...coachingTarget, title: coaching.title });
-    assert.deepEqual(f.metadata(), {});
-    await f.decide('accept', coachingTarget);
-    assert.deepEqual(f.metadata(), { project: { source: 'vault', id: coaching.id } });
-    diagnostics(f, []);
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
-test('the single-name rule rejects ambiguity, ordinary overlap, lowercase input and model abstention', async () => {
-  const candidate = { ...coachingTarget, kind: 'project' as const, title: coaching.title };
+test('the helper decides by meaning over the whole catalog, with strict answers and no title overlap needed', async () => {
+  const candidate = (title: string, i: number) => ({ kind: 'project' as const, source: 'vault', id: projectId(i), title });
+  const catalog = Array.from({ length: 120 }, (_, i) => candidate(`Synthetic project ${i + 1}`, i + 1));
+  const prompts = ['Nothing here shares a word with any title.'];
   const signal = new AbortController().signal;
-  const choose = (prompts: string[], catalog: Parameters<typeof chooseSuggestion>[1] = [candidate], answer = '1') =>
-    chooseSuggestion(prompts, catalog, async () => answer, signal);
-  const otherProject = { ...candidate, id: 'Projects/Other.md', title: 'Schedule a visit with Elena Chen' };
-  const competingArea = { ...areaRef, kind: 'area' as const, title: 'elena accounts' };
-  assert.equal(await choose(coachingPrompts, [candidate, otherProject]), undefined);
-  assert.equal(await choose(coachingPrompts, [candidate, competingArea]), undefined);
-  assert.equal(await choose(['Can you find my Coaching notes?', coachingPrompts[1]!]), undefined);
-  assert.equal(await choose(['Can you find my notes from elena?', coachingPrompts[1]!]), undefined);
-  assert.equal(await choose(coachingPrompts, [candidate], '0'), undefined);
-  assert.deepEqual(await choose(['Notes on the studio', 'Follow up'], [{ ...candidate, title: 'Studio' }]), coachingTarget);
+  const choose = (answer: string, candidates = catalog) => chooseSuggestion(prompts, candidates, async (_prompts, given) => {
+    assert.deepEqual(given.map(({ number, title }) => [number, title]), candidates.map(({ title }, i) => [i + 1, title]));
+    return answer;
+  }, signal);
+  assert.deepEqual(await choose('117'), { kind: 'project', source: 'vault', id: projectId(117) });
+  assert.deepEqual(await choose(' 7\n'), { kind: 'project', source: 'vault', id: projectId(7) });
+  assert.equal(await choose('0'), undefined);
+  for (const answer of ['121', '007', '7.', '7 8', '-1', 'Candidate 7', '']) await assert.rejects(choose(answer), `accepted ${JSON.stringify(answer)}`);
+  // Titles that differ only in case or punctuation cannot be told apart.
+  assert.equal(await choose('1', [...catalog, candidate('synthetic PROJECT 1!', 121)]), undefined);
+  assert.equal(await chooseSuggestion(prompts, [], async () => assert.fail('asked with no candidates'), signal), undefined);
+});
+
+test('a catalog past the limit abstains with a logged category instead of failing silently', async () => {
+  const f = await fixture(async () => assert.fail('classifier called past the limit'), Array.from({ length: 500 }, (_, i) => ({ title: `Synthetic project ${i}` })));
+  try {
+    f.requests.pop();
+    await f.created(); await f.idle(); await f.idle();
+    assert.equal(await f.read(), null);
+    diagnostics(f, [`stage=classification category=too_many_candidates thread_id=${threadId} prompt_count=1`]);
+  } finally { await f.harness.lifecycle.dispose(); }
 });
 
 test('plugin-originated dispatches never count and GTD does not intervene in delivery', async () => {
@@ -690,17 +821,17 @@ test('plugin-originated dispatches never count and GTD does not intervene in del
 });
 
 test('Area suggestion after abstention at two and dismissal survives duplicate lifecycle events', async () => {
-  const f = await fixture(async prompts => prompts.length === 2 ? '0' : '2');
+  const f = await fixture(pick(area.title, 3));
   try {
     await f.created(); await f.idle(); await f.idle(); assert.equal(await f.read(), null);
     f.requests.push(request(3, 'The topic is studio operations and managing this space.'));
     await f.idle();
-    assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [2, 3]);
+    assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [1, 2, 3]);
     assert.deepEqual(await f.read(), { ...f.areaRef, title: area.title });
     await f.decide('dismiss', f.areaRef);
     for (let i = 4; i <= 9; i++) f.requests.push(request(i, 'Continue with the studio operations.'));
     await f.created(); await f.idle();
-    assert.equal(await f.read(), null); assert.equal(f.classifications.length, 2);
+    assert.equal(await f.read(), null); assert.equal(f.classifications.length, 3);
     assert.deepEqual(f.metadata(), {});
   } finally { await f.harness.lifecycle.dispose(); }
 });
@@ -708,7 +839,7 @@ test('Area suggestion after abstention at two and dismissal survives duplicate l
 test('a late clarification supports a specific active Project in Personal and never links it automatically', async () => {
   const grant = 'Prepare neighbourhood association grant claim';
   for (const bbProjectId of [personalId, 'coding']) {
-    const f = await fixture(async (_, candidates) => String(candidates.find(candidate => candidate.title === grant)?.number ?? 0),
+    const f = await fixture(pick(grant, 6),
       [{ title: grant }, { title: 'Review previous neighbourhood association grant claim', status: 'done' }]);
     try {
       f.setThread({ projectId: bbProjectId });
@@ -723,16 +854,16 @@ test('a late clarification supports a specific active Project in Personal and ne
         request(7, 'PRIVATE RETRY', { retryOfRequestId: f.requests[4]!.data.requestId }),
         request(8, 'PRIVATE AGENT', { initiator: 'agent' }), request(9, 'PRIVATE SYSTEM', { initiator: 'system' }));
       await f.idle();
-      assert.equal(f.classifications.length, 0);
+      assert.equal(f.classifications.length, 3);
       f.requests.push(request(10, 'This is to prepare the neighbourhood association grant claim.'));
       await Promise.all([f.idle(), f.idle()]);
       await f.idle();
       if (bbProjectId === personalId) {
-        assert.equal(f.classifications.length, 1);
-        assert.deepEqual(f.classifications[0]![1], [{ number: 1, title: grant, kind: 'project' }]);
+        assert.equal(f.classifications.length, 4);
+        assert.deepEqual(f.classifications[3]![1], offered([grant]));
         assert.deepEqual(await f.read(), { ...ref, id: projectId(10), title: grant });
       } else {
-        assert.equal(f.classifications.length, 0);
+        assert.equal(f.classifications.length, 3);
         assert.equal(await f.read(), null);
       }
       assert.equal(f.linkWrites(), 0);
@@ -742,7 +873,7 @@ test('a late clarification supports a specific active Project in Personal and ne
 });
 
 test('checks at six, nine and twelve after abstention, using only six recent prompts', async () => {
-  const f = await fixture(async prompts => prompts.some(text => text.includes('Area overview')) ? '2' : '0');
+  const f = await fixture(async (prompts, candidates) => prompts.some(text => text.includes('Area overview')) ? pick(area.title)(prompts, candidates, new AbortController().signal) : '0');
   try {
     await f.created();
     await f.idle();
@@ -752,8 +883,8 @@ test('checks at six, nine and twelve after abstention, using only six recent pro
       await f.idle();
       await f.idle();
     }
-    assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [2, 3, 6, 6, 6]);
-    assert.deepEqual(f.classifications.slice(1).map(([prompts]) => prompts.at(-1)!.match(/Prompt (\d+)/)?.[1]), ['3', '6', '9', '12']);
+    assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [1, 2, 3, 6, 6, 6]);
+    assert.deepEqual(f.classifications.slice(2).map(([prompts]) => prompts.at(-1)!.match(/Prompt (\d+)/)?.[1]), ['3', '6', '9', '12']);
     assert.match(f.classifications.at(-1)![0][0]!, /^Prompt 7\./);
     assert.deepEqual(await f.read(), { ...f.areaRef, title: area.title });
     assert.equal(f.linkWrites(), 0);
@@ -785,7 +916,7 @@ test('legacy exhausted rows resume on activity across history pages while legacy
 });
 
 test('a late confirmed action can support an existing Project suggestion without extending receipt auto-linking', async () => {
-  const f = await fixture(async () => '1');
+  const f = await fixture(pick(project.title, 6));
   try {
     f.requests.splice(0, 2, ...Array.from({ length: 5 }, (_, i) => request(i * 10 + 1, 'Work on the spreadsheet.')));
     await f.created();
@@ -795,7 +926,9 @@ test('a late confirmed action can support an existing Project suggestion without
     await f.active();
     f.replyEvents.push(...turn(sixth, [await f.action(ref), assistant(`Added it to ${project.title}.`)]));
     await f.idle();
-    assert.deepEqual(f.classifications[0]![1], [{ number: 1, title: project.title, kind: 'project', mentionedInAssistantReply: true }]);
+    assert.deepEqual(f.classifications.at(-1)![1], offered([], [project.title]));
+    // Reply text goes out only with the first three checks, and only from the first completed reply.
+    assert.equal(f.classifications.at(-1)![3], undefined);
     assert.deepEqual(await f.read(), { ...ref, title: project.title });
     assert.equal(f.linkWrites(), 0);
   } finally { await f.harness.lifecycle.dispose(); }
@@ -856,13 +989,13 @@ test('rejects ineligible threads and duplicate titles and attributes invalid out
     finally { await f.harness.lifecycle.dispose(); }
   }
   // A title differing only in punctuation is a duplicate.
-  const f = await fixture(async prompts => prompts.length === 2 ? '1' : '99 PRIVATE MODEL OUTPUT', [{ title: `${project.title}!` }]);
+  const f = await fixture(async (prompts, ...rest) => prompts.length < 3 ? pick(project.title)(prompts, ...rest) : '99 PRIVATE MODEL OUTPUT', [{ title: `${project.title}!` }]);
   try {
     await f.created(); await f.idle(); assert.equal(await f.read(), null);
     f.requests.push(request(3, 'Continue the lease discussion.'));
     await f.idle(); await f.idle(); assert.equal(await f.read(), null);
     diagnostics(f, [`stage=classification category=invalid_output thread_id=${threadId} prompt_count=3`]);
-    assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [2, 3]);
+    assert.deepEqual(f.classifications.map(([prompts]) => prompts.length), [1, 2, 3]);
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
@@ -880,17 +1013,18 @@ test('diagnostics redact history, unknown classifier errors and publish failures
     });
   }, [{ title: 'Studio lease PRIVATE-TITLE' }]);
   try {
-    unknown.requests[0] = request(1, 'Renew the studio lease. PRIVATE-PROMPT');
+    unknown.requests.splice(0, 2, request(1, 'Renew the studio lease. PRIVATE-PROMPT'));
     await unknown.created(); await unknown.idle(); await unknown.idle();
     assert.equal(await unknown.read(), null);
-    diagnostics(unknown, [`stage=classification category=unknown thread_id=${threadId} prompt_count=2`]);
+    diagnostics(unknown, [`stage=classification category=unknown thread_id=${threadId} prompt_count=1`]);
   } finally { await unknown.harness.lifecycle.dispose(); }
 
   const publish: Awaited<ReturnType<typeof fixture>> = await fixture(async () => { publish.failEligibility(); return '1'; });
   try {
+    publish.requests.pop();
     await publish.created(); await publish.idle();
     assert.equal(await publish.read(), null);
-    diagnostics(publish, [`stage=publish category=unknown thread_id=${threadId} prompt_count=2`]);
+    diagnostics(publish, [`stage=publish category=unknown thread_id=${threadId} prompt_count=1`]);
   } finally { await publish.harness.lifecycle.dispose(); }
 });
 
@@ -911,9 +1045,10 @@ test('the real helper invocation distinguishes its deadline from an unrelated SI
     }
     const f = await fixture(null);
     try {
+      f.requests.pop();
       await f.created(); await f.idle(); await f.idle();
       assert.equal(await f.read(), null);
-      diagnostics(f, [`stage=classification category=${category} thread_id=${threadId} prompt_count=2`]);
+      diagnostics(f, [`stage=classification category=${category} thread_id=${threadId} prompt_count=1`]);
     } finally { await f.harness.lifecycle.dispose(); }
   }
 });
@@ -922,6 +1057,7 @@ test('reload retains a reserved attempt and a changed or vanished candidate cann
   const f = await fixture(async () => '0');
   let active = f.harness;
   try {
+    f.requests.pop();
     await f.created(); await f.idle();
     await f.installation.restart();
     active = f.installation.host.harness;
@@ -1001,7 +1137,7 @@ test('an agent-initiated link is refused where a manual choice or the thread or 
     'dismissed suggestion, to an area': ['decided', /user unlinked it or dismissed a suggestion/],
   } as const;
   for (const [scenario, [reason, words]] of Object.entries(scenarios)) {
-    const f = await fixture(async () => '1', [acme]);
+    const f = await fixture(pick(project.title), [acme]);
     try {
       await f.created();
       let input: object = { project: acmeRef, agentInitiated: true };
@@ -1066,7 +1202,7 @@ test('an agent links its own Personal thread to the one Area its work centres on
 });
 
 test('a user-requested link still overrides suppression and answers the same bytes without agentInitiated', async () => {
-  const f = await fixture(async () => '1', [acme]);
+  const f = await fixture(pick(project.title), [acme]);
   try {
     await f.created();
     await f.idle();
