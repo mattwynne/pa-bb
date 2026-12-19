@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import { makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } fr
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { Installation } from '../features/support/installation.ts';
 import { chooseSuggestion, earlyPrompts, firstReplyLimit, type ProposeThreadLink } from '../core/thread-suggestions.ts';
-import { chooseProjectEmoji } from '../core/project-emoji.ts';
+import { askGtdHelper, chooseProjectEmoji, GtdHelperTimeout } from '../core/project-emoji.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 
 type Event = Parameters<typeof earlyPrompts>[0][number];
@@ -53,6 +53,8 @@ const offered = (titles: string[] = [], mentioned: string[] = []) => [coaching.t
 /** A classifier that picks a title, and abstains until it has the given number of prompts. */
 const pick = (title: string, from = 1): ProposeThreadLink => async (prompts, candidates) =>
   prompts.length < from ? '0' : String(candidates.find(candidate => candidate.title === title)?.number ?? 0);
+/** A shell line that answers as `codex exec --json` does. */
+const codexSays = (answer: string) => `printf '%s\\n' "{\\"type\\":\\"item.completed\\",\\"item\\":{\\"type\\":\\"agent_message\\",\\"text\\":\\"${answer}\\"}}" '{"type":"turn.completed"}'`;
 /** Projects beyond the two every fixture has; the catalog lists Projects in ID order. */
 type Extra = { title: string, status?: 'done' };
 async function fixture(answer: ProposeThreadLink | null = pick(project.title), extra: Extra[] = []) {
@@ -231,6 +233,50 @@ test('the first completed reply yields a suggestion that links only once accepte
     await f.decide('accept', gardenRef);
     assert.deepEqual(f.recorded(), [gardenRef]);
     diagnostics(f, []);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('a first turn of several hundred events still gives its completed reply, read in bounded pages', async () => {
+  for (const status of ['completed', 'interrupted'] as const) {
+    const f = await fixture(pick(garden.title), [garden]);
+    try {
+      const first = request(1, 'Pick up where we left off.');
+      f.requests.splice(0, 2, first);
+      const work: Item[] = Array.from({ length: 350 }, (_, i) => ({ type: 'commandExecution', id: `tool-${i}`, command: 'synthetic', cwd: '/',
+        status: 'completed', approvalStatus: null, aggregatedOutput: 'PRIVATE-RESULT' }));
+      const reply = `The notes are about ${garden.title}.`;
+      f.replyEvents.push(...turn(first, [...work, assistant('PRIVATE-PROGRESS'), assistant(reply)], { status }));
+      await f.created(); await f.idle(); await f.idle();
+      const completed = status === 'completed';
+      assert.deepEqual(f.classifications.map(([, candidates, , firstReply]) => [candidates, firstReply]),
+        [[offered([garden.title], completed ? [garden.title] : []), completed ? reply : undefined]]);
+      // 355 events make four pages, each at the limit the fixture checks.
+      assert.equal(f.replyReads(), 4);
+      assert.equal(f.linkWrites(), 0);
+      assert.doesNotMatch(JSON.stringify(f.classifications), /PRIVATE/);
+    } finally { await f.harness.lifecycle.dispose(); }
+  }
+});
+
+test('reading the early turns stops once every sampled prompt is answered', async () => {
+  const f = await fixture(async () => '0');
+  try {
+    const first = request(1, 'Pick up where we left off.');
+    f.requests.splice(0, 2, first);
+    f.replyEvents.push(...turn(first, [assistant('Done.')]), ...turn(request(10, '', { initiator: 'system' }), Array.from({ length: 300 }, () => assistant('More.'))));
+    await f.created(); await f.idle();
+    assert.equal(f.replyReads(), 1);
+    assert.equal(f.classifications[0]![3], 'Done.');
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test('a long turn of confirmed actions still does not link automatically', async () => {
+  const f = await fixture(async () => '0');
+  try {
+    const second = await startCoaching(f);
+    f.replyEvents.push(...turn(second, [...Array.from({ length: 120 }, () => assistant('Working.')), await f.action(coachingTarget)]));
+    await f.idle();
+    assert.equal(f.linkWrites(), 0);
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
@@ -634,7 +680,7 @@ test('the helper gets prompts, titles, markers and a bounded excerpt of the firs
   t.after(() => rm(bin, { recursive: true, force: true }));
   const helperInput = join(bin, 'input');
   // Abstains while there is one prompt, so the check at two is seen as well.
-  await writeFile(join(bin, 'claude'), '#!/bin/sh\nd="${0%/*}"\n[ -e "$d/input-1" ] && n=2 || n=1\n/bin/cat > "$d/input-$n"\nprintf "$((n - 1))"\n', { mode: 0o700 });
+  await writeFile(join(bin, 'codex'), `#!/bin/sh\nd="\${0%/*}"\n[ -e "$d/input-1" ] && n=2 || n=1\n/bin/cat > "$d/input-$n"\n${codexSays('$((n - 1))')}\n`, { mode: 0o700 });
   const path = process.env.PATH;
   process.env.PATH = bin;
   t.after(() => { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; });
@@ -1028,38 +1074,62 @@ test('diagnostics redact history, unknown classifier errors and publish failures
   } finally { await publish.harness.lifecycle.dispose(); }
 });
 
-test('the real helper invocation distinguishes its 20-second deadline from an unrelated SIGKILL, and other callers keep 12', { timeout: 40_000 }, async t => {
+test('a Codex helper that fails shows no card, names a bounded category and never falls back to Claude', async t => {
   const bin = await mkdtemp(join(tmpdir(), 'gtd-test-helper-'));
   t.after(() => rm(bin, { recursive: true, force: true }));
   const path = process.env.PATH;
   process.env.PATH = bin;
   t.after(() => { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; });
-  const command = join(bin, 'claude');
+  await writeFile(join(bin, 'claude'), '#!/bin/sh\n: > "${0%/*}/claude-ran"\nprintf 2\n', { mode: 0o700 });
   for (const [body, category] of [
-    ['kill -KILL $$', 'unknown'],
-    ['exec /bin/sleep 60', 'helper_timeout'],
-  ]) {
-    await writeFile(command, `#!/bin/sh\n/bin/cat >/dev/null\nprintf 'PRIVATE-PROVIDER-RESPONSE'\nprintf 'SECRET-PROVIDER-STDERR' >&2\n${body}\n`, { mode: 0o700 });
-    if (category === 'unknown') {
-      await assert.rejects(chooseProjectEmoji('PRIVATE-TITLE', new AbortController().signal), { signal: 'SIGKILL' });
-    }
+    [undefined, 'helper_not_found'],
+    ["printf 'PRIVATE-PROVIDER-RESPONSE'; printf 'SECRET-PROVIDER-STDERR' >&2; exit 1", 'helper_failed'],
+    [`printf '%s\\n' '{"type":"turn.failed","error":{"message":"PRIVATE usage limit"}}'; exit 1`, 'helper_rate_limited'],
+  ] as const) {
+    if (body) await writeFile(join(bin, 'codex'), `#!/bin/sh\n/bin/cat >/dev/null\n${body}\n`, { mode: 0o700 });
     const f = await fixture(null);
     try {
       f.requests.pop();
-      const start = performance.now();
-      const seconds = () => Math.floor((performance.now() - start) / 1000);
-      const other = category === 'helper_timeout' && assert.rejects(chooseProjectEmoji('Garden', new AbortController().signal)).then(seconds);
-      await f.created(); await f.idle();
-      if (other) {
-        assert.ok(seconds() >= 20);
-        const limit = await other;
-        assert.ok(limit >= 12 && limit < 20);
-      }
-      await f.idle();
+      await f.created(); await f.idle(); await f.idle();
       assert.equal(await f.read(), null);
       diagnostics(f, [`stage=classification category=${category} thread_id=${threadId} prompt_count=1`]);
     } finally { await f.harness.lifecycle.dispose(); }
   }
+  assert.ok(!(await readdir(bin)).includes('claude-ran'));
+});
+
+test('stopping the plugin ends a stuck helper at once', { timeout: 10_000 }, async t => {
+  const bin = await mkdtemp(join(tmpdir(), 'gtd-test-helper-'));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  const path = process.env.PATH;
+  process.env.PATH = bin;
+  t.after(() => { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; });
+  await writeFile(join(bin, 'codex'), '#!/bin/sh\n: > "${0%/*}/started"\nexec /bin/sleep 60\n', { mode: 0o700 });
+  const f = await fixture(null);
+  f.requests.pop();
+  await f.created();
+  const checking = f.idle();
+  while (!(await readdir(bin)).includes('started')) await setImmediate();
+  await f.harness.lifecycle.dispose();
+  await checking;
+  diagnostics(f, []);
+});
+
+test('the Claude helper other features use keeps its 12-second limit and tells it from an unrelated SIGKILL', { timeout: 20_000 }, async t => {
+  const bin = await mkdtemp(join(tmpdir(), 'gtd-test-helper-'));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  const path = process.env.PATH;
+  process.env.PATH = bin;
+  t.after(() => { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; });
+  const { signal } = new AbortController();
+  await writeFile(join(bin, 'claude'), '#!/bin/sh\n/bin/cat >/dev/null\nkill -KILL $$\n', { mode: 0o700 });
+  await assert.rejects(askGtdHelper('Choose.', {}, signal, { distinguishTimeout: true }), { signal: 'SIGKILL' });
+  await writeFile(join(bin, 'claude'), '#!/bin/sh\nexec /bin/sleep 60\n', { mode: 0o700 });
+  const start = performance.now();
+  await Promise.all([assert.rejects(chooseProjectEmoji('Garden', signal)),
+    assert.rejects(askGtdHelper('Choose.', {}, signal, { distinguishTimeout: true }), GtdHelperTimeout)]);
+  const seconds = (performance.now() - start) / 1000;
+  assert.ok(seconds >= 11.9 && seconds < 15, String(seconds));
 });
 
 test('reload retains a reserved attempt and a changed or vanished candidate cannot be accepted', async () => {

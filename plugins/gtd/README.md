@@ -89,13 +89,17 @@ When the agent finishes its first turn in a new, visible, top-level BB conversat
 
 If the check finds nothing, GTD checks again after the second and third prompts. In Personal conversations it then checks at six, nine, twelve and every three prompts after that. Each check runs once.
 
-The helper chooses by meaning, so the prompt need not share a word with the title. It is Claude Code with Haiku 4.5, tools disabled, and a 20-second timeout, using the existing Claude account on the BB server. Each check is one call against that account's usage limit. The helper receives:
+GTD asks GPT-6.1 Terra, and the answer goes by meaning, so the prompt need not share a word with the title. **This sends the evidence below to OpenAI** through the Codex CLI and its existing sign-in on the BB server. Each check is one call at low reasoning effort on the standard tier, and counts against that account's usage limit. The helper receives:
 
 - your prompts, up to 1,200 characters each: at most the first three, or the latest six for the later checks
 - the title of every active project and every Area, marked if a completed agent reply in those prompts named it in full
 - in the first three checks, up to the first 300 characters of the agent's first completed reply
 
-It does not receive tool calls, tool results, reasoning, subagent output or text from later replies. GTD does not store or log the excerpt. If the helper times out, is unavailable or is unsure, no card appears. With more than 500 active projects and Areas in total, GTD makes no suggestion and logs `too_many_candidates`.
+It does not receive tool calls, tool results, agent reasoning, subagent output or text from later replies. GTD does not store or log the evidence, and asks Codex to save no session.
+
+The call has no tools: no shell, file access, web, apps, MCP servers or sub-agents, and none of your Codex configuration, skills, rules or memories. Codex adds a global `AGENTS.md` or `AGENTS.override.md` to every call, so if its home contains one, GTD does not ask and logs `helper_not_isolated`. GTD stops a call that attempts anything other than an answer.
+
+A call has 60 seconds. All the checks that fall due together have 270. If the helper times out, fails or is unsure, no card appears, and GTD does not ask another model. The log names only a category, such as `helper_timeout`, `helper_rate_limited`, `helper_not_found` or `helper_failed`. With more than 500 active projects and Areas in total, GTD makes no suggestion and logs `too_many_candidates`.
 
 `node --import tsx test/thread-suggestion-eval.ts` measures the helper on synthetic conversations. It calls the model, so it is not part of `npm test`.
 

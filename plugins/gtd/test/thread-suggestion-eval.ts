@@ -1,8 +1,9 @@
 /**
  * Runs the real suggestion helper over a synthetic catalog and reports correct, wrong and abstained answers with latency.
  * It calls the model, so `npm test` leaves it out: node --import tsx test/thread-suggestion-eval.ts [runs] [parallel] [all|tuning|held-out|replies|a group] [excerpt length]
- * Calls count against the Claude account's usage limit, so keep runs small. Parallel calls are slower than the one GTD makes.
+ * Calls count against the Codex account's usage limit, so keep runs small. Parallel calls are slower than the one GTD makes.
  */
+import { CodexHelperFailure } from '../adapters/codex-helper.ts';
 import { chooseSuggestion, firstReplyExcerpt, propose, type ProposeThreadLink } from '../core/thread-suggestions.ts';
 
 const projects = [
@@ -129,13 +130,14 @@ export async function evaluateCases(cases: Case[], runs: number, parallel: numbe
       const start = performance.now();
       let got = '', outcome: typeof results[number]['outcome'];
       try {
-        got = (await chooseSuggestion(entry.prompts, catalog, classify, AbortSignal.timeout(30_000), entry.reply ? [entry.reply] : [],
+        got = (await chooseSuggestion(entry.prompts, catalog, classify, new AbortController().signal, entry.reply ? [entry.reply] : [],
           entry.reply && firstReplyExcerpt([{ promptCount: 1, turnId: 'turn', text: entry.reply }], excerpt)))?.id ?? '';
         outcome = entry.want.includes(got) || !got && !entry.want.length ? 'correct' : got ? 'wrong' : 'missed';
       } catch (error) {
         // Anything but a slow or malformed answer, such as a usage limit, would make the whole run meaningless.
-        if (!['GtdHelperTimeout', 'InvalidClassification'].includes((error as Error).constructor.name)) throw new Error('The helper could not run.');
-        got = (error as Error).constructor.name; outcome = 'error';
+        const category = error instanceof CodexHelperFailure ? error.category : (error as Error).constructor.name;
+        if (!['helper_timeout', 'InvalidClassification'].includes(category)) throw new Error(`The helper could not run: ${category}`);
+        got = category; outcome = 'error';
       }
       results.push({ entry, got, ms: performance.now() - start, outcome });
     }

@@ -23,7 +23,7 @@ const helperTimeoutMs = 12_000;
 export class GtdHelperTimeout extends Error {}
 
 export function askGtdHelper(instruction: string, evidence: unknown, signal: AbortSignal,
-  { distinguishTimeout = false, timeoutMs = helperTimeoutMs } = {}): Promise<string> {
+  { distinguishTimeout = false } = {}): Promise<string> {
   return new Promise((resolve, reject) => {
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let killedAtDeadline = false;
@@ -32,7 +32,7 @@ export function askGtdHelper(instruction: string, evidence: unknown, signal: Abo
       '--restricted', '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--tools', '',
       '--no-session-persistence', '--system-prompt',
       instruction,
-    ], { cwd: tmpdir(), signal, timeout: distinguishTimeout ? 0 : timeoutMs, maxBuffer: 4096, killSignal: 'SIGKILL' },
+    ], { cwd: tmpdir(), signal, timeout: distinguishTimeout ? 0 : helperTimeoutMs, maxBuffer: 4096, killSignal: 'SIGKILL' },
     (error, stdout) => {
       clearTimeout(deadline);
       if (killedAtDeadline && error?.code === null && error.signal === 'SIGKILL') {
@@ -48,7 +48,7 @@ export function askGtdHelper(instruction: string, evidence: unknown, signal: Abo
         catch (error) { reject(error); }
         child.stdout?.destroy();
         child.stderr?.destroy();
-      }, timeoutMs);
+      }, helperTimeoutMs);
     }
     child.stdin?.on('error', reject);
     child.stdin?.end(JSON.stringify(evidence));
