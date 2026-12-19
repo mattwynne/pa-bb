@@ -32,6 +32,7 @@
     PATH: '{{ pa_bb_user_path }}'
   ansible.builtin.script:
     cmd: "{{ 'manifest.py' | quote }} {{ pa_bb_source_dir | quote }} main {{ pa_bb_cli_argv | map('quote') | join(' ') }}"
+    chdir: '{{ pa_bb_source_dir }}'
     executable: /usr/bin/python3
   register: pa_bb_inventory_read
   check_mode: false

@@ -137,7 +137,9 @@ with (root/'calls').open('a') as f: f.write(json.dumps(args)+'\\n')
 state=json.loads((root/'state.json').read_text())
 if (root/'fail').exists():
  print('PRIVATE-account-token-note-sentinel',file=sys.stderr);sys.exit(1)
-if args==['plugin','list','--json']: print(json.dumps({'plugins':state}))
+if args==['plugin','list','--json']:
+ with (root/'list-cwds').open('a') as f: f.write(str(pathlib.Path.cwd())+'\\n')
+ print(json.dumps({'plugins':state}))
 elif args[:2]==['plugin','install']:
  path=pathlib.Path(args[2].removeprefix('path:'))
  name=json.loads((path/'package.json').read_text())['name'].removeprefix('bb-plugin-')
@@ -183,7 +185,7 @@ print('{}')
                                         'vars': self.variables, 'roles': ['pa_bb_plugins']}]))
         env = dict(os.environ, ANSIBLE_ROLES_PATH=str(ROOT / 'roles'), ANSIBLE_NOCOLOR='1')
         result = subprocess.run(['ansible-playbook', '-i', 'localhost,', str(play)] + (['--check'] if check else []),
-                                env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+                                cwd=self.path, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
         self.assertEqual(result.returncode == 0, success, result.stdout)
         self.assertNotIn(SENTINEL, result.stdout)
         return result.stdout
@@ -218,6 +220,10 @@ print('{}')
         self.state.write_text(json.dumps([self.installed('retired')]))
         self.run_role(check=True)
         self.assertEqual(self.mutations(), [])
+
+    def test_inventory_lists_plugins_from_the_application_checkout(self):
+        self.run_role(check=True)
+        self.assertEqual((self.path / 'list-cwds').read_text().splitlines(), [str(self.repo)])
 
     def test_missing_backup_refuses_retirement_before_any_install(self):
         self.state.write_text(json.dumps([self.installed('retired')]))
