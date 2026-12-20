@@ -94,3 +94,15 @@ Preview and apply decisions go into `YYYY-MM-DD Inbox Zero.md` in the configured
 Put one Markdown note per rule directly in the rules folder. Use `inbox-zero-rule: true`, a unique `rule-id`, `mode: preview`, and an `action` in Properties. Optional property filters restrict the exact mailbox, sender, recipient, or attachment extension. Write the judgment criteria under **When it matches** and the steps and success checks under **What to do**. See the bundled skill for the full property contract.
 
 Use `applyDistinctArchive` to attach the verified distinct-email aggregate to its original cutoffs. The import checks the bound account and every original timestamp and copy count. Mail flow uses those stored aggregates for historical Archive coverage.
+
+## Mailbox coaching
+
+Ask BB to enable Inbox Zero coaching for a named Mailbox. BB uses its existing parent conversation. Coaching starts disabled for every Mailbox. A mailbox must have an existing parent, a connected Obsidian vault and a configured Rules folder. Ask BB to check coaching now or pause it from ordinary chat. In the Mailbox parent, ask to see or revisit an improvement to return to its proposal.
+
+Coaching samples up to 14 days of recent owner guidance and recorded Plan and Topic corrections. It reads a bounded set of child threads and recent history, so older or high-volume work can fall outside the sample. Ordinary Approvals are outcomes, and private mail and agent or plugin messages cannot supply coaching consent. The parent checks quietly after work settles, and can finish without replying.
+
+The shared notes live in the Improvements folder alongside Rules when that folder is present at setup. If it is absent from a complete listing, Inbox Zero uses distinctive `Improvement - …` names in the parent of Rules and remembers that location. Changing the configured vault or Rules location pauses the old work until the Mailbox is configured again. The existing notes stay at their original addresses.
+
+The question in the Mailbox parent shows the exact synthetic brief that would go to Toolsmith. Choose Discuss to keep talking, or use the exact approval or decline command displayed in chat. Closing or letting the question expire keeps the improvement pending. Ask to revisit it after expiry for a fresh reference. Ask to revise a pending proposal to record revised wording and retire its old reference. A note conflict or change prevents dispatch until the proposal is reviewed again. If a note save or worker start cannot be confirmed, coaching asks the existing services for evidence and keeps its checkpoint.
+
+An approved proposal can start one visible Sol worker using the PA project selected in Toolsmith. The brief uses fictional cases and generic behaviour. The observation, source links, hypotheses and comparison notes stay in Obsidian. Coaching records delivery when Toolsmith reports completed work. New comparable Plans can then support an evaluation, even when they require no further owner correction.

@@ -110,7 +110,10 @@ export default async function inboxZero(bb: BbPluginApi) {
   registerDeck(bb, async () => {
     const { scope, rulesFolder, logFolder } = destinations(await settings.get());
     return scope && rulesFolder && logFolder ? { vaultId: scope.vaultId, rulesFolder, logFolder } : null;
-  }, readReviewModel);
+  }, readReviewModel, async () => {
+    const { scope, rulesFolder } = destinations(await settings.get());
+    return scope && rulesFolder ? { vaultId: scope.vaultId, rulesFolder } : null;
+  });
   const history = registerFolderHistory(bb);
   const completion = registerCompletion(bb, history);
   registerMailFlow(bb, history.sources, completion);

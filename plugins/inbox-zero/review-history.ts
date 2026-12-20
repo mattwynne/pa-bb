@@ -62,7 +62,7 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     for (const item of session.conversations) {
       const old = prior.get(item.conversationId);
       if (item.coveredBy) continue;
-      const ref = { conversationId: item.conversationId, threadId: item.threadId,
+      const ref = { conversationId: item.conversationId, threadId: item.threadId, planId: item.planId,
         messageIds: (item.startingIds ?? item.emailIds).slice(-1), covered: coverageOf(item), revision: item.revision,
         requestId: item.approved?.requestId };
       const add = (event: string, details: object = {}) => emit(session.id, event, { ...ref, ...details });
@@ -73,14 +73,23 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
       const priorTodos = old?.ownerPlan?.todos ?? old?.todos;
       const steps = todos && planSteps(todos);
       const previousSteps = priorTodos && planSteps(priorTodos);
+      const ownerEdit = Boolean(old?.brief && old.status === 'ready' && item.status === 'ready' &&
+        item.revision === old.revision && item.ownerPlan && item.ownerPlan.revision !== old.ownerPlan?.revision &&
+        !item.archiveOnly && !isDeepStrictEqual(steps, previousSteps));
       const issue = item.ownerPlan ? undefined : item.checklistIssue;
       const previousIssue = old?.ownerPlan ? undefined : old?.checklistIssue;
       if (item.brief && !item.approved &&
           (item.revision !== old?.revision || !isDeepStrictEqual(steps, previousSteps) || issue !== previousIssue))
         add(old?.brief ? 'plan_revised' : 'plan_ready', {
           state: issue ?? 'available', steps,
+          ...(ownerEdit && { ownerEdit, previousSteps }),
           revision: item.ownerPlan?.revision ?? item.revision, previousRevision: old?.ownerPlan?.revision ?? old?.revision,
         });
+      const corrected = session.topics?.memberships[item.conversationId];
+      const priorMembership = previous?.topics?.memberships[item.conversationId];
+      if (corrected?.corrected && corrected.revision !== priorMembership?.revision &&
+          !isDeepStrictEqual(corrected.topicIds, priorMembership?.topicIds))
+        add('topics_corrected', { ownerEdit: true });
       if (item.approved && item.approved.requestId !== old?.approved?.requestId)
         add('plan_approved', { fingerprint: item.approved.fingerprint, steps: item.approved.steps, archive: item.approved.archive, archiveIds: item.approved.archiveIds });
       if (item.approved && steps && old?.approved && !isDeepStrictEqual(steps, previousSteps) &&

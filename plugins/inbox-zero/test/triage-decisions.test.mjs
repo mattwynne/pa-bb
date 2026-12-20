@@ -102,6 +102,18 @@ test('board and agent revise the same proposal and the agent receives only the n
   assert.ok(f.calls.every(call => ['checklist', 'gtd', 'fastmail'].includes(call.pluginId)));
 });
 
+test('Inbox Zero gives the mailbox parent coaching and leaves topic conversations with mail tools', t => {
+  const f = fixture(t);
+  const session = randomUUID();
+  const parent = f.context({ inboxReviewParent: session });
+  assert.deepEqual(parent.tools, ['inbox_zero_coach', 'inbox_zero_coaching']);
+  assert.deepEqual(parent.skills, ['inbox-zero-coaching']);
+  const child = f.context({ inboxReviewSession: session, inboxReviewConversation: 'Tsynthetic', inboxReviewTopics: true });
+  assert.ok(child.tools.includes('inbox_review_original'));
+  assert.ok(!child.tools.some(name => name.startsWith('inbox_zero_coach')));
+  assert.ok(f.context(undefined).tools.includes('inbox_zero_coaching'));
+});
+
 test('manual triage confirms a pending decision before effects and recovers by UUID across restart', async t => {
   const f = fixture(t);
   const input = begin();

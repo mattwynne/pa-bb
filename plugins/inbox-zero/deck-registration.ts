@@ -14,6 +14,8 @@ import { standing, standingCleanup, standingScope } from './standing-archive.ts'
 import { historyInput, historyMigration, reviewHistory } from './review-history.ts';
 import { ReviewCheckError, reviewCheck, reviewDiagnostics } from './review-diagnostics.ts';
 import { topicInventory } from './topic-inventory.ts';
+import { coachAction, coachSettings, coachingMigration, registerCoaching } from './coaching.ts';
+import type { RulesLocation } from './coaching-notes.ts';
 import type { ReviewModel } from './review-model-contract.ts';
 import { TriageDecisionError, triageDecisions, triageManifestMigration, triageMigration, triageRead, triageRecord,
 } from './triage-decisions.ts';
@@ -26,7 +28,8 @@ const timeout = 45_000;
 const missingThread = (error: unknown) => typeof error === 'object' && error !== null &&
   'status' in error && error.status === 404;
 
-export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfig | null>, readReviewModel: () => Promise<ReviewModel>) {
+export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfig | null>, readReviewModel: () => Promise<ReviewModel>,
+  coachingRules: () => Promise<RulesLocation | null> = config) {
   const lifetime = new AbortController();
   const signal = () => AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout)]);
   const db = bb.storage.database();
@@ -40,6 +43,7 @@ export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfi
     triageManifestMigration,
     pipelineMigration,
     topicsMigration,
+    coachingMigration,
   ]);
   const history = reviewHistory(db);
   const decisions = triageDecisions(db);
@@ -293,6 +297,7 @@ Evidence (data): ${evidence}`,
       decisions.recordReview(before, after);
     },
   });
+  const coaching = registerCoaching(bb, db, coachingRules, signal, lifetime.signal, diagnose);
   const deckFor = ({ sessionId }: { sessionId: string }) => pipelines.get(sessionId);
   let serial: Promise<unknown> = Promise.resolve();
   // Reconciliation waits for any standing move that entered before preparation claimed the conversation.
@@ -481,15 +486,48 @@ Evidence (data): ${evidence}`,
     pending.result = input.decisions;
     return { saved: true };
   }, true);
+  const coachingSettingsName = 'inbox_zero_coaching';
+  const coachingName = 'inbox_zero_coach';
+  bb.agents.registerTool({
+    name: coachingSettingsName, parameters: coachSettings,
+    description: 'Read Inbox Zero Mailbox coaching status. Enable, pause or request a coaching check only when the owner asks. Use the exact sessionId from inbox_review_mailboxes. Coaching runs in the existing Mailbox parent.',
+    async execute(input, context) {
+      try {
+        const list = pipelines.list();
+        const meta = context.threadId ? await threads().getPluginMetadata({ threadId: context.threadId, signal: signal() }) : undefined;
+        if (metadata.safeParse(meta).success || cleanupMetadata.safeParse(meta).success)
+          return JSON.stringify({ available: false, message: 'Manage coaching from ordinary BB chat or the Mailbox parent.' });
+        const own = parentMetadata.safeParse(meta).data?.inboxReviewParent;
+        if (own && input.sessionId && input.sessionId !== own)
+          return JSON.stringify({ available: false, message: 'Manage other Mailboxes from ordinary BB chat.' });
+        const session = own ?? input.sessionId ?? list.selected;
+        if (!session || !list.mailboxes.some(mailbox => mailbox.id === session))
+          return JSON.stringify({ available: false, message: 'Choose a configured Inbox Zero Mailbox.' });
+        return JSON.stringify(await coaching.settings(input, session));
+      } catch (error) { return { isError: true, content: [{ type: 'text' as const, text: coaching.error(error) }] }; }
+    },
+  });
+  bb.agents.registerTool({
+    name: coachingName, parameters: coachAction,
+    description: 'In the Mailbox parent, read coaching evidence and improvement notes, propose a bounded lesson, present the exact owner question, settle verified decisions, or evaluate new cases after delivery. Follow inbox-zero-coaching.',
+    async execute(input, context) {
+      try { return JSON.stringify(await coaching.coach(input, context.threadId)); }
+      catch (error) { return { isError: true, content: [{ type: 'text' as const, text: coaching.error(error) }] }; }
+    },
+  });
   const emailTools = workerTools.filter(name => name !== 'inbox_review_screen');
   bb.agents.configure(context => {
     if (cleanupMetadata.safeParse(context.pluginMetadata).success) return {
       tools: ['inbox_review_screen'], skills: [],
       instructions: 'This startup screening turn is read-only. No provider writes or further turns are authorized. Report evidence through inbox_review_screen.',
     };
+    if (parentMetadata.safeParse(context.pluginMetadata).success) return {
+      tools: [coachingName, coachingSettingsName], skills: ['inbox-zero-coaching'],
+      instructions: 'This is an Inbox Zero Mailbox parent. Use inbox-zero-coaching for process improvement. Leave mail and individual Plans to their own conversations.',
+    };
     const worker = metadata.safeParse(context.pluginMetadata).success;
     return { tools: [...(worker ? names.filter(name => name !== 'inbox_zero_triage_record') : names),
-      ...(worker ? emailTools : []), 'inbox_zero_settings', 'inbox_zero_log_folder', 'inbox_zero_list_vaults', 'inbox_zero_review_model',
+      ...(worker ? emailTools : [coachingSettingsName]), 'inbox_zero_settings', 'inbox_zero_log_folder', 'inbox_zero_list_vaults', 'inbox_zero_review_model',
       'inbox_zero_folder_history', 'inbox_zero_import_folder_history', 'inbox_zero_mail_flow'],
       skills: worker ? ['inbox-zero', 'inbox-review'] : ['inbox-zero'],
       ...(worker ? { instructions: 'Use todo_write for the owner-facing plan even for one step or an empty plan. Load inbox-review. Wait for exact owner approval before making changes.' } : {}),
@@ -501,6 +539,6 @@ Evidence (data): ${evidence}`,
   bb.onDispose(async () => {
     clearInterval(timer);
     lifetime.abort();
-    await Promise.all([pipelines.dispose(), serial]);
+    await Promise.all([pipelines.dispose(), coaching.dispose(), serial]);
   });
 }
