@@ -313,3 +313,17 @@ li > .topic-label { padding-block: 10px 2px; }
 @media (pointer: coarse) {
   .topic-keys { display: none; }
 }
+/* Mailbox views: Topics, Activity and Done. */
+.topic-views { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 8px; }
+.topic-focus-nav .topic-views > button { display: inline-flex; gap: 4px; align-items: center; min-height: 32px; padding: 2px 10px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--muted-foreground); font: inherit; cursor: pointer; }
+.topic-focus-nav .topic-views > button[aria-pressed="true"] { background: var(--accent); color: var(--foreground); font-weight: 550; }
+.topic-focus-nav .topic-views > button:not([aria-pressed="true"]):hover { color: var(--foreground); }
+.topic-views > button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.deck-done { display: grid; gap: .75rem; min-width: 0; }
+.deck-done-search input { width: 100%; max-width: 28rem; min-height: 36px; padding: 4px 10px; border: 1px solid var(--input, var(--border));
+  border-radius: 6px; background: var(--background); color: var(--foreground); font: inherit; }
+.deck-done-search input:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.deck-done .deck-results > li { padding: .75rem .25rem; }
+.deck-done .deck-results > li > p { margin: 0; }
+.deck-link-button { border: 0; padding: 0; background: none; color: var(--primary); font: inherit; cursor: pointer; text-decoration: underline; }

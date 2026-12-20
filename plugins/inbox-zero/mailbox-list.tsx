@@ -5,7 +5,7 @@ import type { mailboxList } from './deck-contract.ts';
 import { EmptyState } from './components/ui/empty-state.tsx';
 
 export const stages = [
-  ['up_next', 'Queued'], ['preparing', 'Preparing'], ['now', 'Ready to review'], ['applying', 'Applying'], ['done', 'Done'],
+  ['up_next', 'Queued'], ['preparing', 'Preparing'], ['now', 'Ready to review'], ['applying', 'Applying'],
 ] as const;
 type Mailboxes = z.output<typeof mailboxList>;
 type Stage = typeof stages[number][0];
@@ -17,7 +17,7 @@ export function MailboxList({ list, busy, open }: { list: Mailboxes; busy: boole
   if (!list.mailboxes.length) return <EmptyState message="Add a Fastmail mailbox to start reviewing email." />;
   return <ul className="deck-mailboxes">
     {list.mailboxes.map(row => {
-      const remaining = `${emailCount(row.total - row.counts.done)} remaining`;
+      const remaining = `${emailCount(row.total)} remaining`;
       const allCounts = revealed?.row === row.id && !revealed.stage;
       const description = 'deck-counts-' + row.id;
       const health = row.discovery === 'retrying' ? 'Reconnecting' :

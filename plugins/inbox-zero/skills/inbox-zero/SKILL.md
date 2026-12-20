@@ -47,3 +47,7 @@ Use one private note per UTC message receipt date in the configured folder, name
 Review existing date notes intersecting the scan window for unresolved operations, even if their source messages no longer appear in the scan. Also check earlier `Inbox Zero YYYY-MM-DD.md` notes for existing decisions before allowing mutations, and append any reconciled outcomes to the note holding the original entry. Write new decisions to the date-prefixed notes. If an exact read cannot establish the outcome, keep it pending and report it. A candidate logged without an attempted unsubscribe is eligible for a later exact-message request.
 
 End each run with scan bounds, covered and incomplete mailboxes, counts by decision and result, the journal paths, and any pending operations or logging failures. Keep logging failures in the BB run transcript. A local Obsidian receipt verifies local logging.
+
+## Done
+
+A configured Mailbox lists its finished Plans and standing-rule results in **Done**. They need no clearing. Use `inbox_review_done` to list or search them by Topic title, Plan heading, sender or subject, and follow `nextBefore` for older entries. Only at the owner’s request, use `inbox_review_reopen` with an exact entry `id` to reopen its BB Thread. Reopening repeats no effect and grants no new authority.

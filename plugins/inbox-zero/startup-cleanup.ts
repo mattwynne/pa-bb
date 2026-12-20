@@ -3,7 +3,7 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { bodyUnavailable, mailId, standingAction, type automaticResult } from './deck-contract.ts';
+import { bodyUnavailable, mailId, mailUrl, standingAction, type automaticResult } from './deck-contract.ts';
 import type { Membership } from './folder-review.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 import type { StandingMove } from './standing-archive.ts';
@@ -348,6 +348,9 @@ export function startupCleanup(ports: {
             const ruleTitle = posix.basename(rule.path, '.md').trim().slice(0, 400);
             report({ uncertain: Number(result.logFailed) }, {
               emailId, action, subject: message.subject.trim().slice(0, 400), ...(ruleTitle ? { ruleTitle } : {}),
+              // Kept so Done can find the result by sender and link to the email.
+              ...(candidate.evidence.sender && { sender: candidate.evidence.sender }),
+              ...(mailUrl.safeParse(message.url).success && { url: message.url }),
             });
           } else if (result.status === 'uncertain' || result.logFailed) uncertain++;
           else blocked++;

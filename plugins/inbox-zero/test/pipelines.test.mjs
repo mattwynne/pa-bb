@@ -180,7 +180,7 @@ test('exact mailbox keys, durable selection, background discovery and grouped un
   await f.until(() => f.board(first).conversations.some(row => row.threadId) && f.board(second).conversations.some(row => row.threadId));
   await f.prepare(first, 'Tlead', ['Textra']);
   await f.prepare(second, 'Tother');
-  assert.deepEqual(f.board(first).emailCounts, { up_next: 0, preparing: 0, now: 3, applying: 0, done: 0 });
+  assert.deepEqual(f.board(first).emailCounts, { up_next: 0, preparing: 0, now: 3, applying: 0 });
   assert.equal(f.board(first).conversations.filter(row => row.lane === 'now').length, 1);
   assert.equal(f.board(first).conversations[0].skim.sender, 'member@example.test');
   assert.equal(f.board(second).emailCounts.now, 1);
@@ -196,7 +196,8 @@ test('exact mailbox keys, durable selection, background discovery and grouped un
   await f.restart();
   assert.equal(f.manager.list().selected, second);
   assert.equal((await f.manager.get(first).approve(input, row.threadId)).inThread, false);
-  await f.until(() => f.board(first).emailCounts.done === 3);
+  await f.until(() => f.board(first).doneCount === 1);
+  assert.equal(f.board(first).emailCounts.applying, 0);
   assert.equal(f.board(second).emailCounts.now, 1);
   assert.equal(f.manager.select(first).session.id, first);
 
@@ -305,9 +306,15 @@ for (const first of [layout, renewal]) test(`the shared venue stays through Late
   assert.deepEqual(f.h.writes, first === layout ? [annexEmail] : []);
   const remaining = () => {
     const summary = f.manager.list().mailboxes.find(mailbox => mailbox.id === id);
-    return summary.total - summary.counts.done;
+    return summary.total;
   };
+  const done = () => f.manager.get(id).done({ sessionId: id }).entries;
   assert.equal(remaining(), first === layout ? 1 : 2);
+  // The first Plan is Done even though it held the shared email for the other Plan. It needs nothing from the owner.
+  assert.equal(f.board(id).attentionCount, 0);
+  assert.equal(f.row(id, first).lane, null);
+  assert.deepEqual(done().map(entry => entry.conversationId), [f.row(id, first).conversationId]);
+  assert.match(done()[0].outcome, /Shared email was held for the other Plan\.$/);
   await f.restart();
   assert.equal(f.row(id, second).later, true);
   assert.deepEqual(f.board(id).reviewProgress, { total: 2, approved: 1, newReady: 0 });
@@ -319,6 +326,10 @@ for (const first of [layout, renewal]) test(`the shared venue stays through Late
   assert.equal(f.h.writes.filter(id => id === sharedId).length, 1);
   assert.equal(f.board(id).reviewProgress.approved, 2);
   assert.equal(remaining(), 0);
+  // The last Plan archived the shared email once and leads Done.
+  assert.deepEqual(done().map(entry => entry.conversationId), [f.row(id, second).conversationId, f.row(id, first).conversationId]);
+  assert.equal(done()[0].outcome, f.row(id, second).result.sentence);
+  assert.equal(f.row(id, second).result.archiveState, 'confirmed');
 });
 
 test('concurrent venue Approvals require fresh authority for the last archive and reconcile a lost response', async t => {
@@ -457,7 +468,7 @@ test('mixed upgrade keeps exact 009 approvals and Later and routes legacy blocks
   const get = db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
   const state = JSON.parse(get.get(id).body);
   const { session } = state;
-  assert.equal(session.version, 8);
+  assert.equal(session.version, 9);
   const savedRenewal = session.conversations.find(row => row.planId === renewalPlan.planId);
   const fingerprint009 = createHash('sha256').update(JSON.stringify([
     id, savedRenewal.conversationId, savedRenewal.revision,

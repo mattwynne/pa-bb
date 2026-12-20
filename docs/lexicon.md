@@ -2,7 +2,7 @@ This lexicon records PA for BB terminology. Entries identified as agreed retain 
 
 ## Open Questions on context placement
 
-- A **Decision record** preserves a choice already made, the circumstances and pressures at the time, relevant alternatives, the trade-offs, and source evidence where available. It is useful even when the PA has nothing to execute. Should it live in Knowledge or elsewhere, and does it need its own bounded context?
+- *Idea not yet pursued.* A **Decision record** preserves a choice already made, the circumstances and pressures at the time, relevant alternatives, the trade-offs, and source evidence where available. It is useful even when the PA has nothing to execute. Should it live in Knowledge or elsewhere, and does it need its own bounded context?
 - An **Activity record** records what the PA attempted and the outcome, such as a calendar write that failed. A technical failure can be surfaced through the PA without creating a GTD Action by default. Where should the activity record live?
 - A **Standing permission** gives the PA ongoing authority to act within a stated scope. Which model owns it, and when may the PA act automatically? Moving a private reminder and sending a revised invite can require different permissions.
 - An **Attention request** asks the owner for judgment or help. It can surface through a GTD Action, a BB Thread Question, or a future notification channel, depending on the work and the urgency. What warrants an interruption, and which channels should the PA use?
@@ -32,6 +32,7 @@ This lexicon records PA for BB terminology. Entries identified as agreed retain 
 - **Related Topics** are Topics you benefit from reviewing together while deciding on each Plan independently.
 - A **Plan** sets out the steps Inbox Zero proposes for one decision, in order, including the exact messages affected and any archive choice.
 - **Approval** is the owner’s permission to carry out only the displayed version of a Plan, with the exact messages and archive choice shown.
+- **Done** is the state of a Plan whose effects, including any final archive, are verified. A Done Plan and its BB Thread clear themselves: the Plan leaves Activity and the Thread is archived once idle. You can reopen a Done Plan to discuss it or start a new Plan on the same Topic without repeating its effects.
 - An **Email handling rule** is a standing instruction about what to do with mail matching stated conditions, such as archiving it or moving it to Trash.
 
 Correcting which Topics a Conversation concerns can reveal a separate, possibly Uncaptured Topic without changing the original Topic’s Association. Changing the Association changes which GTD Project or Area represents the Topic.
@@ -58,7 +59,6 @@ GTD owns the links between Projects and Correspondence Threads, along with each 
 - A **Next Action** is open work that can be taken up next.
 - A **Waiting For** is a follow-up you track while someone else owes an answer or outcome.
 - A **Context** is a label you can use to find Actions that fit the situation you are in.
-- **Decision** is the Context for an open Action where you still have a choice to make, such as deciding whether to renew a subscription.
 - **Capture** is getting something that has your attention into GTD, the trusted system. Mailbox membership alone says nothing about whether GTD already records the work.
 - **Clarify** is deciding what something you captured means and whether it calls for any work.
 - **Organize** is putting the result of Clarifying where you can find it or act on it.

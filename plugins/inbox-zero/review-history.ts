@@ -34,6 +34,8 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
   const sessions = db.prepare('SELECT seq, session AS sessionId, started, parent AS parentThreadId FROM iz_review_sessions WHERE seq < ? ORDER BY seq DESC LIMIT ?');
   const events = db.prepare('SELECT seq, body FROM iz_review_history WHERE session=? AND seq > ? ORDER BY seq LIMIT ?');
   const sessionExists = db.prepare('SELECT 1 FROM iz_review_sessions WHERE session=?');
+  const finish = db.prepare(`SELECT MAX(json_extract(body, '$.at')) AS at FROM iz_review_history WHERE session=?
+    AND json_extract(body, '$.conversationId')=? AND json_extract(body, '$.event') IN ('archive_outcome', 'marked_done')`);
 
   // The existing tables and legacy JSON events retain their original migration and layout.
   function observeLegacy(session: NonNullable<DeckState['session']>) {
@@ -57,6 +59,14 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
       if (row.resultArchived && !archivedCleanup.has(row.emailId))
         emit(session.id, 'result_archived', { messageIds: [row.emailId], state: 'done',
           ...(row.action === 'trash' ? { operation: 'trash' } : { archiveState: 'confirmed' }) });
+    }
+    const priorDone = new Map(previous?.done?.map(entry => [entry.id, entry]));
+    for (const entry of session.done ?? []) {
+      const old = priorDone.get(entry.id);
+      if (!old) emit(session.id, 'done', { doneId: entry.id, kind: entry.kind, conversationId: entry.conversationId,
+        threadId: entry.threadId, planId: entry.planId, messageIds: entry.emails.map(email => email.id), state: entry.thread,
+        ...(entry.upgraded && { upgraded: true }) });
+      else if (old.thread !== entry.thread) emit(session.id, 'done_thread', { doneId: entry.id, threadId: entry.threadId, state: entry.thread });
     }
     const prior = new Map(previous?.conversations.map(item => [item.conversationId, item]));
     for (const item of session.conversations) {
@@ -128,5 +138,11 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     insert.run(sessionId, JSON.stringify({ at: Date.now(), event: 'retired_review_evidence', ...details }));
   }
 
-  return { record, read, observeLegacy, preserve };
+  /** When history last recorded a Plan finishing, for Outcomes saved before Done existed. */
+  function finishedAt(sessionId: string, conversationId: string) {
+    const at = (finish.get(sessionId, conversationId) as { at: number | null } | undefined)?.at;
+    return typeof at === 'number' && Number.isSafeInteger(at) && at > 0 ? at : undefined;
+  }
+
+  return { record, read, observeLegacy, preserve, finishedAt };
 }

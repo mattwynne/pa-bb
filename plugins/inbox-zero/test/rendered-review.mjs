@@ -250,21 +250,25 @@ async function renderedMailboxes({ page, base, artifacts }) {
   const receiptsId = '12f24e01-756d-4d7c-9490-160e66f74def';
   const row = (id, folder, counts, total) => ({ id, folder, counts, total, enabled: true, discovery: 'verified',
     mailbox: { accountId, mailboxId: folder.toLowerCase() } });
-  const counts = { up_next: 0, preparing: 0, now: 1, applying: 0, done: 1 };
-  const receiptRow = row(receiptsId, 'Receipts', { ...counts, up_next: 1, preparing: 1, applying: 1, done: 0 }, 4);
-  let inbox = row(inboxId, 'Inbox', counts, 2);
+  const counts = { up_next: 0, preparing: 0, now: 1, applying: 0 };
+  const receiptRow = row(receiptsId, 'Receipts', { ...counts, up_next: 1, preparing: 1, applying: 1 }, 4);
+  let inbox = row(inboxId, 'Inbox', counts, 1);
   await page.route(rpc, route => route.fulfill({ json: { ok: true, result: {
     selected: inbox.id, mailboxes: [inbox, receiptRow],
   } } }));
   const headline = page.getByRole('button', { name: /^Inbox, .* remaining\. Show all stage counts$/ });
   const meter = page.getByRole('group', { name: 'Inbox stage counts' });
-  const done = meter.locator('[data-stage="done"]');
-  const disclosedDone = page.locator('#deck-counts-' + inboxId).getByRole('listitem').filter({ hasText: /^Done/ });
-  async function checkHeadline(label, doneCount, width) {
+  const ready = meter.locator('[data-stage="now"]');
+  const disclosed = page.locator('#deck-counts-' + inboxId).getByRole('listitem');
+  // Done work clears itself, so Mailboxes count only the email still in the pipeline.
+  async function checkHeadline(label, readyCount, width) {
     await page.getByRole('button', { name: `Inbox, ${label}. Show all stage counts`, exact: true }).waitFor();
     assert.equal(await headline.innerText(), label);
-    await meter.getByRole('button', { name: new RegExp(`^Done, ${doneCount} emails?$`) }).waitFor();
-    assert.equal(await done.evaluate(node => node.style.width), width);
+    if (readyCount) {
+      await meter.getByRole('button', { name: new RegExp(`^Ready to review, ${readyCount} emails?$`) }).waitFor();
+      assert.equal(await ready.evaluate(node => node.style.width), width);
+    } else await ready.waitFor({ state: 'detached' });
+    assert.equal(await disclosed.filter({ hasText: /^Done/ }).count(), 0);
   }
 
   await checkHeadline('1 email remaining', 1, '25%');
@@ -272,20 +276,15 @@ async function renderedMailboxes({ page, base, artifacts }) {
   await page.keyboard.press('Tab');
   await headline.and(page.locator(':focus-visible')).waitFor();
   await page.keyboard.press('Enter');
-  await disclosedDone.getByText('1', { exact: true }).waitFor();
-
-  inbox = row(inboxId, 'Inbox', { ...counts, now: 0, done: 2 }, 2);
-  await checkHeadline('0 emails remaining', 2, '50%');
-  await disclosedDone.getByText('2', { exact: true }).waitFor();
+  await disclosed.filter({ hasText: /^Ready to review/ }).getByText('1', { exact: true }).waitFor();
   await page.screenshot({ path: join(artifacts, 'mailboxes-remaining-desktop.png') });
 
-  inbox = row(inboxId, 'Inbox', { ...counts, now: 0, done: 1 }, 1);
-  await checkHeadline('0 emails remaining', 1, '25%');
-  await disclosedDone.getByText('1', { exact: true }).waitFor();
+  inbox = row(inboxId, 'Inbox', { ...counts, now: 0 }, 0);
+  await checkHeadline('0 emails remaining', 0);
   await page.keyboard.press('Escape');
   assert.equal(await headline.getAttribute('aria-expanded'), 'false');
   await page.setViewportSize({ width: 390, height: 844 });
-  await checkHeadline('0 emails remaining', 1, '25%');
+  await checkHeadline('0 emails remaining', 0);
   assert.ok(await page.locator('.deck').evaluate(node => node.scrollWidth <= node.clientWidth + 1));
   await page.screenshot({ path: join(artifacts, 'mailboxes-remaining-narrow.png') });
 }
@@ -633,6 +632,58 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       return (result.result ?? result).session;
     };
     const reviewPage = base + '/plugins/inbox-zero/inbox-zero';
+    // Finished Plans and standing-rule results leave Activity and clear into Done; Reopen returns a Plan's BB Thread.
+    async function renderedDone() {
+      const header = deck.locator('.topic-views');
+      await header.getByRole('button', { name: /^Activity/ }).click();
+      await panel.getByRole('heading', { name: 'Activity', exact: true }).waitFor();
+      assert.equal(await panel.getByText('Archived the email.', { exact: true }).count(), 0, 'Activity has no Outcomes');
+      assert.equal(await panel.getByRole('button', { name: /Archive BB thread|Dismiss result/ }).count(), 0);
+      await page.screenshot({ path: join(artifacts, 'activity-320.png') });
+      const doneTab = header.getByRole('button', { name: 'Done', exact: true });
+      await doneTab.focus();
+      await page.keyboard.press('Enter');
+      assert.equal(await doneTab.getAttribute('aria-pressed'), 'true');
+      const list = panel.getByRole('list', { name: 'Done' });
+      await list.getByText('Archived by Workshop digests.', { exact: true }).waitFor();
+      await list.getByText('Archived the email.', { exact: true }).first().waitFor();
+      // Each Done Plan's idle BB Thread is archived without a click.
+      await waitFor(async () => {
+        const result = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckDone', '--input-file', doneInput, '--json'));
+        const { entries } = result.result ?? result;
+        return entries.filter(entry => entry.kind === 'plan').every(entry => entry.thread === 'archived');
+      }, 'Done BB Threads were not archived once idle');
+      await list.getByText('BB Thread archived').first().waitFor();
+      await deck.evaluate(node => node.scrollTo(0, 0));
+      await screenshot('done');
+      const search = panel.getByRole('searchbox', { name: 'Search Done' });
+      await search.fill('renewal');
+      await panel.getByText(/^1 match$/).waitFor();
+      await list.getByText(renewalTitle).waitFor();
+      await screenshot('done-search');
+      await search.fill('no such festival');
+      await panel.getByText('Nothing in Done matches this search.').waitFor();
+      await search.fill('');
+      await list.getByText('Archived by Workshop digests.', { exact: true }).waitFor();
+      const reopen = list.getByRole('button', { name: 'Reopen ' + renewalTitle });
+      await reopen.focus();
+      await reopen.and(page.locator(':focus-visible')).waitFor();
+      const before = (await readFile(effects, 'utf8')).trim().split('\n').length;
+      await page.keyboard.press('Enter');
+      await page.waitForURL(/\/threads\//);
+      await waitFor(async () => {
+        const result = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckDone', '--input-file', doneInput, '--json'));
+        return (result.result ?? result).entries.some(entry => entry.topic === renewalTitle && entry.thread === 'reopened');
+      }, 'Reopen was not recorded');
+      await page.screenshot({ path: join(artifacts, 'done-reopened-thread.png') });
+      assert.equal((await readFile(effects, 'utf8')).trim().split('\n').length, before, 'Reopen repeats no effect');
+      await page.goto(reviewPage + '/' + (await board()).id);
+      await panel.waitFor();
+      await deck.locator('.topic-views').getByRole('button', { name: 'Done', exact: true }).click();
+      await panel.getByRole('list', { name: 'Done' }).getByText('Reopened', { exact: true }).waitFor();
+      await page.setViewportSize({ width: 320, height: 568 });
+    }
+    const doneInput = join(root, 'done-input.json');
     if (topicsOnly) {
       const modelInput = join(root, 'topic-model.json');
       await waitFor(() => cli('provider', 'models', 'acp-inbox-review', '--json')
@@ -809,7 +860,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       assert.ok(!previousEffects.includes('archive'));
       const mailboxes = await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckMailboxes', '--json').then(JSON.parse);
       const count = (mailboxes.result ?? mailboxes).mailboxes[0];
-      assert.equal(count.total - count.counts.done, 1);
+      assert.equal(count.total, 1);
       await deck.getByText('1 left for later').waitFor();
       await deck.getByText('1 of 2 plans approved').waitFor();
       await page.screenshot({ path: join(artifacts, 'later-320.png') });
@@ -832,11 +883,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       const applied = (await readFile(effects, 'utf8')).trim().split('\n').map(JSON.parse);
       assert.equal(applied.filter(stage => stage === 'archive').length, 1);
       assert.equal(applied.filter(stage => stage === 'archive-related').length, 1);
-      await deck.getByRole('button', { name: /^Activity/ }).click();
-      await panel.getByText('Archived by Workshop digests.', { exact: true }).waitFor();
-      await panel.getByText('Archived the email.', { exact: true }).waitFor();
-      await deck.evaluate(node => node.scrollTo(0, 0));
-      await page.screenshot({ path: join(artifacts, 'activity-320.png') });
+      await renderedDone();
       await waitFor(async () => (await board()).observations.length > 1, 'Expected a second real Mailbox observation', 95_000);
       await deck.locator('.topic-trend-mini').waitFor();
       await page.screenshot({ path: join(artifacts, 'spark-320.png') });
@@ -943,8 +990,8 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         assert.deepEqual((await readFile(effects, 'utf8').catch(() => '')).trim().split('\n')
           .filter(line => line && !line.includes('standing-')), [], 'nothing in the Topic was archived or carried out');
         await backToTopics.press('Enter');
-        await deck.getByRole('button', { name: /^Activity/ }).click();
-        await lane('Outcomes').getByText('Already moved out of Screener.', { exact: true }).waitFor();
+        await deck.getByRole('button', { name: 'Done', exact: true }).click();
+        await panel.getByRole('list', { name: 'Done' }).getByText('Already moved out of Screener.', { exact: true }).waitFor();
         await deck.getByRole('button', { name: 'Topics', exact: true }).click();
 
         // Fastmail cannot be reached when the owner opens the newsletter card.

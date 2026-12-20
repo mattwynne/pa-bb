@@ -72,4 +72,6 @@ For explicit approval in chat, present the exact plan, including the affected ma
 
 Inbox Zero records the approved snapshot before handing over execution. Carry out only the approved effects. For an owner-revised proposal, replace the prior Checklist with the approved steps before executing. Keep the exact approved text and order as you update statuses, and omit any removed or replaced steps. Before adding an effect, call `inbox_review_wait_for_owner` with the reason and the specific decision required, ask the owner and end the turn. Keep unfinished steps open. After the owner resolves the question, clear the wait with the same tool and continue within the authorization given. Follow the provider's own approval and native review controls.
 
-Inbox Zero handles the final archive. Keep the completed list in Checklist for Inbox Zero to read, then end the turn.
+Inbox Zero handles the final archive. Keep the completed list in Checklist for Inbox Zero to read, then end the turn. Once the steps and archive are verified, the Plan is Done and Inbox Zero archives this Thread when it is idle. Don't archive it yourself.
+
+If the owner reopens a Done Plan in this Thread, its earlier effects are complete. Read it with `inbox_review_done` and discuss it, or help the owner start a new Plan on the same Topic. Never repeat an earlier effect or treat the earlier Approval as authority for new work.

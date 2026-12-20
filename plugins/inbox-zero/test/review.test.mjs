@@ -539,6 +539,11 @@ test('registration retires a saved 006 review without replay and preserves legac
     assert.deepEqual(await rpc.deckRead(null, context), { revision: 0, session: null });
     assert.ok(tools.has('inbox_review_approve') && deckRpc.deckApprove);
     assert.equal(tools.has('inbox_review_submit'), false);
+    // Done replaces Archive result in the UI and for agents.
+    assert.ok(tools.has('inbox_review_done') && tools.has('inbox_review_reopen') && rpc.deckDone && rpc.deckReopen);
+    assert.equal(tools.has('inbox_review_archive_result'), false);
+    assert.equal(rpc.deckArchiveResult, undefined);
+    assert.match((await tools.get('inbox_review_done').execute({}, {})).content[0].text, /Choose a Mailbox/);
     const read = async input => JSON.parse(await tools.get('inbox_review_history').execute(input, {}));
     const first = await read({ sessionId, limit: 1 });
     assert.equal(first.events[0].proposalId, 'legacy-row');

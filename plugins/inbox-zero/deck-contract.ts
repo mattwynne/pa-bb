@@ -36,6 +36,8 @@ const url = z.string().max(2048).refine(value => {
     return parsed.origin === 'https://app.fastmail.com' && parsed.pathname.startsWith('/mail/') && !parsed.username && !parsed.password;
   } catch { return false; }
 }, 'Use a resolved Fastmail link.');
+/** A Fastmail web link to one email. */
+export const mailUrl = url;
 // Reasons Fastmail gives when it cannot read a body as text. Standing rules use them; cards do not read bodies.
 export const bodyUnavailable = z.enum(['no_visible_html', 'incomplete_html', 'body_fetch_limit', 'text_limit', 'body_parts_limit', 'no_readable_body']);
 const message = z.object({
@@ -58,7 +60,7 @@ const result = z.object({
   standingAction: standingAction.optional(),
   markedDoneAt: z.number().int().positive().optional(),
 });
-export const lanes = ['up_next', 'preparing', 'now', 'applying', 'done'] as const;
+export const lanes = ['up_next', 'preparing', 'now', 'applying'] as const;
 export const laneCounts = z.object(Object.fromEntries(lanes.map(lane => [lane, z.number().int().nonnegative()])) as
   Record<typeof lanes[number], z.ZodNumber>);
 const pipeline = z.object({
@@ -113,7 +115,6 @@ const row = z.object({
   markDoneKey: z.hash('sha256').optional(),
   recheckKey: z.hash('sha256').optional(),
   recheck: z.object({ status: recheckStatus }).optional(),
-  archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional(),
   mail: mailCard.optional(), skim: skim.optional(), sourceUrl: url.optional(), revision: id.optional(),
   card: z.object({ brief: z.string(), excerpt: z.string().optional(), archive: z.boolean(),
     plan: z.discriminatedUnion('state', [
@@ -135,12 +136,11 @@ const row = z.object({
 });
 export const automaticResult = z.object({
   emailId: mailId, subject: z.string().max(400), ruleTitle: z.string().max(400).optional(),
-  action: standingAction.optional(),
+  action: standingAction.optional(), sender: z.email().optional(), url: url.optional(),
 });
 export function standingResultSentence({ action, ruleTitle }: z.infer<typeof automaticResult>) {
   return (action === 'trash' ? 'Trashed by ' : 'Archived by ') + (ruleTitle ?? 'a standing rule') + '.';
 }
-const cleanupResult = automaticResult.extend({ archiveResultKey: z.hash('sha256').optional(), resultArchived: z.literal(true).optional() });
 const view = z.object({
   revision: z.number(),
   session: z.object({
@@ -156,7 +156,8 @@ const view = z.object({
       automatic: z.number().int().nonnegative(), moved: z.number().int().nonnegative(), complete: z.boolean() }),
     discovery: z.enum(['loading', 'retrying', 'verified']),
     activity: z.array(z.enum(['rules', 'discovering', 'screening', 'preparing', 'applying'])),
-    cleanup: z.object({ archives: z.array(cleanupResult), trashes: z.array(cleanupResult).optional(),
+    doneCount: z.number().int().nonnegative(),
+    cleanup: z.object({ archives: z.array(automaticResult), trashes: z.array(automaticResult).optional(),
       archived: z.number().int().nonnegative(),
       ambiguous: z.number().int().nonnegative(), blocked: z.number().int().nonnegative(),
       uncertain: z.number().int().nonnegative(), issue: z.string().optional() }),
@@ -197,7 +198,34 @@ export const groupSelection = z.strictObject({
 });
 export const regroup = z.strictObject({ action: z.enum(['add', 'split']), conversationId: mailId, revision: id });
 const resultKey = z.hash('sha256');
-const resultArchiveOutput = z.object({ view, outcome: z.enum(['archived', 'busy', 'dependent', 'unconfirmed']) });
+/**
+ * What happened to a Done entry's BB Thread. Waiting: Inbox Zero archives it once it is verifiably idle and no
+ * other Plan depends on it. Checking: an archive was dispatched and is being read back. Unconfirmed: BB could not
+ * confirm the archive, so the Thread stays visible and is not archived again automatically. Reopening, reopened and
+ * reopen_unconfirmed follow the owner's Reopen; none of them is archived again automatically.
+ */
+export const doneThread = z.enum(['waiting', 'checking', 'archived', 'unconfirmed', 'reopening', 'reopened', 'reopen_unconfirmed']);
+export const doneEntry = z.object({
+  id, kind: z.enum(['plan', 'rule']), finishedAt: z.number().int().positive().nullable(),
+  outcome: z.string().max(600), markedDone: z.literal(true).optional(),
+  topic: z.string().max(400).optional(), heading: z.string().max(600).optional(), subject: z.string().max(400),
+  senders: z.array(z.email()).max(1000),
+  emails: z.array(z.object({ id: mailId, subject: message.shape.subject, url: url.optional() })).max(1000),
+  ruleTitle: z.string().max(400).optional(), action: standingAction.optional(),
+  conversationId: mailId.optional(), planId: mailId.optional(),
+  threadId: z.string().min(1).max(256).optional(), thread: doneThread.optional(),
+  reopenedAt: z.number().int().positive().optional(), upgraded: z.literal(true).optional(),
+});
+export type DoneEntry = z.output<typeof doneEntry>;
+export const doneQuery = z.strictObject({
+  sessionId: id, query: searchTerm.optional(),
+  /** Continue with nextBefore from the previous page. */
+  before: z.number().int().nonnegative().optional(),
+});
+export const donePage = z.object({
+  entries: z.array(doneEntry).max(25), total: z.number().int().nonnegative(), nextBefore: z.number().int().nonnegative().nullable(),
+});
+export const doneReopen = z.strictObject({ sessionId: id, doneId: id });
 const deckOpenOutput = z.object({ view, outcome: z.enum(['current', 'unverified', 'moved', 'requeued', 'keeps_changing', 'skipped']) });
 export const deckRpc = {
   deckFolders: { input: z.null(), output: catalog },
@@ -236,8 +264,9 @@ export const deckRpc = {
     input: skip.extend({ resultKey }),
     output: z.object({ view, outcome: z.literal('done') }),
   },
-  deckArchiveResult: {
-    input: z.union([skip.extend({ resultKey }), z.strictObject({ sessionId: id, emailId: mailId, resultKey })]),
-    output: resultArchiveOutput,
+  deckDone: { input: doneQuery, output: donePage },
+  deckReopen: {
+    input: doneReopen,
+    output: z.object({ outcome: z.enum(['opened', 'unconfirmed']), threadId: z.string().optional(), entry: doneEntry }),
   },
 };

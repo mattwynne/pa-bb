@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS iz_pipeline_selection (key INTEGER PRIMARY KEY CHECK 
 
 export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database']>, ports: DeckPorts, events: {
   record(before: DeckState['session'], after: Session): void;
+  finishedAt?(sessionId: string, conversationId: string): number | undefined;
 }, discoveryInterval?: number) {
   const all = db.prepare('SELECT id, body FROM iz_pipelines ORDER BY rowid');
   const read = db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
@@ -86,7 +87,7 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
         });
         id = session.id;
       },
-    }, ports, { discoveryInterval, otherPlans });
+    }, ports, { discoveryInterval, otherPlans, finishedAt: events.finishedAt });
   }
   function get(id: string) {
     const deck = decks.get(id);

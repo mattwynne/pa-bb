@@ -142,7 +142,9 @@ Then('the board records that the caterer email had already moved', function () {
 });
 Then('the caterer Topic is no longer waiting in Now', function () {
   const f = this.topic;
-  assert.equal(f.row(caterer).lane, 'done');
+  // Done Plans leave Topics and Activity and are listed in Done.
+  assert.equal(f.row(caterer).lane, null);
+  assert.ok(f.deck.done({ sessionId: f.view().id }).entries.some(entry => entry.conversationId === caterer));
   assert.deepEqual(f.view().conversations.filter(row => row.lane === 'now').map(row => row.conversationId), [venue]);
 });
 Then('the venue Topic is still Applying', function () {
@@ -194,7 +196,8 @@ Then('the owner is told the venue email keeps changing', function () {
 Then('the venue Topic stays open with the notice {string}', function (notice) {
   const row = this.topic.row(venue);
   assert.ok(row, 'the Topic stays on the board, so its open card keeps showing it');
-  assert.equal(row.lane, 'done');
+  assert.equal(row.status, 'done');
+  assert.equal(row.lane, null);
   assert.ok(reviewNotices(row)[0].startsWith(notice), reviewNotices(row)[0]);
 });
 Then('the venue Plan can no longer be approved', async function () {

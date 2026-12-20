@@ -86,9 +86,7 @@ test('rolling screening recovers after restart and preserves verified archives',
   await h.restart();
   await h.until(() => h.threads.has('T1') && h.view().cleanup.archived === 1);
   const [archive] = h.view().cleanup.archives;
-  assert.deepEqual(archive, { emailId: 'M2', subject: 'Confirmed archive', ruleTitle: 'Synthetic rule',
-    archiveResultKey: archive.archiveResultKey });
-  assert.match(archive.archiveResultKey, /^[a-f0-9]{64}$/);
+  assert.deepEqual(archive, { emailId: 'M2', subject: 'Confirmed archive', ruleTitle: 'Synthetic rule' });
   const automatic = h.view().conversations.find(row => row.conversationId === 'T2');
   assert.equal(automatic.status, 'done');
   assert.equal(automatic.result.automatic, 'Synthetic rule');
@@ -102,9 +100,11 @@ test('rolling screening recovers after restart and preserves verified archives',
   assert.equal(h.view().current, 'T1');
   await h.until(() => h.view().counts.complete);
   assert.equal(h.view().counts.automatic, 1);
-  const result = await h.deck.archiveResult({ sessionId: h.view().id, emailId: archive.emailId, resultKey: archive.archiveResultKey });
-  assert.equal(result.outcome, 'archived');
-  assert.equal(result.view.session.cleanup.archives[0].resultArchived, true);
+  // The standing-rule result is in Done without any owner action, once, across restarts.
+  const { entries } = h.deck.done({ sessionId: h.view().id });
+  assert.deepEqual(entries.map(({ kind, outcome, emails }) => ({ kind, outcome, emails })),
+    [{ kind: 'rule', outcome: 'Archived by Synthetic rule.', emails: [{ id: 'M2', subject: 'Confirmed archive' }] }]);
+  assert.equal(h.view().doneCount, 1);
   assert.ok(!h.deck.owns(scope.accountId, 'Tunknown', 'Munknown', [scope.mailboxId]));
   await h.deck.dispose();
 });

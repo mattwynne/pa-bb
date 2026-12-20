@@ -2,7 +2,8 @@ import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } f
 import { definePluginApp, experimental_Icon as Icon, UrlLink, useBbNavigate, useRpc,
   type ExperimentalThreadHeaderRowProps, type PluginNavPanelProps } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
-import { standingResultSentence, type deckRpc } from './deck-contract.ts';
+import type { deckRpc, DoneEntry } from './deck-contract.ts';
+import { DoneView } from './done-view.tsx';
 import { approvalFor, planPreview, PlanSteps, FocusedPlan, RowMetadata, subjectOf,
   type ReviewPosition, type Row } from './review-card.tsx';
 import { MailboxList, stages } from './mailbox-list.tsx';
@@ -21,15 +22,14 @@ type State = z.output<typeof deckRpc.deckRead.output>;
 type Session = NonNullable<State['session']>;
 type Catalog = z.output<typeof deckRpc.deckFolders.output>;
 type Tab = typeof stages[number][0];
+type BoardView = 'topics' | 'activity' | 'done';
+const boardViews = [['topics', 'Topics'], ['activity', 'Activity'], ['done', 'Done']] as const;
 type Mailboxes = z.output<typeof deckRpc.deckMailboxes.output>;
 const preparationLabels: Partial<Record<Row['status'], string>> = {
   screening: 'Screening', preparing: 'Preparing plan', ready: 'Ready and waiting', blocked: 'Preparation stopped',
 };
 const recheckLabels = { queued: 'Recheck queued.', working: 'Rechecking preparation…', recovered: 'Recheck complete.', failed: 'Recheck stopped.' };
 const workLabels = { queued: 'Approved and queued', running: 'Carrying out plan', archive: 'Checking and archiving' };
-const automaticEntries = (session: Session) =>
-  [...session.cleanup.archives, ...(session.cleanup.trashes ?? [])].filter(row => !row.resultArchived);
-type ResultReference = { resultKey: string } & ({ conversationId: string } | { emailId: string });
 
 function ConversationLinks({ row }: { row: Row }) {
   const sourceUrl = row.sourceUrl ?? row.mail?.message.url;
@@ -77,54 +77,17 @@ function AttentionThread({ row, busy, open }: { row: Row; busy: boolean; open: (
   </div>;
 }
 
-function BoardRows({ session, tab, busy, showReview, openThread, recheck, markDone, archiveResult, attentionOnly, verifyArchive, holding }: {
+function BoardRows({ session, tab, busy, showReview, openThread, recheck, markDone, attentionOnly, verifyArchive, holding }: {
   session: Session; tab: Tab; busy: boolean;
   attentionOnly?: boolean; verifyArchive?: (row: Row) => void; holding?: (row: Row) => string;
   showReview: (row: Row, button: HTMLButtonElement) => void;
   openThread: (row: Row) => void;
   recheck: (row: Row, button: HTMLButtonElement) => void;
   markDone: (row: Row, button: HTMLButtonElement) => void;
-  archiveResult: (reference: ResultReference, button: HTMLButtonElement) => void;
 }) {
   const rows = session.conversations.filter(row => attentionOnly ? Boolean(row.attention) :
     row.lane === tab && !row.later && !row.attention);
-  const automatic = tab === 'done' ? automaticEntries(session) : [];
-  if (!rows.length && !automatic.length) return null;
-  if (tab === 'done') {
-    return <ul className="deck-results">
-      {rows.map(row => <li key={row.conversationId} data-review-row={row.conversationId} tabIndex={-1}>
-        <strong>{row.result?.markedDoneAt ? 'Marked done by you.' : row.result?.sentence}</strong>
-        <bdi>{subjectOf(row)}</bdi>
-        <RowMetadata row={row} />
-        {row.attention && <AttentionDetails attention={row.attention} />}
-        <AttentionThread row={row} busy={busy} open={openThread} />
-        {(row.archiveResultKey || row.result?.markedDoneAt || row.threadId || row.mail || row.sourceUrl) && <details>
-          <summary>Outcome details</summary>
-          {row.result?.markedDoneAt && <p>{row.result.sentence}</p>}
-          <ConversationLinks row={row} />
-          {row.archiveResultKey && <button className="deck-secondary" type="button" aria-disabled={busy}
-            aria-label={'Archive result for ' + subjectOf(row)}
-            title={row.threadId ? 'Archive the BB conversation and remove this row from Done' : 'Remove this row from Done'}
-            onClick={event => {
-              if (!busy && row.archiveResultKey)
-                archiveResult({ conversationId: row.conversationId, resultKey: row.archiveResultKey }, event.currentTarget);
-            }}><Icon name="Archive" aria-hidden="true" /> {row.threadId ? 'Archive BB thread' : 'Dismiss result'}</button>}
-        </details>}
-      </li>)}
-      {automatic.map(row => <li key={row.emailId}>
-        <strong>{standingResultSentence(row)}</strong>
-        <bdi>{row.subject || '(No subject)'}</bdi>
-        <details><summary>Outcome details</summary>
-          {row.archiveResultKey && <button className="deck-secondary" type="button" aria-disabled={busy}
-            aria-label={'Remove result for ' + (row.subject || '(No subject)') + ' from Done'}
-            onClick={event => {
-              if (!busy && row.archiveResultKey)
-                archiveResult({ emailId: row.emailId, resultKey: row.archiveResultKey }, event.currentTarget);
-            }}><Icon name="Archive" aria-hidden="true" /> Dismiss result</button>}
-        </details>
-      </li>)}
-    </ul>;
-  }
+  if (!rows.length) return null;
   const topicGroups = new Map<string, Row[]>();
   if (tab === 'now') for (const row of rows) {
     const key = row.topics?.[0]?.id ?? row.conversationId;
@@ -269,7 +232,8 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
   const [mailbox, setMailbox] = useState('');
   const routeRead = useRef<string | undefined>(undefined);
   const hadTarget = useRef(Boolean(pathReview));
-  const [activity, setActivity] = useState(false);
+  const [boardView, setBoard] = useState<BoardView>('topics');
+  const activity = boardView === 'activity';
   const [request, setRequest] = useState(false);
   const [error, setError] = useState('');
   const [readError, setReadError] = useState(false);
@@ -359,6 +323,8 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           if (mounted && selection.current === id) {
             const firstRead = latest.current?.session?.id !== id;
             accept(value);
+            // Each Mailbox opens on Topics; Done or Activity from the previous Mailbox does not carry over.
+            if (firstRead) setBoard('topics');
             if (firstRead || pathReview && routeRead.current !== pathReview) {
               routeRead.current = pathReview;
               const pending = readReviewPosition(id, pathReview);
@@ -375,8 +341,9 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
                 if (pathReview || position.focusThread) saveReviewPosition(id, { ...position, focusThread: false });
               } else {
                 if (pending) saveReviewPosition(id);
-                if (row) {
-                  setActivity(true);
+                if (row?.status === 'done') setBoard('done');
+                else if (row) {
+                  setBoard('activity');
                   setFocusRow(row.conversationId);
                 } else if (pathReview) setError('This plan is no longer available. Choose another Plan.');
               }
@@ -430,6 +397,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     if (!value?.session) return;
     selection.current = value.session.id;
     accept(value);
+    setBoard('topics');
     goto('board');
     navigate.toPluginPanel('inbox-zero', { subPath: value.session.id });
   }
@@ -476,6 +444,15 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     }, 'Could not open the BB thread. Try again.');
   }
 
+  function reopenDone(entry: DoneEntry) {
+    if (!session) return;
+    void perform(async () => {
+      const result = await rpc.call('deckReopen', { sessionId: session.id, doneId: entry.id });
+      if (!result.threadId) throw new Error('Reopen unconfirmed');
+      navigate.toThread(result.threadId);
+    }, 'BB could not confirm that the Thread reopened. Check Done and try again.');
+  }
+
   function showReview(row: Row, button?: HTMLButtonElement, replace = false) {
     if (!session) return;
     returnFocus.current = button ?? null;
@@ -496,7 +473,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
       const result = await rpc.call('deckResume', { sessionId: session.id, conversationId: row.conversationId, revision: row.revision! });
       accept(result.view);
       const current = result.view.session?.conversations.find(item => item.conversationId === row.conversationId);
-      if (current && !current.later && current.status === 'ready') { setActivity(false); showReview(current); }
+      if (current && !current.later && current.status === 'ready') { setBoard('topics'); showReview(current); }
       else if (result.outcome === 'unverified') setError('Fastmail could not verify this Plan. Try again when the connection is available.');
     }, 'Could not resume the Plan. Check its current state.');
   }
@@ -554,9 +531,13 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
         <bdi title={session.folder}>{session.folder}</bdi>
         {session.parentThreadId && <UrlLink href={'/threads/' + encodeURIComponent(session.parentThreadId)} aria-label="Mailbox thread">
           <Icon name="MessageSquare" aria-hidden="true" /> Thread</UrlLink>}
-        <button type="button" onClick={() => setActivity(!activity)}>{activity ? 'Topics' : 'Activity'}
-          {!activity && session.attentionCount > 0 && <span className="topic-attention">Needs you {session.attentionCount}</span>}
-        </button>
+        <div className="topic-views" role="group" aria-label="Mailbox views">
+          {boardViews.map(([key, label]) => <button key={key} type="button" aria-pressed={boardView === key}
+            onClick={() => { setError(''); setBoard(key); }}>{label}
+            {key === 'activity' && boardView !== 'activity' && session.attentionCount > 0 &&
+              <span className="topic-attention">· Needs you {session.attentionCount}</span>}
+          </button>)}
+        </div>
       </header>}
       {!visibleReview && <MailboxTrend observations={session.observations} open={() => navigate.toPluginPanel('history')} />}
       {session.discovery === 'retrying' && <Alert variant="destructive" role="status">Could not check for email. Inbox Zero is retrying.</Alert>}
@@ -565,9 +546,9 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
       <span className="deck-sr-only" role="status">{approvedLast ? 'Plan approved.' : ''}</span>
       {!visibleReview && <div ref={board} className="topic-board" role="region" aria-label="Mailbox" tabIndex={0}>
           <div className="topic-bar topic-board-header">
-            <h2 ref={heading} tabIndex={-1}>{activity ? 'Activity' : 'Topics'}</h2>
+            <h2 ref={heading} tabIndex={-1}>{boardViews.find(([key]) => key === boardView)![1]}</h2>
             <div className="deck-controls">
-              {!activity && session.current && <Button type="button" size="sm" disabled={request} onClick={() => void perform(async () => {
+              {boardView === 'topics' && session.current && <Button type="button" size="sm" disabled={request} onClick={() => void perform(async () => {
                 const result = await rpc.call('deckReviewNext', { sessionId: session.id });
                 accept(result);
                 const row = result.session?.conversations.find(candidate => candidate.conversationId === result.session?.current && candidate.lane === 'now');
@@ -575,15 +556,17 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
               }, 'Could not open the next Plan. Try again.')}>{progress?.approved ? 'Continue reviewing' : 'Review next'}</Button>}
             </div>
           </div>
-          {progressText}
-          {!activity && !readyRows.length && <div>{!laterRows.length && <h3>No Plans ready</h3>}
+          {boardView !== 'done' && progressText}
+          {boardView === 'done' && <DoneView sessionId={session.id} doneCount={session.doneCount} busy={request || readError}
+            reopen={reopenDone} />}
+          {boardView === 'topics' && !readyRows.length && <div>{!laterRows.length && <h3>No Plans ready</h3>}
             {session.activity.some(stage => stage === 'preparing' || stage === 'screening' || stage === 'discovering') &&
               <p className="deck-muted" role="status">Inbox Zero is checking email and preparing Plans.</p>}
             {session.emailCounts && session.emailCounts.up_next > 0 && <p className="deck-muted">
               {session.emailCounts.up_next} queued {session.emailCounts.up_next === 1 ? 'email' : 'emails'}
             </p>}
           </div>}
-          {!activity && laterRows.length > 0 && <details className="topic-later" open={!readyRows.length}>
+          {boardView === 'topics' && laterRows.length > 0 && <details className="topic-later" open={!readyRows.length}>
             <summary>{readyRows.length ? 'Later · ' + laterRows.length : laterRows.length + ' left for later'}</summary>
             <ul className="deck-results">{laterRows.map(row => <li key={row.conversationId}>
               <button className="topic-plan-link" type="button" disabled={request} onClick={() => void resumePlan(row)}>
@@ -591,14 +574,14 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
               </button>
             </li>)}</ul>
           </details>}
-        {(activity ? ([
-          ['attention', 'Needs you'], ['applying', 'Applying'], ['preparing', 'Preparing'], ['up_next', 'Up next'], ['done', 'Outcomes'],
+        {boardView !== 'done' && (activity ? ([
+          ['attention', 'Needs you'], ['applying', 'Applying'], ['preparing', 'Preparing'], ['up_next', 'Up next'],
         ] as const) : ([['now', readyRows.length ? 'Ready to review' : 'No Plans ready']] as const)).filter(([tab]) => (tab === 'attention' ? session.attentionCount :
-          session.conversations.some(row => row.lane === tab && !row.attention && !row.later) || tab === 'done' && automaticEntries(session).length))
+          session.conversations.some(row => row.lane === tab && !row.attention && !row.later)))
           .map(([tab, label]) => <section key={tab} className="deck-lane" data-stage={tab} aria-labelledby={'deck-lane-' + tab}>
           <h3 id={'deck-lane-' + tab}><span className="deck-stage-dot" data-stage={tab} />{label}
             <span className="deck-lane-count">{tab === 'now' ? readyRows.length : tab === 'attention' ? session.attentionCount :
-              session.conversations.filter(row => row.lane === tab && !row.attention && !row.later).length + (tab === 'done' ? automaticEntries(session).length : 0)}</span></h3>
+              session.conversations.filter(row => row.lane === tab && !row.attention && !row.later).length}</span></h3>
           <BoardRows session={session} tab={tab === 'attention' ? 'applying' : tab} attentionOnly={tab === 'attention'} busy={request || readError}
             holding={holding} verifyArchive={row => void perform(async () => accept(await rpc.call('deckReconcileArchive', {
               sessionId: session.id, conversationId: row.conversationId,
@@ -611,16 +594,6 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
                 accept(result.view);
                 if (!button.isConnected || document.activeElement === document.body) heading.current?.focus();
               }, 'Could not confirm the recheck. Check Activity for its current status.');
-            }}
-            archiveResult={reference => {
-              void perform(async () => {
-                const result = await rpc.call('deckArchiveResult', { sessionId: session.id, ...reference });
-                accept(result.view);
-                if (result.outcome === 'busy') setError('The BB thread is busy. Try again when it finishes.');
-                if (result.outcome === 'dependent') setError('Resolve dependent threads or queued messages before archiving the result.');
-                if (result.outcome === 'unconfirmed') setError('BB could not confirm the archive. Check Done before trying again.');
-                if (result.outcome === 'archived') heading.current?.focus();
-              }, 'Could not confirm the result archive. Check Done before trying again.');
             }}
             markDone={row => {
               void perform(async () => {

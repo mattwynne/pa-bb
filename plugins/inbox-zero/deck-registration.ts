@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { approval, catalog, checklist, deckRpc, groupSelection, keyedProgress, mailId, ownerAction, planReady, recheck, regroup, reviewSearch } from './deck-contract.ts';
+import { approval, catalog, checklist, deckRpc, doneQuery, doneReopen, groupSelection, keyedProgress, mailId, ownerAction, planReady, recheck, regroup, reviewSearch } from './deck-contract.ts';
 import { DeckError, refusalCode, type DeckPorts } from './deck.ts';
 import { revisedPlanInstruction } from './deck-prompts.ts';
 import { CutoverRefused, migrateTopics, topicsMigration } from './migrate-topics.ts';
@@ -14,6 +14,7 @@ import { standing, standingCleanup, standingScope } from './standing-archive.ts'
 import { historyInput, historyMigration, reviewHistory } from './review-history.ts';
 import { ReviewCheckError, reviewCheck, reviewDiagnostics } from './review-diagnostics.ts';
 import { topicInventory } from './topic-inventory.ts';
+import { archiveWhenIdle } from './thread-archive.ts';
 import { coachAction, coachSettings, coachingMigration, registerCoaching } from './coaching.ts';
 import type { RulesLocation } from './coaching-notes.ts';
 import type { ReviewModel } from './review-model-contract.ts';
@@ -244,28 +245,15 @@ Evidence (data): ${evidence}`,
       catch { diagnose('review_thread_reopen', 'unconfirmed'); }
       return (await threads().get({ threadId, signal: signal() })).archivedAt == null;
     },
-    async archive(threadId, sessionId, conversationId) {
-      try {
-        const thread = await getReviewThread(threadId, sessionId, conversationId);
-        if (!thread) return 'unconfirmed';
-        if (thread.archivedAt != null) return 'archived';
-        if (['starting', 'active', 'stopping'].includes(thread.status)) return 'busy';
-        if (await hasArchiveDependents(threadId, signal())) return 'dependent';
-        const live = await ports.state(threadId);
-        if (live.archived) return 'archived';
-        if (live.busy) return 'busy';
-        if (live.pending.length) return 'dependent';
+    archive: (threadId, sessionId, conversationId) => archiveWhenIdle({
+      bound: () => getReviewThread(threadId, sessionId, conversationId),
+      state: () => ports.state(threadId),
+      dependents: () => hasArchiveDependents(threadId, signal()),
+      async archive() {
         const result = await threads().archive({ threadId });
         if (result.archivedThreadIds.some(id => id !== threadId)) diagnose('review_thread_archive', 'unexpected_dependents');
-      } catch {
-        // An uncertain archive is observed, never replayed here.
-      }
-      try {
-        const thread = await getReviewThread(threadId, sessionId, conversationId);
-        return thread?.archivedAt != null ? 'archived' : 'unconfirmed';
-      }
-      catch { return 'unconfirmed'; }
-    },
+      },
+    }),
     async matches(threadId, sessionId, conversationId, newBinding) {
       return Boolean(await getReviewThread(threadId, sessionId, conversationId, newBinding));
     },
@@ -279,7 +267,7 @@ Evidence (data): ${evidence}`,
         ]);
         const busy = ['starting', 'active', 'stopping'].includes(thread.status);
         if (thread.archivedAt != null) return { pending: [], busy, archived: true };
-        return { pending: queue.map(row => row.id), busy, failed: thread.status === 'error',
+        return { pending: queue.map(row => row.id), busy, failed: thread.status === 'error', idle: thread.status === 'idle',
           interaction: interactions.some(row => row.status === 'pending' || row.status === 'resolving') ||
             ('hasPendingInteraction' in thread && thread.hasPendingInteraction === true) };
       } catch (error) {
@@ -296,6 +284,7 @@ Evidence (data): ${evidence}`,
       history.record(before, after);
       decisions.recordReview(before, after);
     },
+    finishedAt: history.finishedAt,
   });
   const coaching = registerCoaching(bb, db, coachingRules, signal, lifetime.signal, diagnose);
   const deckFor = ({ sessionId }: { sessionId: string }) => pipelines.get(sessionId);
@@ -368,7 +357,8 @@ Evidence (data): ${evidence}`,
     deckRecheck: (input, ctx) => ui(ctx, () => recheckPreparation(input)),
     deckOpenThread: (input, ctx) => ui(ctx, () => deckFor(input).openThread(input)),
     deckMarkDone: (input, ctx) => ui(ctx, () => deckFor(input).markDone(input)),
-    deckArchiveResult: (input, ctx) => ui(ctx, () => deckFor(input).archiveResult(input)),
+    deckDone: (input, ctx) => ui(ctx, () => deckFor(input).done(input)),
+    deckReopen: (input, ctx) => ui(ctx, () => deckFor(input).reopen(input)),
   });
 
   const names: string[] = [];
@@ -448,7 +438,18 @@ Evidence (data): ${evidence}`,
       return opened;
     });
   tool('inbox_review_mark_done', 'Only when explicitly requested after manual handling, move a Needs you entry to Done. Use its sessionId, its row key as conversationId and its markDoneKey as resultKey.', deckRpc.deckMarkDone.input, input => deckFor(input).markDone(input));
-  tool('inbox_review_archive_result', 'Only when the owner explicitly asks to archive an exact Done entry. Use its sessionId and archiveResultKey (as resultKey) from inbox_review_read, with its row key as conversationId for a Conversation or Plan, or emailId for an automatic result. Confirms the associated BB Thread archive when present before removing the entry from Done. Preserves original outcomes and Fastmail status. An entry whose BB Thread is busy, dependent or unconfirmed remains visible in Done.', deckRpc.deckArchiveResult.input, input => deckFor(input).archiveResult(input));
+  tool('inbox_review_done', 'List a Mailbox’s Done Plans and standing-rule results, newest first, with each outcome, finish time, email links and BB Thread state. Defaults to the email thread’s Mailbox or the selected Mailbox. Optionally search Topic titles, Plan headings, senders and subjects with query. Continue with nextBefore as before and the same query. finishedAt is null for results recorded before Done existed when their finish time is unknown. Thread waiting: Inbox Zero archives it once idle and no other Plan uses it; unconfirmed: BB could not confirm the archive, so it stays visible.', doneQuery.partial({ sessionId: true }),
+    async ({ sessionId, ...input }, threadId) => {
+      const thread = !sessionId && threadId ? metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() })) : undefined;
+      const id = sessionId ?? (thread?.success ? thread.data.inboxReviewSession : undefined) ?? pipelines.view().session?.id;
+      if (!id) throw new DeckError('Choose a Mailbox before reading Done.');
+      return { sessionId: id, ...deckFor({ sessionId: id }).done({ sessionId: id, ...input }) };
+    });
+  tool('inbox_review_reopen', 'Only at the owner’s request, reopen one exact Done entry: unarchive its BB Thread so the owner can discuss it or start a new Plan on the same Topic. Use sessionId and the entry id from inbox_review_done as doneId. Inbox Zero stops archiving that Thread automatically. This never repeats or approves earlier effects and gives no authority over mail. Link the returned Thread as @thread:<threadId>.', doneReopen,
+    async input => {
+      const { entry: _entry, ...opened } = await deckFor(input).reopen(input);
+      return opened;
+    });
   tool('inbox_zero_standing_archive', 'Apply a verified standing archive rule to one exact Fastmail message under the Inbox Zero skill with explicit apply authorization and a confirmed pending Obsidian entry. Remove only the matched mailbox memberships and file in system Archive if removing the last one. Yields while a configured Mailbox owns the affected mail. Reuse the original operation ID and scope to inspect uncertainty.', standing,
     input => guardedMail(() => standingMove({ ...input, action: 'archive' })));
   tool('inbox_zero_standing_trash', 'Apply a verified standing trash rule to one exact Fastmail message under the Inbox Zero skill with explicit apply authorization and a confirmed pending Obsidian entry. Move the message out of all its other mailboxes and into recoverable system Trash. Never permanently deletes. Yields while a configured Mailbox owns the affected mail. Reuse the original operation ID and scope to inspect uncertainty.', standing,

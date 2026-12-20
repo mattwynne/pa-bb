@@ -21,16 +21,20 @@ export const venueRow = row;
 const mail = { message: { id: emailId, subject, receivedAt: '2026-03-01T17:00:00Z',
   url: 'https://app.fastmail.com/mail/Archive/Tvenue.Mvenue?u=12345678' } };
 
-export function planFixture({ history, initial, rows = [row] } = {}) {
+export function planFixture({ history, initial, title = subject, rows = [{ ...row, subject: title }] } = {}) {
   let state = initial ?? { revision: 0, session: null };
   const logs = [];
   const sends = [];
   const writes = [];
   const reads = [];
+  const threadArchives = [];
+  const reopens = [];
   const host = { busy: true, pending: [], interaction: false };
   const control = {
     todos: [], checklistIssue: null, summaryIssue: null, member: true, identity: 'a'.repeat(64),
     archive: 'confirmed', spawn: true, binding: true, spawns: 0,
+    // BB Thread archive outcome: 'archived', 'busy', 'dependent', 'unconfirmed', or a function returning one.
+    threadArchive: 'archived', reopen: true,
     // Conversation update evidence, or null if the conversation is unchanged.
     newMail: null,
     // Reviewed emails no longer in the folder, and other conversation mail now in it.
@@ -50,10 +54,21 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
     find: async () => control.spawn ? threadId : undefined,
     parent: async () => 'review-parent',
     spawn: async () => { control.spawn = true; control.spawns++; return threadId; },
-    reopen: async () => true,
-    archive: async () => 'archived',
+    reopen: async id => {
+      reopens.push(id);
+      if (!control.reopen) return false;
+      delete host.archived;
+      return true;
+    },
+    archive: async id => {
+      threadArchives.push(id);
+      const outcome = typeof control.threadArchive === 'function' ? await control.threadArchive() : control.threadArchive;
+      if (outcome === 'archived') host.archived = true;
+      return outcome;
+    },
     matches: async id => control.spawn && control.binding && id === threadId,
-    state: async () => host,
+    // BB reports a Thread as exactly idle only when it is not busy.
+    state: async () => ({ ...host, idle: !host.busy }),
     send: async (id, prompt) => { assert.equal(id, threadId); sends.push(prompt); host.busy = true; },
     checklist: id => reviewCheck('plan_read', async () => {
       reads.push(['checklist_get', id]);
@@ -107,10 +122,10 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
     const saved = store.read().session.conversations[0];
     const preparation = saved.refresh?.status === 'sent' ? saved.refresh.id : saved.preparationId;
     if (saved.groupChecked !== preparation) {
-      await deck.searchMail(threadId, view().id, conversationId, { filter: { subject } });
+      await deck.searchMail(threadId, view().id, conversationId, { filter: { subject: title } });
       const cited = (saved.refresh?.emailIds ?? saved.emailIds)[0];
       await deck.reviewOriginal(threadId, view().id, conversationId, cited);
-      await deck.selectGroup(threadId, view().id, conversationId, { conversationIds: [], topic: syntheticTopic(subject, [cited]) });
+      await deck.selectGroup(threadId, view().id, conversationId, { conversationIds: [], topic: syntheticTopic(title, [cited]) });
       for (const id of saved.refresh?.emailIds ?? saved.emailIds)
         await deck.reviewOriginal(threadId, view().id, conversationId, id);
     }
@@ -125,7 +140,7 @@ export function planFixture({ history, initial, rows = [row] } = {}) {
   });
   return {
     get deck() { return deck; }, prepare, ready, email, view, tick, until, steps, decision, threadId, conversationId,
-    host, control, logs, reads, sends, writes, store,
+    host, control, logs, reads, sends, writes, store, threadArchives, reopens,
     async restart() { await deck.dispose(); deck = decisionDeck(store, ports); },
   };
 }

@@ -30,7 +30,7 @@ With the optional Google Workspace connector enabled and a Drive account connect
 
 ## Agreed GTD usage
 
-GTD supports assigning Actions to an Area or project and tagging them with ordinary Contexts. The agreed convention uses **Decision** as a Context for open Actions that need judgment, for example in the Finance Area. Record a clear payment obligation as an Action to pay and an undecided renewal as an Action to decide. A lasting Decision record serves a different purpose, described below. [GTD Contexts and Actions](../plugins/gtd/README.md#actions)
+GTD supports assigning Actions to an Area or project and tagging them with ordinary Contexts. The agreed convention uses **Decide** as a Context for open Actions that need judgment, for example in the Finance Area. Record a clear payment obligation as an Action to pay and an undecided renewal as an Action to decide. A lasting Decision record serves a different purpose, described below. [GTD Contexts and Actions](../plugins/gtd/README.md#actions)
 
 ## Intended design
 

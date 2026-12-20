@@ -1,0 +1,382 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { deckRpc } from '../deck-contract.ts';
+import { archiveWhenIdle } from '../thread-archive.ts';
+import { planFixture } from './plan-fixture.mjs';
+
+// Fictional mail only. The Topic, sender and steps are synthetic.
+const title = 'Paper Kite Arts access standards';
+const steps = ['Add “Review the access standards” to the Paper Kite Arts project.'];
+const approvedPrompt = text => text.includes('Approved plan (data)');
+
+function fixture(t, options = {}) {
+  const f = planFixture({ title, ...options });
+  t.after(() => f.deck.dispose());
+  const sessionId = () => f.view().id;
+  const done = (input = {}) => deckRpc.deckDone.output.parse(f.deck.done({ sessionId: sessionId(), ...input }));
+  const entry = () => done().entries[0];
+  // Approve the Plan and let its thread finish every step, so Inbox Zero verifies the steps and the archive.
+  async function finish() {
+    await f.prepare();
+    await f.ready(steps);
+    await f.deck.approve(f.decision());
+    await f.until(() => f.sends.some(approvedPrompt));
+    f.steps(steps, 'completed');
+    f.host.busy = false;
+  }
+  // Move the deck's clock past its Thread retry delays.
+  const clock = { offset: 0 };
+  const realNow = Date.now;
+  t.after(() => { Date.now = realNow; });
+  function advance(ms) {
+    clock.offset += ms;
+    Date.now = () => realNow() + clock.offset;
+  }
+  const settle = async (count = 8) => { for (let i = 0; i < count; i++) await f.tick(); };
+  return Object.assign(f, { sessionId, done, entry, finish, advance, settle });
+}
+
+test('P1 finishes itself into Done, its idle Thread is archived, and Reopen repeats nothing', async t => {
+  const f = fixture(t);
+  await f.finish();
+  await f.until(() => f.email().status === 'done');
+  const row = f.email();
+  // No owner click between the verified finish and Done.
+  assert.equal(row.lane, null);
+  assert.equal(row.attention, undefined);
+  assert.equal(row.markDoneKey, undefined);
+  assert.deepEqual(f.view().conversations.filter(item => item.lane), []);
+  assert.equal(f.view().attentionCount, 0);
+  assert.equal(f.view().doneCount, 1);
+  assert.equal(row.result.archiveState, 'confirmed');
+  assert.deepEqual(f.writes, ['Mvenue']);
+
+  const first = f.entry();
+  assert.equal(first.kind, 'plan');
+  assert.equal(first.topic, title);
+  assert.equal(first.heading, `What should we do about ${title}?`);
+  assert.equal(first.outcome, 'Archived the email.');
+  assert.equal(first.threadId, f.threadId);
+  assert.ok(first.finishedAt > 0 && first.finishedAt <= Date.now());
+  assert.match(first.emails[0].url, /^https:\/\/app\.fastmail\.com\/mail\//);
+  await f.until(() => f.entry().thread === 'archived');
+  assert.deepEqual(f.threadArchives, [f.threadId]);
+
+  // Search by Topic title, Plan heading or subject, case-insensitively.
+  assert.equal(f.done({ query: 'paper kite' }).total, 1);
+  assert.equal(f.done({ query: 'what should we do' }).total, 1);
+  assert.deepEqual(f.done({ query: 'Unrelated festival' }), { entries: [], total: 0, nextBefore: null });
+
+  const sends = f.sends.length;
+  // Preparation and approval delivery already reopened the Thread; count only Reopen's request.
+  const reopens = f.reopens.length;
+  const reopened = await f.deck.reopen({ sessionId: f.sessionId(), doneId: first.id });
+  assert.equal(reopened.outcome, 'opened');
+  assert.equal(reopened.threadId, f.threadId);
+  assert.deepEqual(f.reopens.slice(reopens), [f.threadId]);
+  assert.equal(f.entry().thread, 'reopened');
+  assert.ok(f.entry().reopenedAt > 0);
+  f.advance(10 * 60_000);
+  await f.settle();
+  // Reopening never repeats an effect, approves again or archives the Thread again, even after a restart.
+  await f.restart();
+  f.advance(10 * 60_000);
+  await f.settle();
+  assert.equal(f.entry().thread, 'reopened');
+  assert.deepEqual(f.threadArchives, [f.threadId]);
+  assert.deepEqual(f.writes, ['Mvenue']);
+  assert.equal(f.sends.length, sends);
+  assert.equal(f.view().doneCount, 1);
+  assert.equal(f.email().status, 'done');
+});
+
+test('P2 with an uncertain archive stays in Needs you and keeps its Thread', async t => {
+  const f = fixture(t);
+  f.control.archive = 'uncertain';
+  await f.finish();
+  await f.until(() => f.email().status === 'needs_you');
+  await f.settle();
+  assert.ok(f.email().attention);
+  assert.equal(f.email().lane, 'applying');
+  assert.equal(f.view().doneCount, 0);
+  assert.deepEqual(f.threadArchives, []);
+});
+
+test('a busy Thread is archived only after BB reports it exactly idle', async t => {
+  const f = fixture(t);
+  f.control.threadArchive = 'busy';
+  await f.finish();
+  await f.until(() => f.threadArchives.length === 1);
+  assert.equal(f.entry().thread, 'waiting');
+  // The deck checks BB itself before asking: a busy Thread is not asked again.
+  f.control.threadArchive = 'archived';
+  f.host.busy = true;
+  f.advance(31_000);
+  await f.settle();
+  assert.deepEqual(f.threadArchives, [f.threadId]);
+  assert.equal(f.entry().thread, 'waiting');
+  f.host.busy = false;
+  f.host.interaction = true;
+  f.advance(31_000);
+  await f.settle();
+  assert.equal(f.threadArchives.length, 1, 'a pending interaction keeps the Thread open');
+  f.host.interaction = false;
+  f.host.pending = ['queued'];
+  f.advance(31_000);
+  await f.settle();
+  assert.equal(f.threadArchives.length, 1, 'queued work keeps the Thread open');
+  f.host.pending = [];
+  f.advance(31_000);
+  await f.until(() => f.entry().thread === 'archived');
+  assert.equal(f.threadArchives.length, 2);
+});
+
+test('an unconfirmed Thread archive stays visible and is never tried again, across restart', async t => {
+  const f = fixture(t);
+  f.control.threadArchive = 'unconfirmed';
+  await f.finish();
+  await f.until(() => f.entry()?.thread === 'unconfirmed');
+  assert.ok(f.logs.some(line => line.includes('stage=done_thread_archive reason=unconfirmed')));
+  await f.restart();
+  f.advance(10 * 60_000);
+  await f.settle();
+  assert.equal(f.entry().thread, 'unconfirmed');
+  assert.deepEqual(f.threadArchives, [f.threadId]);
+  assert.equal(f.host.archived, undefined);
+  // The owner can still reopen it.
+  assert.equal((await f.deck.reopen({ sessionId: f.sessionId(), doneId: f.entry().id })).outcome, 'opened');
+});
+
+test('an archive interrupted by a restart is read back once, never dispatched again', async t => {
+  for (const archived of [true, false]) {
+    const f = fixture(t);
+    f.control.threadArchive = 'busy';
+    await f.finish();
+    await f.until(() => f.threadArchives.length === 1);
+    await f.deck.dispose();
+    const state = f.store.read();
+    state.session.done[0].thread = 'checking';
+    state.revision++;
+    f.store.save(state);
+    if (archived) f.host.archived = true;
+    await f.restart();
+    await f.until(() => f.entry().thread !== 'checking');
+    assert.equal(f.entry().thread, archived ? 'archived' : 'unconfirmed');
+    assert.equal(f.threadArchives.length, 1);
+  }
+});
+
+test('a Done Thread stays open while another outstanding Plan uses it, and Done keeps its exact Thread', async t => {
+  const f = fixture(t);
+  f.control.threadArchive = 'busy';
+  await f.finish();
+  await f.until(() => f.threadArchives.length === 1);
+  const first = f.entry();
+  // Another outstanding Plan shares the Thread.
+  const state = f.store.read();
+  state.session.conversations.push({ conversationId: 'Tshared', subject: 'Paper Kite Arts follow-up', emailIds: ['Mshared'],
+    startingIds: ['Mshared'], status: 'blocked', detail: 'Synthetic stop.', threadId: f.threadId });
+  state.revision++;
+  f.store.save(state);
+  f.control.threadArchive = 'archived';
+  f.advance(31_000);
+  await f.settle();
+  assert.equal(f.threadArchives.length, 1);
+  assert.equal(f.entry().thread, 'waiting');
+  // Discovery later retires the finished row; the Done entry still names the same Thread.
+  const retired = f.store.read();
+  // As discovery does when new mail arrives: keep the finished email out of the next Plan.
+  retired.session.retired = [...(retired.session.retired ?? []), 'Mvenue'];
+  retired.session.conversations = retired.session.conversations.filter(row => row.conversationId !== f.conversationId);
+  retired.revision++;
+  f.store.save(retired);
+  assert.equal(f.entry().id, first.id);
+  assert.equal(f.entry().threadId, f.threadId);
+  // Once the other Plan is no longer outstanding, the idle Thread is archived.
+  const moved = f.store.read();
+  moved.session.conversations.find(row => row.conversationId === 'Tshared').status = 'moved';
+  moved.revision++;
+  f.store.save(moved);
+  f.advance(31_000);
+  await f.until(() => f.entry().thread === 'archived');
+  assert.equal(f.threadArchives.length, 2);
+});
+
+test('a Reopen BB cannot confirm is reported honestly and still stops archiving', async t => {
+  const f = fixture(t);
+  f.control.threadArchive = 'busy';
+  await f.finish();
+  await f.until(() => f.threadArchives.length === 1);
+  f.control.reopen = false;
+  const result = await f.deck.reopen({ sessionId: f.sessionId(), doneId: f.entry().id });
+  assert.equal(result.outcome, 'unconfirmed');
+  assert.equal(result.threadId, undefined);
+  assert.equal(f.entry().thread, 'reopen_unconfirmed');
+  f.control.threadArchive = 'archived';
+  f.advance(31_000);
+  await f.settle();
+  assert.equal(f.threadArchives.length, 1);
+  // A Reopen interrupted by a restart is reported as unconfirmed, not as reopened.
+  await f.deck.dispose();
+  const state = f.store.read();
+  state.session.done[0].thread = 'reopening';
+  state.revision++;
+  f.store.save(state);
+  await f.restart();
+  await f.until(() => f.entry().thread === 'reopen_unconfirmed');
+  assert.equal(f.threadArchives.length, 1);
+  f.control.reopen = true;
+  assert.equal((await f.deck.reopen({ sessionId: f.sessionId(), doneId: f.entry().id })).outcome, 'opened');
+  assert.equal(f.entry().thread, 'reopened');
+});
+
+test('Done entries sharing a Thread never archive it after a Reopen, and archive and Reopen never overlap', async t => {
+  const f = fixture(t);
+  await f.finish();
+  await f.until(() => f.done().entries[0]?.thread === 'archived');
+  const earlier = f.entry();
+  // New mail reused the same BB Thread for a later Plan, which unarchived it to work and then also finished.
+  function addLater(id, thread) {
+    delete f.host.archived;
+    const state = f.store.read();
+    state.session.done.push({ ...structuredClone(earlier), id, topic: 'Paper Kite Arts follow-up', finishedAt: Date.now(), thread });
+    state.revision++;
+    f.store.save(state);
+  }
+  const byId = id => f.done().entries.find(entry => entry.id === id);
+  const [laterWaiting, laterInflight] = [crypto.randomUUID(), crypto.randomUUID()];
+  // 1. A later entry waiting on a busy Thread does not undo the Reopen of the earlier one.
+  addLater(laterWaiting, 'waiting');
+  f.host.busy = true;
+  f.advance(31_000);
+  await f.settle();
+  assert.equal(byId(laterWaiting).thread, 'waiting');
+  assert.equal((await f.deck.reopen({ sessionId: f.sessionId(), doneId: earlier.id })).outcome, 'opened');
+  assert.equal(byId(earlier.id).thread, 'reopened');
+  assert.equal(byId(laterWaiting).thread, 'reopened');
+  f.host.busy = false;
+  f.advance(10 * 60_000);
+  await f.settle();
+  await f.restart();
+  f.advance(10 * 60_000);
+  await f.settle();
+  assert.deepEqual(f.threadArchives, [f.threadId]);
+  assert.equal(f.host.archived, undefined);
+
+  // 2. A Reopen requested while the later entry's archive is in flight runs after it, so the Thread ends open.
+  addLater(laterInflight, 'waiting');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  f.control.threadArchive = async () => { await gate; return 'archived'; };
+  f.advance(31_000);
+  await f.tick();
+  await f.until(() => f.threadArchives.length === 2);
+  assert.equal(byId(laterInflight).thread, 'checking');
+  const reopens = f.reopens.length;
+  const reopening = f.deck.reopen({ sessionId: f.sessionId(), doneId: earlier.id });
+  await f.settle(3);
+  assert.equal(f.reopens.length, reopens, 'Reopen waits for the archive already dispatched');
+  release();
+  assert.equal((await reopening).outcome, 'opened');
+  assert.equal(f.host.archived, undefined);
+  assert.equal(byId(laterInflight).thread, 'reopened');
+  f.control.threadArchive = 'archived';
+  f.advance(10 * 60_000);
+  await f.settle();
+  assert.equal(f.threadArchives.length, 2);
+  assert.equal(f.host.archived, undefined);
+});
+
+test('upgrade moves Outcomes into Done once, keeps owner removals out and archives only idle Threads', async t => {
+  const seed = fixture(t);
+  seed.control.threadArchive = 'busy';
+  await seed.finish();
+  await seed.until(() => seed.threadArchives.length === 1);
+  await seed.deck.dispose();
+  // Rebuild the saved Mailbox as version 8 had it: Outcomes, but no Done.
+  const legacy = seed.store.read();
+  const { session } = legacy;
+  session.version = 8;
+  delete session.done;
+  for (const row of session.conversations) delete row.doneId;
+  session.cleanup.archives = [
+    { emailId: 'Mnews', subject: 'Paper Kite Arts newsletter', ruleTitle: 'Newsletters', action: 'archive' },
+    { emailId: 'Mremoved', subject: 'Removed earlier', ruleTitle: 'Newsletters', action: 'archive', resultArchived: true },
+  ];
+  session.cleanup.archived = 2;
+  const receipts = structuredClone(session.receipts);
+
+  const f = fixture(t, { initial: legacy });
+  f.host.busy = true;
+  const { entries } = f.done();
+  assert.deepEqual(entries.map(entry => [entry.kind, entry.upgraded, entry.finishedAt]),
+    [['rule', true, null], ['plan', true, null]]);
+  assert.deepEqual(entries[0].emails, [{ id: 'Mnews', subject: 'Paper Kite Arts newsletter' }]);
+  assert.equal(entries[1].thread, 'waiting');
+  assert.deepEqual(f.store.read().session.receipts, receipts);
+  assert.equal(f.store.read().session.version, 9);
+  assert.ok(f.logs.some(line => line.includes('stage=done_upgrade reason=recorded')));
+  // Busy: skipped for now.
+  await f.settle();
+  assert.equal(f.threadArchives.length, 0);
+  f.host.busy = false;
+  f.advance(31_000);
+  await f.until(() => f.done().entries[1].thread === 'archived');
+  assert.equal(f.threadArchives.length, 1);
+  // A restart does not upgrade again.
+  await f.restart();
+  assert.equal(f.done().total, 2);
+});
+
+test('Done pages newest first and searches senders and subjects without dropping later emails', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.deck.dispose();
+  const state = f.store.read();
+  const emails = Array.from({ length: 12 }, (_, index) => ({ id: 'Mmany' + index, subject: 'Access note ' + index }));
+  state.session.done = Array.from({ length: 30 }, (_, index) => ({
+    id: crypto.randomUUID(), kind: 'rule', finishedAt: 1_000 + index, outcome: 'Archived by Newsletters.',
+    subject: 'Synthetic ' + index, senders: index === 3 ? ['press@paperkite.example'] : [], emails: index === 4 ? emails : [],
+  }));
+  state.revision++;
+  f.store.save(state);
+  await f.restart();
+  const first = f.done();
+  assert.equal(first.total, 30);
+  assert.equal(first.entries.length, 25);
+  assert.equal(first.entries[0].subject, 'Synthetic 29');
+  const second = f.done({ before: first.nextBefore });
+  assert.deepEqual(second.entries.map(entry => entry.subject), ['Synthetic 4', 'Synthetic 3', 'Synthetic 2', 'Synthetic 1', 'Synthetic 0']);
+  assert.equal(second.nextBefore, null);
+  assert.deepEqual(f.done({ query: 'paperkite' }).entries.map(entry => entry.subject), ['Synthetic 3']);
+  assert.deepEqual(f.done({ query: 'access note 11' }).entries.map(entry => entry.emails.length), [12]);
+});
+
+test('BB archive dispatch waits for an exactly idle, quiet Thread and reads it again after the dependents scan', async () => {
+  const calls = [];
+  const io = (overrides = {}) => {
+    const reads = [...(overrides.reads ?? [{ idle: true, pending: [] }, { idle: true, pending: [] }])];
+    let archivedAt = null;
+    return {
+      bound: async () => ({ status: overrides.status ?? 'idle', archivedAt }),
+      state: async () => { calls.push('state'); return reads.shift(); },
+      dependents: async () => { calls.push('dependents'); return overrides.dependents ?? false; },
+      archive: async () => { calls.push('archive'); if (overrides.archiveFails) throw new Error('lost'); archivedAt = 1; },
+    };
+  };
+  for (const status of ['pending', 'error', 'starting', 'active', 'stopping'])
+    assert.equal(await archiveWhenIdle(io({ status })), 'busy');
+  assert.equal(await archiveWhenIdle(io({ reads: [{ idle: true, interaction: true, pending: [] }] })), 'busy');
+  assert.equal(await archiveWhenIdle(io({ reads: [{ idle: true, pending: ['queued'] }] })), 'dependent');
+  assert.equal(await archiveWhenIdle(io({ dependents: true })), 'dependent');
+  calls.length = 0;
+  // Work queued during the slow dependents scan stops the archive.
+  assert.equal(await archiveWhenIdle(io({ reads: [{ idle: true, pending: [] }, { idle: true, pending: ['queued'] }] })), 'dependent');
+  assert.deepEqual(calls, ['state', 'dependents', 'state']);
+  calls.length = 0;
+  assert.equal(await archiveWhenIdle(io()), 'archived');
+  assert.deepEqual(calls, ['state', 'dependents', 'state', 'archive']);
+  // A lost reply is read back, never repeated; a failed read before dispatch is reported as unavailable.
+  assert.equal(await archiveWhenIdle(io({ archiveFails: true })), 'unconfirmed');
+  assert.equal(await archiveWhenIdle({ ...io(), state: async () => { throw new Error('offline'); } }), 'unavailable');
+});

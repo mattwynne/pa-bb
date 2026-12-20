@@ -2,13 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
-import type { approval, automaticResult, deckRpc, laneCounts, mailbox, OwnerAction, PlanReady, progress, recheck, refresh, regroup, reviewSearch, reviewSearchPage, revisePlan, skip, skim, Todo, View } from './deck-contract.ts';
+import type { approval, automaticResult, deckRpc, DoneEntry, doneQuery, doneReopen, laneCounts, mailbox, OwnerAction, PlanReady, progress, recheck, refresh, regroup, reviewSearch, reviewSearchPage, revisePlan, skip, skim, Todo, View } from './deck-contract.ts';
 import { standingResultSentence, groupSelection } from './deck-contract.ts';
 import { approvedPrompt, preparePrompt } from './deck-prompts.ts';
 import { pageSize, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import { isStandingAction, type CleanupTarget, type startupCleanup } from './startup-cleanup.ts';
 import type { ConversationUpdate, MailSnapshot, MailTarget, reviewMail } from './review-mail.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
+import type { ThreadArchiveOutcome } from './thread-archive.ts';
 
 import { newTopic, normalizedTitle, resolveTopic, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
@@ -16,7 +17,7 @@ type Mailbox = z.infer<typeof mailbox>;
 type Status = NonNullable<View['session']>['conversations'][number]['status'];
 type Row = NonNullable<View['session']>['conversations'][number];
 type Result = NonNullable<NonNullable<View['session']>['conversations'][number]['result']>;
-type ArchiveOutcome = z.output<typeof deckRpc.deckArchiveResult.output>['outcome'];
+type ArchiveOutcome = ThreadArchiveOutcome;
 type AttentionThread = NonNullable<Row['attention']>['thread'];
 type Opened = Omit<z.output<typeof deckRpc.deckOpenThread.output>, 'view'>;
 type Member = { conversationId: string; providerConversationId?: string; emailIds: string[]; source?: MailSnapshot };
@@ -62,16 +63,20 @@ type Conversation = {
   ownerAction?: OwnerAction; attention?: OwnerAction; awaitingInteraction?: true;
   archiveStarted?: true; archivedCount?: number; markDoneReceipt?: string;
   result?: Result; archiveThread?: true; notice?: string; detail?: string;
-  chatArchive?: ArchiveOutcome | 'checking'; resultArchived?: true;
+  chatArchive?: Exclude<ArchiveOutcome, 'unavailable'> | 'checking';
+  /** Legacy: the owner removed this result from Outcomes before Done replaced it. */
+  resultArchived?: true;
+  /** The Done entry recorded when this Plan finished. */
+  doneId?: string;
   /** The last open check of this revision could not read Fastmail. */
   checked?: { revision: string; status: 'unverified' };
 };
-type CleanupResult = z.infer<typeof automaticResult> & { resultArchived?: true };
+type CleanupResult = z.infer<typeof automaticResult> & { resultArchived?: true; doneId?: string };
 type Cleanup = { archived: number; archives: CleanupResult[]; trashes?: CleanupResult[];
   ambiguous: number; blocked: number; uncertain: number; issue?: string };
 export const cleanupResults = ({ archives, trashes }: Cleanup) => [...archives, ...(trashes ?? [])];
 type Next = { mailbox: Mailbox; folder: string; projectId: string; inbox: boolean };
-export const deckVersion = 8;
+export const deckVersion = 9;
 type Session = {
   version: typeof deckVersion; id: string; mailbox: Mailbox; folder: string; projectId: string; inbox: boolean;
   current?: string;
@@ -87,11 +92,14 @@ type Session = {
   reviewBatch?: string[];
   observations?: { at: number; total: number }[];
   receipts?: Record<string, { conversationId: string; approval: Approved }>;
+  /** Finished Plans and standing-rule results, oldest first. Entries are only appended. */
+  done?: DoneEntry[];
 };
 type Earlier = { planId: string; topicId: string; brief: string; steps: string[]; outcome?: string };
 type PlanVersion = { planId: string; brief: string; steps: string[]; covered: ReturnType<typeof coverageOf>; archiveIds: string[] };
 export type DeckState = { revision: number; session: Session | null };
-type ThreadState = { busy: boolean; pending: string[]; failed?: boolean; archived?: true; interaction?: boolean };
+/** idle is true only when BB reports the Thread's status as exactly idle. */
+type ThreadState = { busy: boolean; pending: string[]; failed?: boolean; archived?: true; interaction?: boolean; idle?: boolean };
 export type DeckPorts = {
   folder(mailbox: Mailbox): Promise<{ folder: string; projectId: string; inbox?: boolean }>;
   cleanup?: ReturnType<typeof startupCleanup>;
@@ -156,14 +164,6 @@ function markDoneKey(item: Conversation) {
   ])).digest('hex');
 }
 
-function archiveResultKey(item: Conversation) {
-  if (item.result?.automatic || !['done', 'needs_you', 'blocked', 'moved'].includes(item.status)) return;
-  return createHash('sha256').update(JSON.stringify([
-    item.threadId, item.emailIds, item.startingIds, item.subject, item.status,
-    item.revision, item.approved?.requestId, item.result, item.detail,
-  ])).digest('hex');
-}
-
 function preparationRecheckKey(item: Conversation) {
   if (item.status !== 'blocked' || item.resultArchived || item.result || item.approved) return;
   return createHash('sha256').update(JSON.stringify([
@@ -172,15 +172,9 @@ function preparationRecheckKey(item: Conversation) {
   ])).digest('hex');
 }
 
-function cleanupResultKey(sessionId: string, emailId: string) {
-  return createHash('sha256').update(JSON.stringify([sessionId, emailId])).digest('hex');
-}
-
 function resultControls(item: Conversation) {
-  if (item.resultArchived) return { resultArchived: true as const };
-  const archive = item.status === 'done' ? archiveResultKey(item) : undefined;
-  const markDone = item.status !== 'done' ? markDoneKey(item) : undefined;
-  return { ...(archive ? { archiveResultKey: archive } : {}), ...(markDone ? { markDoneKey: markDone } : {}) };
+  const markDone = item.status !== 'done' && !item.resultArchived ? markDoneKey(item) : undefined;
+  return markDone ? { markDoneKey: markDone } : {};
 }
 
 function newMailNotice({ incomingSender, ownerReply }: ConversationUpdate, preparing: boolean) {
@@ -219,10 +213,10 @@ export function planProgress(todos: Todo[]): Progress {
 
 function laneFor(item: Conversation): Row['lane'] {
   if (item.later) return null;
-  if (item.resultArchived || item.result?.automatic || item.status === 'moved') return null;
+  // Done Plans leave Activity. They are listed in Done.
+  if (item.resultArchived || item.result?.automatic || item.status === 'moved' || item.status === 'done') return null;
   if (item.status === 'ready' && (!item.refresh || item.refresh.status === 'failed')) return 'now';
   if (item.status === 'found') return 'up_next';
-  if (item.status === 'done') return 'done';
   // A blocked preparation may retain an earlier approval after a card was invalidated.
   // The saved needs_you status is written by application and follow-up handling.
   if (item.status === 'applying' || item.status === 'needs_you') return 'applying';
@@ -230,7 +224,7 @@ function laneFor(item: Conversation): Row['lane'] {
 }
 
 export function pipelineSummary(session: Session) {
-  const counts: z.output<typeof laneCounts> = { up_next: 0, preparing: 0, now: 0, applying: 0, done: 0 };
+  const counts: z.output<typeof laneCounts> = { up_next: 0, preparing: 0, now: 0, applying: 0 };
   const counted = new Set<string>();
   const count = (lane: keyof typeof counts, ids: string[]) => {
     for (const id of ids) {
@@ -242,13 +236,10 @@ export function pipelineSummary(session: Session) {
   const visible = session.conversations.filter(item => !item.coveredBy);
   for (const item of visible) {
     const lane = laneFor(item);
-    if (lane && lane !== 'done') count(lane, coverageOf(item).flatMap(member => member.emailIds));
+    if (lane) count(lane, coverageOf(item).flatMap(member => member.emailIds));
   }
   for (const item of visible.filter(row => row.later))
     for (const id of coverageOf(item).flatMap(member => member.emailIds)) counted.add(id);
-  for (const item of visible.filter(row => laneFor(row) === 'done'))
-    count('done', coverageOf(item).flatMap(member => member.emailIds));
-  count('done', cleanupResults(session.cleanup).filter(row => !row.resultArchived).map(row => row.emailId));
   return { id: session.id, mailbox: session.mailbox, folder: session.folder, enabled: true as const,
     counts, total: counted.size, discovery: discoveryStatus(session) };
 }
@@ -257,7 +248,9 @@ const discoveryStatus = (session: Session) => session.discovery.loadingError ? '
   session.discovery.total !== null || session.nextDiscoveryAt ? 'verified' as const : 'loading' as const;
 
 export function decisionDeck(store: { read(): DeckState; save(state: DeckState): void }, ports: DeckPorts,
-  options: { discoveryInterval?: number; otherPlans?(session: Session, emailId: string): string[] } = {}) {
+  options: { discoveryInterval?: number; otherPlans?(session: Session, emailId: string): string[];
+    /** When an Outcome recorded before Done finished, if history knows. */
+    finishedAt?(sessionId: string, conversationId: string): number | undefined } = {}) {
   let disposed = false;
   let working: Promise<void> | undefined;
   let scan: Task | undefined;
@@ -268,7 +261,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   const launches = new Map<string, Promise<void>>();
   let parenting: { sessionId: string; done: Promise<string | undefined> } | undefined;
   const warnings = new Map<string, string>();
-  const resultTasks = new Map<string, { action: 'archiveResult' | 'archiveThread'; done: Promise<ArchiveOutcome> }>();
+  const resultTasks = new Map<string, { done: Promise<ArchiveOutcome> }>();
+  /** Done Thread archives and read-backs in flight, by Done entry. */
+  const doneTasks = new Map<string, Promise<unknown>>();
+  const doneRetryAt = new Map<string, number>();
+  let doneRun: Promise<void> | undefined;
   const opening = new Map<string, Promise<Opened>>();
   type SearchRow = Extract<z.output<typeof reviewSearchPage>, { status: 'page' }>['rows'][number];
   const searches = new Map<string, { id: string; results: Map<string, SearchRow>; read: Set<string>;
@@ -308,9 +305,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return run;
   }
 
-  function runResultTask(conversationId: string, action: 'archiveResult' | 'archiveThread', work: () => Promise<ArchiveOutcome>) {
+  function runResultTask(conversationId: string, work: () => Promise<ArchiveOutcome>) {
     const done = Promise.resolve().then(work).finally(() => { resultTasks.delete(conversationId); });
-    resultTasks.set(conversationId, { action, done });
+    resultTasks.set(conversationId, { done });
     return done;
   }
 
@@ -370,6 +367,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const result = change(state);
     if (state.session) {
       const session = state.session;
+      recordDone(session);
       session.current = currentOf(session);
       for (const item of session.conversations) {
         const todos = item.ownerPlan?.todos ?? item.todos;
@@ -494,8 +492,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       };
     });
     const { total } = session.discovery;
-    const cleanupRows = (rows: CleanupResult[]) => rows.map(row => row.resultArchived ? row :
-      { ...row, archiveResultKey: cleanupResultKey(session.id, row.emailId) });
+    const cleanupRows = (rows: CleanupResult[]) => rows.map(({ resultArchived: _archived, doneId: _done, ...row }) => row);
     return { revision, session: {
       id: session.id, mailbox: session.mailbox, folder: session.folder,
       emailCounts: pipelineSummary(session).counts,
@@ -509,6 +506,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         newReady: visible.filter(item => eligible(session, item) && !session.reviewBatch!.includes(item.planId)).length,
       } } : {}),
       attentionCount: conversations.filter(row => row.attention).length,
+      doneCount: session.done?.length ?? 0,
       counts: {
         total: reviewable.length, finished: reviewable.filter(item => !isOpen(item) && item.status !== 'applying').length,
         automatic: session.conversations.filter(item => item.result?.automatic).length,
@@ -1385,46 +1383,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return { view: view(), outcome: 'done' as const };
   }
 
-  async function archiveResult(input: z.output<typeof deckRpc.deckArchiveResult.input>) {
-    const { sessionId, resultKey } = input;
-    const session = live(sessionId);
-    const archived = () => ({ outcome: 'archived' as const, view: view() });
-    if (disposed) throw new DeckError('Inbox Zero is reloading. Open Done again.');
-    if ('emailId' in input) {
-      const archive = cleanupResults(session.cleanup).find(row => row.emailId === input.emailId);
-      if (!archive || cleanupResultKey(session.id, archive.emailId) !== resultKey)
-        throw new DeckError('This result changed. Open Done again.');
-      if (!archive.resultArchived) update(state => {
-        cleanupResults(state.session!.cleanup).find(row => row.emailId === input.emailId)!.resultArchived = true;
-      });
-      return archived();
-    }
-
-    const { conversationId } = input;
-    const item = lookup(session, conversationId);
-    if (!item || (item.status !== 'done' && !item.resultArchived) || archiveResultKey(item) !== resultKey) throw new DeckError('This result changed. Open Done again.');
-    if (item.resultArchived) return archived();
-    const pending = resultTasks.get(conversationId);
-    if (pending) return { outcome: pending.action === 'archiveResult' ? await pending.done : 'busy' as const, view: view() };
-    const outcome = await runResultTask(conversationId, 'archiveResult', async () => {
-      if (item.threadId) {
-        const outcome = await ports.archive(item.threadId, sessionId, conversationId).catch(() => 'unconfirmed' as const);
-        if (outcome !== 'archived') {
-          if (outcome !== 'busy') ports.diagnose('review_thread_archive', outcome);
-          return outcome;
-        }
-      }
-      edit(sessionId, conversationId, current => {
-        if (archiveResultKey(current) !== resultKey) throw new DeckError('This result changed. Open Done again.');
-        current.resultArchived = true;
-        if (current.threadId) current.chatArchive = 'archived';
-        delete current.archiveThread;
-      });
-      return 'archived';
-    });
-    return { outcome, view: view() };
-  }
-
   function owns(accountId: string, conversationId: string, emailId: string, mailboxIds: string[] = []) {
     const session = read().session;
     if (session?.mailbox.accountId !== accountId) return false;
@@ -1434,6 +1392,225 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       return row.status === 'applying' || row.status === 'needs_you' && (row.approved?.archive || row.planId) ||
         pendingRecheck(row) || isOpen(row) || row.later;
     });
+  }
+
+  // Done ------------------------------------------------------------------
+  // A Plan is Done once its effects, including any final archive, are verified. Done entries are snapshots, so
+  // they keep their exact BB Thread when discovery later retires the row or reuses its Conversation ID.
+  function planEntry(session: Session, item: Conversation, finishedAt: number | null, upgraded = false): DoneEntry {
+    const messages = membersOf(item).flatMap(member => member.source ? member.source.messages?.length ?
+      member.source.messages : [member.source.mail.message] : []);
+    const unique = [...new Map(messages.map(message => [message.id, message])).values()];
+    const mails = membersOf(item).flatMap(member => member.source ? [member.source.mail] : []);
+    const senders = [...new Set([...unique.map(message => message.sender), ...mails.map(mail => mail.sender),
+      ...(item.originalsRead ?? []).filter(row => unique.some(message => message.id === row.id)).map(row => row.sender),
+      item.skim?.sender ?? undefined].filter((sender): sender is string => Boolean(sender)))];
+    const emails = unique.length ? unique.map(({ id, subject, url }) => ({ id, subject, url })) :
+      item.originalLink ? [{ id: item.originalLink.emailId, subject: item.subject, url: item.originalLink.url }] : [];
+    const topic = session.topics?.topics.find(row => row.id === item.topicId)?.title;
+    return {
+      id: randomUUID(), kind: 'plan', finishedAt: item.result?.markedDoneAt ?? finishedAt,
+      outcome: item.result?.sentence ?? 'Done.', ...(item.result?.markedDoneAt && { markedDone: true as const }),
+      ...(topic && { topic }), ...(item.claim?.question && { heading: item.claim.question }),
+      subject: item.subject, senders, emails, conversationId: item.conversationId, ...(item.planId && { planId: item.planId }),
+      ...(item.threadId && { threadId: item.threadId,
+        thread: item.chatArchive === 'archived' ? 'archived' as const : 'waiting' as const }),
+      ...(upgraded && { upgraded: true as const }),
+    };
+  }
+  const ruleEntry = (row: CleanupResult, finishedAt: number | null, upgraded = false): DoneEntry => ({
+    id: randomUUID(), kind: 'rule', finishedAt, outcome: standingResultSentence(row), subject: row.subject,
+    senders: row.sender ? [row.sender] : [], emails: [{ id: row.emailId, subject: row.subject, ...(row.url && { url: row.url }) }], ...(row.ruleTitle !== undefined && { ruleTitle: row.ruleTitle }),
+    ...(row.action && { action: row.action }), ...(upgraded && { upgraded: true as const }),
+  });
+  /** Record each newly finished Plan and standing-rule result in Done, in the same save as the change. */
+  function recordDone(session: Session) {
+    for (const item of session.conversations) {
+      if (item.coveredBy || item.doneId || item.resultArchived || item.status !== 'done' || !item.result || item.result.automatic) continue;
+      const entry = planEntry(session, item, Date.now());
+      (session.done ??= []).push(entry);
+      item.doneId = entry.id;
+    }
+    for (const row of cleanupResults(session.cleanup)) {
+      if (row.doneId || row.resultArchived) continue;
+      const entry = ruleEntry(row, Date.now());
+      (session.done ??= []).push(entry);
+      row.doneId = entry.id;
+    }
+  }
+  /**
+   * Move existing Outcomes into Done once. Results the owner already removed from Outcomes stay out of Done.
+   * Receipts, results and history are kept as they were.
+   */
+  function upgradeOutcomes(session: Session) {
+    const entries: DoneEntry[] = [];
+    for (const item of session.conversations) {
+      if (item.coveredBy || item.doneId || item.resultArchived || item.status !== 'done' || !item.result || item.result.automatic) continue;
+      const entry = planEntry(session, item, options.finishedAt?.(session.id, item.conversationId) ?? null, true);
+      entries.push(entry);
+      item.doneId = entry.id;
+    }
+    for (const row of cleanupResults(session.cleanup)) {
+      if (row.doneId || row.resultArchived) continue;
+      const entry = ruleEntry(row, null, true);
+      entries.push(entry);
+      row.doneId = entry.id;
+    }
+    // Oldest first, so the newest upgraded result leads Done. Unknown finish times sort first.
+    entries.sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
+    session.done = [...(session.done ?? []), ...entries];
+    session.version = deckVersion;
+  }
+
+  function doneList({ sessionId, query, before }: z.output<typeof doneQuery>) {
+    const all = live(sessionId).done ?? [];
+    const needle = query?.toLocaleLowerCase();
+    const matches = (entry: DoneEntry) => !needle || [entry.topic, entry.heading, entry.subject, entry.ruleTitle,
+      ...entry.senders, ...entry.emails.map(email => email.subject)].some(value => value?.toLocaleLowerCase().includes(needle));
+    const entries: DoneEntry[] = [];
+    let nextBefore: number | null = null;
+    let total = 0;
+    for (let index = all.length - 1; index >= 0; index--) {
+      if (!matches(all[index])) continue;
+      total++;
+      if (index >= (before ?? all.length)) continue;
+      if (entries.length < 25) entries.push(all[index]);
+      else nextBefore ??= index + 1;
+    }
+    return { entries, total, nextBefore };
+  }
+
+  function editDone<T>(sessionId: string, doneId: string, change: (entry: DoneEntry, session: Session) => T) {
+    return update(state => {
+      const session = state.session;
+      const entry = session?.id === sessionId ? session.done?.find(row => row.id === doneId) : undefined;
+      if (!session || !entry) throw new DeckError('This Done entry changed. Read Done again.');
+      return change(entry, session);
+    });
+  }
+  /** Another outstanding Plan uses this Thread or Conversation, so its Thread stays open. */
+  const dependsOn = (session: Session, entry: DoneEntry) => session.conversations.some(row => outstanding(row) &&
+    (row.threadId === entry.threadId || membersOf(row).some(member => member.conversationId === entry.conversationId)));
+  /**
+   * Run Done work for one BB Thread after any earlier work for that Thread. Several Done entries can share a Thread
+   * when new mail reuses it, so archive and Reopen never overlap for the same Thread.
+   */
+  const doneTask = <T>(threadId: string, work: () => Promise<T>) => {
+    const prior = doneTasks.get(threadId);
+    const task: Promise<T> = (prior ? prior.catch(() => {}).then(work) : work()).finally(() => {
+      if (doneTasks.get(threadId) === task) doneTasks.delete(threadId);
+    });
+    doneTasks.set(threadId, task);
+    return task;
+  };
+  const sharing = (session: Session, entry: DoneEntry) => (session.done ?? []).filter(row => row.threadId === entry.threadId);
+  const retryDone = (entry: DoneEntry, wait: number) => { doneRetryAt.set(entry.id, Date.now() + wait); };
+
+  /** Archive a Done entry's BB Thread once it is verifiably idle. An unconfirmed archive is read back, never repeated. */
+  function archiveDone(sessionId: string, entry: DoneEntry & { threadId: string; conversationId: string }) {
+    return doneTask(entry.threadId, async () => {
+      const host = await ports.state(entry.threadId);
+      if (host.archived) {
+        if (!await ports.matches(entry.threadId, sessionId, entry.conversationId)) return retryDone(entry, 300_000);
+        return editDone(sessionId, entry.id, live => { if (live.thread === 'waiting') live.thread = 'archived'; });
+      }
+      if (!host.idle || host.busy || host.failed || host.interaction || host.pending.length) return retryDone(entry, 30_000);
+      // Checkpoint before dispatch. A lost reply or restart is settled by reading BB.
+      const claimed = editDone(sessionId, entry.id, (live, session) => {
+        // A Reopen of any entry for this Thread keeps it open.
+        if (live.thread !== 'waiting' || dependsOn(session, live) ||
+            sharing(session, live).some(row => row.thread === 'reopening')) return false;
+        live.thread = 'checking';
+        return true;
+      });
+      if (!claimed || disposed) return;
+      const outcome = await ports.archive(entry.threadId, sessionId, entry.conversationId).catch(() => 'unconfirmed' as const);
+      if (outcome === 'busy' || outcome === 'dependent' || outcome === 'unavailable') {
+        // Nothing was dispatched. Look again later.
+        editDone(sessionId, entry.id, live => { if (live.thread === 'checking') live.thread = 'waiting'; });
+        return retryDone(entry, outcome === 'busy' ? 30_000 : outcome === 'unavailable' ? 60_000 : 300_000);
+      }
+      editDone(sessionId, entry.id, live => { if (live.thread === 'checking') live.thread = outcome; });
+      if (outcome === 'unconfirmed') ports.diagnose('done_thread_archive', 'unconfirmed');
+    });
+  }
+  /** Settle an archive interrupted by a restart: read BB once, and never dispatch again. */
+  function readBackDone(sessionId: string, entry: DoneEntry & { threadId: string; conversationId: string }) {
+    return doneTask(entry.threadId, async () => {
+      const bound = await ports.matches(entry.threadId, sessionId, entry.conversationId);
+      const archived = bound && (await ports.state(entry.threadId)).archived;
+      editDone(sessionId, entry.id, live => { if (live.thread === 'checking') live.thread = archived ? 'archived' : 'unconfirmed'; });
+      if (!archived) ports.diagnose('done_thread_archive', 'unconfirmed');
+    });
+  }
+  function settleDone(sessionId: string) {
+    if (doneRun || disposed) return;
+    doneRun = (async () => {
+      const now = Date.now();
+      let attempts = 0;
+      for (const entry of live(sessionId).done ?? []) {
+        if (disposed || attempts >= 3) return;
+        if (!entry.threadId || !entry.conversationId || doneTasks.has(entry.threadId)) continue;
+        const bound = entry as DoneEntry & { threadId: string; conversationId: string };
+        if (entry.thread === 'reopening') {
+          // A Reopen was interrupted before BB confirmed it. Report it honestly; the owner can reopen again.
+          editDone(sessionId, entry.id, live => { if (live.thread === 'reopening') live.thread = 'reopen_unconfirmed'; });
+          continue;
+        }
+        if (entry.thread === 'checking' && (doneRetryAt.get(entry.id) ?? 0) <= now) {
+          attempts++;
+          await readBackDone(sessionId, bound).catch(() => { retryDone(entry, 60_000); });
+          continue;
+        }
+        if (entry.thread !== 'waiting' || (doneRetryAt.get(entry.id) ?? 0) > now) continue;
+        if (dependsOn(live(sessionId), entry)) {
+          retryDone(entry, 30_000);
+          continue;
+        }
+        attempts++;
+        // A failed read leaves the entry waiting. Look again later rather than on every tick.
+        await archiveDone(sessionId, bound).catch(() => {
+          retryDone(entry, 60_000);
+          if (!disposed) ports.diagnose('done_thread_archive', 'unavailable');
+        });
+      }
+    })().catch(() => { if (!disposed) ports.diagnose('done_thread_archive', 'unavailable'); })
+      .finally(() => { doneRun = undefined; });
+  }
+
+  /** Unarchive and return a Done entry's BB Thread. Earlier effects are never repeated or approved again. */
+  async function reopenDone({ sessionId, doneId }: z.output<typeof doneReopen>) {
+    if (disposed) throw new DeckError('Inbox Zero is reloading. Read Done again.');
+    const entry = live(sessionId).done?.find(row => row.id === doneId);
+    if (!entry) throw new DeckError('This Done entry is unavailable. Read Done again.');
+    const { threadId, conversationId } = entry;
+    if (!threadId || !conversationId) throw new DeckError('This Done entry has no BB Thread to reopen.');
+    // Saved before any request, so no later tick or restart archives this Thread again, including for another
+    // Done entry that shares it. An attempt interrupted by a restart is reported as unconfirmed.
+    editDone(sessionId, doneId, (live, session) => {
+      live.thread = 'reopening';
+      for (const row of sharing(session, live)) if (row.thread === 'waiting') row.thread = 'reopening';
+    });
+    // Runs after any archive already in flight for this Thread.
+    const opened = await doneTask(threadId, async () => {
+      let confirmed = false;
+      try { confirmed = await ports.matches(threadId, sessionId, conversationId) && await ports.reopen(threadId); }
+      catch { confirmed = false; }
+      editDone(sessionId, doneId, (live, session) => {
+        live.thread = confirmed ? 'reopened' : 'reopen_unconfirmed';
+        if (confirmed) live.reopenedAt = Date.now();
+        // Entries sharing the Thread show its state. An archive read back after a restart is still settled first.
+        for (const row of sharing(session, live)) {
+          if (row === live || row.thread === 'checking') continue;
+          if (row.thread === 'reopening') row.thread = live.thread;
+          else if (confirmed) row.thread = 'reopened';
+        }
+      });
+      if (!confirmed) ports.diagnose('done_thread_reopen', 'unconfirmed');
+      return confirmed;
+    });
+    const current = structuredClone(live(sessionId).done!.find(row => row.id === doneId)!);
+    return { outcome: opened ? 'opened' as const : 'unconfirmed' as const, ...(opened && { threadId }), entry: current };
   }
 
   // Discovery -------------------------------------------------------------
@@ -2358,13 +2535,15 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (item.archiveThread) edit(session.id, item.conversationId, live => { delete live.archiveThread; });
       return;
     }
-    await runResultTask(item.conversationId, 'archiveThread', async () => {
+    await runResultTask(item.conversationId, async () => {
       // Checkpoint before dispatch. A lost reply or restart is reconciled by reading BB.
       edit(session.id, item.conversationId, live => {
         live.chatArchive = 'checking';
         delete live.archiveThread;
       });
-      const outcome = await ports.archive(item.threadId!, session.id, item.conversationId).catch(() => 'unconfirmed' as const);
+      const result = await ports.archive(item.threadId!, session.id, item.conversationId).catch(() => 'unconfirmed' as const);
+      // Nothing was dispatched when a read failed first. Look again like a busy Thread.
+      const outcome = result === 'unavailable' ? 'busy' as const : result;
       edit(session.id, item.conversationId, live => { live.chatArchive = outcome; });
       if (outcome === 'dependent' || outcome === 'unconfirmed') ports.diagnose('review_thread_archive', outcome);
       return outcome;
@@ -2382,7 +2561,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (item.status !== 'moved' && !item.coveredBy || !item.threadId || item.resultArchived || item.chatArchive === 'archived') return;
       if (item.chatArchive === 'busy') {
         const host = await ports.state(item.threadId);
-        if (!host.archived && (host.busy || host.pending.length)) return;
+        if (!host.archived && (!host.idle || host.pending.length || host.interaction)) return;
         return archiveThread(session, item);
       }
       if (!checkReadBack) return;
@@ -2438,6 +2617,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     }
     await applyNext(session);
     await reconcileMovedArchives(session);
+    settleDone(session.id);
   }
 
   function startPreparation(session: Session, item: Conversation) {
@@ -2458,7 +2638,19 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         !laneFor(item)) return null;
     return { sessionId: session.id, conversationId, folder: session.folder };
   }
-  return { view, threadReview, start, email, open, approve, revise, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone, archiveResult,
+  {
+    // Outcomes recorded before Done existed move into Done once, in one save.
+    const saved = store.read();
+    // Saved sessions are typed as the current version; version 8 is read from storage before Done existed.
+    if (saved.session && (saved.session.version as number) === 8) {
+      upgradeOutcomes(saved.session);
+      saved.revision++;
+      store.save(saved);
+      ports.diagnose('done_upgrade', 'recorded');
+    }
+  }
+  return { view, threadReview, start, email, open, approve, revise, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone,
+    done: doneList, reopen: reopenDone,
     reviewNext, later, resume, associations, changeAssociation, correctTopics, topicContext, reconcileArchive,
     ready, waitForOwner, owns, wake, searchMail, selectGroup, regroupReview, reviewOriginal,
     async dispose() {
@@ -2467,6 +2659,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       execution?.controller.abort();
       await Promise.all([working, scan?.done, execution?.done, cleanupRun?.done, inventoryTask, ...launches.values()]);
       await Promise.allSettled([...resultTasks.values()].map(task => task.done));
+      await Promise.allSettled([doneRun, ...doneTasks.values()]);
       await Promise.allSettled(opening.values());
       await Promise.allSettled(checks.values());
     } };
