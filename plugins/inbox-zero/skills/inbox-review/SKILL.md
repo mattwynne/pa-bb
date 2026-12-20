@@ -23,6 +23,16 @@ For an approved project creation, call `gtd_create_project_in_area` with the ver
 
 ## Present the plan
 
+### Shared senders in Screener
+
+When incoming Screener mail from a shared notification service explicitly names a person it was sent on behalf of, inspect the headers for the exact assigned message. If the original omits Reply-To, use `fastmail_read_email` with that message ID. Compare the URL from `fastmail_resolve_email_url` for that read with the original's verified URL to confirm the message and account. If you cannot verify the read, say the Reply-To could not be verified.
+
+If there is a single Reply-To address distinct from From and the message explicitly ties it to the named person, pass that full address as the query to `fastmail_search_contacts`. Check the records' email fields for an exact match and confirm that the record identifies the named person. A name hit, partial address, or one of several plausible records is inconclusive. Report when the lookup was unavailable, inconclusive, or completed without a match. Incomplete results cannot establish a miss.
+
+In the brief, identify the service as the sender and mention any confirmed contact match for the named person at their Reply-To address. This check is read-only. Never propose adding the shared From address to the named person's contact or creating a contact for that person from the shared From address. Keep ordinary review and approval rules in effect.
+
+### Write the brief and Checklist
+
 Write one owner-facing checklist with pending steps, including one-step plans. Use an empty list when archive is the only action the mail needs. Inbox Zero displays the exact eligible archive scope. A shared email stays while another Plan still needs it. If the owner explicitly asks to add or split a conversation, use `inbox_review_regroup` with its provider Conversation ID and the Plan revision from `inbox_review_read`. Inbox Zero prepares a revised Plan for fresh approval.
 
 Apply the policy guidance within this conversation. Write a short brief, using separate paragraphs where helpful, that starts with what changed and what the owner needs to know or decide. If the assignment or `inbox_review_original` supplies `ownerReply`, Fastmail verified that exact message as an owner-sent reply. Read it and address the owner as “you”. Lead with what their reply resolved or what remains. Use “just” only when the verified `sentAt` is 0 to 15 minutes ago. A matching From address, display name, or a draft cannot establish that the owner sent a reply. If authorship is unclear, describe the conversation update without attributing it to the owner or another sender. For new incoming mail, identify the sender and their organization or role when supported by the evidence.

@@ -14,6 +14,21 @@ function fixture(t, options) {
   return f;
 }
 
+test('Screener displays a shared service and a saved Reply-To contact without applying the plan', async t => {
+  const f = fixture(t, { title: 'Workshop registration form' });
+  await f.prepare();
+  assert.match(f.sends[0], /Shared senders in Screener/);
+
+  // Simulate the review worker's brief after its read-only header and Contacts checks.
+  const brief = 'Example Registration sent the form from notifications@registration.example.test. ' +
+    'The Reply-To, mira@workshop.example.test, matches saved contact Mira Example, the workshop coordinator.';
+  await f.ready([], { brief, excerpt: undefined });
+  await f.tick();
+  assert.equal(f.email().card.brief, brief);
+  assert.deepEqual(f.email().card.plan.todos, []);
+  assert.deepEqual(f.writes, []);
+});
+
 test('ready empty plan has its own approval, then archives only after the thread ends', async t => {
   const f = fixture(t);
   await f.prepare();
