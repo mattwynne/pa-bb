@@ -1,4 +1,4 @@
-import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { cliCommand, defineCli, experimental_PluginRpcRefusal, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { rpcContract } from "./contract.ts";
 import { deliveryContract } from "./delivery-contract.ts";
 import { commitId, destination } from "./delivery.ts";
@@ -99,6 +99,30 @@ export default async function toolsmith(bb: BbPluginApi) {
   const fail = (message: string, code: string, hint?: string) => new PluginCliError(message, { code, hint });
 
   bb.rpc.register(rpcContract, {
+    async inboxZeroCompletion({ threadId }, { experimental_caller: caller, experimental_signal: signal }) {
+      if (caller.kind !== "plugin" || caller.pluginId !== "inbox-zero") {
+        throw new experimental_PluginRpcRefusal({ code: "forbidden", message: "Only Inbox Zero can read this completion receipt." });
+      }
+      if (!/^thr_[a-z0-9]+$/.test(threadId)) return { completed: false };
+
+      let stage = "ownership";
+      try {
+        const ownership = await bb.storage.kv.get<Ownership>(stateKey);
+        const recorded = ownership?.completion?.[threadId];
+        if (!ownership || !Array.isArray(recorded) || !recorded.includes("inbox-zero") ||
+          Object.values(ownership.claims).some((claim) => claim.thread === threadId) ||
+          ownership.queue.some((request) => request.thread === threadId)) {
+          return { completed: false };
+        }
+        stage = "thread";
+        // An exact ID lookup includes archived workers when no archive filter is set.
+        const threads = await bb.sdk.threads.list({ threadIds: [threadId], includeHidden: true, limit: 1, signal });
+        return { completed: threads.some((thread) => thread.id === threadId && thread.deletedAt === null && idle(thread)) };
+      } catch {
+        if (!signal.aborted) bb.log.warn(`inboxZeroCompletion ${stage} read failed`);
+        throw new Error("Could not read the Inbox Zero completion receipt.");
+      }
+    },
     async listWork(_input, { experimental_signal: signal }) {
       let stage = "ownership";
       try {

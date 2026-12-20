@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, ExperimentalPluginRpcCaller, ExperimentalPluginRpcHandlersWithContext } from "@get-bb/plugin-sdk";
+import type { rpcContract } from "./contract.ts";
 import toolsmith from "./server.ts";
 
 function host({ projectId = "proj_test", callerId = undefined as string | undefined, project = { kind: "standard", sources: [{}] } as { kind: string; sources: object[] },
@@ -10,7 +11,11 @@ function host({ projectId = "proj_test", callerId = undefined as string | undefi
   worktree = async () => "verified", environment = {} as Record<string, unknown> } = {}) {
   const logs: string[] = [];
   const reads: object[] = [];
+  const archived = new Set<string>();
+  const threadStates = new Map<string, { status?: string; queuedWork?: string; deletedAt?: number }>();
+  const exactLookup = { beforeRead() {} };
   let listWork: (() => Promise<unknown>) | undefined;
+  let inboxZeroCompletion: ((input: unknown, caller?: ExperimentalPluginRpcCaller) => Promise<unknown>) | undefined;
   let command: Parameters<BbPluginApi["cli"]["register"]>[0] | undefined;
   let contribute: Parameters<BbPluginApi["agents"]["contributeInstructions"]>[0] | undefined;
   const ready = toolsmith({
@@ -21,8 +26,16 @@ function host({ projectId = "proj_test", callerId = undefined as string | undefi
       reads.push({ input, hostId: options.hostId });
       return method === "inspectWorktree" ? worktree() : delivery();
     } }) },
-    rpc: { register: (_contract: unknown, handlers: { listWork: (input: object, context: { experimental_signal: AbortSignal }) => Promise<unknown> }) => {
-      listWork = () => handlers.listWork({}, { experimental_signal: new AbortController().signal });
+    rpc: { register: (contract: typeof rpcContract, handlers: ExperimentalPluginRpcHandlersWithContext<typeof rpcContract>) => {
+      const context = (caller: ExperimentalPluginRpcCaller) => ({
+        experimental_caller: caller, experimental_signal: new AbortController().signal,
+      });
+      listWork = async () => handlers.listWork({}, context({ kind: "client" }));
+      inboxZeroCompletion = async (input, caller = { kind: "plugin", pluginId: "inbox-zero" }) => {
+        const parsed = await contract.inboxZeroCompletion.input["~standard"].validate(input);
+        if (parsed.issues) throw new Error("Invalid RPC input");
+        return handlers.inboxZeroCompletion(parsed.value, context(caller));
+      };
     } },
     storage: { kv: { get: async (key: string) => store.get(key), set: async (key: string, value: unknown) => { store.set(key, structuredClone(value)); } } },
     log: { warn: (message: string) => logs.push(message) },
@@ -37,21 +50,27 @@ function host({ projectId = "proj_test", callerId = undefined as string | undefi
       threads: { get: async ({ threadId }: { threadId: string }) => ({
         projectId: threadId === "thr_external" ? "proj_elsewhere" : projectId,
         environmentId: threadId === "thr_b" ? "env_b" : threadId === "thr_external" ? "env_elsewhere" : null,
-      }), list: async (input: { offset: number; threadIds?: string[] }) => {
-        if (input.threadIds) return input.threadIds.filter((id) => alive.has(id)).map((id) => ({ id, title: `Thread ${id}`, status: "idle", activity: {} }));
+      }), list: async (input: { offset: number; threadIds?: string[]; archived?: boolean }) => {
+        if (input.threadIds) {
+          exactLookup.beforeRead();
+          return input.threadIds
+            .filter((id) => alive.has(id) && (input.archived === undefined || input.archived === archived.has(id)))
+            .map((id) => ({ id, title: `Thread ${id}`, status: "idle", activity: {}, deletedAt: null, ...threadStates.get(id) }));
+        }
         reads.push(input); return list(input);
       } },
     },
   } as unknown as BbPluginApi);
   assert.ok(command);
   assert.ok(listWork);
+  assert.ok(inboxZeroCompletion);
   assert.ok(contribute);
   const registered = command;
   const agentInstructions = contribute;
   const as = (threadId: string | undefined, ...args: string[]) => registered.run(args, {
     threadId, cwd: "/synthetic/checkout", signal: new AbortController().signal,
   });
-  return { logs, reads, alive, store, as, listWork, run: () => as(callerId, "status", "--json"),
+  return { logs, reads, alive, archived, threadStates, exactLookup, store, as, listWork, inboxZeroCompletion, run: () => as(callerId, "status", "--json"),
     instructions: async (id: string) => {
       await ready;
       return agentInstructions({ threadId: "thr_test", projectId: id });
@@ -306,6 +325,85 @@ test("completion lookup failures are distinguishable and suppress private data",
   const { listWork, logs } = host({ list: () => { throw new Error("PRIVATE_CONTENT and SECRET_TOKEN"); } });
   await assert.rejects(listWork(), { message: "Could not load Toolsmith threads." });
   assert.deepEqual(logs, ["listWork completion read failed"]);
+});
+
+test("Inbox Zero can read the exact completed release after the worker was archived before its first poll", async () => {
+  const { as, archived, inboxZeroCompletion, listWork, store } = host();
+  assert.equal((await as("thr_a", "claim", "inbox-zero")).exitCode, 0);
+  assert.equal((await as("thr_a", "release", "--completed")).exitCode, 0);
+  archived.add("thr_a");
+  const ownership = structuredClone(store.get("ownership-v2"));
+
+  assert.deepEqual(await listWork(), { active: [], queue: [], completed: [], completedPartial: false });
+  assert.deepEqual(await inboxZeroCompletion({ threadId: "thr_a" }), { completed: true });
+  assert.deepEqual(await inboxZeroCompletion({ threadId: "thr_b" }), { completed: false });
+  assert.deepEqual(store.get("ownership-v2"), ownership);
+});
+
+test("Inbox Zero completion excludes ordinary releases, other plugins and invalid workers", async () => {
+  const { as, alive, inboxZeroCompletion, threadStates } = host();
+  const input = { threadId: "thr_a" };
+  await as("thr_a", "claim", "inbox-zero");
+  await as("thr_a", "release");
+  assert.deepEqual(await inboxZeroCompletion(input), { completed: false });
+
+  await as("thr_a", "claim", "gtd");
+  await as("thr_a", "release", "--completed");
+  assert.deepEqual(await inboxZeroCompletion(input), { completed: false });
+  assert.deepEqual(await inboxZeroCompletion({ threadId: "invalid" }), { completed: false });
+
+  await as("thr_a", "claim", "inbox-zero");
+  await as("thr_a", "release", "--completed");
+  threadStates.set("thr_a", { deletedAt: 1 });
+  assert.deepEqual(await inboxZeroCompletion(input), { completed: false });
+  alive.delete("thr_a");
+  assert.deepEqual(await inboxZeroCompletion(input), { completed: false });
+});
+
+test("a recorded Inbox Zero release does not count while its worker is active or queued", async () => {
+  const { as, inboxZeroCompletion, threadStates } = host();
+  const input = { threadId: "thr_a" };
+  await as("thr_a", "claim", "inbox-zero");
+  await as("thr_a", "release", "--completed");
+  threadStates.set("thr_a", { status: "active" });
+  assert.deepEqual(await inboxZeroCompletion(input), { completed: false });
+  threadStates.set("thr_a", { queuedWork: "waiting" });
+  assert.deepEqual(await inboxZeroCompletion(input), { completed: false });
+  threadStates.delete("thr_a");
+  assert.deepEqual(await inboxZeroCompletion(input), { completed: true });
+
+  await as("thr_b", "claim", "gtd");
+  assert.notEqual((await as("thr_a", "claim", "gtd")).exitCode, 0);
+  assert.deepEqual(await inboxZeroCompletion(input), { completed: false });
+  await as("thr_b", "release");
+  await as("thr_a", "claim", "gtd");
+  assert.deepEqual(await inboxZeroCompletion(input), { completed: false });
+});
+
+test("Inbox Zero completion validates the input and refuses any other caller before reading", async () => {
+  const { inboxZeroCompletion, logs, store } = host();
+  store.get = () => { throw new Error("UNEXPECTED_READ"); };
+  for (const input of [{}, { threadId: 42 }, { threadId: "thr_a", pluginId: "inbox-zero" }]) {
+    await assert.rejects(inboxZeroCompletion(input), { message: "Invalid RPC input" });
+  }
+  for (const caller of [{ kind: "client" }, { kind: "plugin", pluginId: "gtd" }] as const) {
+    await assert.rejects(inboxZeroCompletion({ threadId: "thr_a" }, caller), { code: "forbidden" });
+  }
+  assert.deepEqual(logs, []);
+});
+
+test("Inbox Zero completion reports unavailable reads without exposing private data", async () => {
+  const { as, inboxZeroCompletion, exactLookup, logs, store } = host();
+  await as("thr_a", "claim", "inbox-zero");
+  await as("thr_a", "release", "--completed");
+  const failRead = () => { throw new Error("PRIVATE_CONTENT and SECRET_TOKEN"); };
+  const input = { threadId: "thr_a" };
+  const error = { message: "Could not read the Inbox Zero completion receipt." };
+  exactLookup.beforeRead = failRead;
+  await assert.rejects(inboxZeroCompletion(input), error);
+  store.get = failRead;
+  await assert.rejects(inboxZeroCompletion(input), error);
+  assert.deepEqual(logs, ["inboxZeroCompletion thread read failed", "inboxZeroCompletion ownership read failed"]);
 });
 
 test("the panel read logs a bounded diagnostic and returns a safe error", async () => {
