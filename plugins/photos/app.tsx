@@ -10,6 +10,8 @@ import { JournalPanel } from './journal.tsx';
 import { destinationDetail } from './destination.ts';
 import { useDestinations } from './use-destinations.ts';
 import { bothLibraries, combinedLibraries } from './journal-libraries.ts';
+import { PhotoViewForm } from './photo-view-form.tsx';
+import { photoViewRenderer } from './photo-view-contract.ts';
 
 const GUIDE = 'https://github.com/mattwynne/pa-bb/blob/main/plugins/photos/README.md';
 const HTTP = '/api/v1/plugins/photos/http';
@@ -437,6 +439,7 @@ function PhotosSettings() {
 }
 
 export default definePluginApp(app => {
+  app.slots.pendingInteraction({ id: photoViewRenderer, component: PhotoViewForm });
   app.slots.settingsSection({ id: 'photos-connections', component: PhotosSettings });
   app.slots.navPanel({ id: 'journal', path: 'journal', title: 'Journal', icon: 'BookImage', component: JournalPanel });
 });

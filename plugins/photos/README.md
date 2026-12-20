@@ -52,6 +52,14 @@ Manage group membership and privacy on the group host. For a group just for you,
 
 In a conversation, use `photos_list_recent` to find libraries and photo IDs, `photos_grain_settings` to check sign-in, and `photos_list_destinations` for the live audience and posting permissions. `photos_share_gallery` requires the user's explicit request for the ordered assets, title, words and audience. Pass the group DID or `profile` as `destination`, the returned account DID as `expectedAccount`, and the reviewed `expectedVisibility` for group shares. `profile` publishes publicly. Use `checkOnly: true` with the same gallery details to check an uncertain outcome. `grain_list_tools` discovers the server's MCP tools and `grain_call_tool` calls one with the current Grain session.
 
+### View one photo in a conversation
+
+Ask the assistant to look at a photo in Journal. The assistant finds it with `photos_list_recent` and sends a `photos_view` request with the exact library and asset IDs. When browsing Both Libraries, use the item's source library. Choices from the listing are available in that conversation for 15 minutes.
+
+The request shows the photo preview and source library in the conversation. Choose **Allow view** to give the assistant that preview, or **Decline** to close the request. After approval, the assistant uses the receipt with the same library and asset IDs to retrieve the image. The card and receipt expire two minutes after the request opens. Each approval covers a single preview in that conversation. Sharing and uploading require their own authorization.
+
+Photos uses the existing iCloud large or medium rendition, rechecks the ticket and image before delivery, and returns a JPEG up to 2,000 pixels on the longest side and 1 MB. The preview carries no embedded metadata. A changed or unavailable preview ends the request. Videos and photos with only an original are unavailable through this tool.
+
 ### Prepared original review contract
 
 Sharing requests opt into iCloud's `refreshMissingPreviews: true`. A confirmed missing large and medium rendition can use a JPEG, PNG or WebP original. HEIC/HEIF, GIF (including still GIF) and other original formats are refused. Valid embedded EXIF orientation takes priority over CloudKit orientation; orientation is applied once. Originals never become gallery uploads directly. Ordinary thumbnail browsing does not request this fallback, and separately approved GPS record behavior is unchanged.

@@ -201,6 +201,23 @@ export function appleRenditions({ tickets, base, fetcher = fetch }: {
   tickets(input: { library: string; ids: string[]; version: 'large' | 'medium' | 'original'; refreshMissingPreviews?: boolean }, signal: AbortSignal): Promise<Tickets>;
   base(): string; fetcher?: FetchLike;
 }) {
+  async function fetchVersion(ticket: string, signal: AbortSignal) {
+    const url = new URL('/api/v1/plugins/icloud/http/photo-version', base());
+    url.searchParams.set('ticket', ticket);
+    return abortable(fetcher(url, { redirect: 'error', signal }), signal);
+  }
+
+  async function viewTicket(library: string, asset: string, version: 'large' | 'medium', signal: AbortSignal) {
+    const result = await abortable(tickets({ library, ids: [asset], version }, signal), signal);
+    if (!result.ok || !Object.hasOwn(result.tickets, asset)) throw new PhotosError('photo_metadata');
+    return result.tickets[asset];
+  }
+
+  async function viewJpeg(ticket: string, signal: AbortSignal) {
+    const reply = await fetchVersion(ticket, signal);
+    return grainJpeg(await readBytes(reply, sourceLimit, signal), signal);
+  }
+
   async function sourceReader<Result>(library: string, ids: string[], signal: AbortSignal, step: ShareStep, sharing: boolean,
     fromSource: (bytes: Buffer, photo?: number, orientation?: number | null, original?: boolean, source?: 'large' | 'medium' | 'original') => Promise<Result>) {
     const ticketInput = (selected: string[], version: 'large' | 'medium' | 'original') => ({ library, ids: selected, version,
@@ -221,9 +238,7 @@ export function appleRenditions({ tickets, base, fetcher = fetch }: {
       const fetchPhoto = (ticket: string, fetchSignal: AbortSignal, source: 'large' | 'medium' | 'original') =>
         step('photo_fetch', 'photo_prepare', async facts => {
           facts.source = source;
-          const url = new URL('/api/v1/plugins/icloud/http/photo-version', base());
-          url.searchParams.set('ticket', ticket);
-          const reply = await abortable(fetcher(url, { redirect: 'error', signal: fetchSignal }), fetchSignal);
+          const reply = await fetchVersion(ticket, fetchSignal);
           if (reply.status) facts.status = reply.status;
           const bytes = await readBytes(reply, sourceLimit, fetchSignal);
           facts.sizeBand = byteBand(bytes.length);
@@ -265,6 +280,22 @@ export function appleRenditions({ tickets, base, fetcher = fetch }: {
   }
 
   return {
+    async prepareView(library: string, asset: string, signal: AbortSignal) {
+      for (const version of ['large', 'medium'] as const) {
+        const ticket = await viewTicket(library, asset, version, signal);
+        if (!ticket) continue;
+        const { bytes } = await viewJpeg(ticket, signal);
+        return {
+          bytes,
+          async stillAvailable(signal: AbortSignal) {
+            // iCloud reuses this ticket only for the same account, library and resource.
+            if (await viewTicket(library, asset, version, signal) !== ticket) return false;
+            return bytes.equals((await viewJpeg(ticket, signal)).bytes);
+          },
+        };
+      }
+      throw new PhotosError('photo_missing');
+    },
     prepare(library: string, ids: string[], signal: AbortSignal, step: ShareStep = unobservedStep) {
       return sourceReader(library, ids, signal, step, true, (bytes, photo, orientation, original, source) =>
         step('photo_encode', 'photo_prepare', async facts => {
