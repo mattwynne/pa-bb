@@ -363,7 +363,7 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
         {!plan && <div className="topic-bar">
           {card && <button type="button" className="deck-secondary" disabled={busy || refreshing} onClick={refresh}>Refresh context</button>}
           {card && later && <button type="button" disabled={busy || Boolean(draft)} onClick={later}>Later</button>}
-          {!card && next && <button type="button" className="deck-secondary" disabled={busy} onClick={next}>Next topic</button>}
+          {!card && next && <button type="button" className="deck-secondary" disabled={busy} onClick={next}>Next Plan</button>}
         </div>}
       </div>
     </div>

@@ -178,7 +178,7 @@ test('archiving the parent or an email thread never stops the review; Review reo
   await h.prepare();
   await h.until(() => h.reopened.includes('T3'));
   assert.deepEqual(h.view().mailbox, scope);
-  assert.match(h.threads.get('T3').prompt, /preparing one Inbox Zero email review/);
+  assert.match(h.threads.get('T3').prompt, /preparing one Inbox Zero Plan/);
   await h.ready();
   await h.deck.approve(h.decision());
   await h.until(() => h.threads.has('T7') && h.writes.length === 3);

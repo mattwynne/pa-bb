@@ -248,7 +248,7 @@ function ThreadReviewLink({ threadId }: { threadId: string }) {
   return <div className="deck-thread-return">
     <Button type="button" variant="ghost" size="sm" onClick={() =>
       navigate.toPluginPanel('inbox-zero', { subPath: `${review.sessionId}/${review.conversationId}` })}>
-      <Icon name="ChevronLeft" aria-hidden="true" /> Back to review
+      <Icon name="ChevronLeft" aria-hidden="true" /> Back to Inbox Zero
     </Button>
     <bdi title={review.folder}>{review.folder}</bdi>
   </div>;
@@ -378,7 +378,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
                 if (row) {
                   setActivity(true);
                   setFocusRow(row.conversationId);
-                } else if (pathReview) setError('This plan is no longer available. Choose another topic.');
+                } else if (pathReview) setError('This plan is no longer available. Choose another Plan.');
               }
               // Consume the thread's target once, so closing the card leaves the regular board.
               if (pathReview && (!row?.card && !(row && reviewNotices(row).length))) navigate.toPluginPanel('inbox-zero', { subPath: id, replace: true });
@@ -488,7 +488,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     routeRead.current = row.conversationId;
     navigate.toPluginPanel('inbox-zero', { subPath: `${session.id}/${row.conversationId}`, replace });
     if (!session.reviewProgress) void rpc.call('deckReviewNext', { sessionId: session.id })
-      .then(accept, () => setError('Review progress could not be loaded.'));
+      .then(accept, () => setError('Progress could not be loaded.'));
   }
   async function resumePlan(row: Row) {
     if (!session || !row.revision) return;
@@ -563,7 +563,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
       {session.discovery === 'loading' && <p className="deck-muted" role="status">Checking for email…</p>}
       {session.cleanup.issue && <p className="deck-muted">{session.cleanup.issue}</p>}
       <span className="deck-sr-only" role="status">{approvedLast ? 'Plan approved.' : ''}</span>
-      {!visibleReview && <div ref={board} className="topic-board" role="region" aria-label="Review board" tabIndex={0}>
+      {!visibleReview && <div ref={board} className="topic-board" role="region" aria-label="Mailbox" tabIndex={0}>
           <div className="topic-bar topic-board-header">
             <h2 ref={heading} tabIndex={-1}>{activity ? 'Activity' : 'Topics'}</h2>
             <div className="deck-controls">
@@ -610,7 +610,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
                 const result = await rpc.call('deckRecheck', { sessionId: session.id, conversationId: row.conversationId, recheckKey: row.recheckKey! });
                 accept(result.view);
                 if (!button.isConnected || document.activeElement === document.body) heading.current?.focus();
-              }, 'Could not confirm the recheck. Check the card for its current status.');
+              }, 'Could not confirm the recheck. Check Activity for its current status.');
             }}
             archiveResult={reference => {
               void perform(async () => {
@@ -702,7 +702,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           if (!visibleReview.revision) return;
           void perform(async () => accept(await rpc.call('deckRefresh', {
             sessionId: session.id, conversationId: visibleReview.conversationId, revision: visibleReview.revision!,
-          })), 'Could not confirm the refresh request. Check the card and try again.');
+          })), 'Could not confirm the refresh request. Check the Plan and try again.');
         }}
         /> }
     </>}
@@ -716,7 +716,7 @@ function NavigationIcon({ className, children }: { className?: string; children:
 
 export default definePluginApp(app => {
   app.slots.settingsSection({ id: 'review-model', title: 'Review model',
-    description: 'Used when Inbox Zero creates a new Review thread.', component: ReviewModelSettings });
+    description: 'Used when Inbox Zero creates a new BB Thread.', component: ReviewModelSettings });
   const reviewIcon = 'inbox-zero/review';
   const historyIcon = 'inbox-zero/history';
   app.experimental_icons.register({ name: reviewIcon, component: ({ className }) => <NavigationIcon className={className}>

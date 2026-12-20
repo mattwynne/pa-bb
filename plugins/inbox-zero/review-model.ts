@@ -56,7 +56,7 @@ export function registerReviewModel(bb: BbPluginApi) {
   });
   bb.agents.registerTool({
     name: 'inbox_zero_review_model',
-    description: 'Read the model used for new Inbox Zero Review threads, list BB providers or their models, or save a model at the user’s request. Omit arguments to read. Pass listProviders: true to list providers, listModelsFor to list models for one provider, or choice to save exact IDs from the catalog.',
+    description: 'Read the model used for new Inbox Zero BB Threads, list BB providers or their models, or save a model at the user’s request. Omit arguments to read. Pass listProviders: true to list providers, listModelsFor to list models for one provider, or choice to save exact IDs from the catalog.',
     parameters: z.strictObject({
       listProviders: z.literal(true).optional(),
       listModelsFor: reviewModel.shape.providerId.optional(),

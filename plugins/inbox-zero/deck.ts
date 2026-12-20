@@ -193,7 +193,7 @@ function attentionFor(item: Conversation, recheckKey: string | undefined): Owner
   if (item.attention) return item.attention;
   if (item.status !== 'blocked') return;
   return {
-    reason: item.detail ?? 'Review could not prepare a plan.',
+    reason: item.detail ?? 'Inbox Zero could not prepare a plan.',
     nextStep: item.preparationNextStep ?? (recheckKey ? 'Recheck preparation to try again.' : 'Open the email’s conversation.'),
   };
 }
@@ -386,14 +386,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
   function live(sessionId: string) {
     const session = read().session;
-    if (!session || session.id !== sessionId) throw new DeckError('The review changed. Refresh Review.');
+    if (!session || session.id !== sessionId) throw new DeckError('The Mailbox changed. Read it again.');
     return session;
   }
   function edit<T>(sessionId: string, conversationId: string, change: (item: Conversation, session: Session) => T) {
     return update(state => {
       const session = state.session;
       const item = session?.id === sessionId ? lookup(session, conversationId) : undefined;
-      if (!session || !item) throw new DeckError('The review changed. Refresh Review.');
+      if (!session || !item) throw new DeckError('The Mailbox changed. Read it again.');
       return change(item, session);
     });
   }
@@ -713,12 +713,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   function changeReason(sessionId: string, conversationId: string, revision: string) {
     const session = live(sessionId);
     const item = lookup(session, conversationId);
-    if (!item || item.coveredBy) return 'This email is no longer on the board.';
+    if (!item || item.coveredBy) return 'This email no longer has its own entry in Inbox Zero.';
     if (item.status === 'ready' && item.revision === revision) return;
     if (item.status === 'done' && item.result) return item.result.sentence;
     if (item.status === 'blocked' && item.detail === keepsChanging) return keepsChanging;
     if (item.status === 'preparing' && item.newMail) return changedNotice;
-    return 'The email changed. Open the current card.';
+    return 'The email changed. Open the current Plan.';
   }
 
   async function email({ sessionId, conversationId, revision, emailId }: z.output<typeof deckRpc.deckEmail.input>) {
@@ -727,10 +727,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const reason = changeReason(sessionId, conversationId, revision);
       if (reason) throw new DeckChanged(reason);
       const item = lookup(live(sessionId), conversationId)!;
-      if (item.refresh) throw new DeckError('The email changed. Open the current card.');
+      if (item.refresh) throw new DeckError('The email changed. Open the current Plan.');
       const member = membersOf(item).find(member => member.emailIds.includes(emailId));
       const source = member?.source?.sources.find(row => row.emailId === emailId);
-      if (!member || !source) throw new DeckError('This email is outside the current review.');
+      if (!member || !source) throw new DeckError('This email is outside the current Plan.');
       return { member, source };
     };
     const { member, source } = exact();
@@ -821,7 +821,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
    */
   async function open({ sessionId, conversationId }: z.infer<typeof skip>) {
     const session = live(sessionId);
-    if (!lookup(session, conversationId)) throw new DeckError('This email is no longer on the board.');
+    if (!lookup(session, conversationId)) throw new DeckError('This email no longer has its own entry in Inbox Zero.');
     for (const [key, { at }] of lastChecked) if (Date.now() - at >= recentCheck) lastChecked.delete(key);
     const next = nextInNow(session, conversationId);
     const recent = next && lastChecked.get(sessionId + '/' + next.conversationId);
@@ -847,7 +847,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   function refreshCard(input: z.infer<typeof refresh>) {
     edit(input.sessionId, input.conversationId, (item, session) => {
       if (item.later || item.status !== 'ready' ||
-          item.revision !== input.revision || !item.threadId || !item.brief) throw new DeckError('This card changed. Read the current plan before refreshing it.');
+          item.revision !== input.revision || !item.threadId || !item.brief) throw new DeckError('This Plan changed. Read the current version before refreshing it.');
       if (item.refresh && item.refresh.status !== 'failed') return;
       item.refresh = { status: 'queued', id: randomUUID(), requestedAt: Date.now() };
       delete item.notice;
@@ -859,12 +859,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   function recheckPreparation({ sessionId, conversationId, recheckKey }: z.infer<typeof recheck>) {
     const session = live(sessionId);
     const item = lookup(session, conversationId);
-    if (disposed) throw new DeckError('Review is changing. Read the board again.');
+    if (disposed) throw new DeckError('Inbox Zero is reloading. Read the Mailbox again.');
     if (item?.recheck?.key === recheckKey) return { status: item.recheck.status, view: view() };
     if (!item || preparationRecheckKey(item) !== recheckKey)
-      throw new DeckError('This preparation flag changed or is unavailable for recheck. Read the Review board again.');
+      throw new DeckError('This preparation flag changed or is unavailable for recheck. Read the Mailbox again.');
     if (launches.has(conversationId) || resultTasks.has(conversationId))
-      throw new DeckError('Review is still updating this conversation. Wait for it to settle, then read the board again.');
+      throw new DeckError('Inbox Zero is still updating this conversation. Wait for it to settle, then read the Mailbox again.');
     edit(sessionId, conversationId, current => {
       reprepare(current, 'Preparation rechecked. Review the new plan.');
       current.prompts = 0;
@@ -893,7 +893,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const id = item?.refresh?.status === 'sent' ? item.refresh.id : item?.preparationId;
     if (disposed || !item || item.coveredBy || !id ||
         (item.status !== 'preparing' && item.status !== 'ready'))
-      throw new DeckError('This review is no longer preparing a plan.');
+      throw new DeckError('This thread is no longer preparing a Plan.');
     return { session, item, run: searchRun(threadId, id) };
   }
 
@@ -956,7 +956,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     if (!topic) throw new DeckError('Supply verified Topic findings before preparing a Plan.');
     const { session, item, run } = await preparation(threadId, sessionId, conversationId);
     if (item.groupChecked === run.id) throw new DeckError('This preparation already chose its conversations. Use the chat regrouping tool for an owner correction.');
-    if (!run.searched) throw new DeckError('Search the Fastmail account before choosing the conversations for this review.');
+    if (!run.searched) throw new DeckError('Search the Fastmail account before choosing the conversations for this Plan.');
     const wanted = [...new Set(ids)].filter(id => id !== conversationId && !item.related?.some(member => member.conversationId === id));
     const evidenced = new Set([...run.read].map(id => run.results.get(id)?.conversationId));
     if (wanted.some(id => !evidenced.has(id))) throw new DeckError('Read a verified search result from each conversation you want to add.');
@@ -977,7 +977,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const refreshId = lead.refresh?.status === 'sent' ? lead.refresh.id : undefined;
       if (disposed || lead.coveredBy || lead.archivePending ||
           lead.groupChecked === run.id || (refreshId ?? lead.preparationId) !== run.id || (lead.status !== 'preparing' && !refreshId))
-        throw new DeckError('This preparation changed. Read the current review.');
+        throw new DeckError('This preparation changed. Read the Mailbox again.');
       const added: string[] = [];
       for (const { row, member, idleReady } of candidates) {
         const other = lookup(current, row.conversationId);
@@ -1176,13 +1176,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const { action, conversationId, revision } = input;
     const before = lookup(session, leadId);
     if (before?.status !== 'ready' || before.coveredBy || before.refresh || before.revision !== revision)
-      throw new DeckError('The plan changed. Read the current card before changing its conversations.');
+      throw new DeckError('The plan changed. Read the current Plan before changing its conversations.');
     const candidate = action === 'add' && conversationId !== leadId ? await screenedCandidate(session, conversationId) : undefined;
     if (candidate?.row.threadId && !idle(await ports.state(candidate.row.threadId)))
-      throw new DeckError('The other review thread is still active. Try again once it finishes.');
+      throw new DeckError('The other Plan’s BB Thread is still active. Try again once it finishes.');
     const result = edit(sessionId, leadId, (lead, current) => {
       if (disposed || lead.coveredBy || lead.status !== 'ready' || lead.refresh || lead.revision !== revision)
-        throw new DeckError('The plan changed. Read the current card before changing its conversations.');
+        throw new DeckError('The plan changed. Read the current Plan before changing its conversations.');
       if (action === 'add') {
         const other = lookup(current, conversationId);
         if (!other || !candidate || other.coveredBy || other.related?.length ||
@@ -1190,7 +1190,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
             other.prep === 'sent' && !other.threadId || other.approved ||
             other.threadId !== candidate.row.threadId || other.revision !== candidate.row.revision ||
             !isDeepStrictEqual(other.emailIds, candidate.row.emailIds))
-          throw new DeckError('That conversation is no longer available to add. Read the current review.');
+          throw new DeckError('That conversation is no longer available to add. Read the Mailbox again.');
         attach(lead, other, candidate.member);
       } else {
         const remaining = lead.related ?? [];
@@ -1204,7 +1204,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           other.emailIds = member.emailIds;
           other.separate = true;
           other.prompts = 0;
-          reprepare(other, 'Separated from the earlier review.');
+          reprepare(other, 'Separated from the earlier Plan.');
           return other;
         };
         if (conversationId === leadId && remaining.length) {
@@ -1220,12 +1220,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           lead.separate = true;
         } else {
           const member = remaining.find(row => row.conversationId === conversationId);
-          if (!member) throw new DeckError('That conversation is outside this review.');
+          if (!member) throw new DeckError('That conversation is outside this Plan.');
           split(member);
           lead.related = remaining.filter(row => row !== member);
         }
       }
-      reprepare(lead, 'Review is updating the plan for the changed group.');
+      reprepare(lead, 'Inbox Zero is updating the plan for the changed group.');
       return { covered: coverageOf(lead) };
     });
     wake();
@@ -1241,7 +1241,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (disposed || item.coveredBy || item.threadId && item.threadId !== threadId ||
           (item.status !== 'preparing' && item.status !== 'ready') || !membersOf(item).some(member => member.source) ||
           item.status === 'preparing' && item.prep !== 'sent' || item.revision !== before?.revision)
-        throw new DeckError('This review is no longer preparing a plan.');
+        throw new DeckError('This thread is no longer preparing a Plan.');
       const refresh = item.refresh;
       const recheck = pendingRecheck(item);
       if (refreshId !== (refresh?.status === 'sent' ? refresh.id : undefined) ||
@@ -1304,14 +1304,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const item = lookup(session, conversationId);
     await bound(threadId, sessionId, conversationId);
     if (!item || item.coveredBy)
-      throw new DeckError('This message is outside the current conversation’s review.');
+      throw new DeckError('This message is outside this thread’s Plan.');
     const inputs = item.refresh?.status === 'sent' ? { ...item, ...item.refresh.preparation, emailIds: item.refresh.emailIds } : item;
     const member = membersOf(inputs).find(row => row.emailIds.includes(emailId));
     const id = item.refresh?.status === 'sent' ? item.refresh.id : item.preparationId;
     const run = id && (item.status === 'preparing' || item.status === 'ready') ? searchRun(threadId, id) : undefined;
     const candidate = run?.results.get(emailId);
     if (!member && (!candidate || item.status !== 'preparing' && item.status !== 'ready'))
-      throw new DeckError('Read an assigned message or a result from this review’s Fastmail search.');
+      throw new DeckError('Read an assigned message or a result from this thread’s Fastmail search.');
     const result = await ports.review.readRelated(session.mailbox.accountId,
       { emailId, conversationId: member ? providerId(member) : candidate!.conversationId }, member?.source?.sources.find(row => row.emailId === emailId));
     let ownerReply = item.newMail?.ownerReply?.id === emailId ? item.newMail.ownerReply : undefined;
@@ -1327,7 +1327,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   async function resolveThread(sessionId: string, conversationId: string): Promise<Opened> {
     const session = live(sessionId);
     const item = lookup(session, conversationId);
-    if (!item || item.coveredBy || item.resultArchived) throw new DeckError('This email is no longer on the board.');
+    if (!item || item.coveredBy || item.resultArchived) throw new DeckError('This email no longer has its own entry in Inbox Zero.');
     const existing = item.threadId ?? await ports.find(session.projectId, session.id, conversationId);
     if (existing) {
       if (!await ports.matches(existing, sessionId, conversationId) || !await ports.reopen(existing))
@@ -1341,7 +1341,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     edit(sessionId, conversationId, current => { current.spawnUnconfirmed = true; });
     try {
       const threadId = await ports.spawn(session.projectId, sessionId, conversationId,
-        'This conversation belongs to the selected Inbox Zero email. Preparation stopped. Read the board for its reason and help the owner recover.',
+        'This conversation belongs to the selected Inbox Zero email. Preparation stopped. Read the Mailbox for its reason and help the owner recover.',
         item.subject, parent);
       edit(sessionId, conversationId, current => { current.threadId = threadId; delete current.spawnUnconfirmed; });
       return { outcome: 'started', threadId };
@@ -1353,7 +1353,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   async function openThread({ sessionId, conversationId }: z.infer<typeof skip>) {
     const session = live(sessionId);
-    if (disposed) throw new DeckError('Review is reloading. Read the board again.');
+    if (disposed) throw new DeckError('Inbox Zero is reloading. Read the Mailbox again.');
     const key = sessionId + '/' + conversationId;
     let task = opening.get(key);
     if (!task) {
@@ -1367,14 +1367,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const session = live(sessionId);
     const item = lookup(session, conversationId);
     if (!item || item.resultArchived || markDoneKey(item) !== resultKey)
-      throw new DeckError('This result changed. Refresh Review.');
+      throw new DeckError('This result changed. Read the Mailbox again.');
     if (!item.result?.markedDoneAt) {
       if (disposed || resultTasks.has(conversationId))
-        throw new DeckError('Review is updating this conversation. Try again once it finishes.');
+        throw new DeckError('Inbox Zero is updating this conversation. Try again once it finishes.');
       if (item.status === 'applying' && item.threadId && !idle(await ports.state(item.threadId)))
         throw new DeckError('The email’s BB conversation is still active or waiting for a response.');
       edit(sessionId, conversationId, current => {
-        if (markDoneKey(current) !== resultKey) throw new DeckError('This result changed. Refresh Review.');
+        if (markDoneKey(current) !== resultKey) throw new DeckError('This result changed. Read the Mailbox again.');
         current.status = 'done';
         current.markDoneReceipt = resultKey;
         delete current.attention;
@@ -1389,7 +1389,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const { sessionId, resultKey } = input;
     const session = live(sessionId);
     const archived = () => ({ outcome: 'archived' as const, view: view() });
-    if (disposed) throw new DeckError('Review is changing. Open Done again.');
+    if (disposed) throw new DeckError('Inbox Zero is reloading. Open Done again.');
     if ('emailId' in input) {
       const archive = cleanupResults(session.cleanup).find(row => row.emailId === input.emailId);
       if (!archive || cleanupResultKey(session.id, archive.emailId) !== resultKey)
@@ -1472,7 +1472,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           item.startingIds = [...new Set([...(item.startingIds ?? []), ...item.emailIds])];
           if (lead.status === 'ready') {
             const ownerPlan = lead.ownerPlan;
-            reprepare(lead, 'New email arrived. Review is updating the plan.');
+            reprepare(lead, 'New email arrived. Inbox Zero is updating the plan.');
             lead.ownerPlan = ownerPlan;
             lead.requeues = (lead.requeues ?? 0) + 1;
             lead.newMail = {};
@@ -1771,7 +1771,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       stage = 'membership';
       const emailIds = await members(session, item);
       if (request && !emailIds.length && !item.related?.length)
-        return fail('mailbox_membership_missing', 'Review could not find any of the original messages in this mailbox.',
+        return fail('mailbox_membership_missing', 'Inbox Zero could not find any of the original messages in this mailbox.',
           'Check the original conversation in Fastmail and confirm which mailbox contains it.');
       if (emailIds.length !== item.emailIds.length) {
         item = save(live => { applyMembership(live, emailIds); return live; });
@@ -1811,17 +1811,17 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           stage = 'thread_state';
           const host = await ports.state(existing);
           if (host.busy || host.pending.length)
-            return fail('thread_busy', 'The BB review conversation still has active or queued work.',
-              'Wait for that conversation to finish, then recheck preparation.');
+            return fail('thread_busy', 'The BB Thread still has active or queued work.',
+              'Wait for that Thread to finish, then recheck preparation.');
         }
         stage = 'thread_reopen';
         if (!await ports.reopen(existing)) throw new ReviewCheckError(stage, 'unconfirmed');
       } else {
         if (item.spawnUnconfirmed)
-          return fail('thread_unverified', 'BB could not confirm whether it created the earlier review conversation.', findThreadStep);
+          return fail('thread_unverified', 'BB could not confirm whether it created the earlier BB Thread.', findThreadStep);
         stage = 'thread_parent';
         parent = await ensureParent(session);
-        if (!parent) return fail('parent_unavailable', 'BB could not open the Inbox Zero review’s parent conversation.');
+        if (!parent) return fail('parent_unavailable', 'BB could not open the Mailbox’s parent BB Thread.');
       }
       const assigned = save((live, current) => {
         Object.assign(live, context, { subject, preparationId: randomUUID() });
@@ -1860,9 +1860,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         diagnose(session, item, stage, check?.reason ?? 'unconfirmed', 'uncertain');
       } else if (stage === 'membership' || stage === 'source') {
         const unstable = check?.reason === 'read_unstable';
-        const detail = unstable ? 'The conversation kept changing while Review was preparing the card.'
-          : check?.stage === 'archive_preview' ? 'Review could not check how to archive the selected Fastmail messages.'
-          : check?.stage === 'conversation_evidence' ? 'Review could not verify which Fastmail messages belong to this conversation.'
+        const detail = unstable ? 'The conversation kept changing while Inbox Zero was preparing the Plan.'
+          : check?.stage === 'archive_preview' ? 'Inbox Zero could not check how to archive the selected Fastmail messages.'
+          : check?.stage === 'conversation_evidence' ? 'Inbox Zero could not verify which Fastmail messages belong to this conversation.'
           : 'Could not verify the original Fastmail messages.';
         failPreparation(session, item, check?.stage ?? stage, check?.reason ?? 'unavailable',
           detail,
@@ -1871,7 +1871,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       } else {
         const mail = stage === 'conversation_membership' || stage === 'card_context';
         failPreparation(session, item, stage, check?.reason ?? 'unavailable',
-          mail ? 'Review could not verify the conversation context in Fastmail.' : 'Review could not verify the BB preparation conversation.',
+          mail ? 'Inbox Zero could not verify the conversation context in Fastmail.' : 'Inbox Zero could not verify the BB Thread preparing this Plan.',
           mail ? 'Check the conversation in Fastmail, then recheck preparation.' :
             'Check the bound BB conversation and its status, then recheck preparation.');
       }
@@ -1887,7 +1887,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       if (!threadId) return block('Thread creation could not be verified.', 'thread_unverified',
         request ? findThreadStep : undefined);
       if (request && !await ports.matches(threadId, session.id, item.conversationId))
-        return block('The BB review conversation binding could not be verified.', 'thread_mismatch', findThreadStep);
+        return block('The Plan’s link to its BB Thread could not be verified.', 'thread_mismatch', findThreadStep);
       if (!item.threadId) edit(session.id, item.conversationId, live => {
         if (live.status === 'preparing' && pendingRecheck(live)?.key === request?.key) {
           live.threadId = threadId;
@@ -1896,13 +1896,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       });
       const host = await reviewCheck('thread_state', () => ports.state(threadId));
       if (request) {
-        if (host.archived) return block('The BB review conversation was archived before it saved a plan.', 'thread_archived',
-          'Open the original review conversation, then recheck preparation.');
+        if (host.archived) return block('The BB Thread was archived before it saved a plan.', 'thread_archived',
+          'Open the original BB Thread, then recheck preparation.');
         if (!host.busy && !host.pending.length)
           return block('Preparation ended without marking the plan ready.', host.failed ? 'thread_failed' : 'card_missing',
             'Open the BB conversation to inspect the preparation, then recheck after addressing the issue.');
         if (request.status === 'working' && Date.now() - request.dispatchedAt >= refreshTimeout)
-          return block('The BB review conversation has not saved a plan within five minutes.', 'timeout',
+          return block('The BB Thread has not saved a plan within five minutes.', 'timeout',
             'Check the BB conversation for active or queued work before rechecking.');
         return;
       }
@@ -1924,7 +1924,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     } catch (error) {
       if (!request) throw error;
       if (!disposed && !(error instanceof DeckError))
-        block('Review could not read the BB preparation status.', error instanceof ReviewCheckError ? error.reason : 'unavailable',
+        block('Inbox Zero could not read the BB preparation status.', error instanceof ReviewCheckError ? error.reason : 'unavailable',
           'Check that the BB conversation is accessible, then recheck preparation.');
     }
   }
@@ -2333,8 +2333,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           attention = current.ownerAction;
           if (!attention && (current.checklistIssue || !complete(current.approved, current.todos) || host.failed || current.approved.dispatch !== 'sent'))
             attention = {
-              reason: current.checklistIssue ? 'Review cannot read the approved plan’s progress.' :
-                current.approved.dispatch !== 'sent' ? 'Review could not confirm delivery of the approval.' :
+              reason: current.checklistIssue ? 'Inbox Zero cannot read the approved plan’s progress.' :
+                current.approved.dispatch !== 'sent' ? 'Inbox Zero could not confirm delivery of the approval.' :
                 host.failed ? 'The BB conversation stopped with an error.' : 'The conversation is idle with unfinished steps.',
               nextStep: 'Open the conversation and check what remains before continuing.',
             };

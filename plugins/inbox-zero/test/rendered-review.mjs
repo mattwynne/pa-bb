@@ -586,7 +586,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
     }
 
     const deck = page.locator('.deck');
-    const panel = deck.getByRole('region', { name: 'Review board' });
+    const panel = deck.getByRole('region', { name: 'Mailbox', exact: true });
     const modal = deck.locator('.topic-focus');
     const lane = stage => panel.locator('.deck-lane').filter({ has: page.getByRole('heading', { name: new RegExp('^' + stage) }) });
     const openCard = async name => {
@@ -991,8 +991,8 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         const lookup = chat.waitForResponse('**/rpc/deckThreadReview');
         await threadEntry(baseline.id).press('Enter');
         assert.equal((await (await lookup).json()).result, null);
-        assert.equal(await chat.getByRole('button', { name: 'Back to review' }).count(), 0);
-        const back = chat.getByRole('button', { name: 'Back to review' });
+        assert.equal(await chat.getByRole('button', { name: 'Back to Inbox Zero' }).count(), 0);
+        const back = chat.getByRole('button', { name: 'Back to Inbox Zero' });
         await threadEntry(row.threadId).press('Enter');
         await back.waitFor();
         const headerRow = chat.locator('.deck-thread-return');
@@ -1048,7 +1048,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
           if (stage === 'applying') {
             const applying = chat.locator('[data-stage=applying] [data-review-row=Tvenue]');
             await applying.and(chat.locator(':focus')).getByText(subject, { exact: true }).waitFor();
-          } else await chat.getByRole('alert').filter({ hasText: 'This plan is no longer available. Choose another topic.' }).waitFor();
+          } else await chat.getByRole('alert').filter({ hasText: 'This plan is no longer available. Choose another Plan.' }).waitFor();
           await chat.waitForURL(url => url.pathname.endsWith('/' + session.id));
           const boardView = chat.locator('.deck');
           assert.equal(await boardView.getByRole('dialog').count(), 0);

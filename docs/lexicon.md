@@ -22,8 +22,6 @@ This lexicon records PA for BB terminology. Entries identified as agreed retain 
 
 **Observed PA context.** Inbox Zero helps the owner decide how to handle mail and capture work in GTD. The provider owns messages and Mailbox membership. GTD owns Projects, Areas and Actions.
 
-Today the [Inbox Zero tools](../plugins/inbox-zero/deck-registration.ts) call a group of mail on the board a Topic.
-
 **Agreed language.** You review a Topic. You approve a Plan. A Conversation can concern several Topics, and a Topic can span many Conversations. The same Topic can lead to several Plans over time. Each later Plan needs its own Approval.
 
 - A **Mailbox** is a provider-managed collection of email that an Inbox Zero Pipeline can act on.

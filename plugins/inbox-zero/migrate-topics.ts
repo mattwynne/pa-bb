@@ -24,9 +24,9 @@ export class CutoverRefused extends Error {
   readonly reason: Refusal;
   constructor(reason: Refusal) {
     super(reason === 'active_approval' ?
-      'Inbox Zero migration paused because a previous Review has an active Approval to settle.' :
+      'Inbox Zero migration paused because an earlier Plan has an active Approval to settle.' :
       reason === 'unresolved_effect' ? 'Inbox Zero migration paused because an earlier effect needs reconciliation.' :
-      'Inbox Zero could not verify the saved Review format for migration.');
+      'Inbox Zero could not verify the saved Mailbox format for migration.');
     this.reason = reason;
   }
 }
