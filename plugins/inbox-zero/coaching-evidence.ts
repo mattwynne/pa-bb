@@ -43,6 +43,70 @@ export type CoachingEvidence = {
   seq?: number; plan?: string; text?: string; checks?: string[]; outcome?: string;
 };
 
+/** Private context from a verified finish of one explicitly checked Approval. */
+export type PlanExample = {
+  at: number; thread: string; id: string; planId: string;
+  brief: string; question: string; screening: {
+    handling: string; routing: string; responsible: string; remaining: string;
+  };
+  steps: string[]; stepCount: number; archiveOnly: boolean;
+  completedEarlier?: string[];
+  coveredConversations: number; coveredEmails: number; archivedEmails: number; heldEmails: number;
+};
+
+type ExampleMail = { subject: string; sender?: string };
+const stopWords = new Set('about and are can did for from had has have how into just mail message our should that the their them then these they this was were what when which who will with would you your'.split(' '));
+const normalized = (text: string) => text.normalize('NFKC').trim().toLowerCase();
+function terms(text: string) {
+  return [...new Set((normalized(text).match(/\p{L}{3,}/gu) ?? []).filter(word => !stopWords.has(word)))].slice(0, 60);
+}
+export function exampleMatch(messages: ExampleMail[], context = '') {
+  const subjects = [...new Set(messages.map(({ subject }) => normalized(subject)).filter(Boolean))].slice(0, 25);
+  return {
+    subjects,
+    senders: [...new Set(messages.flatMap(({ sender }) => sender ? [normalized(sender)] : []))].slice(0, 25),
+    subjectTerms: terms(subjects.join(' ')),
+    contextTerms: terms(context),
+  };
+}
+export type StoredPlanExample = PlanExample & { match: ReturnType<typeof exampleMatch> };
+export type ReadPlanExamples = (session: string, scope: string, current?: { thread: string; originals: ExampleMail[] }) => PlanExample[];
+
+export function storedPlanExamples(db: ReturnType<BbPluginApi['storage']['database']>): ReadPlanExamples {
+  const recent = db.prepare(`
+    SELECT json_extract(receipt.value, '$.example') AS body
+    FROM iz_pipelines AS pipeline, json_each(pipeline.body, '$.session.receipts') AS receipt
+    WHERE pipeline.id=? AND json_extract(receipt.value, '$.approval.learning.scope')=?
+      AND json_type(receipt.value, '$.example')='object'
+    ORDER BY json_extract(receipt.value, '$.example.at') DESC, receipt.key DESC LIMIT 5
+  `);
+  const comparable = db.prepare(`
+    WITH candidates AS (
+      SELECT json_extract(receipt.value, '$.example') AS body
+      FROM iz_pipelines AS pipeline, json_each(pipeline.body, '$.session.receipts') AS receipt
+      WHERE pipeline.id=? AND json_extract(receipt.value, '$.approval.learning.scope')=?
+        AND json_extract(receipt.value, '$.example.thread')<>?
+    ), current(hint) AS (VALUES (?)), ranked AS (
+      SELECT candidates.body,
+        8 * EXISTS (SELECT 1 FROM json_each(body, '$.match.subjects') AS saved JOIN json_each(hint, '$.subjects') AS incoming USING(value)) +
+        4 * EXISTS (SELECT 1 FROM json_each(body, '$.match.senders') AS saved JOIN json_each(hint, '$.senders') AS incoming USING(value)) +
+        2 * (SELECT COUNT(*) FROM json_each(body, '$.match.subjectTerms') AS saved JOIN json_each(hint, '$.subjectTerms') AS incoming USING(value)) +
+        (SELECT COUNT(*) >= 2 FROM json_each(body, '$.match.contextTerms') AS saved JOIN json_each(hint, '$.subjectTerms') AS incoming USING(value)) AS score
+      FROM candidates CROSS JOIN current
+    )
+    SELECT body FROM ranked WHERE score>0
+    ORDER BY score DESC, json_extract(body, '$.at') DESC, json_extract(body, '$.id') DESC LIMIT 5
+  `);
+  return (session, scope, current) => {
+    const match = current && exampleMatch(current.originals);
+    const rows = match && current ? comparable.all(session, scope, current.thread, JSON.stringify(match)) : recent.all(session, scope);
+    return (rows as { body: string }[]).map(({ body }) => {
+      const { match: _match, ...example } = JSON.parse(body) as StoredPlanExample;
+      return example;
+    });
+  };
+}
+
 function excerpt(value: string) {
   return value.replace(/\s+/gu, ' ').slice(0, 300);
 }

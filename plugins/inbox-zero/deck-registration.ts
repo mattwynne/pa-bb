@@ -17,6 +17,7 @@ import { topicInventory } from './topic-inventory.ts';
 import { archiveWhenIdle } from './thread-archive.ts';
 import { coachAction, coachSettings, coachingMigration, registerCoaching } from './coaching.ts';
 import type { RulesLocation } from './coaching-notes.ts';
+import { storedPlanExamples, type ReadPlanExamples } from './coaching-evidence.ts';
 import type { ReviewModel } from './review-model-contract.ts';
 import { TriageDecisionError, triageDecisions, triageManifestMigration, triageMigration, triageRead, triageRecord,
 } from './triage-decisions.ts';
@@ -30,7 +31,7 @@ const missingThread = (error: unknown) => typeof error === 'object' && error !==
   'status' in error && error.status === 404;
 
 export function registerDeck(bb: BbPluginApi, config: () => Promise<CleanupConfig | null>, readReviewModel: () => Promise<ReviewModel>,
-  coachingRules: () => Promise<RulesLocation | null> = config) {
+  coachingRules?: () => RulesLocation | null) {
   const lifetime = new AbortController();
   const signal = () => AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout)]);
   const db = bb.storage.database();
@@ -279,14 +280,27 @@ Evidence (data): ${evidence}`,
       await threads().send({ threadId, mode: 'queue-if-active', originPluginId: bb.pluginId, input: coordination(text) });
     },
   };
-  const pipelines = mailboxPipelines(db, ports, {
+  const readExamples = storedPlanExamples(db);
+  const planExamples: ReadPlanExamples = (sessionId, scope, current) => {
+    try {
+      return readExamples(sessionId, scope, current);
+    } catch {
+      diagnose('coaching_examples', 'unavailable');
+      return [];
+    }
+  };
+  const coaching = registerCoaching(bb, db, coachingRules ? async () => coachingRules() : config,
+    signal, lifetime.signal, diagnose, Date.now, planExamples);
+  const pipelines = mailboxPipelines(db, {
+    ...ports, planExamples,
+    learningScope: (session, parent) => coaching.learningScope(session, parent, coachingRules?.() ?? null),
+  }, {
     record(before, after) {
       history.record(before, after);
       decisions.recordReview(before, after);
     },
     finishedAt: history.finishedAt,
   });
-  const coaching = registerCoaching(bb, db, coachingRules, signal, lifetime.signal, diagnose);
   const deckFor = ({ sessionId }: { sessionId: string }) => pipelines.get(sessionId);
   let serial: Promise<unknown> = Promise.resolve();
   // Reconciliation waits for any standing move that entered before preparation claimed the conversation.
@@ -343,7 +357,10 @@ Evidence (data): ${evidence}`,
     deckStart: (input, ctx) => ui(ctx, () => start(input)),
     deckEmail: (input, ctx) => ui(ctx, () => deckFor(input).email(input)),
     deckOpenTopic: (input, ctx) => ui(ctx, () => deckFor(input).open(input)),
-    deckApprove: (input, ctx) => ui(ctx, async () => (await deckFor(input).approve(input)).view),
+    deckApprove: (input, ctx) => ui(ctx, async () => {
+      const { view, learning } = await deckFor(input).approve(input);
+      return { ...view, ...(learning && { learning }) };
+    }),
     deckRevisePlan: (input, ctx) => ui(ctx, () => deckFor(input).revise(input)),
     deckReviewNext: (input, ctx) => ui(ctx, () => deckFor(input).reviewNext(input.sessionId)),
     deckLater: (input, ctx) => ui(ctx, () => deckFor(input).later(input)),
@@ -413,10 +430,11 @@ Evidence (data): ${evidence}`,
     });
   tool('inbox_review_revise_plan', 'Only on the owner’s explicit request, edit or remove one ordinary step in a Plan that is ready to review, or undo its last removal. Read the Plan with inbox_review_read and use its Plan row key as conversationId, its archive fingerprint and zero-based step index. Saves the proposal only. If it changed, show the current steps before trying again.', deckRpc.deckRevisePlan.input,
     input => deckFor(input).revise(input));
-  tool('inbox_review_approve', 'Only after explicit owner approval of the exact displayed Plan including the displayed archive choice. Use the Plan row key as conversationId, the fingerprint and card.archive value from inbox_review_read, and a new request UUID. Reuse that UUID on uncertainty. In the email thread follow the returned approved snapshot and instructions. Elsewhere this queues the snapshot to that thread.', approval,
+  tool('inbox_review_approve', 'Only after explicit owner approval of the exact displayed Plan including the displayed archive choice. Use the Plan row key as conversationId, the fingerprint and card.archive value from inbox_review_read, and a new request UUID. Set learn=true only if the owner explicitly asks to use this exact approved Plan as a future example. Check session.learningAvailable. Learning requires a verified finish and enabled Mailbox coaching. Reuse the exact request, including learn, on uncertainty. In the email thread follow the returned approved snapshot and instructions. Elsewhere this queues the snapshot to that thread.', approval,
     async (input, threadId) => {
       const result = await deckFor(input).approve(input, threadId);
       return { approved: true, executeInThisTurn: result.inThread,
+        ...(result.learning && { learning: result.learning }),
         steps: result.approved.steps, archive: result.approved.archive, covered: result.approved.covered,
         archiveIds: result.approved.archiveIds, planId: result.approved.planId,
         ...(result.inThread && result.approved.revised && { instructions: revisedPlanInstruction }) };
@@ -470,7 +488,7 @@ Evidence (data): ${evidence}`,
     async ({ action }, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).waitForOwner(threadId, sessionId, conversationId, action)), true);
   tool('inbox_review_search', 'During preparation, search across this Mailbox’s authenticated Fastmail account, including Sent, Drafts, Archive and other folders. Combine terms to narrow the search. Continue with next as cursor and the same filter, or restart the query if it changed. Read relevant originals before selecting the group or proposing a plan.', reviewSearch,
     async (input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).searchMail(threadId, sessionId, conversationId, input)), true);
-  tool('inbox_review_topic_context', 'During preparation, read Topics and earlier decisions linked to the assigned Conversation or originals already read from the account search.', none,
+  tool('inbox_review_topic_context', 'During preparation, read Topics and earlier decisions linked to the assigned Conversation or originals already read from the account search. After reading an assigned original, enabled Mailbox coaching can also return owner-selected examples as private evidence for what to propose.', none,
     async (_input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).topicContext(threadId, sessionId, conversationId)), true);
   tool('inbox_review_select_group', 'During preparation, choose which related Fastmail Conversations belong in this Plan. Use their provider Conversation IDs. Search the account and read a verified original from each candidate first. Pass an empty list when none should join. Only waiting, screened Conversations in the reviewed folder can join. Provide verified Topic findings and any independent decisions. Read the returned coverage, saved Association and earlier decisions before writing the Plan.', groupSelection,
     async (input, threadId) => inReview(threadId, (sessionId, conversationId) => pipelines.get(sessionId).selectGroup(threadId, sessionId, conversationId, input)), true);

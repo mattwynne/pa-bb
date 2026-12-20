@@ -21,7 +21,7 @@ export const venueRow = row;
 const mail = { message: { id: emailId, subject, receivedAt: '2026-03-01T17:00:00Z',
   url: 'https://app.fastmail.com/mail/Archive/Tvenue.Mvenue?u=12345678' } };
 
-export function planFixture({ history, initial, title = subject, rows = [{ ...row, subject: title }] } = {}) {
+export function planFixture({ history, initial, title = subject, rows = [{ ...row, subject: title }], learningScope, otherPlans } = {}) {
   let state = initial ?? { revision: 0, session: null };
   const logs = [];
   const sends = [];
@@ -80,6 +80,7 @@ export function planFixture({ history, initial, title = subject, rows = [{ ...ro
       return keyedProgress.parse(control.summaryIssue ?? Object.fromEntries(keys.map(key => [key, planProgress(control.todos)])));
     }),
     diagnose: reviewDiagnostics(value => logs.push(value)),
+    learningScope,
     review: {
       search: async () => ({ status: 'page', rows: [], next: null }),
       readRelated: async (_account, { emailId: id }) => ({ ...mail.message, id, text: 'Could you confirm 14 March?' }),
@@ -99,7 +100,7 @@ export function planFixture({ history, initial, title = subject, rows = [{ ...ro
       },
     },
   };
-  let deck = decisionDeck(store, ports);
+  let deck = decisionDeck(store, ports, { otherPlans });
   const view = () => {
     const value = deck.view();
     assert.deepEqual(value, JSON.parse(JSON.stringify(value)), 'BB RPC returns JSON');
@@ -141,6 +142,6 @@ export function planFixture({ history, initial, title = subject, rows = [{ ...ro
   return {
     get deck() { return deck; }, prepare, ready, email, view, tick, until, steps, decision, threadId, conversationId,
     host, control, logs, reads, sends, writes, store, threadArchives, reopens,
-    async restart() { await deck.dispose(); deck = decisionDeck(store, ports); },
+    async restart() { await deck.dispose(); deck = decisionDeck(store, ports, { otherPlans }); },
   };
 }

@@ -17,7 +17,7 @@ const proposal = (key = 'check-contacts-first') => ({
   change: { kind: 'lookup', source: 'Contacts', before: 'asking the owner' },
 });
 
-function fixture(t) {
+function fixture(t, { examples = [] } = {}) {
   const db = new DatabaseSync(':memory:');
   db.exec(historyMigration + coachingMigration);
   const parents = [thread('thr_parent'), thread('thr_later')];
@@ -112,7 +112,8 @@ function fixture(t) {
         },
       },
     }, db, async () => ({ vaultId: 'synthetic', rulesFolder: 'Reference/Inbox Zero/Rules' }),
-    () => lifecycle.signal, lifecycle.signal, (...args) => warnings.push(args), () => now);
+    () => lifecycle.signal, lifecycle.signal, (...args) => warnings.push(args), () => now,
+    session => session === sessions[0] ? examples : []);
   };
   async function stop() { lifecycle.abort(); await coach.dispose(); }
   start();
@@ -120,6 +121,7 @@ function fixture(t) {
   return {
     clock: (by = 120_000) => { now += by; },
     activate: (i = 0) => coach.settings({ action: 'enable' }, sessions[i]),
+    pause: (i = 0) => coach.settings({ action: 'pause' }, sessions[i]),
     wake: (i = 0) => coach.settings({ action: 'review' }, sessions[i]),
     tool: (input, i = 0) => coach.coach(input, parents[i].id),
     restart: async () => { await stop(); start(); },
@@ -153,6 +155,27 @@ function fixture(t) {
     notes, wakes, spawn, warnings,
   };
 }
+
+test('private examples are evidence in the enabled parent and cannot seed or be copied into a Toolsmith brief', async t => {
+  const example = { id: randomUUID(), brief: 'Paper Kite sent the owner a private sign-in receipt.',
+    question: 'How should we handle the receipt?', screening: { handling: 'Archive only.' }, steps: [] };
+  const f = fixture(t, { examples: [example] });
+  await f.activate();
+  await f.activate(1);
+  assert.deepEqual((await f.tool({ action: 'read' })).examples, [example]);
+  assert.deepEqual((await f.tool({ action: 'read' }, 1)).examples, []);
+  await assert.rejects(f.tool({ action: 'propose', proposal: { ...proposal(), sources: [example.id] } }), /Cite current owner guidance/);
+  const seq = f.chat('thr_topic', [prompt('Check Contacts for verified details before drafting a reply.')]);
+  f.clock();
+  await assert.rejects(f.tool({ action: 'propose', proposal: {
+    ...proposal(), sources: ['chat-thr_topic-' + seq],
+    change: { kind: 'custom', syntheticBrief: 'Use the Paper Kite receipt as a test case.' },
+  } }), /could contain private evidence/);
+  assert.equal(f.notes.size, 0);
+  assert.deepEqual(f.spawn, []);
+  await f.pause();
+  await assert.rejects(f.tool({ action: 'read' }), /Enable coaching/);
+});
 
 test('an existing parent learns from visible owner guidance with mentions and ignores other sources', async t => {
   const f = fixture(t);

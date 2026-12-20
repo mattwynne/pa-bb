@@ -6,7 +6,7 @@ import { defaultReviewModel } from './review-model-contract.ts';
 import { coachingNotes, fingerprint, noteProse, type NoteLocation, type RulesLocation } from './coaching-notes.ts';
 import {
   observedChecks, ownerRequest, plainMessage, potentialGuidance, quietTime,
-  recentWindow, reviewEvidence, threadId, type CoachingEvidence, type HistoryRow,
+  recentWindow, reviewEvidence, threadId, type CoachingEvidence, type HistoryRow, type ReadPlanExamples,
 } from './coaching-evidence.ts';
 
 type Database = ReturnType<BbPluginApi['storage']['database']>;
@@ -95,11 +95,10 @@ function safeSynthetic(text: string) {
     !/(?:https?:|file:|obsidian:|@|\b(?:thr_|proj_|env_|M[A-Za-z0-9]{16,})|\b(?:\d[ -]?){9,}|(?:^|\s)\/(?:home|Users|tmp|var)\/|\[\[|^`{3}|\b(?:token|password|secret)\s*[:=])/imu.test(text);
 }
 
-function copiedEvidence(brief: string, items: CoachingEvidence[]) {
+function copiedEvidence(brief: string, texts: string[]) {
   const words = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
   const synthetic = ' ' + words(brief).join(' ') + ' ';
-  return items.some(item => {
-    const source = item.text ?? '';
+  return texts.some(source => {
     const named = source.match(/\b(?:[A-Z][a-z]+ [A-Z][a-z]+|[A-Z][A-Z0-9_]{7,}|\d{4}-\d{2}-\d{2})\b/gu) ?? [];
     if (named.some(name => !['Inbox Zero', 'Sent Mail'].includes(name) && brief.includes(name))) return true;
     const terms = words(source);
@@ -134,7 +133,7 @@ function consent(row: Improvement, message: string, origin: Signal['origin']) {
 
 export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Promise<RulesLocation | null>,
   signal: () => AbortSignal, lifetime: AbortSignal, diagnose: (stage: string, reason: string) => void,
-  now = Date.now) {
+  now = Date.now, examples: ReadPlanExamples = () => []) {
   const notes = coachingNotes(bb, lifetime);
   const threads = () => bb.sdk.threads;
   const enrolled = db.prepare('SELECT * FROM iz_coach_lanes WHERE parent=? AND enabled=1');
@@ -142,6 +141,12 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
   const stored = db.prepare('SELECT * FROM iz_coach_lanes WHERE session=?');
   const parentOf = (session: string) => (linkedParent.get(session) as { parent?: string } | undefined)?.parent;
   const laneOf = (parent: string) => enrolled.get(parent) as Lane | undefined;
+  const scopeOf = (lane: Lane) => fingerprint(JSON.stringify([lane.parent, lane.vaultId, lane.rulesFolder]));
+  function learningScope(session: string, parent: string | undefined, location: RulesLocation | null) {
+    const lane = parent ? laneOf(parent) : undefined;
+    if (lane?.session === session && location?.vaultId === lane.vaultId && location.rulesFolder === lane.rulesFolder)
+      return scopeOf(lane);
+  }
   const select = db.prepare('SELECT body FROM iz_coach_improvements WHERE id=?');
   const pendingJobs = db.prepare(`SELECT body FROM iz_coach_improvements WHERE parent=? AND vaultId=? AND rulesFolder=? AND
     (json_extract(body,'$.journal') IS NOT NULL OR
@@ -483,7 +488,10 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
   }
 
   async function wake(lane: Lane, requested = false) {
-    if (!requested && now() - lane.woke < cadence) return 'quiet';
+    const observedAt = now();
+    const taught = examples(lane.session, scopeOf(lane));
+    const freshExample = taught.some(item => item.at >= lane.woke);
+    if (!requested && !freshExample && now() - lane.woke < cadence) return 'quiet';
     if (!await sameRules(lane)) return 'configuration_changed';
     const parent = await verifiedParent(lane.session, lane.parent);
     if (!isIdle(parent)) return 'parent_busy';
@@ -499,15 +507,16 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
     const newCase = now() - lane.woke >= comparisonCadence && saved.some(row => row.shipped && !row.journal &&
       items.some(item => item.kind === 'case' && item.at > row.shipped! && !row.evaluated?.includes(item.key)));
     const check = [...interventions, ...(newCase ? items.filter(item => item.kind === 'case') : [])];
-    const watermark = fingerprint(check.map(item => item.key).sort().join(','));
-    if (!requested && ((!freshIntervention && !newCase) || !check.length || lane.watermark === watermark ||
-      saved.some(row => row.parent === lane.parent && activeProposal(row) && row.presentation &&
+    const keys = [...check.map(item => item.key), ...taught.map(item => item.id)];
+    const watermark = fingerprint(keys.sort().join(','));
+    if (!requested && ((!freshIntervention && !newCase && !freshExample) || !keys.length || lane.watermark === watermark ||
+      !freshExample && saved.some(row => row.parent === lane.parent && activeProposal(row) && row.presentation &&
         row.presentation.at + questionLifetime > now()))) return 'quiet';
     // Even if the dispatch fails after acceptance, do not wake this batch again.
-    db.prepare('UPDATE iz_coach_lanes SET woke=?, watermark=? WHERE session=?').run(now(), watermark, lane.session);
+    db.prepare('UPDATE iz_coach_lanes SET woke=?, watermark=? WHERE session=?').run(observedAt, watermark, lane.session);
     try {
       await threads().send({ threadId: lane.parent, mode: 'queue-if-active',
-        input: textInput('Mailbox coaching check. Load inbox-zero-coaching and call inbox_zero_coach with action read. Use the bounded evidence from that tool. If there is no meaningful update, finish silently.') });
+        input: textInput('Mailbox coaching check. Load inbox-zero-coaching and call inbox_zero_coach with action read. Review the evidence and any owner-selected examples. If there is no meaningful update, finish silently.') });
       return 'queued';
     } catch {
       warn('coaching_wake', 'unconfirmed');
@@ -574,7 +583,8 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
       }
       const items = await batch(lane);
       if (input.action === 'read') {
-        return { evidence: await addChecks(items), improvements: rows(lane).map(publish).slice(0, 20) };
+        return { evidence: await addChecks(items), examples: examples(lane.session, scopeOf(lane)),
+          improvements: rows(lane).map(publish).slice(0, 20) };
       }
       if (input.action === 'propose' || input.action === 'revise') {
         const candidate = input.proposal;
@@ -583,7 +593,10 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
           return problem('Cite current owner guidance or an explicit owner correction from this Mailbox.');
         const exact = selected as CoachingEvidence[];
         const brief = workBrief(candidate.change);
-        if (brief && (!safeSynthetic(brief) || (candidate.change.kind === 'custom' && copiedEvidence(brief, items))))
+        const privateExamples = candidate.change.kind === 'custom' ? examples(lane.session, scopeOf(lane)) : [];
+        const privateText = [...items.flatMap(item => item.text ?? []), ...privateExamples.flatMap(example =>
+          [example.brief, example.question, ...Object.values(example.screening), ...example.steps, ...(example.completedEarlier ?? [])])];
+        if (brief && (!safeSynthetic(brief) || (candidate.change.kind === 'custom' && copiedEvidence(brief, privateText))))
           return problem('The synthetic brief could contain private evidence. Use fictional examples and general behaviour.');
         const found = db.prepare('SELECT body FROM iz_coach_improvements WHERE vaultId=? AND rulesFolder=? AND key=?')
           .get(lane.vaultId, lane.rulesFolder, candidate.key);
@@ -664,7 +677,7 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
       return publish(row);
     });
   }
-  return { settings, coach, error: (error: unknown) => {
+  return { settings, coach, learningScope, error: (error: unknown) => {
     if (error instanceof CoachError) return error.message;
     warn('coaching_tool', 'unavailable');
     return 'Mailbox coaching could not verify the requested operation. Open the Mailbox parent and check its improvement state.';

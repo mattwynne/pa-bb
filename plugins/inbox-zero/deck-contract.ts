@@ -143,10 +143,12 @@ export function standingResultSentence({ action, ruleTitle }: z.infer<typeof aut
 }
 const view = z.object({
   revision: z.number(),
+  learning: z.enum(['requested', 'unavailable', 'saved']).optional(),
   session: z.object({
     id, mailbox, folder: z.string(),
     emailCounts: laneCounts.optional(),
     parentThreadId: z.string().optional(),
+    learningAvailable: z.boolean().optional(),
     current: mailId.nullable(),
     topicCatalog: z.array(topic).optional(),
     observations: z.array(z.object({ at: z.number(), total: z.number() })).optional(),
@@ -167,6 +169,7 @@ const view = z.object({
 export type View = z.output<typeof view>;
 export const approval = z.strictObject({
   sessionId: id, conversationId: mailId, requestId: id, fingerprint, archive: z.boolean(),
+  learn: z.boolean().optional(),
 });
 export const skip = z.strictObject({ sessionId: id, conversationId: mailId });
 const stepIndex = z.number().int().min(0).max(49);

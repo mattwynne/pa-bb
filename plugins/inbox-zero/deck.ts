@@ -9,6 +9,7 @@ import { pageSize, type conversation, type Discovery, type Membership, type page
 import { isStandingAction, type CleanupTarget, type startupCleanup } from './startup-cleanup.ts';
 import type { ConversationUpdate, MailSnapshot, MailTarget, reviewMail } from './review-mail.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
+import { exampleMatch, type ReadPlanExamples, type StoredPlanExample } from './coaching-evidence.ts';
 import type { ThreadArchiveOutcome } from './thread-archive.ts';
 
 import { newTopic, normalizedTitle, resolveTopic, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
@@ -34,6 +35,8 @@ type Approved = {
   archiveIds: string[];
   planId: string; version: string;
   covered: ReturnType<typeof coverageOf>;
+  learn?: true;
+  learning?: { scope: string; held: string[] };
   dispatch: 'queued' | 'sending' | 'sent' | 'uncertain';
 };
 type Conversation = {
@@ -91,7 +94,7 @@ type Session = {
   planVersions?: Record<string, PlanVersion>;
   reviewBatch?: string[];
   observations?: { at: number; total: number }[];
-  receipts?: Record<string, { conversationId: string; approval: Approved }>;
+  receipts?: Record<string, { conversationId: string; approval: Approved; example?: StoredPlanExample }>;
   /** Finished Plans and standing-rule results, oldest first. Entries are only appended. */
   done?: DoneEntry[];
 };
@@ -119,6 +122,8 @@ export type DeckPorts = {
   checklist(threadId: string): Promise<Todo[]>;
   progress(keys: string[]): Promise<Record<string, Progress>>;
   diagnose: Diagnose;
+  learningScope?(sessionId: string, parent?: string): string | undefined;
+  planExamples?: ReadPlanExamples;
   inventory?(hints: { titles: string[]; indexLinks: boolean }): Promise<Inventory | undefined>;
   review: ReturnType<typeof reviewMail>;
 };
@@ -497,6 +502,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       id: session.id, mailbox: session.mailbox, folder: session.folder,
       emailCounts: pipelineSummary(session).counts,
       ...(session.parentThreadId ? { parentThreadId: session.parentThreadId } : {}),
+      learningAvailable: Boolean(ports.learningScope?.(session.id, session.parentThreadId)),
       current: current ?? null,
       ...(session.topics && { topicCatalog: session.topics.topics }),
       ...(session.observations && { observations: session.observations }),
@@ -652,12 +658,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     };
     const session = live(sessionId);
     const item = lookup(session, conversationId);
+    const response = (approved: Approved, inThread: boolean, saved = false) => ({
+      view: view(), approved, inThread,
+      ...(approved.learn && { learning: saved ? 'saved' as const : approved.learning ? 'requested' as const : 'unavailable' as const }),
+    });
     const readReceipt = (session: Session) => {
       const receipt = session.receipts?.[requestId];
       if (!receipt) return;
       if (receipt.conversationId !== conversationId || receipt.approval.fingerprint !== input.fingerprint ||
-          receipt.approval.archive !== archive) throw changed();
-      return { view: view(), approved: receipt.approval, inThread: false };
+          receipt.approval.archive !== archive || Boolean(receipt.approval.learn) !== Boolean(input.learn)) throw changed();
+      return response(receipt.approval, false, Boolean(receipt.example));
     };
     const receipt = readReceipt(session);
     if (receipt) return receipt;
@@ -691,6 +701,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     edit(sessionId, conversationId, (live, review) => {
       if (!eligible(review, live) || live.revision !== item.revision ||
           proposalFingerprint(review, live, observed.todos!) !== input.fingerprint || review.receipts?.[requestId]) throw changed();
+      if (input.learn) {
+        approved.learn = true;
+        const scope = ports.learningScope?.(review.id, review.parentThreadId);
+        if (scope) {
+          const archivedOrApproved = new Set([...(live.archivedIds ?? []), ...archiveIds]);
+          const held = [...new Set(approved.covered.flatMap(member => member.emailIds))]
+            .filter(id => !archivedOrApproved.has(id));
+          approved.learning = { scope, held };
+        }
+      }
       savePlan(live, approved.revised ? approved.steps.map(content => ({ content, status: 'pending' })) : observed.todos);
       (review.receipts ??= {})[requestId] = { conversationId, approval: { ...approved } };
       (review.planVersions ??= {})[approved.fingerprint] ??= {
@@ -704,7 +724,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       delete live.notice;
     });
     wake();
-    return { view: view(), approved, inThread };
+    return response(approved, inThread);
   }
 
   /** Why a card's revision can no longer be read or approved, or undefined while it is still current. */
@@ -1009,7 +1029,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       id === providerId(item) || member.evidence.some(message => run.read.has(message.id)) ? member.topicIds : []));
     const topics = graph?.topics.filter(topic => matches.has(topic.id)) ?? [];
     const decisions = [...(session.retiredPlans ?? []), ...session.conversations.flatMap(row => earlier(row) ?? [])];
-    return { topics, earlier: decisions.filter(row => matches.has(row.topicId)).slice(-10) };
+    const scope = ports.learningScope?.(session.id, session.parentThreadId);
+    const assigned = item.refresh?.status === 'sent' ? { ...item, ...item.refresh.preparation, emailIds: item.refresh.emailIds } : item;
+    const originals = coverageOf(assigned).flatMap(member => member.emailIds.flatMap(id => run.evidence.get(id) ?? []));
+    const examples = scope && originals.length ? ports.planExamples?.(session.id, scope, { thread: threadId, originals }) : undefined;
+    return { topics, earlier: decisions.filter(row => matches.has(row.topicId)).slice(-10),
+      ...(examples?.length && { examples }) };
   }
 
   function saveTopics(session: Session, lead: Conversation, claims: Claim[],
@@ -2377,11 +2402,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       ports.diagnose('plan_requeue', outcome.status === 'blocked' ? 'limit' : found.additions.size ? 'new_mail' : 'changed');
       return;
     }
+    let exactSteps = Boolean(item.archiveOnly && !approved.steps.length);
     if (!item.archiveOnly) {
       const latest = await readPlan(item.threadId!);
       const host = await ports.state(item.threadId!);
       observeChecklist(session.id, item, latest);
       if (!idle(host) || host.failed || !complete(approved, latest.todos)) return;
+      if (approved.learning) exactSteps = isDeepStrictEqual(approved.steps, planSteps(latest.todos!));
     }
     for (const source of found.sources.filter(row => approved.archiveIds.includes(row.emailId))) {
       signal.throwIfAborted();
@@ -2427,6 +2454,33 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       finished(row, count ? 'confirmed' : held ? 'not_run' : 'already_moved', count ?
         (count === 1 ? 'Archived the email.' : `Archived ${count} emails.`) + (held ? ' Shared email was held for the other Plan.' : '') :
         held ? 'Plan completed. Shared email was held for the other Plan.' : `Already moved out of ${folderName(current)} before Inbox Zero archived it.`);
+      if (!approved.learning || !exactSteps || found.departed) return;
+      const receipt = current.receipts?.[approved.requestId];
+      const confirmedHeld = [...present].filter(id => !row.archivedIds?.includes(id));
+      if (receipt && !receipt.example && row.threadId && row.brief && row.claim &&
+          approved.archiveIds.every(id => row.archivedIds?.includes(id)) &&
+          isDeepStrictEqual(confirmedHeld.sort(), [...approved.learning.held].sort()) &&
+          approved.learning.scope === ports.learningScope?.(current.id, current.parentThreadId)) {
+        // Store evidence with the approval in the same save as its verified finish, before Done archives the thread.
+        receipt.example = {
+          id: approved.requestId, planId: approved.planId, thread: row.threadId, at: Date.now(),
+          brief: row.brief.brief.slice(0, 1600), question: row.claim.question, screening: row.claim.screening,
+          steps: approved.steps.slice(0, 8), stepCount: approved.steps.length,
+          archiveOnly: !row.completedWork?.length && !approved.steps.length && approved.archive,
+          ...(row.completedWork?.length && { completedEarlier: row.completedWork.slice(0, 8) }),
+          coveredConversations: approved.covered.length,
+          coveredEmails: new Set(approved.covered.flatMap(member => member.emailIds)).size,
+          archivedEmails: approved.archiveIds.length, heldEmails: confirmedHeld.length,
+          match: exampleMatch(membersOf(row).flatMap(member => {
+            const mail = member.source?.mail;
+            return (member.source?.messages ?? (mail ? [mail.message] : [])).map(message => ({
+              subject: message.subject,
+              sender: row.originalsRead?.find(original => original.id === message.id)?.sender ?? message.sender ??
+                (mail?.message.id === message.id ? mail.sender : undefined),
+            }));
+          }), row.claim.question + ' ' + row.brief.brief),
+        };
+      }
     });
   }
 

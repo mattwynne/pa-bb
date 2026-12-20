@@ -87,7 +87,7 @@ function StepEditor({ draft, busy, stale = false, invalid, change, finish }: {
   </div>;
 }
 
-export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, error, close, approve, revise, refresh, open, context, progress, later, mailFlow, emails, remember, related, folder, trend, holding, retry, next, topicUrl }: {
+export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, error, close, approve, revise, refresh, open, context, progress, later, mailFlow, emails, remember, related, folder, trend, holding, retry, next, topicUrl, learningAvailable }: {
   context?: (part: 'project' | 'why', position: ReviewPosition, update: (whyOpen: boolean) => void) => React.ReactNode; progress?: React.ReactNode; folder?: string;
   topicUrl?: string; holding: (ids: string[]) => string;
   retry: () => void; next?: () => void;
@@ -95,7 +95,8 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
   later?: () => void; related?: React.ReactNode; remember?: (position: ReviewPosition) => void;
   emails?: (position: ReviewPosition) => void; mailFlow?: (position: ReviewPosition) => void;
   row: Row; busy: boolean; checking?: boolean; checkFailed?: boolean; resume?: ReviewPosition; error: string;
-  close: () => void; approve: (fingerprint: string, archive: boolean) => void; refresh: () => void;
+  close: () => void; approve: (fingerprint: string, archive: boolean, learn: boolean) => void; refresh: () => void;
+  learningAvailable?: boolean;
   revise: (fingerprint: string, change: PlanChange) => Promise<boolean>;
   open: (position: ReviewPosition) => void;
 }) {
@@ -104,6 +105,7 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
   const threadButton = useRef<HTMLButtonElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const checklist = useRef<HTMLElement>(null);
+  const learn = useRef<HTMLInputElement>(null);
   const [draft, updateDraft] = useState<Draft | undefined>(resume?.draft);
   const setDraft = (value: Draft | undefined) => {
     updateDraft(value);
@@ -337,6 +339,13 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
               {(scope.length > 0 || Boolean(row.held?.length)) && <small className="deck-muted">Times shown in Vancouver time</small>}
             </>}
             {refreshing && <p role="status">Refreshing context…</p>}
+            {approval && learningAvailable &&
+              <label className="topic-learn">
+                <input type="checkbox" ref={learn} key={approval.fingerprint}
+                  disabled={busy || checking || Boolean(draft)} />
+                <span>Learn to treat similar emails like this in future</span>
+              </label>
+            }
             <footer className="topic-plan-actions deck-controls">
               {progress}
               <div className="deck-controls deck-decision-actions">
@@ -344,7 +353,8 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
                   if (!busy && !draft) (later ?? close)();
                 }}>{later ? 'Later' : 'Close'}</button>
                 {approval && <button type="button" className="deck-primary" aria-disabled={busy || checking || Boolean(draft)}
-                  onClick={() => { if (!busy && !checking && !draft) approve(approval.fingerprint, approval.archive); }}>
+                  onClick={() => { if (!busy && !checking && !draft)
+                    approve(approval.fingerprint, approval.archive, Boolean(learningAvailable && learn.current?.checked)); }}>
                   {approval.archive ? 'Approve & archive ' + scope.length : 'Approve plan'}
                 </button>}
               </div>

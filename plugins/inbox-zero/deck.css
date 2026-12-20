@@ -272,6 +272,10 @@ li > .topic-label { padding-block: 10px 2px; }
 .topic-archive :is(ul,p) { list-style: none; padding-inline-start: 20px; }
 .topic-archive li + li { margin-top: 6px; }
 .topic-plan-actions { border-top: 1px solid var(--border); padding-top: 8px; align-items: center; }
+.topic-learn { display: flex; align-items: center; gap: .5rem; min-height: 44px; width: fit-content; cursor: pointer; }
+.topic-learn input { flex: none; inline-size: 1rem; block-size: 1rem; accent-color: var(--primary); }
+.topic-learn input:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+.topic-learn:has(input:disabled) { cursor: default; color: var(--muted-foreground); }
 .topic-progress { display: grid; gap: 4px; font-size: .75rem; }
 .topic-ticks { display: flex; gap: 3px; max-width: 9rem; }
 .topic-ticks i { flex: 1; background: var(--border); height: 5px; border-radius: 2px; }

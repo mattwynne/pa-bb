@@ -13,7 +13,7 @@ const hash = text => createHash('sha256').update(text).digest('hex');
 const begin = patch => ({ action: 'begin', operationId: randomUUID(), emailId: 'Msynthetic', conversationId: 'Tsynthetic',
   folder: 'Screener', decision: 'Archive the exact message and keep its sender routing.', basis: 'owner', ...patch });
 
-function fixture(t, { state, sessionId, checklist } = {}) {
+function fixture(t, { state, sessionId, checklist, coachingRules } = {}) {
   const db = new DatabaseSync(':memory:');
   const warnings = [];
   const calls = [];
@@ -57,12 +57,14 @@ function fixture(t, { state, sessionId, checklist } = {}) {
       rpc: { register(_contract, handlers) { rpc = handlers; } },
       agents: { configure(fn) { configure = fn; }, registerTool(tool) { tools.set(tool.name, tool); } },
       log: { warn(message) { warnings.push(message); } }, onDispose(fn) { dispose = fn; },
-    }, async () => null);
+    }, async () => null, async () => ({}), () => coachingRules ?? null);
   }
   if (state) {
     seed009(db, state);
   }
   start();
+  if (coachingRules) db.prepare('INSERT INTO iz_coach_lanes(session,parent,project,vaultId,rulesFolder,directory,enabled) VALUES (?,?,?,?,?,?,1)')
+    .run(sessionId, state.session.parentThreadId, 'proj_personal', coachingRules.vaultId, coachingRules.rulesFolder, '');
   t.after(async () => { await dispose(); db.close(); });
   return { db, warnings, calls, thread, context: metadata => configure({ pluginMetadata: metadata }),
     rpc: (name, input) => rpc[name](input, { experimental_caller: { kind: 'client' } }),
@@ -83,23 +85,36 @@ test('board and agent revise the same proposal and the agent receives only the n
   await plan.ready();
   const { sessionId, conversationId, requestId, fingerprint } = plan.decision();
   const scope = { sessionId, conversationId };
-  const f = fixture(t, { state: plan.store.read(), sessionId, checklist: plan.control.todos });
+  const state = plan.store.read();
+  state.session.parentThreadId = 'thr_coaching_parent';
+  const f = fixture(t, { state, sessionId, checklist: plan.control.todos,
+    coachingRules: { vaultId: 'synthetic', rulesFolder: 'Rules' } });
   const read = async () => (await f.tool('inbox_review_read', { sessionId })).session.conversations[0].card.plan;
   const revise = input => f.tool('inbox_review_revise_plan', { ...scope, ...input }, plan.threadId);
-  const approve = fingerprint => f.tool('inbox_review_approve', { ...scope, requestId, fingerprint, archive: true }, plan.threadId);
+  const approve = (fingerprint, learn = true) => f.tool('inbox_review_approve',
+    { ...scope, requestId, fingerprint, archive: true, learn }, plan.threadId);
   await f.rpc('deckRevisePlan', { ...scope, fingerprint, change: { action: 'remove', index: 0 } });
   assert.equal((await read()).undoIndex, 0);
   assert.equal((await revise({ fingerprint, change: { action: 'undo' } })).isError, true);
   const text = 'Update the deposit action with the verified date.';
   await revise({ fingerprint: (await read()).fingerprints.archive, change: { action: 'edit', index: 0, text } });
   assert.equal((await approve(fingerprint)).isError, true);
-  const approved = await approve((await read()).fingerprints.archive);
+  const currentFingerprint = (await read()).fingerprints.archive;
+  const approved = await approve(currentFingerprint);
   assert.equal(approved.executeInThisTurn, true);
   assert.deepEqual(approved.steps, [text, venue[2]]);
   assert.equal(approved.archive, true);
+  assert.equal(approved.learning, 'requested');
   assert.match(approved.instructions, /supersedes every earlier proposal/);
   assert.deepEqual(plan.control.todos.map(todo => todo.content), venue);
   assert.ok(f.calls.every(call => ['checklist', 'gtd', 'fastmail'].includes(call.pluginId)));
+  const stored = JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(sessionId).body);
+  const receipt = stored.session.receipts[requestId];
+  assert.equal(receipt.approval.fingerprint, currentFingerprint);
+  assert.equal(receipt.approval.learn, true);
+  assert.equal(receipt.example, undefined);
+  assert.equal((await approve(receipt.approval.fingerprint)).executeInThisTurn, false);
+  assert.equal((await approve(receipt.approval.fingerprint, false)).isError, true);
 });
 
 test('Inbox Zero gives the mailbox parent coaching and leaves topic conversations with mail tools', t => {

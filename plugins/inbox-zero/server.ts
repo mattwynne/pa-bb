@@ -107,13 +107,16 @@ export default async function inboxZero(bb: BbPluginApi) {
     return { selection, scope, rulesFolder: path(current.rulesPath ?? ''), logFolder: path(current.logPath ?? '') };
   }
   const readReviewModel = registerReviewModel(bb);
+  const rulesLocation = (values: Awaited<ReturnType<typeof settings.get>>) => {
+    const { scope, rulesFolder } = destinations(values);
+    return scope && rulesFolder ? { vaultId: scope.vaultId, rulesFolder } : null;
+  };
+  let coachingRules = rulesLocation(await settings.get());
+  settings.onChange(next => { coachingRules = rulesLocation(next); });
   registerDeck(bb, async () => {
     const { scope, rulesFolder, logFolder } = destinations(await settings.get());
     return scope && rulesFolder && logFolder ? { vaultId: scope.vaultId, rulesFolder, logFolder } : null;
-  }, readReviewModel, async () => {
-    const { scope, rulesFolder } = destinations(await settings.get());
-    return scope && rulesFolder ? { vaultId: scope.vaultId, rulesFolder } : null;
-  });
+  }, readReviewModel, () => coachingRules);
   const history = registerFolderHistory(bb);
   const completion = registerCompletion(bb, history);
   registerMailFlow(bb, history.sources, completion);

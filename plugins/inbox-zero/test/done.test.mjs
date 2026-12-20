@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deckRpc } from '../deck-contract.ts';
 import { archiveWhenIdle } from '../thread-archive.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { exampleMatch, storedPlanExamples } from '../coaching-evidence.ts';
+import { pipelineMigration } from '../pipelines.ts';
 import { planFixture } from './plan-fixture.mjs';
 
 // Fictional mail only. The Topic, sender and steps are synthetic.
@@ -35,6 +38,148 @@ function fixture(t, options = {}) {
   const settle = async (count = 8) => { for (let i = 0; i < count; i++) await f.tick(); };
   return Object.assign(f, { sessionId, done, entry, finish, advance, settle });
 }
+
+test('a checked archive-only Approval survives Done, restart and receipt replay and ranks above newer unrelated examples', async t => {
+  const title = 'Successful sign-in to Paper Kite';
+  const f = fixture(t, { title, learningScope: () => 'private-mailbox' });
+  await f.prepare();
+  await f.ready([], { brief: 'Paper Kite confirmed an expected successful sign-in. No action is needed.' });
+  assert.equal(f.view().learningAvailable, true);
+  const approval = { ...f.decision(), learn: true };
+  assert.equal((await f.deck.approve(approval)).learning, 'requested');
+  assert.equal(f.store.read().session.receipts[approval.requestId].example, undefined);
+  await f.until(() => f.sends.some(approvedPrompt));
+  f.host.busy = false;
+  await f.until(() => f.entry()?.thread === 'archived');
+  await f.restart();
+  assert.equal((await f.deck.approve(approval)).learning, 'saved');
+  await assert.rejects(f.deck.approve({ ...approval, learn: false }), /plan changed/);
+  assert.deepEqual(f.writes, ['Mvenue']);
+  assert.equal(f.sends.filter(approvedPrompt).length, 1);
+  const state = f.store.read();
+  const example = state.session.receipts[approval.requestId].example;
+  assert.equal(example.archiveOnly, true);
+  assert.equal(example.archivedEmails, 1);
+  assert.equal(example.stepCount, 0);
+  assert.match(example.brief, /expected successful sign-in/);
+
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(pipelineMigration);
+  for (let index = 1; index <= 6; index++) {
+    state.session.receipts['unrelated-' + index] = {
+      approval: { learning: { scope: 'private-mailbox' } },
+      example: { ...example, id: 'unrelated-' + index, thread: 'thr_unrelated', at: example.at + index,
+        match: exampleMatch([{ subject: 'School concert' }]) },
+    };
+  }
+  db.prepare('INSERT INTO iz_pipelines VALUES (?, ?, ?, ?)').run(f.sessionId(), 'account', 'inbox', JSON.stringify(state));
+  const read = storedPlanExamples(db);
+  assert.equal(read(f.sessionId(), 'private-mailbox').length, 5);
+  assert.ok(!read(f.sessionId(), 'private-mailbox').some(item => item.id === approval.requestId));
+  const incoming = { thread: 'thr_later', originals: [{ subject: 'Paper Kite sign-in receipt' }] };
+  assert.deepEqual(read(f.sessionId(), 'private-mailbox', incoming).map(item => item.id), [approval.requestId]);
+  assert.deepEqual(read(f.sessionId(), 'another-mailbox', incoming), []);
+  assert.deepEqual(read(f.sessionId(), 'private-mailbox', { ...incoming, thread: f.threadId }), []);
+  assert.deepEqual(read(f.sessionId(), 'private-mailbox', {
+    thread: 'thr_later', originals: [{ subject: 'A new library reservation' }],
+  }), []);
+});
+
+test('Later and edited Plans require a fresh explicit choice and unavailable coaching leaves the Approval usable', async t => {
+  let enabled = true;
+  const f = fixture(t, { learningScope: () => enabled ? 'private-mailbox' : undefined });
+  await f.prepare();
+  await f.ready(steps);
+  const prior = { ...f.decision(), learn: true };
+  await f.deck.later({ ...prior, revision: f.email().revision });
+  await assert.rejects(f.deck.approve(prior), /plan changed/);
+  await f.deck.resume({ ...prior, revision: f.email().revision });
+  const replacement = 'Save the revised accessibility checklist.';
+  await f.deck.revise({ ...prior, change: { action: 'edit', index: 0, text: replacement } });
+  await assert.rejects(f.deck.approve(prior), /plan changed/);
+  enabled = false;
+  const approval = { ...f.decision(), learn: true };
+  assert.equal((await f.deck.approve(approval)).learning, 'unavailable');
+  await f.until(() => f.sends.some(approvedPrompt));
+  f.steps([replacement], 'completed');
+  f.host.busy = false;
+  await f.until(() => f.entry()?.thread === 'archived');
+  assert.equal(f.store.read().session.receipts[approval.requestId].example, undefined);
+  assert.deepEqual(f.writes, ['Mvenue']);
+});
+
+test('a verified edited treatment can teach with a held email while a failed archive cannot', async t => {
+  const held = fixture(t, { learningScope: () => 'private-mailbox', otherPlans: () => ['Tother'] });
+  await held.prepare();
+  await held.ready(steps);
+  const replacement = 'Save the verified checklist for Paper Kite Arts.';
+  await held.deck.revise({ ...held.decision(false), change: { action: 'edit', index: 0, text: replacement } });
+  const checked = { ...held.decision(false), learn: true };
+  await held.deck.approve(checked);
+  await held.until(() => held.sends.some(approvedPrompt));
+  held.steps([replacement], 'completed');
+  held.host.busy = false;
+  await held.until(() => held.entry());
+  const example = held.store.read().session.receipts[checked.requestId].example;
+  assert.deepEqual(example.steps, [replacement]);
+  assert.equal(example.heldEmails, 1);
+  assert.equal(example.archivedEmails, 0);
+  assert.deepEqual(held.writes, []);
+
+  const failed = fixture(t, { learningScope: () => 'private-mailbox' });
+  await failed.prepare();
+  await failed.ready([]);
+  failed.control.archive = 'uncertain';
+  const approval = { ...failed.decision(), learn: true };
+  await failed.deck.approve(approval);
+  await failed.until(() => failed.sends.some(approvedPrompt));
+  failed.host.busy = false;
+  await failed.until(() => failed.email().status === 'needs_you');
+  assert.equal(failed.store.read().session.receipts[approval.requestId].example, undefined);
+});
+
+test('pausing coaching before a checked Plan finishes prevents capture', async t => {
+  let enabled = true;
+  const f = fixture(t, { learningScope: () => enabled ? 'private-mailbox' : undefined });
+  await f.prepare();
+  await f.ready([]);
+  const approval = { ...f.decision(), learn: true };
+  await f.deck.approve(approval);
+  await f.until(() => f.sends.some(approvedPrompt));
+  enabled = false;
+  f.host.busy = false;
+  await f.until(() => f.entry()?.thread === 'archived');
+  enabled = true;
+  await f.deck.approve(approval);
+  assert.equal(f.store.read().session.receipts[approval.requestId].example, undefined);
+  assert.deepEqual(f.writes, ['Mvenue']);
+});
+
+test('a newly released archive needs a fresh choice and teaches with the earlier work in context', async t => {
+  let held = true;
+  const f = fixture(t, { learningScope: () => 'private-mailbox', otherPlans: () => held ? ['Tother'] : [] });
+  await f.prepare();
+  await f.ready(steps);
+  const original = { ...f.decision(false), learn: true };
+  await f.deck.approve(original);
+  await f.until(() => f.sends.some(approvedPrompt));
+  f.steps(steps, 'completed');
+  held = false;
+  f.host.busy = false;
+  await f.until(() => f.email()?.status === 'ready');
+  assert.equal(f.store.read().session.receipts[original.requestId].example, undefined);
+  assert.deepEqual(f.writes, []);
+  const archive = { ...f.decision(), learn: true };
+  await f.deck.approve(archive);
+  await f.until(() => f.entry()?.thread === 'archived');
+  const example = f.store.read().session.receipts[archive.requestId].example;
+  assert.deepEqual(example.completedEarlier, steps);
+  assert.equal(example.archiveOnly, false);
+  assert.equal(example.archivedEmails, 1);
+  assert.equal(f.sends.filter(approvedPrompt).length, 1);
+  assert.deepEqual(f.writes, ['Mvenue']);
+});
 
 test('P1 finishes itself into Done, its idle Thread is archived, and Reopen repeats nothing', async t => {
   const f = fixture(t);

@@ -241,6 +241,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
   const [resume, setResume] = useState<ReviewPosition>();
   const [focusRow, setFocusRow] = useState<string>();
   const [approvedLast, setApprovedLast] = useState(false);
+  const [learningUnavailable, setLearningUnavailable] = useState(false);
   const [checkFailed, setCheckFailed] = useState<string>();
   const [attempt, retry] = useState(0);
   const [checking, setChecking] = useState<string>();
@@ -281,6 +282,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
     setResume(undefined);
     setFocusRow(undefined);
     setApprovedLast(false);
+    setLearningUnavailable(false);
   }, [pathBoard]);
   useLayoutEffect(() => {
     if (!pathReview && hadTarget.current) {
@@ -413,14 +415,14 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
       navigate.toPluginPanel('inbox-zero', { subPath: session.id, replace: true });
     }
   }
-  async function approve(row: Row, fingerprint: string, archive: boolean) {
+  async function approve(row: Row, fingerprint: string, archive: boolean, learn: boolean) {
     if (!session || running.current) return;
     const scope = { sessionId: session.id, conversationId: row.conversationId };
-    const key = JSON.stringify([scope, fingerprint]);
+    const key = JSON.stringify([scope, fingerprint, learn]);
     const requestId = requests.current.get(key) ?? crypto.randomUUID();
     requests.current.set(key, requestId);
     await perform(async () => {
-      const value = await rpc.call('deckApprove', { ...scope, requestId, fingerprint, archive });
+      const value = await rpc.call('deckApprove', { ...scope, requestId, fingerprint, archive, ...(learn && { learn }) });
       requests.current.delete(key);
       if (selection.current !== scope.sessionId) return;
       accept(value);
@@ -429,6 +431,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
         nextReview(latestSession.conversations, row.conversationId, session.conversations) : undefined;
       if (next) showReview(next, undefined, true);
       else close(true);
+      setLearningUnavailable(value.learning === 'unavailable');
     }, error => error instanceof Error && error.message.includes('The plan changed') ?
       'The plan changed. Review the current steps before approving.' :
       'Approval could not be confirmed. Check Applying before trying again.');
@@ -544,6 +547,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
       {session.discovery === 'loading' && <p className="deck-muted" role="status">Checking for email…</p>}
       {session.cleanup.issue && <p className="deck-muted">{session.cleanup.issue}</p>}
       <span className="deck-sr-only" role="status">{approvedLast ? 'Plan approved.' : ''}</span>
+      {learningUnavailable && <p className="deck-muted" role="status">Plan approved. Mailbox coaching was unavailable.</p>}
       {!visibleReview && <div ref={board} className="topic-board" role="region" aria-label="Mailbox" tabIndex={0}>
           <div className="topic-bar topic-board-header">
             <h2 ref={heading} tabIndex={-1}>{boardViews.find(([key]) => key === boardView)![1]}</h2>
@@ -615,6 +619,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           sessionId: session.id, conversationId: visibleReview.conversationId, revision: visibleReview.revision!, emailId,
         })} />}
       {visibleReview && !emailRoute && <FocusedPlan key={visibleReview.conversationId} row={visibleReview} resume={resume}
+        learningAvailable={session.learningAvailable}
         busy={request} checking={checking === visibleReview.conversationId} error={error}
         checkFailed={checkFailed === visibleReview.conversationId}
         progress={progressText} folder={session.folder}
@@ -661,7 +666,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           navigate.toPluginPanel('history');
         }}
         close={() => close()} open={position => openThread(visibleReview, position)}
-        approve={(fingerprint, archive) => void approve(visibleReview, fingerprint, archive)}
+        approve={(fingerprint, archive, learn) => void approve(visibleReview, fingerprint, archive, learn)}
         revise={async (fingerprint, change) => Boolean(await perform(async () => {
           const value = await rpc.call('deckRevisePlan', {
             sessionId: session.id, conversationId: visibleReview.conversationId, fingerprint, change,
