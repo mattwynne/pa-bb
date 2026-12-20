@@ -29,6 +29,17 @@ When('the owner approves in the email thread', async function () {
   assert.ok(result.inThread);
   assert.deepEqual(result.approved.steps, venue);
 });
+When('the exact archive-only card is approved in its review thread', async function () {
+  const f = this.review;
+  f.host.busy = true;
+  await f.deck.open(f.decision());
+  assert.deepEqual(f.email().archiveScope.map(message => message.id), ['Mvenue']);
+  const result = await f.deck.approve(f.decision(), f.threadId);
+  assert.equal(result.inThread, true);
+  assert.equal(result.approved.archive, true);
+  assert.deepEqual(result.approved.steps, []);
+  assert.deepEqual(result.approved.archiveIds, ['Mvenue']);
+});
 Then('the email stays in Applying until the thread has finished', async function () {
   await this.review.tick();
   assert.equal(this.review.email().status, 'applying');

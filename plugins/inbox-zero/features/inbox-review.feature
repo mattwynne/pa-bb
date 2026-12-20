@@ -13,6 +13,14 @@ Feature: Approve the email thread's Inbox Zero plan
     When the thread reorders the steps before approval
     Then the old board approval is refused
 
+  Scenario: An archive-only card can be completed from its own review thread
+    Given the venue email is being prepared
+    When the email thread marks an empty plan ready
+    And the exact archive-only card is approved in its review thread
+    Then the email stays in Applying until the thread has finished
+    When the plan has finished
+    Then the board records an archive
+
   Scenario: An approved plan can be reworded in its own conversation
     Given a ready plan for the venue email
     When the owner approves in the email thread
