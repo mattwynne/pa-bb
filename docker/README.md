@@ -67,7 +67,8 @@ Each run shows severity counts in its summary and saves the JSON report as the
 `image-vulnerabilities` artifact for 14 days. **HIGH/CRITICAL findings with an
 available fix block publication**, as do scanner, database, malformed-report,
 smoke-test and cleanup failures. Lower-severity findings and findings without a
-published fix remain visible in the report. No CVEs are suppressed.
+published fix remain visible in the report. One exact, temporary
+exception, which expires on 15 February 2027, is listed in `check_vulnerabilities.py`.
 
 [Dependabot](../.github/dependabot.yml) checks GitHub Actions dependencies weekly
 and opens update PRs for the pinned actions. It does not auto-merge or change the
@@ -97,6 +98,7 @@ Linux sandbox, and the native build toolchain. The build checks `bwrap --version
 as the unprivileged BB user; actual sandbox use also depends on the Docker host's
 user-namespace and security policy.
 BB is pinned to 0.50.1 and MsgVault to 0.28.0, satisfying the plugin's host requirements.
+MsgVault 0.28 upgrades existing archives one way: older versions cannot open them afterwards.
 MsgVault's upstream archive, executable and license are checksum-verified.
 Hermes is not bundled. The base image's npm is pinned to a patched release, and
 rclone 1.76.1 and ripgrep 14.1.0 use independently verified archive and binary

@@ -1,4 +1,5 @@
 import contextlib
+from datetime import date
 import importlib.util
 import io
 import json
@@ -17,13 +18,13 @@ def report(*vulnerabilities):
 
 
 class VulnerabilityGateTests(unittest.TestCase):
-    def run_gate(self, contents):
+    def run_gate(self, contents, today=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'report.json'
             path.write_text(contents)
             output = io.StringIO()
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                code = gate.main([str(path)])
+                code = gate.main([str(path)], today)
         self.assertNotIn('PRIVATE_SENTINEL', output.getvalue())
         return code, output.getvalue()
 
@@ -42,6 +43,26 @@ class VulnerabilityGateTests(unittest.TestCase):
                       {'Severity': 'UNKNOWN'})
         self.assertEqual(self.run_gate(json.dumps(data))[0], 0)
         self.assertEqual(self.run_gate(json.dumps(report()))[0], 0)
+
+    def test_temporary_exception_is_exact_and_expires(self):
+        tar = {'VulnerabilityID': 'CVE-2026-140118', 'PkgName': 'tar', 'InstalledVersion': '7.5.22',
+               'PkgPath': 'usr/local/lib/node_modules/npm/node_modules/tar/package.json',
+               'Severity': 'HIGH', 'FixedVersion': '8.0.0'}
+        net = {'VulnerabilityID': 'CVE-2026-97044', 'PkgName': 'golang.org/x/net',
+               'InstalledVersion': 'v0.62.0', 'Severity': 'HIGH', 'FixedVersion': '0.64.0'}
+
+        def code(vulnerability, target='usr/local/bin/rclone', today=date(2027, 2, 14)):
+            data = {'SchemaVersion': 2, 'Results': [{'Target': target, 'Vulnerabilities': [vulnerability]}]}
+            return self.run_gate(json.dumps(data), today)[0]
+
+        self.assertEqual(code(tar), 0)
+        self.assertEqual(code(net), 0)
+        for change in [{'InstalledVersion': '7.5.23'}, {'VulnerabilityID': 'CVE-2099-1'},
+                       {'PkgPath': 'opt/other/node_modules/tar/package.json'}]:
+            with self.subTest(change=change):
+                self.assertEqual(code(tar | change), 2)
+        self.assertEqual(code(net, target='usr/local/bin/msgvault'), 2)
+        self.assertEqual(code(tar, today=date(2027, 2, 15)), 2)
 
     def test_malformed_or_unsupported_reports_fail_closed_without_echoing_content(self):
         for data in [None, [], {}, {'SchemaVersion': 3, 'Results': []},
