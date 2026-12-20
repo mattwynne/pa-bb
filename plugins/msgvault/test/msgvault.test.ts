@@ -10,7 +10,7 @@ test('MsgVault imports, deduplicates, searches isolated archives, and returns re
   const vault = new MsgVault(category => assert.fail(category));
   const signal = AbortSignal.timeout(45_000);
   const availability = await vault.check(signal);
-  if (!process.env.BB_EMAIL_TEST_MSGVAULT && availability !== 'ready') return t.skip('Requires MsgVault 0.26 on PATH');
+  if (!process.env.BB_EMAIL_TEST_MSGVAULT && availability !== 'ready') return t.skip('Requires MsgVault 0.28 on PATH');
   assert.equal(availability, 'ready');
   const root = await mkdtemp(join(tmpdir(), 'bb-email-test-'));
   t.after(async () => { await vault.close(); await rm(root, { recursive: true, force: true }); });

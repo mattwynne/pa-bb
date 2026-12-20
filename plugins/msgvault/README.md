@@ -4,7 +4,7 @@ Archive mail from selected Google Workspace Gmail accounts and the authenticated
 
 ## Setup
 
-1. The [Docker image](../../docker/README.md) includes BB 0.50.1 and MsgVault 0.26.0. For another installation, install [MsgVault 0.26](https://github.com/kenn-io/msgvault/releases) on the BB server and use BB 0.50.1 or later. The `msgvault` executable must be on the BB service’s PATH. Existing Docker homes may still need a BB update through its native controls; replacing the image does not replace the home's installed BB. This integration is tested with MsgVault 0.26.0.
+1. The [Docker image](../../docker/README.md) includes BB 0.50.1 and MsgVault 0.28.0. For another installation, install [MsgVault 0.28](https://github.com/kenn-io/msgvault/releases) on the BB server and use BB 0.50.1 or later. The `msgvault` executable must be on the BB service’s PATH. Existing Docker homes may still need a BB update through its native controls; replacing the image does not replace the home's installed BB. This integration is tested with MsgVault 0.28.0. MsgVault 0.26 also works. MsgVault 0.28 upgrades an existing archive the first time it opens it, and older versions cannot open the upgraded archive. Back up the archive before you upgrade MsgVault.
 2. Update the Google Workspace and Fastmail plugins to versions that support MsgVault archive reads. For Gmail, connect the Google account in [Google Workspace](../google-workspace/README.md) settings. For Fastmail, configure the [JMAP mail API token](../fastmail/docs/setup.md) in Fastmail Configuration. The Fastmail sending aliases and its MCP connection identify a different surface and cannot authorize this archive.
 3. Install MsgVault from the PA for BB marketplace and open its settings in BB. Choose **Index account** for each mailbox to copy. BB starts a scan and continues in the background in bounded batches. Use **Scan now** to request another pass or resume from the saved position.
 
@@ -15,7 +15,7 @@ Scans run again six hours after completing. Search is available during the initi
 ## Agent tools
 
 - `msgvault_list_archives` identifies selected BB archives and their scan status.
-- `msgvault_list_tools` discovers MsgVault’s native MCP tools and input schemas for an exact archive. The catalog includes the upstream documentation tool, `msgvault.skills`.
+- `msgvault_list_tools` discovers MsgVault’s native MCP tools and input schemas for an exact archive. The catalog includes the upstream documentation tool, `msgvault_skills` (`msgvault.skills` in MsgVault 0.26).
 - `msgvault_call_tool` calls a listed tool using its exact name and arguments. Use the catalog’s `write` value and the same archive key. IDs for messages, participants, and people are local to that archive. Get the user’s authorization for the specific operation before making a write.
 
 BB connects to each selected archive’s local MsgVault daemon. Its credentials stay on the BB server and agents use the existing account selection. The catalog reflects the installed MsgVault version, daemon capabilities and feature configuration. MsgVault builds the analytics cache for BB-generated configurations. Features such as visual similarity search and profile enrichment still depend on their own provider and index setup.

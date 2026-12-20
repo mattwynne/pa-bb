@@ -16,7 +16,7 @@ import { emptyState } from '../core/ports.ts';
 import type { Mirror } from '../core/ports.ts';
 
 const version = spawnSync('rclone', ['version'], { encoding: 'utf8' });
-const native = process.platform === 'linux' && /^rclone v1\.(?:75\.2|76\.0)\r?\n/.test(version.stdout ?? '');
+const native = process.platform === 'linux' && /^rclone v1\.(?:75\.2|76\.[01])\r?\n/.test(version.stdout ?? '');
 
 test('native daemon reads list and stream one exact file without touching mirror state', { skip: !native, timeout: 60_000 }, async () => {
   const temp = await mkdtemp('/tmp/icloud-cloud-files-native-');

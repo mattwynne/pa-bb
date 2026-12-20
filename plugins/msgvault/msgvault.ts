@@ -77,7 +77,7 @@ export class MsgVault {
   async check(signal: AbortSignal): Promise<'ready' | 'missing' | 'unsupported' | 'unavailable'> {
     try {
       const { stdout } = await execute(cmd, ['version'], { env: this.env(), timeout: 3000, maxBuffer: 4096, signal });
-      return /^msgvault v0\.26\.\d+(?:\s|$)/.test(stdout) ? 'ready' : 'unsupported';
+      return /^msgvault v0\.(?:26|28)\.\d+(?:\s|$)/.test(stdout) ? 'ready' : 'unsupported';
     } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unavailable'; }
   }
 

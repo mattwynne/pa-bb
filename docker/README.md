@@ -96,10 +96,10 @@ Claude Code, uv/uvx, rclone, ripgrep, MsgVault, Chrome, bubblewrap for Codex's
 Linux sandbox, and the native build toolchain. The build checks `bwrap --version`
 as the unprivileged BB user; actual sandbox use also depends on the Docker host's
 user-namespace and security policy.
-BB is pinned to 0.50.1 and MsgVault to 0.26.0, satisfying the plugin's host requirements.
+BB is pinned to 0.50.1 and MsgVault to 0.28.0, satisfying the plugin's host requirements.
 MsgVault's upstream archive, executable and license are checksum-verified.
 Hermes is not bundled. The base image's npm is pinned to a patched release, and
-rclone 1.76.0 and ripgrep 14.1.0 use independently verified archive and binary
+rclone 1.76.1 and ripgrep 14.1.0 use independently verified archive and binary
 checksums. The upstream static ripgrep binary keeps the Docker runtime aligned
 with the ripgrep major version in Ansible provisioning.
 Each PA plugin gets `npm ci` from its lockfile.

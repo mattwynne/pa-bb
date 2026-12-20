@@ -24,6 +24,11 @@ export function safeEnvironment(): NodeJS.ProcessEnv {
   // Never inherit provider options, credentials, proxies or BB process secrets.
   return { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: process.env.HOME, LANG: 'C.UTF-8', GOMEMLIMIT: '256MiB' };
 }
+// rclone 1.76.1 serves only named remotes, so connection-string parameters in a
+// served URL are refused. This alias names Photos for the daemon alone and
+// leaves the saved config unchanged.
+const PHOTOS_REMOTE = 'icloudphotos';
+const photosRemoteEnvironment = { RCLONE_CONFIG_ICLOUDPHOTOS_TYPE: 'alias', RCLONE_CONFIG_ICLOUDPHOTOS_REMOTE: 'icloud,service=photos:' };
 export type CommandRunner = (args: string[], capture?: boolean, report?: (stats: TransferProgress) => void) => Promise<string>;
 export type RcCall = (method: string, body: Record<string, unknown>) => Promise<any>;
 export class RcloneProcess {
@@ -64,7 +69,7 @@ export class RcloneProcess {
     for (const candidate of this.explicitBinary ? [this.explicitBinary] : ['rclone', '/usr/local/bin/rclone', '/usr/bin/rclone']) {
       try {
         const version = await this.execute(candidate, ['version', '--config', '/dev/null'], true, 10_000);
-        if (!/^rclone v1\.(?:75\.2|76\.0)\r?\n/.test(version)) continue;
+        if (!/^rclone v1\.(?:75\.2|76\.[01])\r?\n/.test(version)) continue;
         this.binary = candidate; return;
       } catch { /* Try only fixed candidate paths, never emit raw spawn errors. */ }
     }
@@ -198,7 +203,7 @@ export class RcloneProcess {
       await this.rawCall('core/quit', {}, AbortSignal.timeout(2000)).catch(() => {});
       await unlink(this.socket).catch(() => {});
       if (this.stopping) throw new CloudError('interrupted');
-      const child = spawn(this.binary!, ['rcd', '--rc-addr', `unix://${this.socket}`, '--rc-no-auth', '--rc-serve', '--rc-serve-no-modtime', ...this.flags()], { env: safeEnvironment(), stdio: 'ignore' });
+      const child = spawn(this.binary!, ['rcd', '--rc-addr', `unix://${this.socket}`, '--rc-no-auth', '--rc-serve', '--rc-serve-no-modtime', ...this.flags()], { env: { ...safeEnvironment(), ...photosRemoteEnvironment }, stdio: 'ignore' });
       this.child = child;
       child.on('error', () => {});
       child.once('close', () => {
@@ -261,7 +266,7 @@ export class RcloneProcess {
     await this.ensure();
     signal.throwIfAborted();
     if (this.fileWork) throw new CloudError('busy');
-    const path = `/${encodeURIComponent('[icloud,service=photos:]')}/${parts.map(encodeURIComponent).join('/')}`;
+    const path = `/${encodeURIComponent(`[${PHOTOS_REMOTE}:]`)}/${parts.map(encodeURIComponent).join('/')}`;
     return new Promise<IncomingMessage>((resolve, reject) => {
       const req = request({ socketPath: this.socket, path, signal }, resolve);
       req.on('error', () => reject(new CloudError('unavailable')));

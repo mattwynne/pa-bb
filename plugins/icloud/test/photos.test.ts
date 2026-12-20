@@ -63,7 +63,7 @@ test('Photos uses the existing account, requires the verified caller, and revoke
 });
 
 const version = spawnSync('rclone', ['version'], { encoding: 'utf8' });
-const native = process.platform === 'linux' && /^rclone v1\.(?:75\.2|76\.0)\r?\n/.test(version.stdout ?? '');
+const native = process.platform === 'linux' && /^rclone v1\.(?:75\.2|76\.[01])\r?\n/.test(version.stdout ?? '');
 test('native photo reads share the named remote and stream an exact nested file', { skip: !native }, async () => {
   const temp = await mkdtemp('/tmp/icloud-photos-test-');
   const root = join(temp, 'icloud');

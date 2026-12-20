@@ -80,7 +80,7 @@ function MsgVaultSettings() {
     {error && <ConnectionAlert>{error}</ConnectionAlert>}
     {status && !runtimeReady && <ConnectionAlert severity={status.runtime === 'missing' || status.runtime === 'unsupported' ? 'warning' : 'error'}>{
       status.runtime === 'missing' ? 'MsgVault was not found on the BB server’s PATH.'
-        : status.runtime === 'unsupported' ? 'Install a supported MsgVault 0.26 release on the BB server.'
+        : status.runtime === 'unsupported' ? 'Install a supported MsgVault 0.28 release on the BB server.'
           : 'MsgVault could not start. Check the BB server installation.'
     }</ConnectionAlert>}
     {!status && !error && <ConnectionLoading>Finding accounts…</ConnectionLoading>}
@@ -104,7 +104,7 @@ function MsgVaultSettings() {
       <ConnectionDisclosure summary="Connect accounts and set up MsgVault" open={!hasAccounts || !runtimeReady}>
         <ConnectionSetup title="Set up indexing">
           <ol>
-            {!runtimeReady && <li>Install MsgVault 0.26 on the BB server and make <code>msgvault</code> available on the BB service’s PATH.</li>}
+            {!runtimeReady && <li>Install MsgVault 0.28 on the BB server and make <code>msgvault</code> available on the BB service’s PATH.</li>}
             {workspace?.status !== 'ready' && <li>Connect a Gmail account in <a href="/plugins/google-workspace?configure=google-workspace">Google Workspace settings</a>.</li>}
             {fastmail?.status !== 'ready' && <li>Configure a mail-enabled JMAP API token in <a href="/plugins/fastmail?configure=fastmail">Fastmail settings</a>.</li>}
             <li>Refresh accounts, then select <strong>Index account</strong> for each account to copy.</li>

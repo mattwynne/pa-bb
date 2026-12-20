@@ -19,7 +19,7 @@ For a new installation, use the [Docker quick start](#docker-quick-start) or [An
 | [Xero](plugins/xero/README.md) | Discover and call Xero APIs for records, reports, requested writes and files, with guarded invoice/payment helpers. | Your own Xero Web OAuth app; extra services may need scopes or partner approval. [Setup guide](plugins/xero/README.md#install-and-connect). |
 | [Google Workspace](plugins/google-workspace/README.md) | Use Drive, Docs, Sheets, Calendar and Gmail across connected Google accounts. Requested writes run without a second PA approval prompt. | Your own Google Web OAuth client and `uvx` on the BB service's PATH. [Setup guide](plugins/google-workspace/README.md#setup). |
 | [Fastmail](plugins/fastmail/README.md) | Use Fastmail's mail, calendar and contacts tools. Available actions depend on the access you grant, including write/send access if selected. An optional API token enables Inbox and label updates. | One Fastmail account. [Setup guide](plugins/fastmail/docs/setup.md). |
-| [MsgVault](plugins/msgvault/README.md) | Archive and search selected Gmail and Fastmail accounts with MsgVault on the BB server. | Reuses Workspace Gmail and Fastmail JMAP connections. Included in Docker; otherwise requires MsgVault 0.26 and BB 0.50.1 or later on the server. |
+| [MsgVault](plugins/msgvault/README.md) | Archive and search selected Gmail and Fastmail accounts with MsgVault on the BB server. | Reuses Workspace Gmail and Fastmail JMAP connections. Included in Docker; otherwise requires MsgVault 0.28 and BB 0.50.1 or later on the server. |
 | [iCloud Drive](plugins/icloud/README.md) | Sync selected folders in both directions between iCloud Drive and the BB host. | A supported Linux host with rclone. [Setup and recovery guide](plugins/icloud/docs/setup.md). |
 | [Obsidian](plugins/obsidian/README.md) | Search, read, create and edit notes, properties and tasks across connected vaults. BB installs Desktop and its CLI when you connect a vault. | The iCloud plugin, an initialized synced vault, and the [Linux host requirements](provisioning/README.md#manifest-and-supported-host). [Setup guide](plugins/obsidian/docs/setup.md). |
 
@@ -88,7 +88,7 @@ For manual setup, install [BB](https://getbb.app) **0.45 or later**, with Node.j
 **For iCloud and Obsidian, provision the Linux dependencies before installing the plugins.** The included [Ansible role and setup instructions](provisioning/README.md) make that repeatable:
 
 - Supported provisioning target: **Ubuntu 24.04, x86_64**.
-- Pinned rclone **1.76.0** for iCloud folder sync and ripgrep **14.1.0** for note search.
+- Pinned rclone **1.76.1** for iCloud folder sync and ripgrep **14.1.0** for note search.
 - Required locking and process-inspection support for safe background syncing.
 - GTK 3 and permission for the BB user's Obsidian Desktop process to create its Chromium user namespace.
 

@@ -17,7 +17,7 @@ If recovery is interrupted, keep BB stopped. Inspect both plugin data locations 
 
 ## Rehearse on synthetic data
 
-From the plugin directory, install dependencies with `npm ci`. Set `BB_REVIEW_APP_ROOT` to the installed BB app package and `BB_REVIEW_CHROME` to the Chromium binary. With Node 24 and MsgVault 0.26 on PATH, run:
+From the plugin directory, install dependencies with `npm ci`. Set `BB_REVIEW_APP_ROOT` to the installed BB app package and `BB_REVIEW_CHROME` to the Chromium binary. With Node 24 and MsgVault 0.28 on PATH, run:
 
 ```sh
 node --experimental-transform-types test/migration-review.mjs

@@ -115,7 +115,7 @@ class DockerfileTests(unittest.TestCase):
 
     def test_msgvault_release_integrity_license_and_supported_line(self):
         args = dict(re.findall(r'^ARG (\w+)=(\S+)$', DOCKERFILE, re.MULTILINE))
-        self.assertRegex(args['MSGVAULT_VERSION'], r'^0\.26\.\d+$')
+        self.assertRegex(args['MSGVAULT_VERSION'], r'^0\.28\.\d+$')
         for key in ['MSGVAULT_ARCHIVE_SHA256', 'MSGVAULT_BINARY_SHA256', 'MSGVAULT_LICENSE_SHA256']:
             self.assertRegex(args[key], r'^[0-9a-f]{64}$')
         self.assertIn('msgvault_${MSGVAULT_VERSION}_linux_amd64.tar.gz', DOCKERFILE)

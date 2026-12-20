@@ -1,4 +1,4 @@
-// Requires Node 24, a BB app package, Chromium and MsgVault 0.26.
+// Requires Node 24, a BB app package, Chromium and MsgVault 0.28.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';

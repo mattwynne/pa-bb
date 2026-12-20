@@ -9,7 +9,7 @@ const retry = 'Bisync aborted. Error is retryable without --resync due to --resi
 const resync = 'Bisync aborted. Must run --resync to recover.';
 const listing = 'There were errors while building listings. Aborting as it is too dangerous to continue.';
 
-for (const [version, lines] of [['1.75.2', [201, 210, 313]], ['1.76.0', [217, 226, 329]]] as const) {
+for (const [version, lines] of [['1.75.2', [201, 210, 313]], ['1.76.0', [217, 226, 329]], ['1.76.1', [217, 226, 329]]] as const) {
   test(`stock rclone ${version} classifies only its verified native log sites`, () => {
     const recoverable = new RcloneBisyncObservation();
     recoverable.observe(record(lines[0], retry));

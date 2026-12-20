@@ -1,7 +1,7 @@
 import { deletionGuardEvidence } from '../core/ports.ts';
 import type { DeletionGuardEvidence, NativeError } from '../core/ports.ts';
 
-// Verified stock rclone v1.75.2 and v1.76.0 native log sites. JSON's `source` is set by rclone's
+// Verified stock rclone v1.75.2, v1.76.0 and v1.76.1 native log sites. JSON's `source` is set by rclone's
 // slog handler from the caller, not taken from a backend's message/object.
 // Never retain msg, object, cause, paths, or any other provider-supplied field.
 export type BisyncDecision = 'retryable_abort' | 'resync_required_abort' | 'unknown_fatal';
@@ -9,7 +9,7 @@ export type BisyncReason = 'listing_failure';
 const retrySites = ['bisync/operations.go:201', 'bisync/operations.go:217'];
 const resyncSites = ['bisync/operations.go:210', 'bisync/operations.go:226'];
 const listingSites = ['bisync/operations.go:313', 'bisync/operations.go:329'];
-// v1.75.2, and v1.76.0 with and without tracked rename exclusions.
+// v1.75.2, and v1.76.0 and v1.76.1 with and without tracked rename exclusions.
 const deletionSites = ['bisync/deltas.go:557', 'bisync/deltas.go:567', 'bisync/deltas.go:572'];
 function observeDeletionGuard(value: Record<string, unknown>): DeletionGuardEvidence | undefined {
   if (value.level !== 'error' || value.object !== 'Safety abort' || value.objectType !== 'string' ||

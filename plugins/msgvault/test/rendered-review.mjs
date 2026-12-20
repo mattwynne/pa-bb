@@ -1,4 +1,4 @@
-// Run with built MsgVault, Fastmail and GTD plugins, MsgVault 0.26 on PATH, and a local BB app package.
+// Run with built MsgVault, Fastmail and GTD plugins, MsgVault 0.28 on PATH, and a local BB app package.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';

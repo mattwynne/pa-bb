@@ -9,7 +9,7 @@ Desktop metadata and search can omit hidden folders.
   the iCloud and Obsidian plugins installed separately.
 - An iCloud plugin with coordinated note access v2 and an identity-bound local
   directory grant for the selected vault. Existing connections keep their IDs.
-- A supported Linux iCloud host with stock rclone v1.76.0 (v1.75.2 remains supported), util-linux flock,
+- A supported Linux iCloud host with stock rclone v1.76.1 (v1.76.0 and v1.75.2 remain supported), util-linux flock,
   mounted procfs and persistent writable plugin storage. The host operator handles
   provisioning; neither plugin installs system packages. See the
   [portable requirements](../../../docs/references/bb-host-requirements.md).
