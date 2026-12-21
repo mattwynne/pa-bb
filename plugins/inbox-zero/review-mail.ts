@@ -184,14 +184,14 @@ export function reviewMail(mail: Call) {
     return checkAdditions(target, before.memberIds ?? [], [...detail.memberIds].sort());
   }
 
-  function archive(row: MailSnapshot['sources'][number], mailboxId: string, signal: AbortSignal) {
+  function archive(row: MailSnapshot['sources'][number], mailboxId: string | string[], signal: AbortSignal) {
     const { version, ...source } = row;
-    return mail('archive', { ...source, removeMailboxIds: [mailboxId], threadVersion: version }, archiveResult, signal);
+    return mail('archive', { ...source, removeMailboxIds: Array.isArray(mailboxId) ? mailboxId : [mailboxId], threadVersion: version }, archiveResult, signal);
   }
 
-  function reconcileArchive(row: MailSnapshot['sources'][number], mailboxId: string, signal: AbortSignal) {
+  function reconcileArchive(row: MailSnapshot['sources'][number], mailboxId: string | string[], signal: AbortSignal) {
     const { version, ...source } = row;
-    return mail('archive', { ...source, removeMailboxIds: [mailboxId], reconcile: true }, archiveResult, signal);
+    return mail('archive', { ...source, removeMailboxIds: Array.isArray(mailboxId) ? mailboxId : [mailboxId], reconcile: true }, archiveResult, signal);
   }
 
   return { reconcileArchive, search, readMail, readRelated, readDetail, archiveSource, movedSource, conversationUpdate, archive };

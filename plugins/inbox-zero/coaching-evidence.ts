@@ -46,6 +46,7 @@ export type CoachingEvidence = {
 /** Private context from a verified finish of one explicitly checked Approval. */
 export type PlanExample = {
   at: number; thread: string; id: string; planId: string;
+  preference?: string;
   brief: string; heading: string; screening: {
     handling: string; routing: string; responsible: string; remaining: string;
   };
@@ -71,7 +72,7 @@ export function exampleMatch(messages: ExampleMail[], context = '') {
 }
 type LegacyExample = Omit<PlanExample, 'heading'> & { question: string };
 export type StoredPlanExample = (PlanExample | LegacyExample) & { match: ReturnType<typeof exampleMatch> };
-export type ReadPlanExamples = (session: string, scope: string, current?: { thread: string; originals: ExampleMail[] }) => PlanExample[];
+export type ReadPlanExamples = (session: string, scope: string, current?: { planId?: string; originals: ExampleMail[] }) => PlanExample[];
 
 export function storedPlanExamples(db: ReturnType<BbPluginApi['storage']['database']>): ReadPlanExamples {
   const recent = db.prepare(`
@@ -86,7 +87,7 @@ export function storedPlanExamples(db: ReturnType<BbPluginApi['storage']['databa
       SELECT json_extract(receipt.value, '$.example') AS body
       FROM iz_pipelines AS pipeline, json_each(pipeline.body, '$.session.receipts') AS receipt
       WHERE pipeline.id=? AND json_extract(receipt.value, '$.approval.learning.scope')=?
-        AND json_extract(receipt.value, '$.example.thread')<>?
+        AND json_type(receipt.value, '$.example')='object' AND json_extract(receipt.value, '$.example.planId')<>?
     ), current(hint) AS (VALUES (?)), ranked AS (
       SELECT candidates.body,
         8 * EXISTS (SELECT 1 FROM json_each(body, '$.match.subjects') AS saved JOIN json_each(hint, '$.subjects') AS incoming USING(value)) +
@@ -100,7 +101,7 @@ export function storedPlanExamples(db: ReturnType<BbPluginApi['storage']['databa
   `);
   return (session, scope, current) => {
     const match = current && exampleMatch(current.originals);
-    const rows = match && current ? comparable.all(session, scope, current.thread, JSON.stringify(match)) : recent.all(session, scope);
+    const rows = match && current ? comparable.all(session, scope, current.planId ?? '', JSON.stringify(match)) : recent.all(session, scope);
     return (rows as { body: string }[]).map(({ body }) => {
       const { match: _match, ...example } = JSON.parse(body) as StoredPlanExample;
       if ('heading' in example) return example;

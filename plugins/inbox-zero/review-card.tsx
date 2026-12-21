@@ -1,5 +1,5 @@
 import React, { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
-import { experimental_Icon as Icon, UrlLink } from '@get-bb/plugin-sdk/app';
+import { experimental_Icon as Icon, experimental_useThread, ThreadChat, UrlLink } from '@get-bb/plugin-sdk/app';
 import Markdown from 'react-markdown';
 import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
@@ -10,9 +10,11 @@ import { shortVancouverDate, shortVancouverTime } from './vancouver.ts';
 
 export { approvalFor, type Row };
 export type Email = z.output<typeof deckRpc.deckEmail.output>;
+export type LessonConsent = z.input<typeof deckRpc.deckApprove.input>['lesson'];
+type LessonChange = z.input<typeof deckRpc.deckReviseLesson.input>['change'];
 type PlanChange = z.input<typeof deckRpc.deckRevisePlan.input>['change'];
 export type ReviewPosition = { conversationId: string; scrollTop: number;
-  focusThread?: boolean; focusEmail?: boolean; draft?: Draft; whyOpen?: boolean; earlierOpen?: boolean };
+  focusThread?: boolean; focusEmail?: boolean; chatOpen?: boolean; learnFor?: string; draft?: Draft; whyOpen?: boolean; earlierOpen?: boolean };
 export const subjectOf = (row: Row) => row.subject || '(No subject)';
 
 function archiveStep(row: Row) {
@@ -87,16 +89,17 @@ function StepEditor({ draft, busy, stale = false, invalid, change, finish }: {
   </div>;
 }
 
-export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, error, close, approve, revise, refresh, open, context, progress, later, mailFlow, emails, remember, related, folder, trend, holding, retry, next, topicUrl, learningAvailable }: {
+export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, error, close, approve, revise, refresh, open, context, progress, later, emails, remember, related, folder, holding, retry, next, topicUrl, learningAvailable, changeLesson, resolveEdits }: {
   context?: (part: 'project' | 'why', position: ReviewPosition, update: (whyOpen: boolean) => void) => React.ReactNode; progress?: React.ReactNode; folder?: string;
   topicUrl?: string; holding: (ids: string[]) => string;
   retry: () => void; next?: () => void;
-  trend?: (open: () => void) => React.ReactNode;
   later?: () => void; related?: React.ReactNode; remember?: (position: ReviewPosition) => void;
-  emails?: (position: ReviewPosition) => void; mailFlow?: (position: ReviewPosition) => void;
+  emails?: (position: ReviewPosition) => void;
   row: Row; busy: boolean; checking?: boolean; checkFailed?: boolean; resume?: ReviewPosition; error: string;
-  close: () => void; approve: (fingerprint: string, archive: boolean, learn: boolean) => void; refresh: () => void;
+  close: () => void; approve: (fingerprint: string, archive: boolean, lesson?: LessonConsent) => void; refresh: () => void;
   learningAvailable?: boolean;
+  resolveEdits: (choice: 'keep' | 'use') => void;
+  changeLesson: (fingerprint: string, revision: string, change: LessonChange) => Promise<boolean>;
   revise: (fingerprint: string, change: PlanChange) => Promise<boolean>;
   open: (position: ReviewPosition) => void;
 }) {
@@ -105,7 +108,13 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
   const threadButton = useRef<HTMLButtonElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const checklist = useRef<HTMLElement>(null);
-  const learn = useRef<HTMLInputElement>(null);
+  const [chatPreference, setChatOpen] = useState(resume?.chatOpen);
+  const decisionFocus = useRef(false);
+  const [chatFocus, setChatFocus] = useState(0);
+  const [learnFor, setLearnFor] = useState(resume?.learnFor);
+  const thread = experimental_useThread(row.threadId ?? '');
+  const talking = thread.status === 'ready' && ['starting', 'active', 'stopping'].includes(thread.thread.status);
+  const missingChat = Boolean(row.threadId && (thread.status === 'notFound' || thread.status === 'error'));
   const [draft, updateDraft] = useState<Draft | undefined>(resume?.draft);
   const setDraft = (value: Draft | undefined) => {
     updateDraft(value);
@@ -130,9 +139,23 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
   const approval = checkFailed ? undefined : approvalFor(row);
   const notices = reviewNotices(row);
   const plan = card?.plan.state === 'available' ? card.plan : undefined;
+  const archiveOnly = Boolean(plan && plan.todos.length === 0 && card?.archive);
+  const chatOpen = chatPreference ?? Boolean(archiveOnly && row.threadId && !missingChat);
   const stale = Boolean(draft && plan?.fingerprints.archive !== draft.fingerprint);
   const refreshing = row.refresh?.status === 'working';
   const canEdit = Boolean(approval);
+  const wantsLesson = Boolean(learningAvailable && approval && learnFor === approval.fingerprint &&
+    (row.lesson?.pending || row.lesson?.text));
+  useLayoutEffect(() => {
+    if (row.lesson && !row.lesson.text && !row.lesson.pending) learn();
+  }, [row.lesson?.revision]);
+  const lesson = wantsLesson && row.lesson?.text ? { id: row.lesson.revision, text: row.lesson.text } : undefined;
+  const approvingBlocked = busy || checking || talking || missingChat || Boolean(draft || row.lesson?.pending || wantsLesson && !lesson);
+  function learn(fingerprint?: string) {
+    setLearnFor(fingerprint);
+    position.current.learnFor = fingerprint;
+    remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
+  }
   useLayoutEffect(() => {
     if (busy || draft || !focusStep) return;
     const target = checklist.current?.querySelector<HTMLElement>(focusStep);
@@ -222,10 +245,19 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
     position.current.whyOpen = whyOpen;
     remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
   });
+  useLayoutEffect(() => {
+    if (chatOpen || !decisionFocus.current) return;
+    decisionFocus.current = false;
+    const decision = checklist.current?.querySelector<HTMLElement>('.topic-learning, .topic-plan-actions') ?? checklist.current;
+    decision?.scrollIntoView({ block: 'nearest' });
+    decision?.focus({ preventScroll: true });
+  }, [chatOpen]);
   const topic = row.topics?.[0]?.title;
   const scope = row.archiveScope ?? [];
+  const archiveFolders = [...new Set(row.archiveRemovals?.flatMap(removal => removal.folders) ?? [])];
   const unverified = checkFailed || row.freshness === 'unverified';
-  return <section className="topic-focus" aria-labelledby={titleId}>
+  const showScope = Boolean(approval && !checking && !unverified && !refreshing && !missingChat && !talking);
+  return <section className="topic-focus" data-archive-only={archiveOnly} aria-labelledby={titleId}>
     <div ref={scroller} className="topic-plan-scroll" onScroll={() => {
       if (pendingScroll.current === undefined) remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
     }} onPointerDown={() => { pendingScroll.current = undefined; }}
@@ -239,7 +271,7 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
             if (!busy) open({ ...position.current, draft, scrollTop: scroller.current?.scrollTop ?? 0 });
           }}><Icon name="MessageSquare" aria-hidden="true" /> Thread</button>}
         </div>
-        {trend?.(() => mailFlow?.({ ...position.current, draft, scrollTop: scroller.current?.scrollTop ?? 0 }))}
+
         {card && <div className="topic-bar topic-source-nav">
           {contextPart('project')}
           <button ref={emailButton} className="deck-secondary" type="button" disabled={busy}
@@ -250,7 +282,7 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
         </div>}
         <header className="topic-plan-title">
           <h2 id={titleId} ref={title} tabIndex={-1}><bdi>{row.heading ?? row.question ?? subjectOf(row)}</bdi></h2>
-          <RowMetadata row={row} />
+
         </header>
         {notices.map((notice, index) => <p key={index} className="deck-notice" role="status">{notice}</p>)}
         {checking && <p className="deck-muted" role="status">Checking for changes in Fastmail…</p>}
@@ -260,6 +292,13 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
         </div>}
         {row.refresh?.status === 'failed' && <p className="deck-error" role="alert">{row.refresh.message}</p>}
         {error && <p className="deck-error" role="alert">{error}</p>}
+        {row.editConflict && <section className="deck-checklist" aria-label="Conflicting Plan edits">
+          <h3>Choose which edits to keep</h3>
+          <h4>Current Plan</h4><PlanSteps steps={row.editConflict.kept} />
+          <button type="button" className="deck-secondary" disabled={busy} onClick={() => resolveEdits('keep')}>Keep current edits</button>
+          <h4>Incoming Plan</h4><PlanSteps steps={row.editConflict.incoming} />
+          <button type="button" className="deck-secondary" disabled={busy} onClick={() => resolveEdits('use')}>Use incoming edits</button>
+        </section>}
         {card && <>
           {row.earlier && row.earlier.length > 0 && <details className="topic-earlier" open={resume?.earlierOpen} onToggle={event => {
             position.current.earlierOpen = event.currentTarget.open;
@@ -269,11 +308,31 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
             {row.earlier.map((entry, index) => <div key={index}><p>{entry.brief}</p><PlanSteps steps={entry.steps} />
               {entry.outcome && <p className="deck-muted">{entry.outcome}</p>}</div>)}
           </details>}
-          <div className="deck-markdown deck-advice">
+          {row.threadId && !missingChat && <div className="topic-bar topic-chat-tools">
+            <button type="button" className="deck-secondary topic-chat-toggle" aria-expanded={chatOpen && !missingChat}
+              onClick={() => {
+                if (chatOpen) decisionFocus.current = true;
+                else setChatFocus(previous => previous + 1);
+                setChatOpen(!chatOpen);
+                position.current.chatOpen = !chatOpen;
+                remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
+              }}>
+              {chatOpen ? [
+                'View Plan', ...(showScope && scope.length ? ['Archive ' + scope.length] : []),
+                ...(showScope && row.held?.length ? ['Keep ' + row.held.length] : []),
+              ].join(' · ') : 'Discuss Plan'}
+            </button>
+          </div>}
+          {chatOpen && row.threadId && !missingChat && <section className="topic-chat" aria-label="Topic conversation">
+            <ThreadChat key={row.threadId} threadId={row.threadId} variant="compact" layout="contained"
+              permissionPolicy="inherit" focusRequest={chatFocus || undefined} />
+          </section>}
+          {missingChat && <p role="status">The Topic conversation is unavailable. Use Open thread to check its status.</p>}
+          {(!chatOpen || missingChat) && <div className="deck-markdown deck-advice">
             <Markdown skipHtml disallowedElements={['img', 'input', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']} unwrapDisallowed
               remarkPlugins={[remarkGfm, remarkBreaks]} urlTransform={adviceLinks} components={{ a: ({ href, children }) =>
                 href ? <UrlLink href={href}>{children}</UrlLink> : <>{children}</> }}>{card.brief}</Markdown>
-          </div>
+          </div>}
           {row.previousApproval && <details>
             <summary>Earlier Approval for this Plan</summary>
             <PlanSteps steps={row.previousApproval.steps} />
@@ -282,14 +341,14 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
           {Boolean(row.completedWork?.length) && <details><summary>Completed work</summary><PlanSteps steps={row.completedWork!} /></details>}
           {contextPart('why')}
           {related}
-          {plan && overflow && <button type="button" className="topic-plan-jump" onClick={() => {
+          {plan && overflow && !chatOpen && <button type="button" className="topic-plan-jump" onClick={() => {
             const target = atSteps ? title.current : checklist.current;
             target?.scrollIntoView({ block: 'start' });
             (atSteps ? title.current : checklist.current?.querySelector<HTMLElement>('[data-focus=step]') ?? target)?.focus({ preventScroll: true });
           }}>{atSteps ? 'Back to heading' : 'View Checklist'}</button>}
           {plan ? <section className="deck-checklist" tabIndex={-1} ref={checklist} aria-label="Proposed plan">
             <div className="deck-checklist-head">
-              <h3>Proposed plan</h3>
+              <h3 className={archiveOnly ? 'deck-sr-only' : undefined}>Proposed plan</h3>
               <details ref={options} className="topic-tools">
                 <summary aria-label="Plan options"><Icon name="MoreHorizontal" aria-hidden="true" /></summary>
                 <button type="button" disabled={busy || refreshing || Boolean(draft)}
@@ -303,7 +362,7 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
                 aria-disabled={busy || Boolean(draft)} onClick={() => void changeSteps({ action: 'undo' },
                   `[data-step="${plan.undoIndex}"] [data-focus="step"]`, 'Step restored.')}>Undo remove</button>}
             </div>
-            <ol className="deck-todos">
+            {plan.todos.length > 0 && <ol className="deck-todos">
               {plan.todos.map(({ content, status }, index) => <li key={index} data-status={status} data-step={index}>
                 {draft?.index === index && !stale ? <><StepMarker status={status} />
                   <StepEditor draft={draft} busy={busy} invalid={invalid}
@@ -320,13 +379,15 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
                   </div>
                 </> : <><StepMarker status={status} /><span>{content}</span></>}
               </li>)}
-            </ol>
-            {!unverified && !row.refresh && <>
+            </ol>}
+            {!unverified && !checking && !row.refresh && <>
               {Boolean(scope.length) && <div className="topic-archive">
-                <strong><Icon name="Archive" aria-hidden="true" /> Archive from {folder ?? 'this mailbox'}</strong>
-                <ul aria-label="Emails to archive">{scope.map(mail =>
-                  <li key={mail.id}><UrlLink href={mail.url} target="_blank" rel="noreferrer">{mail.subject || '(No subject)'}</UrlLink>
-                    <span className="deck-muted"> · <ReceivedDate value={mail.receivedAt} full /></span></li>)}</ul>
+                <strong><Icon name="Archive" aria-hidden="true" /> {archiveFolders.length > 1 ? 'Archive from these Mailboxes' : 'Archive from ' + (archiveFolders[0] ?? folder ?? 'this mailbox')}</strong>
+                <ul aria-label="Emails to archive">{scope.map(mail => {
+                  const folders = row.archiveRemovals?.find(removal => removal.emailId === mail.id)?.folders;
+                  return <li key={mail.id}><UrlLink href={mail.url} target="_blank" rel="noreferrer">{mail.subject || '(No subject)'}</UrlLink>
+                    {folders && archiveFolders.length > 1 && <small className="deck-muted"> · {folders.join(', ')}</small>}</li>;
+                })}</ul>
               </div>}
               {row.held?.map(mail => {
                 const original = row.originals?.flatMap(group => group.messages).find(message => message.id === mail.emailId);
@@ -336,26 +397,41 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
                     <span className="deck-muted"> · <ReceivedDate value={original.receivedAt} full /></span></p>}
                 </div>;
               })}
-              {(scope.length > 0 || Boolean(row.held?.length)) && <small className="deck-muted">Times shown in Vancouver time</small>}
             </>}
             {refreshing && <p role="status">Refreshing context…</p>}
-            {approval && learningAvailable &&
+            {approval && learningAvailable && row.lesson && <div className="topic-learning" tabIndex={-1}>
               <label className="topic-learn">
-                <input type="checkbox" ref={learn} key={approval.fingerprint}
-                  disabled={busy || checking || Boolean(draft)} />
+                <input type="checkbox" checked={wantsLesson} disabled={busy || checking || Boolean(draft)}
+                  onChange={event => {
+                    if (!event.currentTarget.checked) {
+                      learn();
+                      void changeLesson(approval.fingerprint, row.lesson!.revision, { action: 'cancel' });
+                    } else {
+                      learn(approval.fingerprint);
+                      if (!row.lesson?.text)
+                        void changeLesson(approval.fingerprint, row.lesson!.revision, { action: 'request' });
+                    }
+                  }} />
                 <span>Learn to treat similar emails like this in future</span>
               </label>
-            }
-            <footer className="topic-plan-actions deck-controls">
+              {row.lesson.pending && <p role="status">Preparing wording for {folder}…</p>}
+              {row.lesson.text && <blockquote><strong>{wantsLesson ? 'I’ll remember for ' : 'Suggested wording for '}{folder}</strong><p>{row.lesson.text}</p></blockquote>}
+              {(wantsLesson || row.lesson.pending || row.lesson.text) && <button type="button" className="deck-secondary"
+                disabled={busy} onClick={() => {
+                  learn();
+                  void changeLesson(approval.fingerprint, row.lesson!.revision, { action: 'cancel' });
+                }}>Just this once</button>}
+            </div>}
+            <footer className="topic-plan-actions deck-controls" tabIndex={-1}>
               {progress}
               <div className="deck-controls deck-decision-actions">
                 <button type="button" aria-disabled={busy || Boolean(draft)} onClick={() => {
                   if (!busy && !draft) (later ?? close)();
                 }}>{later ? 'Later' : 'Close'}</button>
-                {approval && <button type="button" className="deck-primary" aria-disabled={busy || checking || Boolean(draft)}
-                  onClick={() => { if (!busy && !checking && !draft)
-                    approve(approval.fingerprint, approval.archive, Boolean(learningAvailable && learn.current?.checked)); }}>
-                  {approval.archive ? 'Approve & archive ' + scope.length : 'Approve plan'}
+                {approval && <button type="button" className="deck-primary" aria-disabled={approvingBlocked}
+                  onClick={() => { if (!approvingBlocked) approve(approval.fingerprint, approval.archive, lesson); }}>
+                  {lesson ? (approval.archive ? 'Archive ' + scope.length : 'Approve') + ' & remember' :
+                    approval.archive ? 'Approve & archive ' + scope.length : 'Approve plan'}
                 </button>}
               </div>
             </footer>

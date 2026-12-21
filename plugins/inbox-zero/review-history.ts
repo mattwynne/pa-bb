@@ -38,6 +38,9 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     AND json_extract(body, '$.conversationId')=? AND json_extract(body, '$.event') IN ('archive_outcome', 'marked_done')`);
 
   // The existing tables and legacy JSON events retain their original migration and layout.
+  function lessonDiscussion(sessionId: string, threadId: string, turn: number) {
+    insert.run(sessionId, JSON.stringify({ at: Date.now(), event: 'lesson_discussion', threadId, turn }));
+  }
   function observeLegacy(session: NonNullable<DeckState['session']>) {
     if (register.run(session.id, Date.now(), session.parentThreadId ?? null).changes)
       insert.run(session.id, JSON.stringify({ at: Date.now(), event: 'opened', state: 'observed_existing_session' }));
@@ -73,6 +76,7 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
       const old = prior.get(item.conversationId);
       if (item.coveredBy) continue;
       const ref = { conversationId: item.conversationId, threadId: item.threadId, planId: item.planId,
+        topicId: item.topicId, providerConversations: coverageOf(item).map(member => member.conversationId),
         messageIds: (item.startingIds ?? item.emailIds).slice(-1), covered: coverageOf(item), revision: item.revision,
         requestId: item.approved?.requestId };
       const add = (event: string, details: object = {}) => emit(session.id, event, { ...ref, ...details });
@@ -95,11 +99,13 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
           ...(ownerEdit && { ownerEdit, previousSteps }),
           revision: item.ownerPlan?.revision ?? item.revision, previousRevision: old?.ownerPlan?.revision ?? old?.revision,
         });
-      const corrected = session.topics?.memberships[item.conversationId];
-      const priorMembership = previous?.topics?.memberships[item.conversationId];
-      if (corrected?.corrected && corrected.revision !== priorMembership?.revision &&
-          !isDeepStrictEqual(corrected.topicIds, priorMembership?.topicIds))
-        add('topics_corrected', { ownerEdit: true });
+      for (const { conversationId } of coverageOf(item)) {
+        const corrected = session.topics?.memberships[conversationId];
+        const priorMembership = previous?.topics?.memberships[conversationId];
+        if (corrected?.corrected && corrected.revision !== priorMembership?.revision &&
+            !isDeepStrictEqual(corrected.topicIds, priorMembership?.topicIds))
+          add('topics_corrected', { ownerEdit: true, providerConversationId: conversationId, topicIds: corrected.topicIds });
+      }
       if (item.approved && item.approved.requestId !== old?.approved?.requestId)
         add('plan_approved', { fingerprint: item.approved.fingerprint, steps: item.approved.steps, archive: item.approved.archive, archiveIds: item.approved.archiveIds });
       if (item.approved && steps && old?.approved && !isDeepStrictEqual(steps, previousSteps) &&
@@ -144,5 +150,5 @@ export function reviewHistory(db: ReturnType<BbPluginApi['storage']['database']>
     return typeof at === 'number' && Number.isSafeInteger(at) && at > 0 ? at : undefined;
   }
 
-  return { record, read, observeLegacy, preserve, finishedAt };
+  return { record, read, observeLegacy, preserve, finishedAt, lessonDiscussion };
 }

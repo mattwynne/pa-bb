@@ -45,6 +45,12 @@ Include only the older context needed to understand this Plan. Name the GTD proj
 
 An optional excerpt is a short verbatim quote from the original. Call `inbox_review_plan_ready` after saving the list. If a refresh or recheck provides a key, return it with readiness. For explicit owner edits, removals or Undo on a Plan that is ready to review, use `inbox_review_revise_plan` with the exact archive fingerprint from `inbox_review_read`. Show the current proposal before asking for approval. If Checklist is unavailable, still supply the brief through readiness so Inbox Zero can show the unavailable plan.
 
+## Discuss the current Plan
+
+Answer why from verified originals and saved evidence. Use the current archive fingerprint with `inbox_review_revise_plan` for owner edits, removal and Undo. Re-read the Plan when a revision changes. Stop preparation when selection returns an owning Plan.
+
+Use `inbox_review_revise_lesson` for an owner's request to suggest, narrow or cancel wording. A lesson names its limits and exceptions. Use the exact current lesson revision, or the exact revision supplied by a lesson request. A rejected revision is stale and cannot be resubmitted on a newer revision. “Just this once” clears the draft. Discussion and opt-in do not authorize changes. Only Approval of the exact displayed text and verification of the promised outcome create a preference. Use a preference only for future recommendations in its Mailbox.
+
 ## New standing disposition rules
 
 When the owner explicitly sets an apply-mode standing archive or recoverable Trash rule while reviewing the current Plan, treat that instruction as authorization to save the rule and apply its disposition to the current message if the match is clear. Wording such as “always archive” explicitly requests apply mode. Honor an explicit future-only instruction by saving the rule for future mail and leaving the current Plan open. Discussion, a proposed rule, and a preview request grant no current disposition authority.

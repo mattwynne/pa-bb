@@ -13,11 +13,15 @@ export const progress = z.object({
   done: z.number().int().min(0).max(50), total: z.number().int().min(0).max(50), active: stepText.optional(),
 }).refine(({ done, total, active }) => done <= total && (!active || done < total));
 export const keyedProgress = z.record(z.string(), progress);
+export const lessonText = z.string().trim().min(1).max(600);
+export const lessonConsent = z.strictObject({ id, text: lessonText });
+export const lessonProposal = z.object({ revision: id, text: lessonText.optional(), pending: z.boolean().optional() });
 export const planReady = z.strictObject({
   brief: z.string().trim().min(1).max(4000),
   excerpt: z.string().trim().min(1).max(600).optional(),
   refreshId: id.optional(),
   recheckKey: fingerprint.optional(),
+  lesson: lessonText.optional(),
 });
 export const ownerAction = z.strictObject({
   reason: stepText, nextStep: stepText,
@@ -101,6 +105,7 @@ export const fileScope = z.array(message);
 const row = z.object({
   conversationId: mailId, subject: z.string().max(400), status: conversationStatus,
   lane: z.enum(lanes).nullable(),
+  lesson: lessonProposal.optional(),
   archiveUncertain: z.literal(true).optional(),
   planId: mailId.optional(), later: z.literal(true).optional(),
   heading: z.string().optional(), question: z.string().optional(),
@@ -112,6 +117,9 @@ const row = z.object({
   earlier: z.array(z.object({ brief: z.string(), steps: z.array(z.string()), outcome: z.string().optional() })).optional(),
   originals: z.array(z.object({ conversationId: mailId, messages: z.array(message) })).optional(),
   archiveScope: fileScope.optional(),
+  archiveRemovals: z.array(z.object({ emailId: mailId, folders: z.array(z.string()) })).optional(),
+  topicDispute: z.literal(true).optional(),
+  editConflict: z.object({ kept: z.array(stepText), incoming: z.array(stepText) }).optional(),
   held: z.array(z.object({ emailId: mailId, plans: z.array(mailId), others: z.array(z.string()).optional() })).optional(),
   work: z.enum(['queued', 'running', 'archive']).optional(),
   attention: z.object({ reason: z.string(), nextStep: z.string(), thread: attentionThread }).optional(),
@@ -157,8 +165,10 @@ const view = z.object({
     learningAvailable: z.boolean().optional(),
     current: mailId.nullable(),
     topicCatalog: z.array(topic).optional(),
+    topicLinks: z.array(z.object({ sessionId: id, conversationId: mailId, topicId: id.optional(), folder: z.string(), title: z.string() })).optional(),
     observations: z.array(z.object({ at: z.number(), total: z.number() })).optional(),
-    reviewProgress: z.object({ total: z.number(), approved: z.number(), newReady: z.number() }).optional(),
+    reviewProgress: z.object({ total: z.number(), approved: z.number(), completed: z.number().optional(), newReady: z.number() }).optional(),
+    recentOutcomes: z.array(z.object({ id, planId: mailId, title: z.string(), outcome: z.string(), preference: lessonText.optional() })).optional(),
     attentionCount: z.number().int().nonnegative(),
     counts: z.object({ total: z.number().int().nonnegative(), finished: z.number().int().nonnegative(),
       automatic: z.number().int().nonnegative(), moved: z.number().int().nonnegative(), complete: z.boolean() }),
@@ -176,8 +186,14 @@ export type View = z.output<typeof view>;
 export const approval = z.strictObject({
   sessionId: id, conversationId: mailId, requestId: id, fingerprint, archive: z.boolean(),
   learn: z.boolean().optional(),
+  lesson: lessonConsent.optional(),
 });
 export const skip = z.strictObject({ sessionId: id, conversationId: mailId });
+export const reviseLesson = skip.extend({ fingerprint, revision: id, change: z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('request') }),
+  z.strictObject({ action: z.literal('cancel') }),
+  z.strictObject({ action: z.literal('propose'), text: lessonText }),
+]) });
 const stepIndex = z.number().int().min(0).max(49);
 export const revisePlan = skip.extend({ fingerprint, change: z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('edit'), index: stepIndex, text: z.string().trim().min(1).max(300) }),
@@ -215,6 +231,10 @@ const resultKey = z.hash('sha256');
  */
 export const doneThread = z.enum(['waiting', 'checking', 'archived', 'unconfirmed', 'reopening', 'reopened', 'reopen_unconfirmed']);
 export const doneEntry = z.object({
+  preference: lessonText.optional(),
+  plan: z.object({ brief: z.string(), steps: z.array(stepText), archiveIds: z.array(mailId),
+    removals: z.array(z.object({ emailId: mailId, mailboxIds: z.array(mailId) })).optional(),
+  }).optional(),
   id, kind: z.enum(['plan', 'rule']), finishedAt: z.number().int().positive().nullable(),
   outcome: z.string().max(600), markedDone: z.literal(true).optional(),
   topic: z.string().max(400).optional(), heading: z.string().max(600).optional(), subject: z.string().max(400),
@@ -252,6 +272,8 @@ export const deckRpc = {
     output: deckOpenOutput,
   },
   deckApprove: { input: approval, output: view },
+  deckResolveEdits: { input: refresh.extend({ choice: z.enum(['keep', 'use']) }), output: view },
+  deckReviseLesson: { input: reviseLesson, output: view },
   deckRevisePlan: { input: revisePlan, output: view },
   deckSkip: { input: skip, output: view },
   deckReviewNext: { input: mailboxSelection, output: view },

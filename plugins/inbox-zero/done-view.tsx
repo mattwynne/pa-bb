@@ -32,6 +32,14 @@ function DoneRow({ entry, busy, reopen }: { entry: DoneEntry; busy: boolean; reo
   return <li data-done={entry.id}>
     <div className="deck-row-title"><strong><bdi>{title}</bdi></strong></div>
     <p>{entry.markedDone ? 'Marked done by you.' : entry.outcome}</p>
+    {entry.preference && <p><strong>Preference saved</strong> · {entry.preference}</p>}
+    {entry.plan && <details><summary>Completed Plan</summary>
+      {entry.plan.brief && <p>{entry.plan.brief}</p>}
+      {entry.plan.steps.length > 0 && <ol>{entry.plan.steps.map((step, index) => <li key={index}>{step}</li>)}</ol>}
+      {entry.plan.archiveIds.length > 0 && <ul aria-label="Approved archive">
+        {entry.emails.filter(email => entry.plan!.archiveIds.includes(email.id)).map(email => <li key={email.id}>{email.subject}</li>)}
+      </ul>}
+    </details>}
     {entry.heading && entry.heading !== title && <p className="deck-muted deck-small"><bdi>{entry.heading}</bdi></p>}
     {entry.topic && entry.subject && <p className="deck-muted deck-small"><bdi>{entry.subject}</bdi></p>}
     <div className="deck-meta">

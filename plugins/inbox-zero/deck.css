@@ -331,3 +331,11 @@ li > .topic-label { padding-block: 10px 2px; }
 .deck-done .deck-results > li { padding: .75rem .25rem; }
 .deck-done .deck-results > li > p { margin: 0; }
 .deck-link-button { border: 0; padding: 0; background: none; color: var(--primary); font: inherit; cursor: pointer; text-decoration: underline; }
+
+.topic-chat-toggle { align-self: flex-start; }
+.topic-chat { height: clamp(19rem, 54dvh, 36rem); flex: none; min-width: 0; margin-block: 5px; border-block: 1px solid var(--border); }
+.topic-learning blockquote { margin: 4px 0; padding-inline-start: 8px; border-inline-start: 2px solid var(--border); }
+.topic-learning blockquote p { margin: 3px 0; }
+
+.topic-focus[data-archive-only="true"] .topic-chat { height: clamp(12rem, 31dvh, 25rem); }
+.topic-focus[data-archive-only="true"] .deck-checklist { margin-top: 8px; }

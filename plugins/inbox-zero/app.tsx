@@ -88,45 +88,34 @@ function BoardRows({ session, tab, busy, showReview, openThread, recheck, markDo
   const rows = session.conversations.filter(row => attentionOnly ? Boolean(row.attention) :
     row.lane === tab && !row.later && !row.attention);
   if (!rows.length) return null;
-  const topicGroups = new Map<string, Row[]>();
-  if (tab === 'now') for (const row of rows) {
-    const key = row.topics?.[0]?.id ?? row.conversationId;
-    const plans = topicGroups.get(key) ?? [];
-    plans.push(row);
-    topicGroups.set(key, plans);
-  }
-  if (topicGroups.size) return <ul className="deck-results topic-ready-list" onKeyDown={event => {
+  if (tab === 'now') return <ul className="deck-results topic-ready-list" onKeyDown={event => {
     if (!['j','k'].includes(event.key) || event.ctrlKey || event.metaKey || event.altKey) return;
     const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[data-conversation]'));
     const index = buttons.findIndex(button => button === document.activeElement);
     buttons[Math.min(buttons.length - 1, Math.max(0, index + (event.key === 'j' ? 1 : -1)))]?.focus();
   }}>
-    {[...topicGroups].map(([key, plans]) => {
-      const topic = plans[0].topics?.[0];
-      const title = topic?.title ?? subjectOf(plans[0]);
+    {rows.map(row => {
+      const topic = row.topics?.[0];
       const association = topic?.association;
-      const label = <span className="topic-label">
-        <strong>{title}</strong>
-        <small className="deck-muted">{association ?
-          (association.kind === 'project' ? 'Project' : 'Area') + ' · ' + association.title : associationStatus(topic)}</small>
-      </span>;
-      return <li key={key}>
-        {plans.length > 1 && label}
-        {plans.map(row => <button key={row.conversationId} type="button" className="topic-plan-link" data-conversation={row.conversationId}
+      return <li key={row.conversationId}>
+        <button type="button" className="topic-plan-link" data-conversation={row.conversationId}
           onClick={event => showReview(row, event.currentTarget)} disabled={busy}>
           <Icon name="MessageSquare" aria-hidden="true" />
-          {plans.length === 1 ? label : <span>{row.heading ?? row.question ?? planPreview(row)}</span>}
+          <span className="topic-label">
+            <strong>{topic?.title ?? subjectOf(row)}</strong>
+            <small className="deck-muted">{association ?
+              (association.kind === 'project' ? 'Project' : 'Area') + ' · ' + association.title : associationStatus(topic)}</small>
+          </span>
           <small className="deck-muted">{row.emailCount} {row.emailCount === 1 ? 'email' : 'emails'}</small>
           <Icon name="ChevronRight" aria-hidden="true" />
-        </button>)}
+        </button>
       </li>;
     })}
   </ul>;
   return <ul className="deck-results" aria-label={tab === 'applying' ? 'Approved work' : undefined}>
     {rows.map(row => {
       const rechecking = row.recheck?.status === 'queued' || row.recheck?.status === 'working';
-      return <li key={row.conversationId} data-review-row={row.conversationId} tabIndex={-1}
-        className={tab === 'now' && row.card ? 'deck-ready-card' : undefined}>
+      return <li key={row.conversationId} data-review-row={row.conversationId} tabIndex={-1}>
         <div className="deck-row-title">
           <strong><bdi>{row.topics?.[0]?.title ?? subjectOf(row)}</bdi></strong>
           {row.attention && <AttentionBadge />}
@@ -143,7 +132,7 @@ function BoardRows({ session, tab, busy, showReview, openThread, recheck, markDo
         <AttentionThread row={row} busy={busy} open={openThread} />
         {row.work && <p className="deck-muted">{workLabels[row.work]}</p>}
         {tab === 'applying' && <ApplyingPlan row={row} />}
-        {tab !== 'now' && <ConversationLinks row={row} />}
+        <ConversationLinks row={row} />
         {(row.recheckKey || rechecking || row.markDoneKey) && <div className="deck-row-actions">
           {(row.recheckKey || rechecking) && <button className="deck-primary" type="button" aria-disabled={busy || rechecking}
             onClick={event => { if (!busy && !rechecking && row.recheckKey) recheck(row, event.currentTarget); }}>Recheck</button>}
@@ -332,8 +321,8 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
               const pending = readReviewPosition(id, pathReview);
               const conversationId = pathReview ?? pending?.conversationId;
               const row = value.session?.conversations.find(row => row.conversationId === conversationId && (row.lane || row.later)) ??
-                value.session?.conversations.find(row => row.topics?.[0]?.id === conversationId && row.lane === 'now') ??
-                value.session?.conversations.find(row => row.topics?.[0]?.id === conversationId && row.status === 'done');
+                value.session?.conversations.find(row => row.topics?.[0]?.id === conversationId && (row.lane || row.later)) ??
+                value.session?.conversations.find(row => (row.conversationId === conversationId || row.planId === conversationId || row.topics?.[0]?.id === conversationId) && row.status === 'done');
               // Reopen a card, or the Topic the owner had open if it changed meanwhile and has a reason to show.
               if (row?.card || row && reviewNotices(row).length) {
                 const position = pending?.conversationId === row.conversationId ? pending :
@@ -415,14 +404,14 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
       navigate.toPluginPanel('inbox-zero', { subPath: session.id, replace: true });
     }
   }
-  async function approve(row: Row, fingerprint: string, archive: boolean, learn: boolean) {
+  async function approve(row: Row, fingerprint: string, archive: boolean, lesson?: z.input<typeof deckRpc.deckApprove.input>['lesson']) {
     if (!session || running.current) return;
     const scope = { sessionId: session.id, conversationId: row.conversationId };
-    const key = JSON.stringify([scope, fingerprint, learn]);
+    const key = JSON.stringify([scope, fingerprint, lesson]);
     const requestId = requests.current.get(key) ?? crypto.randomUUID();
     requests.current.set(key, requestId);
     await perform(async () => {
-      const value = await rpc.call('deckApprove', { ...scope, requestId, fingerprint, archive, ...(learn && { learn }) });
+      const value = await rpc.call('deckApprove', { ...scope, requestId, fingerprint, archive, ...(lesson && { lesson }) });
       requests.current.delete(key);
       if (selection.current !== scope.sessionId) return;
       accept(value);
@@ -483,9 +472,9 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
 
   const progress = session?.reviewProgress;
   const progressText = progress && <p className="topic-progress" role="status">
-    <span>{progress.approved} of {progress.total} plans approved</span>
+    <span>{progress.completed ?? progress.approved} of {progress.total} {progress.total === 1 ? 'Plan' : 'Plans'} completed</span>
     <span className="topic-ticks" aria-hidden="true">{Array.from({ length: Math.min(14, progress.total) }, (_, index) =>
-      <i key={index} data-approved={index < Math.floor(progress.approved * Math.min(progress.total, 14) / progress.total)} />)}</span>
+      <i key={index} data-approved={index < Math.floor((progress.completed ?? progress.approved) * Math.min(progress.total, 14) / progress.total)} />)}</span>
     {progress.newReady > 0 && <small>{progress.newReady} new {progress.newReady === 1 ? 'Plan' : 'Plans'} ready</small>}
   </p>;
   const readyRows = session?.conversations.filter(row => row.lane === 'now' && !row.later && !row.attention) ?? [];
@@ -545,7 +534,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
       {!visibleReview && <MailboxTrend observations={session.observations} open={() => navigate.toPluginPanel('history')} />}
       {session.discovery === 'retrying' && <Alert variant="destructive" role="status">Could not check for email. Inbox Zero is retrying.</Alert>}
       {session.discovery === 'loading' && <p className="deck-muted" role="status">Checking for email…</p>}
-      {session.cleanup.issue && <p className="deck-muted">{session.cleanup.issue}</p>}
+      {!visibleReview && session.cleanup.issue && <p className="deck-muted">{session.cleanup.issue}</p>}
       <span className="deck-sr-only" role="status">{approvedLast ? 'Plan approved.' : ''}</span>
       {learningUnavailable && <p className="deck-muted" role="status">Plan approved. Mailbox coaching was unavailable.</p>}
       {!visibleReview && <div ref={board} className="topic-board" role="region" aria-label="Mailbox" tabIndex={0}>
@@ -561,6 +550,12 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
             </div>
           </div>
           {boardView !== 'done' && progressText}
+          {boardView === 'topics' && Boolean(session.topicLinks?.length) && <ul className="deck-results">
+            {session.topicLinks!.map(link => <li key={link.sessionId + '/' + link.conversationId}>
+              <UrlLink href={'/plugins/inbox-zero/inbox-zero/' + link.sessionId + '/' + link.conversationId}>{link.title}</UrlLink>
+              <small> · Review in {link.folder}</small>
+            </li>)}
+          </ul>}
           {boardView === 'done' && <DoneView sessionId={session.id} doneCount={session.doneCount} busy={request || readError}
             reopen={reopenDone} />}
           {boardView === 'topics' && !readyRows.length && <div>{!laterRows.length && <h3>No Plans ready</h3>}
@@ -573,9 +568,10 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           {boardView === 'topics' && laterRows.length > 0 && <details className="topic-later" open={!readyRows.length}>
             <summary>{readyRows.length ? 'Later · ' + laterRows.length : laterRows.length + ' left for later'}</summary>
             <ul className="deck-results">{laterRows.map(row => <li key={row.conversationId}>
-              <button className="topic-plan-link" type="button" disabled={request} onClick={() => void resumePlan(row)}>
+              <button className="topic-plan-link" type="button" disabled={request} onClick={() => row.editConflict ? showReview(row) : void resumePlan(row)}>
                 <strong>{row.heading ?? row.question ?? subjectOf(row)}</strong><small>Resume Plan</small><Icon name="ChevronRight" aria-hidden="true" />
               </button>
+              {row.notice && <small className="deck-muted">{row.notice}</small>}
             </li>)}</ul>
           </details>}
         {boardView !== 'done' && (activity ? ([
@@ -607,6 +603,16 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
               }, 'Could not confirm the change. Check Done before trying again.');
             }} />
         </section>)}
+        {activity && Boolean(session.recentOutcomes?.length) && <section aria-label="Recent results">
+          <h3>Recent results</h3>
+          <ul className="deck-results">
+            {session.recentOutcomes!.map(entry => <li key={entry.id}>
+              <UrlLink href={'/plugins/inbox-zero/inbox-zero/' + session.id + '/' + entry.planId}>{entry.title}</UrlLink>
+              <p>{entry.outcome}</p>
+              {entry.preference && <p><strong>Preference saved</strong> · {entry.preference}</p>}
+            </li>)}
+          </ul>
+        </section>}
       </div>}
       {visibleReview && emailRoute && <TopicEmails row={visibleReview} emailId={messageId}
         checkFailed={checkFailed === visibleReview.conversationId}
@@ -626,7 +632,6 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
         topicUrl={visibleReview.topics?.[0] && `/plugins/inbox-zero/inbox-zero/${session.id}/${visibleReview.topics[0].id}`}
         holding={holdingPlans} retry={() => retry(value => value + 1)}
         next={readyRows.length ? () => showReview(readyRows[0]) : undefined}
-        trend={open => <MailboxTrend observations={session.observations} open={open} />}
         remember={position => saveReviewPosition(session.id, { ...readReviewPosition(session.id), ...position })}
         emails={position => {
           saveReviewPosition(session.id, { ...readReviewPosition(session.id), ...position });
@@ -660,13 +665,18 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           const next = result.session?.conversations.find(row => row.lane === 'now' && !row.later);
           if (next) showReview(next); else close();
         }, 'Could not put the Plan aside. Check its current state.') : undefined}
-        mailFlow={position => {
-          saveReviewPosition(session.id, { ...readReviewPosition(session.id), ...position });
-          try { sessionStorage.setItem('inbox-zero:flow-return', `${session.id}/${visibleReview.conversationId}`); } catch { /* Optional browser state. */ }
-          navigate.toPluginPanel('history');
-        }}
         close={() => close()} open={position => openThread(visibleReview, position)}
-        approve={(fingerprint, archive, learn) => void approve(visibleReview, fingerprint, archive, learn)}
+        approve={(fingerprint, archive, lesson) => void approve(visibleReview, fingerprint, archive, lesson)}
+        resolveEdits={choice => {
+          if (visibleReview.revision) void perform(async () => accept(await rpc.call('deckResolveEdits', {
+            sessionId: session.id, conversationId: visibleReview.conversationId, revision: visibleReview.revision!, choice,
+          })), 'Could not confirm the chosen edits. Review the current Plan.');
+        }}
+        changeLesson={async (fingerprint, revision, change) => Boolean(await perform(async () => {
+          accept(await rpc.call('deckReviseLesson', { sessionId: session.id, conversationId: visibleReview.conversationId,
+            fingerprint, revision, change }));
+          return true;
+        }, 'Could not confirm the proposed wording. Check the current Plan.'))}
         revise={async (fingerprint, change) => Boolean(await perform(async () => {
           const value = await rpc.call('deckRevisePlan', {
             sessionId: session.id, conversationId: visibleReview.conversationId, fingerprint, change,

@@ -91,8 +91,9 @@ test('board and agent revise the same proposal and the agent receives only the n
     coachingRules: { vaultId: 'synthetic', rulesFolder: 'Rules' } });
   const read = async () => (await f.tool('inbox_review_read', { sessionId })).session.conversations[0].card.plan;
   const revise = input => f.tool('inbox_review_revise_plan', { ...scope, ...input }, plan.threadId);
+  let lesson;
   const approve = (fingerprint, learn = true) => f.tool('inbox_review_approve',
-    { ...scope, requestId, fingerprint, archive: true, learn }, plan.threadId);
+    { ...scope, requestId, fingerprint, archive: true, ...(learn && lesson && { lesson }) }, plan.threadId);
   await f.rpc('deckRevisePlan', { ...scope, fingerprint, change: { action: 'remove', index: 0 } });
   assert.equal((await read()).undoIndex, 0);
   assert.equal((await revise({ fingerprint, change: { action: 'undo' } })).isError, true);
@@ -100,6 +101,12 @@ test('board and agent revise the same proposal and the agent receives only the n
   await revise({ fingerprint: (await read()).fingerprints.archive, change: { action: 'edit', index: 0, text } });
   assert.equal((await approve(fingerprint)).isError, true);
   const currentFingerprint = (await read()).fingerprints.archive;
+  const row = (await f.tool('inbox_review_read', { sessionId })).session.conversations[0];
+  const wording = 'Suggest confirming the dates on routine venue notices, and ask about changes to the booking.';
+  await f.rpc('deckReviseLesson', { ...scope, fingerprint: currentFingerprint, revision: row.lesson.revision,
+    change: { action: 'propose', text: wording } });
+  const currentLesson = (await f.tool('inbox_review_read', { sessionId })).session.conversations[0].lesson;
+  lesson = { id: currentLesson.revision, text: currentLesson.text };
   const approved = await approve(currentFingerprint);
   assert.equal(approved.executeInThisTurn, true);
   assert.deepEqual(approved.steps, [text, venue[2]]);

@@ -25,16 +25,21 @@ const otherSubject = 'March venue newsletter';
 const layoutHeading = 'The studio fits all 24 people on 14 March';
 const pair = process.argv.includes('--pair');
 const learning = process.argv.includes('--learn');
+const broadLesson = 'Suggest archiving routine Google sign-in confirmations. Flag unfamiliar activity and warnings.';
+const figmaLesson = 'Suggest archiving routine Google sign-in confirmations for Figma only. Flag unfamiliar activity, security warnings and requests for action.';
 const learningMail = [
-  { emailId: 'Mlearn', conversationId: 'Tlearn', subject: 'Successful sign-in to Paper Kite',
-    text: 'Paper Kite confirmed your expected sign-in. No action is needed.' },
-  { emailId: 'Msimilar', conversationId: 'Tsimilar', subject: 'Paper Kite sign-in receipt',
-    text: 'Paper Kite confirmed your expected sign-in from your usual browser. No action is needed.' },
-  { emailId: 'Malert', conversationId: 'Talert', subject: 'Paper Kite sign-in alert',
-    text: 'Paper Kite reported an unexpected sign-in. Verify your account activity.' },
-  { emailId: 'Magent', conversationId: 'Tagent', subject: 'Paper Kite successful sign-in notification',
-    text: 'Paper Kite confirmed your expected sign-in on another trusted device. No action is needed.' },
+  { emailId: 'Mlearn', conversationId: 'Tlearn', subject: 'Successful sign-in to Figma',
+    text: 'Google confirmed your expected Figma sign-in. No action is needed.' },
+  { emailId: 'Msimilar', conversationId: 'Tsimilar', subject: 'Figma sign-in receipt',
+    text: 'Google confirmed your expected Figma sign-in from your usual browser. No action is needed.' },
+  { emailId: 'Malert', conversationId: 'Talert', subject: 'Figma sign-in alert',
+    text: 'Google reported an unexpected Figma sign-in. Verify your account activity.' },
+  { emailId: 'Magent', conversationId: 'Tagent', subject: 'Figma successful sign-in notification',
+    text: 'Google confirmed your expected Figma sign-in on another trusted device. No action is needed.' },
 ];
+const assessOtherApp = 'Check whether the Penpot sign-in was expected.';
+learningMail.push({ emailId: 'Moutside', conversationId: 'Toutside', subject: 'Google sign-in to Penpot',
+  text: 'Google confirmed a successful Penpot sign-in. No action is needed.' });
 const verifySignIn = 'Verify the unexpected sign-in through the service you normally use.';
 const layoutSteps = [
   'Record the agreed studio layout.', 'Add the maximum occupancy to the venue notes.',
@@ -149,19 +154,21 @@ async function agent() {
             const original = await json(bridge, 'inbox_review_original', { emailId: fixture.emailId });
             await json(bridge, 'inbox_review_search', { filter: { text: 'sign-in' } });
             const { examples = [] } = await json(bridge, 'inbox_review_topic_context', {});
-            const comparable = examples.find(example => example.archiveOnly && example.archivedEmails === 1 && /expected sign-in/.test(example.brief));
-            const routine = /confirmed your expected sign-in/.test(original.text) && /No action is needed/.test(original.text);
+            const comparable = examples.find(example => example.preference === figmaLesson);
+            const routine = /Google confirmed your expected Figma sign-in/.test(original.text) && /No action is needed/.test(original.text);
             const archiveOnly = routine && (fixture.emailId === 'Mlearn' || Boolean(comparable));
-            const steps = archiveOnly ? [] : [verifySignIn];
+            const steps = archiveOnly ? [] : [fixture.emailId === 'Moutside' ? assessOtherApp : verifySignIn];
             await appendFile(argument('--learn-trace'), JSON.stringify({ kind: 'planning', emailId: fixture.emailId,
               example: comparable?.id, steps }) + '\n');
             await json(bridge, 'inbox_review_select_group', { conversationIds: [], topic: {
               title: fixture.subject, question: fixture.subject, reason: original.text,
               evidenceIds: [fixture.emailId], screening: { handling: archiveOnly ? 'Archive the receipt.' : 'Check the unexpected sign-in.',
-                routing: 'Keep routing.', responsible: 'Account owner.', remaining: archiveOnly ? 'No action.' : verifySignIn },
+                routing: 'Keep routing.', responsible: 'Account owner.', remaining: archiveOnly ? 'No action.' : steps[0] },
             } });
             await tool(bridge, 'todo_write', { todos: list(steps) });
-            await json(bridge, 'inbox_review_plan_ready', { brief: original.text, ...(refreshId && { refreshId }) });
+            await json(bridge, 'inbox_review_plan_ready', { brief: original.text, ...(archiveOnly && { lesson: figmaLesson }), ...(refreshId && { refreshId }) });
+            write({ method: 'session/update', params: { sessionId: params.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: original.text } } } });
             write({ id, result: { stopReason: 'end_turn' } });
             continue;
           }
@@ -185,10 +192,14 @@ async function agent() {
             for (const member of group.covered) for (const emailId of member.emailIds)
               await json(bridge, 'inbox_review_original', { emailId });
             await tool(bridge, 'todo_write', { todos: list(independent ? [renewalStep] : layoutSteps) });
+            const recommendation = independent ? 'Dana asked whether to renew the venue membership.' :
+              'The studio fits all 24 people. Both emails verify the layout.';
             await json(bridge, 'inbox_review_plan_ready', { brief: independent ?
               'Dana asked whether to renew the venue membership. The reply can be drafted separately.' :
               'Dana confirmed that the studio is free on 14 March and fits all 24 people. The coordinator sent the layout separately.',
               ...(refreshId && { refreshId }), ...(recheckKey && { recheckKey }) });
+            write({ method: 'session/update', params: { sessionId: params.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: recommendation } } } });
             write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
             continue;
           }
@@ -260,6 +271,15 @@ async function agent() {
             } });
             text = 'Should guests be invited?';
           }
+        } else if (learning && /Propose exact wording for a recommendations-only preference|Only Figma|Just this once/.test(prompt)) {
+          const { session } = await json(bridge, 'inbox_review_read', {});
+          const row = session.conversations.find(item => item.conversationId === 'Tlearn');
+          const requested = /exact lesson revision: ([a-f0-9-]+)/.exec(prompt);
+          const change = /Just this once/.test(prompt) ? { action: 'cancel' } :
+            { action: 'propose', text: /Only Figma/.test(prompt) ? figmaLesson : broadLesson };
+          await json(bridge, 'inbox_review_revise_lesson', { sessionId: session.id, conversationId: row.conversationId,
+            fingerprint: row.card.plan.fingerprints.archive, revision: requested?.[1] ?? row.lesson.revision, change });
+          text = change.action === 'cancel' ? 'I cleared the proposed wording.' : 'The wording is ready to review beside the Plan.';
         } else if (learning && prompt.includes('Enable synthetic Mailbox coaching')) {
           const result = await json(bridge, 'inbox_zero_coaching', { action: 'enable' });
           assert.equal(result.state, 'enabled');
@@ -272,7 +292,7 @@ async function agent() {
           const { session } = await json(bridge, 'inbox_review_read', { conversationId });
           const row = session.conversations.find(item => item.conversationId === conversationId);
           const input = { sessionId: session.id, conversationId: row.conversationId,
-            fingerprint: row.card.plan.fingerprints.archive, archive: row.card.archive, requestId: randomUUID(), learn };
+            fingerprint: row.card.plan.fingerprints.archive, archive: row.card.archive, requestId: randomUUID(), ...(learn && { lesson: { id: row.lesson.revision, text: row.lesson.text } }) };
           const result = await json(bridge, 'inbox_review_approve', input);
           assert.equal(result.approved, true);
           assert.equal(result.learning, learn ? 'requested' : undefined);
@@ -286,6 +306,8 @@ async function agent() {
           await tool(bridge, 'todo_write', { todos: list(revised, ['completed', 'completed', 'completed']) });
           text = 'Saved the reply draft.';
         }
+        if (/Why archive both/i.test(prompt))
+          text = 'The studio and the coordinator confirmed the same layout. The renewal still needs a separate decision.';
         write({ method: 'session/update', params: { sessionId: params.sessionId,
           update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
         result = { stopReason: 'end_turn' };
@@ -353,13 +375,14 @@ async function renderedReview() {
   const checklist = process.env.BB_REVIEW_CHECKLIST_ROOT;
   const updateKind = process.env.BB_REVIEW_UPDATE ?? 'incoming';
   assert.ok(['incoming', 'owner', 'uncertain'].includes(updateKind));
-  const topicsOnly = pair || process.argv.includes('--topics') || process.argv.length === 2;
+  const topicsOnly = pair || process.argv.includes('--topics') || process.argv.includes('--chat-proof') || process.argv.length === 2;
   const historyOnly = process.argv.includes('--history');
   const mailboxesOnly = process.argv.includes('--mailboxes');
   const updatesOnly = process.argv.includes('--updates');
   const threadReturnOnly = process.argv.includes('--thread-return');
   // Opening a card checks its email against Fastmail.
   const currentOnly = process.argv.includes('--current');
+  const chatProof = process.argv.includes('--chat-proof');
   const unsubscribeOnly = process.argv.includes('--unsubscribe');
   const useChecklist = !historyOnly && !mailboxesOnly && !unsubscribeOnly;
   assert.ok(bb && chrome && (checklist || !useChecklist), 'Set BB_REVIEW_APP_ROOT, BB_REVIEW_CHROME and BB_REVIEW_CHECKLIST_ROOT');
@@ -370,8 +393,8 @@ async function renderedReview() {
   const home = join(root, 'home');
   const bin = join(root, 'bin');
   const codexStarts = join(root, 'codex-starts.jsonl');
-  const effects = join(root, 'effects.jsonl');
-  const learnTrace = join(root, 'learn-trace.jsonl');
+  const effects = join(learning ? artifacts : root, 'effects.jsonl');
+  const learnTrace = join(learning ? artifacts : root, 'learn-trace.jsonl');
   const journal = join(root, 'journal.md');
   const prepare = join(root, 'prepare');
   const drift = join(root, 'drift');
@@ -427,6 +450,7 @@ const rows = [...Object.entries(${JSON.stringify(standingSubjects)}).map(([actio
   { emailId: 'Mupdate-reply', conversationId: 'Tupdate', subject: 'Re: Workshop catering update' },
   { emailId: 'Mmodel', conversationId: 'Tmodel', subject: 'Model check message' }];
 if (${learning}) rows.splice(0, rows.length, ...${JSON.stringify(learningMail)});
+if (${chatProof}) rows.splice(0, rows.length, ...rows.filter(row => ['Mvenue','Mrelay','Mprevious'].includes(row.emailId)));
 const sourceRow = id => rows.find(row => row.emailId === id);
 const archived = new Set();
 const trashed = new Set();
@@ -586,7 +610,10 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
     if (unsubscribe) await unsubscribe.installUnsubscribeReview({ root, cli });
     else if (!mailboxesOnly) await installFastmail();
     if (useChecklist) {
-      if (!updatesOnly) { await installObsidian(); await installReferences(); }
+      if (!updatesOnly && !chatProof) {
+        await installObsidian();
+        if (!learning) await installReferences();
+      }
       const target = join(root, 'checklist');
       await mkdir(target);
       for (const path of ['package.json', 'package-lock.json', 'dist', 'skills', 'server.ts', 'app.tsx', 'lib', 'components', 'tsconfig.json'])
@@ -602,7 +629,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         await cp(join(pkg, path), join(inboxZero, path), { recursive: true });
       await symlink(join(pkg, 'node_modules'), join(inboxZero, 'node_modules'));
       await cli('plugin', 'install', inboxZero, '--yes', '--json');
-      if (useChecklist && !updatesOnly) for (const [setting, value] of Object.entries({ vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' }))
+      if (useChecklist && !updatesOnly && !chatProof) for (const [setting, value] of Object.entries({ vault: 'synthetic', rulesPath: 'Rules', logPath: 'Journal' }))
         await cli('plugin', 'config', 'inbox-zero', 'set', setting, value);
     }
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
@@ -759,7 +786,8 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       const { id: sessionId, parentThreadId } = await board();
       assert.ok(parentThreadId);
       const advance = modal.getByRole('button', { name: 'Approve & archive 1' });
-      const box = modal.getByRole('checkbox', { name: 'Learn to treat similar emails like this in future' });
+      const decision = modal.getByRole('region', { name: 'Proposed plan' });
+      const box = decision.getByRole('checkbox', { name: 'Learn to treat similar emails like this in future' });
       await openCard(learningMail[0].subject);
       await advance.waitFor();
       assert.equal(await box.count(), 0);
@@ -774,7 +802,12 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await page.keyboard.press('Shift+Tab');
       await box.and(page.locator(':focus-visible')).waitFor();
       await page.keyboard.press('Space');
+      await decision.getByText(broadLesson, { exact: true }).waitFor();
       assert.equal(await box.isChecked(), true);
+      const topic = await ready('Tlearn');
+      await cli('thread', 'tell', topic.threadId, 'Just this once', '--json');
+      await decision.getByText(broadLesson, { exact: true }).waitFor({ state: 'detached' });
+      assert.equal(await box.isChecked(), false);
       assert.equal(await readFile(effects, 'utf8').catch(() => ''), '');
       await modal.getByRole('button', { name: 'Topics', exact: true }).click();
       await openCard(learningMail[0].subject);
@@ -784,16 +817,19 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await page.emulateMedia({ colorScheme: 'dark' });
       await page.locator('html.dark').waitFor({ state: 'attached' });
       await box.locator('..').tap();
+      await decision.getByText(broadLesson, { exact: true }).waitFor();
+      await cli('thread', 'tell', topic.threadId, 'Only Figma', '--json');
+      await decision.getByText(figmaLesson, { exact: true }).waitFor();
       assert.equal(await box.isChecked(), true);
-      await advance.scrollIntoViewIfNeeded();
+      await modal.getByRole('button', { name: 'Archive 1 & remember' }).scrollIntoViewIfNeeded();
       await page.screenshot({ path: join(artifacts, 'learning-checked-dark-narrow.png') });
       await page.setViewportSize({ width: 1280, height: 960 });
-      await advance.scrollIntoViewIfNeeded();
+      await modal.getByRole('button', { name: 'Archive 1 & remember' }).scrollIntoViewIfNeeded();
       await page.screenshot({ path: join(artifacts, 'learning-checked-dark-desktop.png') });
       const submitted = page.waitForRequest('**/api/v1/plugins/inbox-zero/rpc/deckApprove');
-      await advance.click();
-      const { requestId, learn } = (await submitted).postDataJSON();
-      assert.equal(learn, true);
+      await modal.getByRole('button', { name: 'Archive 1 & remember' }).click();
+      const { requestId, lesson } = (await submitted).postDataJSON();
+      assert.equal(lesson.text, figmaLesson);
       await writeFile(doneInput, JSON.stringify({ sessionId }));
       const done = async () => {
         const result = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckDone', '--input-file', doneInput, '--json'));
@@ -805,7 +841,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await waitFor(async () => (await trace()).some(row => row.kind === 'coach' && row.examples.some(example => example.id === requestId)),
         'The settled example did not wake the Mailbox parent');
       await writeFile(requeued, '');
-      await waitFor(async () => await ready('Tsimilar') && await ready('Talert'), 'The later Plans did not get ready');
+      await waitFor(async () => await ready('Tsimilar') && await ready('Talert') && await ready('Toutside'), 'The later Plans did not get ready');
       const observed = (await trace()).filter(row => row.kind === 'planning');
       assert.deepEqual(observed.find(row => row.emailId === 'Msimilar'), {
         kind: 'planning', emailId: 'Msimilar', example: requestId, steps: [],
@@ -813,6 +849,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       assert.deepEqual(observed.find(row => row.emailId === 'Malert'), {
         kind: 'planning', emailId: 'Malert', example: requestId, steps: [verifySignIn],
       });
+      assert.deepEqual(observed.find(row => row.emailId === 'Moutside')?.steps, [assessOtherApp]);
       await openCard(learningMail[1].subject);
       assert.equal(await box.isChecked(), false);
       const agentApproval = prompt => cli('thread', 'spawn', '--project', 'proj_personal', '--provider', 'acp-inbox-review',
@@ -828,8 +865,8 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       assert.deepEqual((await trace()).filter(row => row.kind === 'coach').at(-1).examples.map(example => example.id), [requestId]);
       await waitFor(() => ready('Tagent'), 'The next receipt did not get ready');
       await agentApproval('Approve the next receipt with teaching');
-      await waitFor(async () => (await trace()).some(row => row.kind === 'agent_approved' && row.input.learn), 'The agent did not approve with learning selected');
-      const agentRequest = (await trace()).find(row => row.kind === 'agent_approved' && row.input.learn).input.requestId;
+      await waitFor(async () => (await trace()).some(row => row.kind === 'agent_approved' && row.input.lesson), 'The agent did not approve with learning selected');
+      const agentRequest = (await trace()).find(row => row.kind === 'agent_approved' && row.input.lesson).input.requestId;
       await waitFor(async () => (await done()).some(entry => entry.conversationId === 'Tagent' && entry.thread === 'archived'),
         'The agent-selected example did not settle');
       await cli('thread', 'tell', parentThreadId, 'Read synthetic coaching examples', '--json');
@@ -862,6 +899,45 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         return [layoutHeading, renewalHeading].every(heading => rows.some(row => row.heading === heading && row.status === 'ready'));
       }, 'The two independent venue Plans did not get ready');
       assert.equal((await board()).conversations.find(row => row.heading === layoutHeading).emailCount, 2);
+      if (chatProof) {
+        await deck.locator('button[data-conversation=Tvenue]').click();
+        await deck.getByRole('button', { name: 'Discuss Plan' }).click();
+        const chat = deck.getByRole('region', { name: 'Topic conversation' });
+        const composer = chat.locator('[contenteditable=true], textarea').first();
+        await composer.waitFor();
+        const topicThread = (await board()).conversations.find(row => row.conversationId === 'Tvenue').threadId;
+        await cli('thread', 'tell', topicThread, 'Why archive both?', '--json');
+        await chat.getByText('The studio and the coordinator confirmed the same layout.', { exact: false }).waitFor();
+        await page.locator('.topic-plan-scroll').evaluate(node => { node.scrollTop = 0; });
+        for (const theme of ['light', 'dark']) for (const width of [320, 390, 751, 1280]) {
+          await page.emulateMedia({ colorScheme: theme });
+          await page.setViewportSize({ width, height: width <= 390 ? 744 : 920 });
+          await page.screenshot({ path: join(artifacts, `native-chat-${theme}-${width}.png`) });
+        }
+        await page.setViewportSize({ width: 390, height: 525 });
+        await composer.focus();
+        await page.keyboard.type('How does this affect renewal?');
+        await page.screenshot({ path: join(artifacts, 'native-chat-keyboard-height.png') });
+        const focused = deck.locator('.topic-focus');
+        await focused.getByRole('button', { name: 'Read 2 emails' }).click();
+        await deck.getByRole('button', { name: 'Back to Plan' }).click();
+        await composer.waitFor();
+        assert.match(await composer.evaluate(node => node.value ?? node.textContent), /How does this affect renewal/);
+        await focused.getByRole('button', { name: 'View Plan · Archive 1 · Keep 1' }).click();
+        await focused.getByRole('button', { name: 'Approve & archive 1' }).waitFor();
+        assert.equal(await chat.count(), 0);
+        for (const theme of ['light', 'dark']) for (const width of [320, 390, 751, 1280]) {
+          await page.emulateMedia({ colorScheme: theme });
+          await page.setViewportSize({ width, height: width <= 390 ? 744 : 920 });
+          await focused.getByRole('button', { name: 'Approve & archive 1' }).scrollIntoViewIfNeeded();
+          await page.screenshot({ path: join(artifacts, `decision-${theme}-${width}.png`) });
+        }
+        await focused.getByRole('button', { name: 'Discuss Plan', exact: true }).click();
+        await composer.waitFor();
+        assert.match(await composer.evaluate(node => node.value ?? node.textContent), /How does this affect renewal/);
+        console.log('Native Topic chat and reader draft return in stock BB. Screenshots: ' + artifacts);
+        return;
+      }
       for (const width of [390, 751, 1280, 320]) {
         const height = width === 320 ? 568 : width === 390 ? 844 : width === 751 ? 805 : 920;
         await page.setViewportSize({ width, height });

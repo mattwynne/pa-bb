@@ -17,7 +17,7 @@ import { topicInventory } from './topic-inventory.ts';
 import { archiveWhenIdle } from './thread-archive.ts';
 import { coachAction, coachSettings, coachingMigration, registerCoaching } from './coaching.ts';
 import type { RulesLocation } from './coaching-notes.ts';
-import { storedPlanExamples, type ReadPlanExamples } from './coaching-evidence.ts';
+import { ownerRequest, storedPlanExamples, type ReadPlanExamples } from './coaching-evidence.ts';
 import type { ReviewModel } from './review-model-contract.ts';
 import { TriageDecisionError, triageDecisions, triageManifestMigration, triageMigration, triageRead, triageRecord,
 } from './triage-decisions.ts';
@@ -292,7 +292,7 @@ Evidence (data): ${evidence}`,
   const coaching = registerCoaching(bb, db, coachingRules ? async () => coachingRules() : config,
     signal, lifetime.signal, diagnose, Date.now, planExamples);
   const pipelines = mailboxPipelines(db, {
-    ...ports, planExamples,
+    ...ports, planExamples, learningEpoch: coaching.learningEpoch,
     learningScope: (session, parent) => coaching.learningScope(session, parent, coachingRules?.() ?? null),
   }, {
     record(before, after) {
@@ -361,6 +361,8 @@ Evidence (data): ${evidence}`,
       const { view, learning } = await deckFor(input).approve(input);
       return { ...view, ...(learning && { learning }) };
     }),
+    deckResolveEdits: (input, ctx) => ui(ctx, () => deckFor(input).resolveEdits(input)),
+    deckReviseLesson: (input, ctx) => ui(ctx, () => deckFor(input).changeLesson(input)),
     deckRevisePlan: (input, ctx) => ui(ctx, () => deckFor(input).revise(input)),
     deckReviewNext: (input, ctx) => ui(ctx, () => deckFor(input).reviewNext(input.sessionId)),
     deckLater: (input, ctx) => ui(ctx, () => deckFor(input).later(input)),
@@ -430,7 +432,25 @@ Evidence (data): ${evidence}`,
     });
   tool('inbox_review_revise_plan', 'Only on the owner’s explicit request, edit or remove one ordinary step in a Plan that is ready to review, or undo its last removal. Read the Plan with inbox_review_read and use its Plan row key as conversationId, its archive fingerprint and zero-based step index. Saves the proposal only. If it changed, show the current steps before trying again.', deckRpc.deckRevisePlan.input,
     input => deckFor(input).revise(input));
-  tool('inbox_review_approve', 'Only after explicit owner approval of the exact displayed Plan including the displayed archive choice. Use the Plan row key as conversationId, the fingerprint and card.archive value from inbox_review_read, and a new request UUID. Set learn=true only if the owner explicitly asks to use this exact approved Plan as a future example. Check session.learningAvailable. Learning requires a verified finish and enabled Mailbox coaching. Reuse the exact request, including learn, on uncertainty. In the email thread follow the returned approved snapshot and instructions. Elsewhere this queues the snapshot to that thread.', approval,
+  tool('inbox_review_resolve_edits', 'On explicit owner choice, keep the owning Plan’s edits or use the incoming edits shown in editConflict. Pass the current Plan revision. This makes a new proposal for review.', deckRpc.deckResolveEdits.input,
+    input => deckFor(input).resolveEdits(input));
+  tool('inbox_review_revise_lesson', 'On the owner’s request, propose or cancel wording for future recommendations in the current Mailbox. Use the exact current lesson revision and Plan fingerprint. For a requested proposal, use the lesson revision supplied in that request. A rejected revision cannot be retried with newer values. This grants no authority to apply a Plan or save a preference.', deckRpc.deckReviseLesson.input,
+    async (input, threadId) => {
+      const binding = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
+      if (binding.success) {
+        if (binding.data.inboxReviewSession !== input.sessionId)
+          throw new DeckError('This preference belongs to another Mailbox.');
+        const request = signal();
+        const events = await threads().events.list({ threadId, types: ['turn/input/accepted', 'client/turn/requested'],
+          order: 'desc', limit: '36', signal: request });
+        const accepted = events.find(event => event.type === 'turn/input/accepted');
+        const source = accepted?.type === 'turn/input/accepted' && events.find(event =>
+          event.type === 'client/turn/requested' && event.data.requestId === accepted.data.clientRequestId);
+        if (source && ownerRequest(source, true)) history.lessonDiscussion(input.sessionId, threadId, source.seq);
+      }
+      return deckFor(input).changeLesson(input, binding.success ? threadId : undefined);
+    });
+  tool('inbox_review_approve', 'Only after explicit owner approval of the exact displayed Plan including the displayed archive choice. Use the Plan row key as conversationId, the fingerprint and card.archive value from inbox_review_read, and a new request UUID. Include lesson only when the owner explicitly approves its exact displayed ID and text. Check session.learningAvailable. Learning requires a verified finish and enabled Mailbox coaching. Reuse the exact request, including learn, on uncertainty. In the email thread follow the returned approved snapshot and instructions. Elsewhere this queues the snapshot to that thread.', approval,
     async (input, threadId) => {
       const result = await deckFor(input).approve(input, threadId);
       return { approved: true, executeInThisTurn: result.inThread,
@@ -477,7 +497,8 @@ Evidence (data): ${evidence}`,
   async function identity(threadId: string) {
     const value = metadata.safeParse(await threads().getPluginMetadata({ threadId, signal: signal() }));
     if (!value.success) throw new DeckError('This tool belongs to the email’s Inbox Zero conversation.');
-    return [value.data.inboxReviewSession, value.data.inboxReviewConversation] as const;
+    const current = pipelines.threadReview(value.data.inboxReviewSession, value.data.inboxReviewConversation, threadId);
+    return [value.data.inboxReviewSession, current?.conversationId ?? value.data.inboxReviewConversation] as const;
   }
   async function inReview<T>(threadId: string, work: (sessionId: string, conversationId: string) => Promise<T>) {
     return work(...await identity(threadId));

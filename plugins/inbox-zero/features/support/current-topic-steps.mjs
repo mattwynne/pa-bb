@@ -252,3 +252,23 @@ Then('the Plan keeps its exact archive scope and waits for a verified read', asy
   await assert.rejects(f.deck.approve(this.approval), /plan changed/);
   assert.deepEqual(f.world.writes, []);
 });
+
+When('GTD confirms the filing and the Events label appears without an attribution receipt', async function () {
+  const f = this.topic;
+  f.world.label(emails.venue, 'events');
+  const thread = f.threads.get(f.threadOf(venue));
+  thread.todos = [{ content: 'File the correspondence on the venue Project', status: 'completed' }];
+  thread.busy = false;
+  await f.until(() => f.row(venue).status !== 'applying', 'the changed source is taken back for review');
+});
+
+Then('the venue email keeps its Screener membership and Events label', function () {
+  assert.deepEqual([...this.topic.world.emails.get(emails.venue).mailboxes].sort(), ['events', 'screener']);
+});
+
+Then('the venue Plan still has the original approved removal', function () {
+  const { session } = this.topic.store.read();
+  const [receipt] = Object.values(session.receipts);
+  assert.deepEqual(receipt.approval.removals, [{ emailId: emails.venue, mailboxIds: ['screener'] }]);
+  assert.deepEqual(this.topic.world.writes, []);
+});

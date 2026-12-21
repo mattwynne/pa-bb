@@ -40,7 +40,7 @@ function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInter
       return { status: 'page', state: 'fixed', total: rows.length, rows: [...rows] };
     },
     conversation: async ({ mailboxId }, before, id) =>
-      ({ rows: inventories.get(mailboxId).filter(row => row.conversationId === id) }),
+      ({ rows: inventories.get(mailboxId).filter(row => row.conversationId === id && h.inFolder.has(row.emailId)) }),
     skim: async (_mailbox, ids) => [...h.inventory.values()].filter(row => ids.includes(row.emailId)).map(row =>
       ({ ...row, inFolder: true, skim: { sender: 'member@example.test', receivedAt: date } })),
   };
@@ -265,6 +265,11 @@ function alignedVenue(t, options = {}) {
     for (const emailId of new Set([...topic.evidenceIds, ...extra.independent?.flatMap(item => item.evidenceIds) ?? []]))
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
     const result = await deck.selectGroup(threadId, sessionId, rowId, groupSelection.parse({ conversationIds: [], topic, ...extra }));
+    if (result.owner) {
+      await assert.rejects(deck.ready(threadId, sessionId, rowId, { brief: 'Old result' }), /preparing a Plan|owns/);
+      f.h.threads.get(threadId).busy = false;
+      return result;
+    }
     for (const member of result.covered) for (const emailId of member.emailIds)
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
     await deck.ready(threadId, sessionId, rowId, { brief: 'Venue update.' });
@@ -354,7 +359,7 @@ for (const first of [layout, renewal]) test(`the shared venue stays through Late
   assert.match(done()[0].outcome, /Shared email was held for the other Plan\.$/);
   await f.restart();
   assert.equal(f.row(id, second).later, true);
-  assert.deepEqual(f.board(id).reviewProgress, { total: 2, approved: 1, newReady: 0 });
+  assert.deepEqual(f.board(id).reviewProgress, { total: 2, approved: 1, completed: 1, newReady: 0 });
   assert.equal((await f.manager.get(id).resume(scopeFor)).outcome, 'current');
   assert.ok(f.row(id, second).archiveScope.some(row => row.id === sharedId));
   assert.equal(remaining(), first === layout ? 1 : 2);
@@ -696,5 +701,190 @@ test('discovery does not replace the saved revision of a deferred lead before Re
   assert.equal(f.row(id, layout).later, true);
   assert.equal((await f.manager.get(id).resume(deferred)).outcome, 'requeued');
   assert.equal(f.row(id, layout).later, undefined);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('the account owner absorbs another Mailbox’s verified Topic claim and rejects its old result after restart', async t => {
+  const primary = { emailId: 'Mbooking', conversationId: 'Tbooking', subject: 'Venue booking W7' };
+  const secondary = { emailId: 'Mlayout', conversationId: 'Tlayout', subject: 'Layout for W7' };
+  const f = alignedVenue(t, { screenerRows: [primary], inboxRows: [secondary], independentThreads: true });
+  const first = (await f.manager.add(scope)).session.id;
+  const second = (await f.manager.add(inbox)).session.id;
+  const claimed = await f.ready(first, primary.conversationId, idea('Booking W7', [primary.emailId]));
+  const topicId = claimed.discovery.topics[0].id;
+  const old = f.row(first, 'Booking W7');
+  const ownerDeck = f.manager.get(first);
+  await ownerDeck.later({ sessionId: first, conversationId: old.conversationId, revision: old.revision });
+  const attached = await f.ready(second, secondary.conversationId,
+    { ...idea('Venue layout', [primary.emailId, secondary.emailId]), topicId });
+  assert.deepEqual(attached.owner, { sessionId: first, conversationId: old.conversationId });
+  await f.restart();
+  const persisted = f.row(first, 'Booking W7');
+  assert.equal(persisted.planId, old.planId);
+  assert.equal(persisted.later, true);
+  assert.equal(persisted.emailCount, 2);
+  assert.deepEqual(persisted.covered.map(member => member.conversationId).sort(), ['Tbooking', 'Tlayout']);
+  assert.equal(f.board(second).topicLinks[0].sessionId, first);
+  assert.equal(f.board(second).conversations.filter(row => row.card).length, 0);
+  await assert.rejects(f.manager.get(second).ready(second + secondary.conversationId, second, secondary.conversationId,
+    { brief: 'Delayed result from old preparation' }), /preparing a Plan|owns/);
+  const resumed = await f.manager.get(first).resume({ sessionId: first, conversationId: persisted.conversationId, revision: persisted.revision });
+  assert.equal(resumed.outcome, 'requeued');
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('the ownership upgrade keeps an accepted collision locked against a third claimant', async t => {
+  const firstMail = { emailId: 'M1', conversationId: 'T1', subject: 'Booking W7' };
+  const secondMail = { emailId: 'M2', conversationId: 'T2', subject: 'Booking W7 timing' };
+  const thirdMail = { emailId: 'M3', conversationId: 'T3', subject: 'Booking W7 layout' };
+  const f = alignedVenue(t, { screenerRows: [firstMail, secondMail, thirdMail], inboxRows: [] });
+  const sessionId = (await f.manager.add(scope)).session.id;
+  const selected = await f.ready(sessionId, 'T1', idea(firstMail.subject, ['M1']));
+  await f.ready(sessionId, 'T2', idea(secondMail.subject, ['M2']));
+  const persisted = f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
+  const state = JSON.parse(persisted.get(sessionId).body);
+  const topicId = selected.discovery.topics[0].id;
+  const duplicate = state.session.conversations.find(row => row.conversationId === 'T2');
+  duplicate.topicId = topicId;
+  state.session.topics.memberships.T2.topicIds = [topicId];
+  duplicate.status = 'needs_you';
+  f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(state), sessionId);
+  f.db.exec('DELETE FROM iz_topic_ownership_upgrade');
+  await f.restart();
+  const upgrade = persisted.get(sessionId).body;
+  await f.restart();
+  assert.equal(persisted.get(sessionId).body, upgrade);
+  assert.equal(f.board(sessionId).conversations.filter(row => row.topicDispute).length, 2);
+  await f.ready(sessionId, 'T3', { ...idea(thirdMail.subject, ['M1', 'M3']), topicId });
+  const board = f.board(sessionId);
+  assert.equal(board.conversations.filter(row => row.card).length, 0);
+  assert.equal(board.conversations.filter(row => row.topicDispute).length, 3);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('the peer with the identical row key hands off replies and exact Mailbox removals survive restart', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const same = { emailId: 'Mdual', conversationId: 'Tdual', subject: 'Routine booking notice' };
+  const writes = [];
+  const f = fixture(t, { screenerRows: [same], inboxRows: [same], independentThreads: true, discoveryInterval: 60_000,
+    configureReview(h) {
+      const base = h.ports.review;
+      return { ...base,
+        async readMail(...args) {
+          const snapshot = await base.readMail(...args);
+          snapshot.sources.forEach(source => { source.mailboxIds = ['inbox', 'screener', 'unrelated']; });
+          return snapshot;
+        },
+        async archive(source, scope) {
+          writes.push({ emailId: source.emailId, removeMailboxIds: scope });
+          h.inFolder.delete(source.emailId);
+          return 'confirmed';
+        },
+      };
+    },
+  });
+  const first = (await f.manager.add(scope)).session.id;
+  const second = (await f.manager.add(inbox)).session.id;
+  const find = (id, key = 'Tdual') => f.board(id).conversations.find(row => row.conversationId === key);
+  const select = async (id, rowId, evidence, topicId) => {
+    const persisted = f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
+    await f.until(() => {
+      const saved = JSON.parse(persisted.get(id).body).session.conversations.find(row => row.conversationId === rowId);
+      return saved?.prep === 'sent' && saved.threadId && f.h.threads.get(saved.threadId)?.busy;
+    });
+    const { threadId } = find(id, rowId);
+    const deck = f.manager.get(id);
+    await deck.searchMail(threadId, id, rowId, { filter: { text: 'booking' } });
+    for (const emailId of evidence) await deck.reviewOriginal(threadId, id, rowId, emailId);
+    const selected = await deck.selectGroup(threadId, id, rowId, {
+      conversationIds: [], topic: { ...idea('Booking W8', evidence), ...(topicId && { topicId }) },
+    });
+    if (!selected.owner) {
+      for (const group of selected.covered) for (const emailId of group.emailIds) await deck.reviewOriginal(threadId, id, rowId, emailId);
+      await deck.ready(threadId, id, rowId, { brief: 'Routine notice.' });
+    }
+    f.h.threads.get(threadId).busy = false;
+    return selected;
+  };
+  const initial = await select(first, same.conversationId, [same.emailId]);
+  const topicId = initial.discovery.topics[0].id;
+  const stale = find(first).card.plan.fingerprints.archive;
+  const attached = await select(second, same.conversationId, [same.emailId], topicId);
+  assert.deepEqual(attached.owner, { sessionId: first, conversationId: same.conversationId });
+  const arrive = async id => {
+    const next = { ...same, emailId: id };
+    f.h.inventory.set(id, next);
+    f.h.inFolder.add(id);
+    f.inventories.get('inbox').push(next);
+    t.mock.timers.tick(61_000);
+    await f.until(() => f.board(second).conversations.some(row => row.conversationId !== same.conversationId &&
+      row.status === 'preparing' && row.threadId && f.h.threads.get(row.threadId)?.busy));
+    return f.board(second).conversations.find(row => row.status === 'preparing').conversationId;
+  };
+  const reply = await arrive('Mreply');
+  const follow = await select(second, reply, ['Mreply', same.emailId], topicId);
+  assert.deepEqual(follow.owner, attached.owner);
+  await f.restart();
+  await select(first, same.conversationId, [same.emailId], topicId);
+  const row = find(first);
+  assert.equal(row.emailCount, 2);
+  assert.deepEqual(row.archiveRemovals, [
+    { emailId: same.emailId, folders: ['Inbox', 'Screener'] }, { emailId: 'Mreply', folders: ['Inbox'] },
+  ]);
+  const approve = { sessionId: first, conversationId: same.conversationId, requestId: randomUUID(),
+    archive: true, fingerprint: row.card.plan.fingerprints.archive };
+  await assert.rejects(f.manager.get(first).approve({ ...approve, fingerprint: stale }), /plan changed/i);
+  assert.deepEqual(writes, []);
+  await f.manager.get(first).approve(approve);
+  await f.until(() => find(first).status === 'done');
+  await f.manager.get(first).approve(approve);
+  assert.deepEqual(writes, [
+    { emailId: 'Mdual', removeMailboxIds: ['inbox', 'screener'] }, { emailId: 'Mreply', removeMailboxIds: 'inbox' },
+  ]);
+  assert.equal(f.board(second).topicLinks.length, 0);
+  const later = await arrive('Mnew');
+  const next = await select(second, later, ['Mnew', 'Mdual'], topicId);
+  assert.equal(next.owner, undefined);
+  assert.equal(find(second, later).topics[0].id, topicId);
+  assert.notEqual(find(second, later).planId, row.planId);
+  assert.deepEqual(find(second, later).archiveScope.map(mail => mail.id), ['Mnew']);
+  await f.manager.get(first).approve(approve);
+  assert.equal(writes.length, 2);
+});
+
+test('an interrupted ownership upgrade rolls back evidence and can rebuild the same verified collision once', async t => {
+  const mails = [
+    { emailId: 'Mleft', conversationId: 'Tleft', subject: 'Booking Z9' },
+    { emailId: 'Mright', conversationId: 'Tright', subject: 'Booking Z9 annex' },
+  ];
+  const f = alignedVenue(t, { screenerRows: mails, inboxRows: [] });
+  const id = (await f.manager.add(scope)).session.id;
+  const first = await f.ready(id, mails[0].conversationId, idea(mails[0].subject, [mails[0].emailId]));
+  await f.ready(id, mails[1].conversationId, idea(mails[1].subject, [mails[1].emailId]));
+  const read = f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
+  const state = JSON.parse(read.get(id).body);
+  const topicId = first.discovery.topics[0].id;
+  state.session.topics.memberships.Tright.topicIds = [topicId];
+  const saved = state.session.conversations.filter(row => row.status === 'ready');
+  saved[1].topicId = topicId;
+  for (const row of saved) for (const source of row.source.sources) source.accountId = scope.accountId;
+  f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(state), id);
+  f.db.exec(`DELETE FROM iz_topic_ownership_upgrade;
+    CREATE TRIGGER interrupt_topic_upgrade BEFORE INSERT ON iz_topic_ownership_upgrade
+    BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;`);
+  const before = read.get(id).body;
+  await assert.rejects(f.restart(), /synthetic interruption/);
+  assert.equal(read.get(id).body, before);
+  assert.equal(f.db.prepare('SELECT 1 FROM iz_topic_ownership_upgrade').get(), undefined);
+  f.db.exec('DROP TRIGGER interrupt_topic_upgrade');
+  await f.restart();
+  const upgraded = read.get(id).body;
+  await f.restart();
+  assert.equal(read.get(id).body, upgraded);
+  const rows = JSON.parse(upgraded).session.conversations;
+  assert.equal(rows.find(row => row.conversationId === 'Tleft').planId, saved[0].planId);
+  assert.equal(rows.find(row => row.conversationId === 'Tright').planId, saved[1].planId);
+  assert.equal(rows.find(row => row.conversationId === 'Tright').coveredBy, 'Tleft');
+  assert.equal(f.board(id).conversations[0].emailCount, 2);
   assert.deepEqual(f.h.writes, []);
 });

@@ -39,13 +39,21 @@ function fixture(t, options = {}) {
   return Object.assign(f, { sessionId, done, entry, finish, advance, settle });
 }
 
+const exampleWording = 'Suggest archiving routine notices when the provider confirms the expected activity. Flag warnings and requests for action.';
+async function approvalWithLesson(f, archive = true) {
+  const decision = f.decision(archive);
+  const { revision } = f.email().lesson;
+  await f.deck.changeLesson({ ...decision, revision, change: { action: 'propose', text: exampleWording } });
+  return { ...decision, lesson: { id: f.email().lesson.revision, text: exampleWording } };
+}
+
 test('a checked archive-only Approval survives Done, restart and receipt replay and ranks above newer unrelated examples', async t => {
   const title = 'Successful sign-in to Paper Kite';
   const f = fixture(t, { title, learningScope: () => 'private-mailbox' });
   await f.prepare();
   await f.ready([], { brief: 'Paper Kite confirmed an expected successful sign-in. No action is needed.' });
   assert.equal(f.view().learningAvailable, true);
-  const approval = { ...f.decision(), learn: true };
+  const approval = await approvalWithLesson(f);
   assert.equal((await f.deck.approve(approval)).learning, 'requested');
   assert.equal(f.store.read().session.receipts[approval.requestId].example, undefined);
   await f.until(() => f.sends.some(approvedPrompt));
@@ -53,7 +61,7 @@ test('a checked archive-only Approval survives Done, restart and receipt replay 
   await f.until(() => f.entry()?.thread === 'archived');
   await f.restart();
   assert.equal((await f.deck.approve(approval)).learning, 'saved');
-  await assert.rejects(f.deck.approve({ ...approval, learn: false }), /plan changed/);
+  await assert.rejects(f.deck.approve({ ...approval, lesson: undefined }), /plan changed/);
   assert.deepEqual(f.writes, ['Mvenue']);
   assert.equal(f.sends.filter(approvedPrompt).length, 1);
   const state = f.store.read();
@@ -71,7 +79,7 @@ test('a checked archive-only Approval survives Done, restart and receipt replay 
   for (let index = 1; index <= 6; index++) {
     state.session.receipts['unrelated-' + index] = {
       approval: { learning: { scope: 'private-mailbox' } },
-      example: { ...example, id: 'unrelated-' + index, thread: 'thr_unrelated', at: example.at + index,
+      example: { ...example, preference: undefined, id: 'unrelated-' + index, thread: 'thr_unrelated', at: example.at + index,
         match: exampleMatch([{ subject: 'School concert' }]) },
     };
   }
@@ -86,7 +94,8 @@ test('a checked archive-only Approval survives Done, restart and receipt replay 
   const incoming = { thread: 'thr_later', originals: [{ subject: 'Paper Kite sign-in receipt' }] };
   assert.deepEqual(read(f.sessionId(), 'private-mailbox', incoming).map(item => item.id), [approval.requestId]);
   assert.deepEqual(read(f.sessionId(), 'another-mailbox', incoming), []);
-  assert.deepEqual(read(f.sessionId(), 'private-mailbox', { ...incoming, thread: f.threadId }), []);
+  assert.deepEqual(read(f.sessionId(), 'private-mailbox', { ...incoming, planId: example.planId }), []);
+  assert.deepEqual(read(f.sessionId(), 'private-mailbox', { ...incoming, thread: f.threadId }).map(item => item.id), [approval.requestId]);
   assert.deepEqual(read(f.sessionId(), 'private-mailbox', {
     thread: 'thr_later', originals: [{ subject: 'A new library reservation' }],
   }), []);
@@ -97,16 +106,18 @@ test('Later and edited Plans require a fresh explicit choice and unavailable coa
   const f = fixture(t, { learningScope: () => enabled ? 'private-mailbox' : undefined });
   await f.prepare();
   await f.ready(steps);
-  const prior = { ...f.decision(), learn: true };
+  const prior = await approvalWithLesson(f);
   await f.deck.later({ ...prior, revision: f.email().revision });
   await assert.rejects(f.deck.approve(prior), /plan changed/);
   await f.deck.resume({ ...prior, revision: f.email().revision });
   const replacement = 'Save the revised accessibility checklist.';
   await f.deck.revise({ ...prior, change: { action: 'edit', index: 0, text: replacement } });
   await assert.rejects(f.deck.approve(prior), /plan changed/);
+  const stale = await approvalWithLesson(f);
   enabled = false;
-  const approval = { ...f.decision(), learn: true };
-  assert.equal((await f.deck.approve(approval)).learning, 'unavailable');
+  await assert.rejects(f.deck.approve(stale), /plan changed/i);
+  const approval = f.decision();
+  assert.equal((await f.deck.approve(approval)).learning, undefined);
   await f.until(() => f.sends.some(approvedPrompt));
   f.steps([replacement], 'completed');
   f.host.busy = false;
@@ -121,7 +132,7 @@ test('a verified edited treatment can teach with a held email while a failed arc
   await held.ready(steps);
   const replacement = 'Save the verified checklist for Paper Kite Arts.';
   await held.deck.revise({ ...held.decision(false), change: { action: 'edit', index: 0, text: replacement } });
-  const checked = { ...held.decision(false), learn: true };
+  const checked = await approvalWithLesson(held, false);
   await held.deck.approve(checked);
   await held.until(() => held.sends.some(approvedPrompt));
   held.steps([replacement], 'completed');
@@ -137,7 +148,7 @@ test('a verified edited treatment can teach with a held email while a failed arc
   await failed.prepare();
   await failed.ready([]);
   failed.control.archive = 'uncertain';
-  const approval = { ...failed.decision(), learn: true };
+  const approval = await approvalWithLesson(failed);
   await failed.deck.approve(approval);
   await failed.until(() => failed.sends.some(approvedPrompt));
   failed.host.busy = false;
@@ -150,7 +161,7 @@ test('pausing coaching before a checked Plan finishes prevents capture', async t
   const f = fixture(t, { learningScope: () => enabled ? 'private-mailbox' : undefined });
   await f.prepare();
   await f.ready([]);
-  const approval = { ...f.decision(), learn: true };
+  const approval = await approvalWithLesson(f);
   await f.deck.approve(approval);
   await f.until(() => f.sends.some(approvedPrompt));
   enabled = false;
@@ -167,7 +178,7 @@ test('a newly released archive needs a fresh choice and teaches with the earlier
   const f = fixture(t, { learningScope: () => 'private-mailbox', otherPlans: () => held ? ['Tother'] : [] });
   await f.prepare();
   await f.ready(steps);
-  const original = { ...f.decision(false), learn: true };
+  const original = await approvalWithLesson(f, false);
   await f.deck.approve(original);
   await f.until(() => f.sends.some(approvedPrompt));
   f.steps(steps, 'completed');
@@ -176,7 +187,7 @@ test('a newly released archive needs a fresh choice and teaches with the earlier
   await f.until(() => f.email()?.status === 'ready');
   assert.equal(f.store.read().session.receipts[original.requestId].example, undefined);
   assert.deepEqual(f.writes, []);
-  const archive = { ...f.decision(), learn: true };
+  const archive = await approvalWithLesson(f);
   await f.deck.approve(archive);
   await f.until(() => f.entry()?.thread === 'archived');
   const example = f.store.read().session.receipts[archive.requestId].example;
@@ -534,4 +545,87 @@ test('BB archive dispatch waits for an exactly idle, quiet Thread and reads it a
   // A lost reply is read back, never repeated; a failed read before dispatch is reported as unavailable.
   assert.equal(await archiveWhenIdle(io({ archiveFails: true })), 'unconfirmed');
   assert.equal(await archiveWhenIdle({ ...io(), state: async () => { throw new Error('offline'); } }), 'unavailable');
+});
+
+test('a sent or queued Topic edit blocks a click on the previous proposal', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready(steps);
+  const clicked = f.decision();
+  f.host.busy = true;
+  await assert.rejects(f.deck.approve(clicked), /plan changed/i);
+  f.host.busy = false;
+  f.host.pending = ['synthetic-owner-edit'];
+  await assert.rejects(f.deck.approve(clicked), /plan changed/i);
+  f.host.pending = [];
+  await f.deck.revise({ ...clicked, change: { action: 'remove', index: 0 } });
+  await assert.rejects(f.deck.approve(clicked), /plan changed/i);
+  assert.equal(Object.keys(f.store.read().session.receipts ?? {}).length, 0);
+  assert.deepEqual(f.writes, []);
+});
+
+test('a cancelled lesson rejects a late result and Later invalidates consent', async t => {
+  const f = fixture(t, { learningScope: () => 'synthetic-screener' });
+  await f.prepare();
+  await f.ready([]);
+  const plan = f.decision();
+  const change = (action, revision = f.email().lesson.revision) => f.deck.changeLesson({ ...plan, revision, change: action });
+  await change({ action: 'request' });
+  const pending = f.email().lesson.revision;
+  assert.equal(f.email().lesson.pending, true);
+  f.host.busy = false;
+  await assert.rejects(f.deck.approve(plan), /plan changed/i);
+  await change({ action: 'cancel' });
+  await assert.rejects(change({ action: 'propose', text: 'Suggest archiving all sign-in notices.' }, pending), /wording changed/);
+  await change({ action: 'propose', text: 'Suggest archiving routine Google sign-in confirmations.' });
+  const first = f.email().lesson;
+  const text = 'Suggest archiving routine Google sign-in confirmations for Figma only. Flag unfamiliar activity or requests for action.';
+  await change({ action: 'propose', text }, first.revision);
+  const approved = { ...plan, lesson: { id: f.email().lesson.revision, text } };
+  await f.deck.later({ ...plan, revision: f.email().revision });
+  await f.restart();
+  await f.deck.resume({ ...plan, revision: f.email().revision });
+  await assert.rejects(f.deck.approve(approved), /plan changed/i);
+  assert.deepEqual(f.writes, []);
+  await f.deck.approve(f.decision());
+  await f.until(() => f.sends.some(approvedPrompt));
+  f.host.busy = false;
+  await f.until(() => f.entry());
+  assert.equal(f.entry().preference, undefined);
+});
+
+test('verified exact wording is stored once and a different wording cannot replay its receipt', async t => {
+  let scope = 'synthetic-screener';
+  const f = fixture(t, { learningScope: () => scope });
+  const text = 'Suggest archiving routine Google sign-in confirmations for Figma only. Flag unfamiliar activity, warnings and requests for action.';
+  await f.prepare();
+  await f.ready([], { lesson: text });
+  const before = { ...f.decision(), lesson: { id: f.email().lesson.revision, text } };
+  scope = 'new-scope';
+  await assert.rejects(f.deck.approve(before), /plan changed/i);
+  assert.deepEqual(f.writes, []);
+  scope = 'synthetic-screener';
+  await f.deck.approve(before);
+  await f.until(() => f.sends.some(approvedPrompt));
+  f.host.busy = false;
+  await f.until(() => f.entry());
+  assert.equal(f.entry().preference, text);
+  await f.restart();
+  assert.equal((await f.deck.approve(before)).learning, 'saved');
+  await assert.rejects(f.deck.approve({ ...before, lesson: { ...before.lesson, text: 'All apps' } }), /plan changed/i);
+  assert.deepEqual(f.writes, ['Mvenue']);
+});
+
+test('suspending and re-enabling coaching invalidates the exact outstanding wording', async t => {
+  let epoch = 'before-pause';
+  const f = fixture(t, { learningScope: () => 'same-mailbox', learningEpoch: () => epoch });
+  await f.prepare();
+  await f.ready([]);
+  const prior = await approvalWithLesson(f);
+  epoch = 'after-pause';
+  await f.restart();
+  await assert.rejects(f.deck.approve(prior), /plan changed/i);
+  assert.deepEqual(f.writes, []);
+  const current = await approvalWithLesson(f);
+  assert.equal((await f.deck.approve(current)).learning, 'requested');
 });

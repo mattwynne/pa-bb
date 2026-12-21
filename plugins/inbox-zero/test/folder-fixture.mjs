@@ -61,7 +61,7 @@ export function harness(cleanup, { plain = false, inventoryRows = rows, contextI
         return { messages: target.emailIds.map(id => ({
           id, subject: inventory.get(id).subject, receivedAt: date,
           url: 'https://app.fastmail.com/mail/Archive/' + target.conversationId + '.' + id,
-        })), sources: target.emailIds.filter(id => inFolder.has(id)).map(emailId => ({ emailId })), mail: {
+        })), sources: target.emailIds.filter(id => inFolder.has(id)).map(emailId => ({ emailId, mailboxIds: [target.mailboxId] })), mail: {
           message: { id: row.emailId, subject: target.conversationId === 'T1' ? supplier : row.subject,
             url: 'https://app.fastmail.com/mail/Archive/' + target.conversationId + '.' + row.emailId,
             receivedAt: date, excerpt: 'Synthetic original message.' },

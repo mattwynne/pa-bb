@@ -5,7 +5,7 @@ import test from 'node:test';
 import { coachingMigration, registerCoaching } from '../coaching.ts';
 import { fingerprint } from '../coaching-notes.ts';
 import { reviewEvidence } from '../coaching-evidence.ts';
-import { historyMigration } from '../review-history.ts';
+import { historyMigration, reviewHistory } from '../review-history.ts';
 
 const prompt = (text, more = {}) => ({ type: 'text', text, mentions: [], ...more });
 const thread = (id, parentThreadId = null) => ({ id, parentThreadId, originPluginId: 'inbox-zero',
@@ -140,6 +140,7 @@ function fixture(t, { examples = [] } = {}) {
       } });
       return seq;
     },
+    lessonTurn(seq) { reviewHistory(db).lessonDiscussion(sessions[0], 'thr_topic', seq); },
     recordCase() {
       all.set('thr_comparable', thread('thr_comparable', parents[1].id));
       metadata.set('thr_comparable', { inboxReviewSession: sessions[1], inboxReviewConversation: 'comparable' });
@@ -299,4 +300,18 @@ test('repreparation and routine approval do not count as interventions', () => {
     { ...row, seq: 3, event: 'plan_revised', ownerEdit: true },
     { ...row, seq: 4, event: 'archive_outcome' },
   ], 0).map(item => [item.key, item.kind]), [['review-3', 'owner_edit'], ['review-4', 'case']]);
+});
+
+test('discarded lesson turns cannot reach coaching but other Topic guidance still can', async t => {
+  const f = fixture(t);
+  const narrowing = f.chat('thr_topic', [prompt('Only remember routine Figma confirmations.')]);
+  const cancel = f.chat('thr_topic', [prompt('Just this once. Drop that proposed wording.')]);
+  f.lessonTurn(narrowing);
+  f.lessonTurn(cancel);
+  f.chat('thr_topic', [prompt('You should have offered Contacts before asking me.')]);
+  f.clock();
+  await f.activate();
+  await f.restart();
+  const evidence = (await f.tool({ action: 'read' })).evidence;
+  assert.deepEqual(evidence.map(item => item.text), ['You should have offered Contacts before asking me.']);
 });

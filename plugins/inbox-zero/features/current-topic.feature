@@ -122,3 +122,12 @@ Feature: Inbox Zero keeps an opened Topic current
       Given a Fastmail rule has added the Events label to the venue email
       When an authorized agent reads the venue email
       Then the agent is told the email changed and the Plan is being updated
+
+  Rule: An approved Plan preserves the exact Fastmail membership
+
+    Scenario: A verified GTD filing is followed by an unattributed label addition
+      Given the venue Plan says "File the correspondence on the venue Project"
+      And the owner has approved the venue Plan
+      When GTD confirms the filing and the Events label appears without an attribution receipt
+      Then the venue email keeps its Screener membership and Events label
+      And the venue Plan still has the original approved removal

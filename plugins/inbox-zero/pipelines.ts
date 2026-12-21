@@ -1,6 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { z } from 'zod';
-import { DeckError, decisionDeck, coverageOf, pipelineSummary, type DeckPorts, type DeckState } from './deck.ts';
+import { DeckChanged, DeckError, absorbTopic, decisionDeck, coverageOf, outstanding, ownsTopic, pipelineSummary, type DeckPorts, type DeckState } from './deck.ts';
 import type { mailbox } from './deck-contract.ts';
 import { triageTransaction } from './triage-decisions.ts';
 
@@ -38,13 +38,103 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
     put.run(session.id, session.mailbox.accountId, session.mailbox.mailboxId, JSON.stringify(state));
   };
 
-  const activeClaims = (session: Session) => session.conversations.filter(row =>
-    !row.coveredBy && !['done', 'moved'].includes(row.status));
-  const coveredIds = (row: Session['conversations'][number]) => coverageOf(row).flatMap(member => member.emailIds);
+  const activeClaims = (session: Session) => session.conversations.filter(outstanding);
+  const coveredIds = (row: Session['conversations'][number]) => [
+    ...coverageOf(row).flatMap(member => member.emailIds), ...(row.pendingTopicMembers ?? []).flatMap(member => member.emailIds),
+  ];
   const accountPeers = (session: Session) => all.all().flatMap(row => {
     const peer = fromRow(row).session;
     return peer && peer.id !== session.id && peer.mailbox.accountId === session.mailbox.accountId ? [peer] : [];
   });
+  type Row = Session['conversations'][number];
+  const unsettled = (row: Row) => Boolean(row.approved || row.archiveStarted || row.archivePending ||
+    row.status === 'needs_you' || row.status === 'applying');
+  const verified = (session: Session, row: Row) => [{ ...row, mailboxId: session.mailbox.mailboxId }, ...(row.related ?? [])].every(member =>
+    member.emailIds.every(id => member.source?.sources.some(source => source.emailId === id &&
+      source.accountId === session.mailbox.accountId && source.mailboxIds.includes(member.mailboxId ?? session.mailbox.mailboxId))));
+
+  function settleCollision(ownerSession: Session, owner: Row, sourceSession: Session, source: Row, upgrade: boolean) {
+    if (source.later && !unsettled(owner)) owner.later = true;
+    if (!owner.topicDispute && (!upgrade || verified(ownerSession, owner) && verified(sourceSession, source)) && !unsettled(source)) {
+      absorbTopic(ownerSession, owner, sourceSession, source);
+      return;
+    }
+    // Leave original Plans and receipts inspectable until the owner settles the conflict.
+    source.topicOwner = { sessionId: ownerSession.id, conversationId: owner.conversationId };
+    for (const row of [owner, source]) {
+      row.topicDispute = true;
+      row.status = 'needs_you';
+      row.attention = { reason: 'Two saved Plans claim this Topic.',
+        nextStep: 'Check the earlier Plan and any receipts before settling the outstanding work.' };
+    }
+  }
+
+  // A separate transactional cutover leaves the earlier migration marker and receipts intact.
+  triageTransaction(db, () => {
+    db.exec('CREATE TABLE IF NOT EXISTS iz_topic_ownership_upgrade (id INTEGER PRIMARY KEY CHECK (id=1))');
+    if (db.prepare('SELECT 1 FROM iz_topic_ownership_upgrade WHERE id=1').get()) return;
+    const records = all.all().map(fromRow).filter(state => state.session);
+    const owners = new Map<string, { session: Session; row: Row }>();
+    const changed = new Set<Session>();
+    for (const { session } of records) for (const row of session!.conversations.filter(ownsTopic)) {
+      const key = JSON.stringify([session!.mailbox.accountId, row.topicId]);
+      const owner = owners.get(key);
+      if (!owner) owners.set(key, { session: session!, row });
+      else {
+        settleCollision(owner.session, owner.row, session!, row, true);
+        changed.add(owner.session);
+        changed.add(session!);
+      }
+    }
+    for (const state of records) if (changed.has(state.session!)) {
+      state.revision++;
+      putState(state);
+    }
+    db.prepare('INSERT INTO iz_topic_ownership_upgrade VALUES (1)').run();
+  });
+
+  function claimTopics(before: Session | null, after: Session) {
+    const owned = new Map<string, { session: Session; row: Row; state?: DeckState }>();
+    const changed = new Map<DeckState, Session>();
+    const remember = (session: Session, row: Row, state?: DeckState) => {
+      if (row.topicId && !owned.has(row.topicId)) owned.set(row.topicId, { session, row, state });
+    };
+    const peers = all.all().map(fromRow).filter(state => state.session?.mailbox.accountId === after.mailbox.accountId &&
+      state.session?.id !== after.id);
+    for (const state of peers) {
+      const peer = state.session;
+      if (!peer || peer.id === after.id || peer.mailbox.accountId !== after.mailbox.accountId) continue;
+      for (const row of peer.conversations.filter(ownsTopic)) remember(peer, row, state);
+    }
+    // A correction into an existing Topic keeps the incumbent regardless of queue order.
+    for (const row of after.conversations.filter(ownsTopic)) {
+      if (before?.conversations.some(prior => prior.conversationId === row.conversationId &&
+          prior.topicId === row.topicId && ownsTopic(prior))) remember(after, row);
+    }
+    // An unresolved disputed Plan is still a lock if its original owner was settled.
+    for (const state of peers) {
+      const peer = state.session!;
+      for (const row of peer.conversations.filter(row => outstanding(row) && row.topicDispute))
+        remember(peer, row, state);
+    }
+    for (const row of after.conversations.filter(row => outstanding(row) && row.topicDispute)) remember(after, row);
+    for (const row of after.conversations.filter(ownsTopic)) {
+      if (row.coveredBy) continue;
+      const owner = owned.get(row.topicId!);
+      if (!owner) { remember(after, row); continue; }
+      if (owner.row === row) continue;
+      if (owner.state && !changed.has(owner.state)) changed.set(owner.state, structuredClone(owner.session));
+      settleCollision(owner.session, owner.row, after, row, false);
+    }
+    for (const [state, original] of changed) {
+      guardArchive(original, state.session!);
+      events.record(original, state.session!);
+      state.revision++;
+      putState(state);
+    }
+    return changed.size > 0;
+  }
+
   const otherPlans = (session: Session, emailId: string) => accountPeers(session).flatMap(peer =>
     activeClaims(peer).filter(row => coveredIds(row).includes(emailId)).map(row => row.conversationId));
 
@@ -55,18 +145,18 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
   // new work after the archive was reserved, or reserve it behind such work.
   function guardArchive(before: Session | null, after: Session) {
     const peers = accountPeers(after);
-    if (!peers.length) return;
     const old = new Map(before?.conversations.map(row => [row.conversationId, row]));
     const active = activeClaims(after);
     for (const row of active) {
       const previous = old.get(row.conversationId);
       const pending = dispatchIds(row).filter(id => !previous || !dispatchIds(previous).includes(id));
-      if (pending.length && peers.some(peer => activeClaims(peer).some(other => coveredIds(other).some(id => pending.includes(id)))))
+      const others = [...active.filter(other => other !== row), ...peers.flatMap(activeClaims)]
+        .filter(other => other.topicOwner?.sessionId !== after.id || other.topicOwner.conversationId !== row.conversationId);
+      if (pending.length && others.some(other => coveredIds(other).some(id => pending.includes(id))))
         throw new DeckError('Another Mailbox still needs this email.');
       const previousIds = previous && !previous.coveredBy && !['done', 'moved'].includes(previous.status) ? coveredIds(previous) : [];
       const added = coveredIds(row).filter(id => !previousIds.includes(id));
-      if (added.length && peers.some(peer => activeClaims(peer).some(other =>
-        dispatchIds(other).some(id => added.includes(id)))))
+      if (added.length && others.some(other => dispatchIds(other).some(id => added.includes(id))))
         throw new DeckError('Fastmail is settling an earlier archive for this email.');
     }
   }
@@ -77,17 +167,20 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
       read: () => fromRow(id ? read.get(id) : undefined),
       save(state) {
         const session = state.session!;
-        triageTransaction(db, () => {
+        const attached = triageTransaction(db, () => {
           const previous = fromRow(id ? read.get(id) : undefined);
-          if (id && previous.revision !== state.revision - 1) throw new DeckError('The Mailbox changed. Read it again.');
+          if (id && previous.revision !== state.revision - 1) throw new DeckChanged('The Mailbox changed. Read it again.');
+          const attached = claimTopics(previous.session, session);
           guardArchive(previous.session, session);
           events.record(previous.session, session);
           putState(state);
           if (!id) saveSelection.run(session.id);
+          return attached;
         });
         id = session.id;
+        if (attached) for (const [peerId, peer] of decks) if (peerId !== id) void peer.wake();
       },
-    }, ports, { discoveryInterval, otherPlans, finishedAt: events.finishedAt });
+    }, ports, { discoveryInterval, otherPlans, accountTopics: accountPeers, finishedAt: events.finishedAt });
   }
   function get(id: string) {
     const deck = decks.get(id);

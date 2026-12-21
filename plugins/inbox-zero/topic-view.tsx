@@ -246,7 +246,7 @@ export function TopicEmails({ row, emailId, back, open, read, folder, holding, c
     if (!available) return '';
     const held = row.held?.find(mail => mail.emailId === id);
     return held ? 'Stays in ' + folder + ' for ' + holding(held.plans) :
-      row.archiveScope?.some(mail => mail.id === id) ? 'Archive from ' + folder + ' after the steps succeed' : '';
+      row.archiveScope?.some(mail => mail.id === id) ? 'Archive from ' + (row.archiveRemovals?.find(removal => removal.emailId === id)?.folders.join(', ') || folder) + ' after the steps succeed' : '';
   };
   const topic = row.topics?.[0]?.title ?? row.subject;
   const date = (value: string) => <time className="deck-muted" dateTime={value}>

@@ -3,6 +3,7 @@ import { posix } from 'node:path';
 import type { BbPluginApi, MessageDispatchHookContext } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { defaultReviewModel } from './review-model-contract.ts';
+import { triageTransaction } from './triage-decisions.ts';
 import { coachingNotes, fingerprint, noteProse, type NoteLocation, type RulesLocation } from './coaching-notes.ts';
 import {
   observedChecks, ownerRequest, plainMessage, potentialGuidance, quietTime,
@@ -136,6 +137,10 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
   now = Date.now, examples: ReadPlanExamples = () => []) {
   const notes = coachingNotes(bb, lifetime);
   const threads = () => bb.sdk.threads;
+  db.exec('CREATE TABLE IF NOT EXISTS iz_coach_consent (session TEXT PRIMARY KEY, version TEXT NOT NULL)');
+  const consentVersion = db.prepare('SELECT version FROM iz_coach_consent WHERE session=?');
+  const changeConsent = db.prepare(`INSERT INTO iz_coach_consent(session,version) VALUES (?,?)
+    ON CONFLICT(session) DO UPDATE SET version=excluded.version`);
   const enrolled = db.prepare('SELECT * FROM iz_coach_lanes WHERE parent=? AND enabled=1');
   const linkedParent = db.prepare('SELECT parent FROM iz_review_sessions WHERE session=?');
   const stored = db.prepare('SELECT * FROM iz_coach_lanes WHERE session=?');
@@ -146,6 +151,9 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
     const lane = parent ? laneOf(parent) : undefined;
     if (lane?.session === session && location?.vaultId === lane.vaultId && location.rulesFolder === lane.rulesFolder)
       return scopeOf(lane);
+  }
+  function learningEpoch(session: string) {
+    return (consentVersion.get(session) as { version: string } | undefined)?.version ?? 'initial';
   }
   const select = db.prepare('SELECT body FROM iz_coach_improvements WHERE id=?');
   const pendingJobs = db.prepare(`SELECT body FROM iz_coach_improvements WHERE parent=? AND vaultId=? AND rulesFolder=? AND
@@ -226,6 +234,9 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
     return thread;
   }
 
+  const discussion = db.prepare(`SELECT 1 FROM iz_review_history WHERE session=?
+    AND json_extract(body, '$.event')='lesson_discussion'
+    AND json_extract(body, '$.threadId')=? AND json_extract(body, '$.turn')=? LIMIT 1`);
   async function guidance(lane: Lane) {
     const host = threads();
     const recent = await Promise.all([false, true].map(archived => host.list({
@@ -245,6 +256,7 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
             (thread !== lane.parent && ['starting', 'active', 'stopping'].includes(status.status))) continue;
         for (const event of await turnRequests(thread)) {
           if (event.createdAt < now() - recentWindow || (thread !== lane.parent && event.createdAt + quietTime > now())) continue;
+          if (thread !== lane.parent && discussion.get(lane.session, thread, event.seq)) continue;
           const text = ownerRequest(event, true);
           if (!text || !potentialGuidance(text)) continue;
           if (thread === lane.parent && /^(?:approve|decline) improvement [a-z0-9_-]+$/iu.test(text)) continue;
@@ -550,7 +562,10 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
       if (input.action === 'status') return { state: lane?.enabled ? 'enabled' : 'paused', available: Boolean(parent),
         ...(parent && { parent: bbRef(parent) }), ...(lane && { notesFolder: lane.directory || '/' }) };
       if (input.action === 'pause') {
-        db.prepare('UPDATE iz_coach_lanes SET enabled=0 WHERE session=?').run(session);
+        triageTransaction(db, () => {
+          const changed = db.prepare('UPDATE iz_coach_lanes SET enabled=0 WHERE session=? AND enabled=1').run(session).changes;
+          if (changed) changeConsent.run(session, randomUUID());
+        });
         return { state: 'paused' };
       }
       if (!parent) return problem('This Mailbox has no existing review parent yet. Open its first Plan and try again.');
@@ -564,10 +579,15 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
       const pinned = db.prepare('SELECT directory FROM iz_coach_lanes WHERE vaultId=? AND rulesFolder=? LIMIT 1')
         .get(location.vaultId, location.rulesFolder) as { directory: string } | undefined;
       const directory = pinned?.directory ?? (await notes.location(location)).directory;
-      db.prepare(`INSERT INTO iz_coach_lanes(session,parent,project,vaultId,rulesFolder,directory,enabled)
-        VALUES (?,?,?,?,?,?,1) ON CONFLICT(session) DO UPDATE SET enabled=1, parent=excluded.parent, project=excluded.project,
-        vaultId=excluded.vaultId, rulesFolder=excluded.rulesFolder, directory=excluded.directory`)
-        .run(session, parent, thread.projectId, location.vaultId, location.rulesFolder, directory);
+      triageTransaction(db, () => {
+        const current = stored.get(session) as Lane | undefined;
+        if (current && (current.parent !== parent || current.vaultId !== location.vaultId || current.rulesFolder !== location.rulesFolder))
+          changeConsent.run(session, randomUUID());
+        db.prepare(`INSERT INTO iz_coach_lanes(session,parent,project,vaultId,rulesFolder,directory,enabled)
+          VALUES (?,?,?,?,?,?,1) ON CONFLICT(session) DO UPDATE SET enabled=1, parent=excluded.parent, project=excluded.project,
+          vaultId=excluded.vaultId, rulesFolder=excluded.rulesFolder, directory=excluded.directory`)
+          .run(session, parent, thread.projectId, location.vaultId, location.rulesFolder, directory);
+      });
       return { state: 'enabled', parent: bbRef(parent), notesFolder: directory || '/' };
     });
   }
@@ -677,7 +697,7 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
       return publish(row);
     });
   }
-  return { settings, coach, learningScope, error: (error: unknown) => {
+  return { settings, coach, learningScope, learningEpoch, error: (error: unknown) => {
     if (error instanceof CoachError) return error.message;
     warn('coaching_tool', 'unavailable');
     return 'Mailbox coaching could not verify the requested operation. Open the Mailbox parent and check its improvement state.';
