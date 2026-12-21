@@ -629,3 +629,18 @@ test('suspending and re-enabling coaching invalidates the exact outstanding word
   const current = await approvalWithLesson(f);
   assert.equal((await f.deck.approve(current)).learning, 'requested');
 });
+
+test('pausing coaching during a pending lesson leaves ordinary Approval available', async t => {
+  let enabled = true;
+  const f = fixture(t, { learningScope: () => enabled ? 'private-mailbox' : undefined });
+  await f.prepare();
+  await f.ready([]);
+  const decision = f.decision();
+  await f.deck.changeLesson({ ...decision, revision: f.email().lesson.revision, change: { action: 'request' } });
+  assert.equal(f.email().lesson.pending, true);
+  f.host.busy = false;
+  enabled = false;
+  assert.equal(f.email().lesson.pending, undefined);
+  const approved = await f.deck.approve(decision);
+  assert.equal(approved.learning, undefined);
+});

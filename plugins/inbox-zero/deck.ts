@@ -511,6 +511,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return { lane, recheckKey, attention: found ? { ...found, thread } : undefined };
   }
 
+  function currentLesson(session: Session, item: Conversation) {
+    const lesson = item.lesson;
+    const scope = ports.learningScope?.(session.id, session.parentThreadId);
+    if (scope && lesson?.scope === scope && lesson.epoch === ports.learningEpoch?.(session.id)) return lesson;
+    return { revision: lesson?.revision ?? item.revision! };
+  }
+
   function view(): View {
     const { revision, session } = read();
     if (!session) return { revision, session: null };
@@ -567,7 +574,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         lane, ...(item.completedWork && { completedWork: item.completedWork }),
         ...(previous && item.status === 'ready' && { previousApproval: { steps: previous.approval.steps, covered: previous.approval.covered } }),
         ...(item.planId && { planId: item.planId }),
-        ...(item.revision && { lesson: item.lesson ?? { revision: item.revision } }),
+        ...(item.revision && { lesson: currentLesson(session, item) }),
         // Keep the alias for clients still displaying the previous row format.
         ...(item.claim && { heading, question: heading, reason: item.claim.reason, screening: item.claim.screening }),
           ...(topics && { topics }), topicMemberships: memberships,
@@ -790,9 +797,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         throw new DeckChanged('The Plan or proposed wording changed. Look again.');
       const scope = ports.learningScope?.(session.id, session.parentThreadId);
       if (change.action !== 'cancel' && !scope) throw new DeckError('Mailbox coaching is unavailable.');
+      const epoch = ports.learningEpoch?.(session.id);
+      if (change.action === 'propose' && item.lesson?.pending &&
+          (item.lesson.scope !== scope || item.lesson.epoch !== epoch))
+        throw new DeckChanged('The Mailbox changed while this wording was being prepared.');
       item.lesson = { revision: randomUUID(), ...(change.action === 'propose' &&
-        { text: change.text, scope, epoch: ports.learningEpoch?.(session.id) }),
-        ...(change.action === 'request' && { pending: true, scope }) };
+        { text: change.text, scope, epoch }),
+        ...(change.action === 'request' && { pending: true, scope, epoch }) };
       return { threadId: item.threadId, revision: item.lesson.revision };
     });
     if (change.action === 'request') {
@@ -863,7 +874,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     edit(sessionId, conversationId, (live, review) => {
       if (!eligible(review, live) || live.revision !== item.revision ||
           proposalFingerprint(review, live, observed.todos!) !== input.fingerprint || review.receipts?.[requestId] ||
-          live.lesson?.pending || live.lesson?.revision !== item.lesson?.revision) throw changed();
+          ('pending' in currentLesson(review, live) && live.lesson?.pending) || live.lesson?.revision !== item.lesson?.revision) throw changed();
       if (input.learn || input.lesson) {
         approved.learn = true;
         const scope = ports.learningScope?.(review.id, review.parentThreadId);
