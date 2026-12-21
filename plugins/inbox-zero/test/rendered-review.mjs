@@ -478,6 +478,7 @@ const handlers = {
     { id: 'empty', path: 'Empty folder', inbox: false }, { id: 'model-check', path: 'Model check', inbox: false }] }),
   inboxZeroReviewPage: ({ mailboxId }) => {
     const eligible = mailboxId === 'empty' ? [] : rows.filter(row => !gone(row.emailId) &&
+      (!${learning} || row.emailId === 'Mlearn' || existsSync(${JSON.stringify(requeued)})) &&
       (!${updatesOnly} || row.emailId === 'Mupdate') &&
       (!${topicsOnly} || ['Mvenue', 'Mrelay', 'M-archive', 'M-trash'].includes(row.emailId)) &&
       (row.emailId === 'Mmodel') === (mailboxId === 'model-check'));
