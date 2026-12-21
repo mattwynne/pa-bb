@@ -249,7 +249,7 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
           </button>
         </div>}
         <header className="topic-plan-title">
-          <h2 id={titleId} ref={title} tabIndex={-1}><bdi>{row.question ?? subjectOf(row)}</bdi></h2>
+          <h2 id={titleId} ref={title} tabIndex={-1}><bdi>{row.heading ?? row.question ?? subjectOf(row)}</bdi></h2>
           <RowMetadata row={row} />
         </header>
         {notices.map((notice, index) => <p key={index} className="deck-notice" role="status">{notice}</p>)}
@@ -286,7 +286,7 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
             const target = atSteps ? title.current : checklist.current;
             target?.scrollIntoView({ block: 'start' });
             (atSteps ? title.current : checklist.current?.querySelector<HTMLElement>('[data-focus=step]') ?? target)?.focus({ preventScroll: true });
-          }}>{atSteps ? 'Back to question' : 'View Checklist'}</button>}
+          }}>{atSteps ? 'Back to heading' : 'View Checklist'}</button>}
           {plan ? <section className="deck-checklist" tabIndex={-1} ref={checklist} aria-label="Proposed plan">
             <div className="deck-checklist-head">
               <h3>Proposed plan</h3>

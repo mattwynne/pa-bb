@@ -1,12 +1,12 @@
 # Iteration 009 — Review a Topic and approve one Plan at a time
 
-I want to see what needs my decision, check the original mail and know exactly what approving will do. I need to leave and come back without losing my place.
+I want to see what matters now, check the original mail and know exactly what approving will do. I need to leave and come back without losing my place.
 
-## Put the decision first
+## Lead with what matters
 
 Start with the [Paper Kite Arts flow](plan.md#1-deliver-the-first-plan-and-its-follow-up). In [ReviewPanel](../../../app.tsx) and [review-card.tsx](../../../review-card.tsx), use **Topics** for the list and **Review next** to open the next Topic with one ready Plan in BB’s main pane. Keep the existing Mailbox picker, saved selection, detailed Mail flow and native thread navigation. Other configured Mailboxes keep preparing independently.
 
-Lead with the question, then the enduring Topic and relevant prior decision. Show Community Events as context and the proposed Project step. On the later survey show the automatic Project Association and only the new work. **Why?** reveals evidence. Let the owner correct which Topics a Conversation concerns without changing the original Topic’s Association. Keep **Change** and **Remove** beside the GTD Association and remember both kinds of correction. Show unresolved evidence separately. A BB Thread link must never mask a correction or restore a removed Association.
+Lead with a concise Plan heading that shares news or advice. Use a question only when it helps the owner choose. Keep the enduring Topic title and relevant prior decision visible. Show Community Events as context and the proposed Project step. On the later survey show the automatic Project Association and only the new work. **Why?** reveals evidence. Let the owner correct which Topics a Conversation concerns without changing the original Topic’s Association. Keep **Change** and **Remove** beside the GTD Association and remember both kinds of correction. Show unresolved evidence separately. A BB Thread link must never mask a correction or restore a removed Association.
 
 Group original emails by whole Conversation with verified links. Separate supporting evidence. For the rota, show the successor’s reply beside the explanation and only the eligible request in the archive scope. Keep the real Plan editable with remove and undo. Keep the exact final archive scope visible beside Approval as long Plans scroll.
 

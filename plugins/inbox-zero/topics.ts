@@ -4,6 +4,14 @@ import type { association, reviewMessage, topicClaim } from './deck-contract.ts'
 
 export type Association = z.output<typeof association>;
 export type Claim = z.output<typeof topicClaim>;
+
+// Old workers and saved Plans used question. Leave the stored evidence intact.
+export function withHeading(claim: Claim) {
+  if ('heading' in claim) return claim;
+  const { question, ...rest } = claim;
+  return { ...rest, heading: question };
+}
+
 export type Original = z.output<typeof reviewMessage>;
 export type Topic = {
   id: string;

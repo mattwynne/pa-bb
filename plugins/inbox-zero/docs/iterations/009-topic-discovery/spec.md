@@ -1,12 +1,12 @@
 # Inbox Zero iteration 009 — Recognise a Topic across Conversations
 
-When I open a Mailbox, I want the next decision ready. If a survey follows a discussion we finished last week, show me what we decided, which Project now covers it and what still needs my answer.
+When I open a Mailbox, I want the next Plan ready. If a survey follows a discussion we finished last week, show me what we decided, which Project now covers it and what still needs my answer.
 
 Deliver this in the existing Inbox Zero plugin. Each configured Mailbox works ahead while I’m away. I can check the evidence, correct a match, edit and approve one Plan, then see what happened. The [implementation plan](plan.md) and [design for reviewing Topics](ux.md) ship together. The iteration is complete when the installed plugin is working in an existing Mailbox and the owner has tried it.
 
 [Iteration 008](../008-discover-topics/spec.md) started with an already screened snapshot. Both methods found the same eight groups in both orders. Batch discovery used less total active time, but the first useful result took more active time. Those groups were called Topics.
 
-In the [agreed language](../../../../../docs/lexicon.md#inbox-zero), you review a Topic and approve a Plan. A Topic endures across Conversations and can lead to several Plans over time. Each Plan addresses one decision and has its own versions, Approvals, receipts and completion.
+In the [agreed language](../../../../../docs/lexicon.md#inbox-zero), you review a Topic and approve a Plan. A Topic endures across Conversations and can lead to several Plans over time. Each Plan has its own heading, versions, Approvals, receipts and completion. The heading conveys the important news or advice. Ask a question only when useful.
 
 ## What to decide before planning
 

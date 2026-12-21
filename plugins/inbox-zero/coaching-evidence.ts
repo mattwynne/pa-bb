@@ -46,7 +46,7 @@ export type CoachingEvidence = {
 /** Private context from a verified finish of one explicitly checked Approval. */
 export type PlanExample = {
   at: number; thread: string; id: string; planId: string;
-  brief: string; question: string; screening: {
+  brief: string; heading: string; screening: {
     handling: string; routing: string; responsible: string; remaining: string;
   };
   steps: string[]; stepCount: number; archiveOnly: boolean;
@@ -69,7 +69,8 @@ export function exampleMatch(messages: ExampleMail[], context = '') {
     contextTerms: terms(context),
   };
 }
-export type StoredPlanExample = PlanExample & { match: ReturnType<typeof exampleMatch> };
+type LegacyExample = Omit<PlanExample, 'heading'> & { question: string };
+export type StoredPlanExample = (PlanExample | LegacyExample) & { match: ReturnType<typeof exampleMatch> };
 export type ReadPlanExamples = (session: string, scope: string, current?: { thread: string; originals: ExampleMail[] }) => PlanExample[];
 
 export function storedPlanExamples(db: ReturnType<BbPluginApi['storage']['database']>): ReadPlanExamples {
@@ -102,7 +103,9 @@ export function storedPlanExamples(db: ReturnType<BbPluginApi['storage']['databa
     const rows = match && current ? comparable.all(session, scope, current.thread, JSON.stringify(match)) : recent.all(session, scope);
     return (rows as { body: string }[]).map(({ body }) => {
       const { match: _match, ...example } = JSON.parse(body) as StoredPlanExample;
-      return example;
+      if ('heading' in example) return example;
+      const { question, ...rest } = example;
+      return { ...rest, heading: question };
     });
   };
 }

@@ -22,7 +22,7 @@ const accountId = 'u12345678';
 const subject = 'Spring workshop venue';
 const relatedSubject = 'Venue confirmation from the workshop coordinator';
 const otherSubject = 'March venue newsletter';
-const topicsQuestion = 'Record the agreed studio layout for 14 March?';
+const layoutHeading = 'The studio fits all 24 people on 14 March';
 const pair = process.argv.includes('--pair');
 const learning = process.argv.includes('--learn');
 const learningMail = [
@@ -47,7 +47,7 @@ const layoutSteps = [
 const layoutStep = layoutSteps[0];
 const renewalStep = 'Draft a reply about venue membership renewal.';
 const renewalTitle = 'Venue membership renewal';
-const renewalQuestion = 'Draft a renewal reply?';
+const renewalHeading = 'Would you like to renew the venue membership?';
 const newsletterStep = 'Save the venue newsletter to the workshop reference folder.';
 const movedSubject = 'Venue deposit receipt';
 const repliedSubject = 'Workshop catering update';
@@ -169,7 +169,7 @@ async function agent() {
             await waitForFile(argument('--prepare'));
             const independent = discovery?.assigned?.title === renewalTitle;
             const topic = { title: independent ? renewalTitle : subject,
-              question: independent ? renewalQuestion : topicsQuestion,
+              heading: independent ? renewalHeading : layoutHeading,
               reason: 'Dana confirmed the room and asked separately about membership renewal.',
               evidenceIds: ['Mvenue', 'Mprevious'],
               screening: { handling: 'Review the room confirmation.', routing: 'Keep the current routing.',
@@ -179,7 +179,7 @@ async function agent() {
               await json(bridge, 'inbox_review_original', { emailId });
             const group = await json(bridge, 'inbox_review_select_group', {
               conversationIds: independent ? [] : ['Trelay'], topic,
-              ...(!independent && { independent: [{ ...topic, title: renewalTitle, question: renewalQuestion,
+              ...(!independent && { independent: [{ ...topic, title: renewalTitle, heading: renewalHeading,
                 conversationIds: ['Tvenue'], screening: { ...topic.screening, remaining: renewalStep } }] }),
             });
             for (const member of group.covered) for (const emailId of member.emailIds)
@@ -859,9 +859,9 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         const rows = (await board()).conversations;
         const stopped = rows.find(row => row.status === 'blocked');
         assert.ok(!stopped, 'Synthetic preparation blocked for ' + stopped?.conversationId + ' · ' + stopped?.detail);
-        return [topicsQuestion, renewalQuestion].every(question => rows.some(row => row.question === question && row.status === 'ready'));
+        return [layoutHeading, renewalHeading].every(heading => rows.some(row => row.heading === heading && row.status === 'ready'));
       }, 'The two independent venue Plans did not get ready');
-      assert.equal((await board()).conversations.find(row => row.question === topicsQuestion).emailCount, 2);
+      assert.equal((await board()).conversations.find(row => row.heading === layoutHeading).emailCount, 2);
       for (const width of [390, 751, 1280, 320]) {
         const height = width === 320 ? 568 : width === 390 ? 844 : width === 751 ? 805 : 920;
         await page.setViewportSize({ width, height });
@@ -873,8 +873,8 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         if (width === 390) await activate(first);
         else await activate(deck.getByRole('button', { name: /^(Review next|Continue reviewing)$/ }));
         const focus = deck.locator('.topic-focus');
-        const question = focus.getByRole('heading', { name: topicsQuestion });
-        await question.waitFor();
+        const heading = focus.getByRole('heading', { name: layoutHeading });
+        await heading.waitFor();
 
         const primary = focus.getByRole('button', { name: 'Approve & archive 1' });
         await primary.waitFor();
@@ -890,7 +890,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         await focus.getByText(/Stays in Screener for Venue membership renewal/).waitFor();
         assert.equal(await focus.locator('[data-focus=step]').count(), layoutSteps.length);
         if (pair && width !== 320) {
-          for (const target of [question, focus.locator('.deck-advice'), focus.locator('[data-focus=step]').first(), lastStep, archive,
+          for (const target of [heading, focus.locator('.deck-advice'), focus.locator('[data-focus=step]').first(), lastStep, archive,
             focus.locator('.topic-archive').last(), primary]) {
             assert.ok(await target.evaluate(node => {
               const rect = node.getBoundingClientRect();
@@ -906,7 +906,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         const footerBox = await focus.locator('footer').boundingBox();
         assert.ok(stepBox.y + stepBox.height <= Math.min(height, footerBox.y) + 1);
         await primary.scrollIntoViewIfNeeded();
-        if (width === 320) await focus.getByRole('button', { name: 'Back to question' }).waitFor();
+        if (width === 320) await focus.getByRole('button', { name: 'Back to heading' }).waitFor();
         await shot('decision');
         if (pair && width === 390) {
           const options = focus.getByLabel('Plan options');
@@ -915,7 +915,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
           await page.keyboard.press('Escape');
           await options.and(page.locator(':focus')).waitFor();
           await options.tap();
-          await question.tap();
+          await heading.tap();
           assert.equal(await focus.getByText('Refresh context').isVisible(), false);
           await focus.getByLabel('Change Project or Area').first().tap();
           await focus.getByRole('dialog').getByRole('combobox').waitFor();
@@ -1008,7 +1008,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await page.setViewportSize({ width: 320, height: 568 });
       await deck.getByRole('button', { name: new RegExp(renewalTitle) }).click();
       await deck.getByRole('button', { name: 'Later', exact: true }).click();
-      await deck.getByRole('heading', { name: topicsQuestion }).waitFor();
+      await deck.getByRole('heading', { name: layoutHeading }).waitFor();
       await deck.getByRole('button', { name: /^Approve (plan|& archive \d+)$/ }).click();
       await waitFor(async () => (await board()).conversations.find(row => row.conversationId === 'Tvenue')?.status === 'done',
         'The layout Plan did not finish');
@@ -1023,7 +1023,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await deck.getByText('1 of 2 plans approved').waitFor();
       await page.screenshot({ path: join(artifacts, 'later-320.png') });
       await deck.getByRole('button', { name: 'Resume Plan' }).click();
-      await deck.getByRole('heading', { name: renewalQuestion }).waitFor();
+      await deck.getByRole('heading', { name: renewalHeading }).waitFor();
       await deck.getByRole('list', { name: 'Emails to archive' }).getByRole('link', { name: subject }).waitFor();
       const draftBox = await deck.locator('.deck-todos').getByText(renewalStep).boundingBox();
       const archiveBox = await deck.getByRole('list', { name: 'Emails to archive' }).boundingBox();
@@ -1031,12 +1031,12 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       const lastApproval = deck.getByRole('button', { name: 'Approve & archive 1' });
       await deck.getByText('Checking for changes in Fastmail…').waitFor({ state: 'detached' });
       await lastApproval.scrollIntoViewIfNeeded();
-      await deck.getByRole('button', { name: 'Back to question' }).waitFor();
+      await deck.getByRole('button', { name: 'Back to heading' }).waitFor();
       assert.ok(await lastApproval.evaluate(button => button.getBoundingClientRect().bottom <=
         button.closest('.topic-plan-scroll').getBoundingClientRect().bottom + 1));
       await page.screenshot({ path: join(artifacts, 'last-plan-320.png') });
       await deck.getByRole('button', { name: /^Approve (plan|& archive \d+)$/ }).click();
-      await waitFor(async () => (await board()).conversations.some(row => row.question === renewalQuestion && row.status === 'done'),
+      await waitFor(async () => (await board()).conversations.some(row => row.heading === renewalHeading && row.status === 'done'),
         'The renewal Plan did not finish');
       const applied = (await readFile(effects, 'utf8')).trim().split('\n').map(JSON.parse);
       assert.equal(applied.filter(stage => stage === 'archive').length, 1);

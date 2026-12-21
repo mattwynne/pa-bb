@@ -12,7 +12,7 @@ import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnosti
 import { exampleMatch, type ReadPlanExamples, type StoredPlanExample } from './coaching-evidence.ts';
 import type { ThreadArchiveOutcome } from './thread-archive.ts';
 
-import { newTopic, normalizedTitle, resolveTopic, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
+import { newTopic, normalizedTitle, resolveTopic, withHeading, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
 type Mailbox = z.infer<typeof mailbox>;
 type Status = NonNullable<View['session']>['conversations'][number]['status'];
@@ -450,12 +450,15 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const drift = item.approved && steps && !isDeepStrictEqual(item.approved.steps, steps);
       const proposal = item.ownerPlan?.todos ?? (item.checklistIssue ? undefined : item.todos);
       const mail = membersOf(item).find(member => member.source)?.source?.mail;
+      const heading = item.claim && withHeading(item.claim).heading;
       return {
         conversationId: item.conversationId, subject: item.subject, status: lane === 'applying' && !attention ? 'applying' : item.status,
         emailCount: emailCount(item), ...(item.related?.length ? { covered: coverageOf(item) } : {}),
         lane, ...(item.completedWork && { completedWork: item.completedWork }),
         ...(previous && item.status === 'ready' && { previousApproval: { steps: previous.approval.steps, covered: previous.approval.covered } }),
-        ...(item.planId && { planId: item.planId }), ...(item.claim && { question: item.claim.question, reason: item.claim.reason, screening: item.claim.screening }),
+        ...(item.planId && { planId: item.planId }),
+        // Keep the alias for clients still displaying the previous row format.
+        ...(item.claim && { heading, question: heading, reason: item.claim.reason, screening: item.claim.screening }),
           ...(topics && { topics }), topicMemberships: memberships,
           ...(graph && { relatedTopics: graph.related.flatMap(relation => {
             const other = relation.from === item.topicId ? relation.to : relation.to === item.topicId ? relation.from : undefined;
@@ -987,7 +990,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         idle(await ports.state(row.threadId));
       candidates.push({ ...candidate, idleReady });
     }
-    const claims = [topic, ...(independent ?? [])];
+    const claims = [topic, ...(independent ?? [])].map(withHeading);
     if (claims.some(claim => !claim.evidenceIds.length || claim.evidenceIds.some(id => !run.evidence.has(id))))
       throw new DeckError('Read each cited original before selecting its Topic.');
     await checkInventory(sessionId, !inventory?.linksComplete, claims.map(claim => claim.title));
@@ -1037,7 +1040,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       ...(examples?.length && { examples }) };
   }
 
-  function saveTopics(session: Session, lead: Conversation, claims: Claim[],
+  function saveTopics(session: Session, lead: Conversation, claims: ReturnType<typeof withHeading>[],
     related: NonNullable<z.output<typeof groupSelection>['related']>, originals: Map<string, Original>) {
     const graph = session.topics ??= { topics: [], memberships: {}, related: [] };
     const groups = coverageOf(lead);
@@ -1084,7 +1087,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       } else {
         const item = membersOf(lead).find(member => providerId(member) === conversations[0])!;
         const duplicate = session.conversations.some(row => row !== lead && row.topicId === chosen.id &&
-          row.claim?.question && normalizedTitle(row.claim.question) === normalizedTitle(claim.question) &&
+          row.claim && normalizedTitle(withHeading(row.claim).heading) === normalizedTitle(claim.heading) &&
           membersOf(row).some(member => member.emailIds.some(id => item.emailIds.includes(id))));
         if (duplicate || chosen.id === lead.topicId)
           throw new DeckError('Give each independent decision a distinct Topic and check the saved Plans for duplicates.');
@@ -1436,7 +1439,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     return {
       id: randomUUID(), kind: 'plan', finishedAt: item.result?.markedDoneAt ?? finishedAt,
       outcome: item.result?.sentence ?? 'Done.', ...(item.result?.markedDoneAt && { markedDone: true as const }),
-      ...(topic && { topic }), ...(item.claim?.question && { heading: item.claim.question }),
+      ...(topic && { topic }), ...(item.claim && { heading: withHeading(item.claim).heading }),
       subject: item.subject, senders, emails, conversationId: item.conversationId, ...(item.planId && { planId: item.planId }),
       ...(item.threadId && { threadId: item.threadId,
         thread: item.chatArchive === 'archived' ? 'archived' as const : 'waiting' as const }),
@@ -2037,7 +2040,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         if (request) live.recheck = { key: request.key, status: 'working', dispatchedAt: Date.now() };
         const graph = current.topics;
         return { covered: coverageOf(live), discovery: {
-          assigned: live.claim, completedWork: live.completedWork, inventoryComplete: Boolean(inventory?.complete && inventory.linksComplete),
+          assigned: live.claim && withHeading(live.claim), completedWork: live.completedWork, inventoryComplete: Boolean(inventory?.complete && inventory.linksComplete),
           topics: graph?.topics.filter(topic => topic.id === live.topicId ||
             graph.memberships[providerId(live)]?.topicIds.includes(topic.id)),
           earlier: [...(current.retiredPlans ?? []), ...current.conversations.flatMap(row => earlier(row) ?? [])]
@@ -2462,9 +2465,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
           isDeepStrictEqual(confirmedHeld.sort(), [...approved.learning.held].sort()) &&
           approved.learning.scope === ports.learningScope?.(current.id, current.parentThreadId)) {
         // Store evidence with the approval in the same save as its verified finish, before Done archives the thread.
+        const { heading } = withHeading(row.claim);
         receipt.example = {
           id: approved.requestId, planId: approved.planId, thread: row.threadId, at: Date.now(),
-          brief: row.brief.brief.slice(0, 1600), question: row.claim.question, screening: row.claim.screening,
+          brief: row.brief.brief.slice(0, 1600), heading, screening: row.claim.screening,
           steps: approved.steps.slice(0, 8), stepCount: approved.steps.length,
           archiveOnly: !row.completedWork?.length && !approved.steps.length && approved.archive,
           ...(row.completedWork?.length && { completedEarlier: row.completedWork.slice(0, 8) }),
@@ -2478,7 +2482,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
               sender: row.originalsRead?.find(original => original.id === message.id)?.sender ?? message.sender ??
                 (mail?.message.id === message.id ? mail.sender : undefined),
             }));
-          }), row.claim.question + ' ' + row.brief.brief),
+          }), heading + ' ' + row.brief.brief),
         };
       }
     });

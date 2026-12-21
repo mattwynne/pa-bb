@@ -30,7 +30,7 @@ This lexicon records PA for BB terminology. Entries identified as agreed retain 
 - An **Association** links a Topic to the one existing GTD Project or Area that represents it, if any.
 - An **Uncaptured Topic** is a Topic with no established GTD representation.
 - **Related Topics** are Topics you benefit from reviewing together while deciding on each Plan independently.
-- A **Plan** sets out the steps Inbox Zero proposes for one decision, in order, including the exact messages affected and any archive choice.
+- A **Plan** sets out the steps Inbox Zero proposes in order, including the exact messages affected and any archive choice. Its **heading** tells you what matters now. It can share news, offer advice or ask a question when a choice would help. The Topic title stays the same across Plans.
 - **Approval** is the owner’s permission to carry out only the displayed version of a Plan, with the exact messages and archive choice shown.
 - **Done** is the state of a Plan whose effects, including any final archive, are verified. A Done Plan and its BB Thread clear themselves: the Plan leaves Activity and the Thread is archived once idle. You can reopen a Done Plan to discuss it or start a new Plan on the same Topic without repeating its effects.
 - An **Email handling rule** is a standing instruction about what to do with mail matching stated conditions, such as archiving it or moving it to Trash.

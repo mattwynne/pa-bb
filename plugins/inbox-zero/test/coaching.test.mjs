@@ -157,8 +157,8 @@ function fixture(t, { examples = [] } = {}) {
 }
 
 test('private examples are evidence in the enabled parent and cannot seed or be copied into a Toolsmith brief', async t => {
-  const example = { id: randomUUID(), brief: 'Paper Kite sent the owner a private sign-in receipt.',
-    question: 'How should we handle the receipt?', screening: { handling: 'Archive only.' }, steps: [] };
+  const example = { id: randomUUID(), brief: 'The owner received a private sign-in receipt.',
+    heading: 'Paper Kite confirmed a successful sign-in', screening: { handling: 'Archive only.' }, steps: [] };
   const f = fixture(t, { examples: [example] });
   await f.activate();
   await f.activate(1);

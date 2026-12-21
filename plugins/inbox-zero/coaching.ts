@@ -595,7 +595,7 @@ export function registerCoaching(bb: BbPluginApi, db: Database, rules: () => Pro
         const brief = workBrief(candidate.change);
         const privateExamples = candidate.change.kind === 'custom' ? examples(lane.session, scopeOf(lane)) : [];
         const privateText = [...items.flatMap(item => item.text ?? []), ...privateExamples.flatMap(example =>
-          [example.brief, example.question, ...Object.values(example.screening), ...example.steps, ...(example.completedEarlier ?? [])])];
+          [example.brief, example.heading, ...Object.values(example.screening), ...example.steps, ...(example.completedEarlier ?? [])])];
         if (brief && (!safeSynthetic(brief) || (candidate.change.kind === 'custom' && copiedEvidence(brief, privateText))))
           return problem('The synthetic brief could contain private evidence. Use fictional examples and general behaviour.');
         const found = db.prepare('SELECT body FROM iz_coach_improvements WHERE vaultId=? AND rulesFolder=? AND key=?')

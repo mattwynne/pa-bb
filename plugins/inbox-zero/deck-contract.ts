@@ -79,14 +79,19 @@ export const association = z.strictObject({
   kind: z.enum(['project', 'area']), title: z.string().min(1).max(400),
 });
 const explanation = z.string().trim().min(1).max(600);
-export const topicClaim = z.strictObject({
-  topicId: id.optional(), title: z.string().trim().min(1).max(400), question: explanation,
+const topicFields = z.strictObject({
+  topicId: id.optional(), title: z.string().trim().min(1).max(400),
   reason: explanation, evidenceIds: z.array(mailId).min(1).max(25),
   conversationIds: z.array(mailId).min(1).max(25).optional(),
   screening: z.strictObject({ handling: explanation, routing: explanation, responsible: explanation, remaining: explanation }),
   areaContext: z.string().trim().min(1).max(400).optional(),
   uncaptured: z.boolean().optional(),
 });
+export const topicClaim = z.union([
+  topicFields.extend({ heading: explanation.describe('A concise headline with the news, advice or a helpful question for this Plan.') }),
+  topicFields.extend({ question: explanation.describe('Legacy field for older workers. Use heading for new Plans.') }),
+]);
+
 const topic = z.object({
   id, title: z.string(), revision: id, association: association.optional(),
   associationState: z.enum(['automatic', 'owner', 'removed', 'unresolved', 'uncaptured']),
@@ -98,9 +103,10 @@ const row = z.object({
   lane: z.enum(lanes).nullable(),
   archiveUncertain: z.literal(true).optional(),
   planId: mailId.optional(), later: z.literal(true).optional(),
-  question: z.string().optional(), topics: z.array(topic).optional(), relatedTopics: z.array(topic.extend({ reason: z.string() })).optional(),
+  heading: z.string().optional(), question: z.string().optional(),
+  topics: z.array(topic).optional(), relatedTopics: z.array(topic.extend({ reason: z.string() })).optional(),
   topicMemberships: z.array(z.object({ conversationId: mailId, revision: id, topics: z.array(topic) })).optional(),
-  evidence: z.array(message).optional(), reason: z.string().optional(), screening: topicClaim.shape.screening.optional(),
+  evidence: z.array(message).optional(), reason: z.string().optional(), screening: topicFields.shape.screening.optional(),
   completedWork: z.array(z.string()).optional(),
   previousApproval: z.object({ steps: z.array(z.string()), covered: z.array(z.object({ conversationId: mailId, emailIds: z.array(mailId) })) }).optional(),
   earlier: z.array(z.object({ brief: z.string(), steps: z.array(z.string()), outcome: z.string().optional() })).optional(),
@@ -255,7 +261,7 @@ export const deckRpc = {
   deckChangeAssociation: { input: mailboxSelection.extend({ topicId: id, revision: id,
     target: association.pick({ kind: true, source: true, id: true }).nullable() }), output: view },
   deckCorrectTopics: { input: mailboxSelection.extend({ conversationId: mailId, revision: id,
-    topicIds: z.array(id).max(25), newTitle: topicClaim.shape.title.optional() }), output: view },
+    topicIds: z.array(id).max(25), newTitle: topicFields.shape.title.optional() }), output: view },
   deckRefresh: { input: refresh, output: view },
   deckReconcileArchive: { input: skip, output: view },
   deckRecheck: { input: recheck, output: z.object({ status: recheckStatus, view }) },

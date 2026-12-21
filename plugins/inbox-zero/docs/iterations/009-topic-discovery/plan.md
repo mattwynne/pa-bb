@@ -1,6 +1,6 @@
-# Iteration 009 plan — Bring the next decision to the owner
+# Iteration 009 plan — Bring the next Plan to the owner
 
-When I return to a Mailbox, I want a Plan ready for the next decision, with earlier work remembered. Ship [Topic recognition](spec.md) and the [Topics view](ux.md) together in Inbox Zero. Keep one Pipeline per configured Mailbox. Defer vector retrieval, a general discovery framework and changes to BB’s sidebar.
+When I return to a Mailbox, I want the next Plan ready, with earlier work remembered. Ship [Topic recognition](spec.md) and the [Topics view](ux.md) together in Inbox Zero. Keep one Pipeline per configured Mailbox. Defer vector retrieval, a general discovery framework and changes to BB’s sidebar.
 
 ## 1. Deliver the first Plan and its follow-up
 
@@ -40,4 +40,4 @@ Extend Cucumber scenarios and the existing [Pipeline](../../../test/pipelines.te
 1. Follow [local-path delivery](../../../../../CONTRIBUTING.md#local-path-development). Fetch main, reconcile scoped changes and rerun affected checks. Inspect the actual installation and record the last compatible build. Check active preparations, approvals and pending operations. Drain through supported shutdown before switching builds. Keep plugin identity, enablement, configuration and data. A required source migration or unsafe reload blocks delivery.
 2. Apply only the verified changes to the clean install checkout. Build and reload Inbox Zero through BB. Read `inbox_review_mailboxes` and `inbox_review_read` for an existing session without opening a Conversation. Check the new view fields, retained Mailboxes, progress and bounded logs. Never add mail, approve, recheck or trigger effects as a live test.
 3. If unsafe, drain again and reload the tested compatible fallback. Preserve all subsequent decisions, Later state and receipts. If compatibility is uncertain, hold dispatch and reconcile before resuming. Never restore an old snapshot over newer work.
-4. Commit only verified changes, fast-forward shared main when safe, push normally and verify the published range and running build separately. Invite the owner to review a real Topic and report whether the question, context and scope were clear. Approval remains their choice. Record feedback without mail content, identifiers or private screenshots. Resolve blockers and reverify. **The iteration is done when the installed plugin works in an existing Mailbox and the owner has tried it and given feedback.**
+4. Commit only verified changes, fast-forward shared main when safe, push normally and verify the published range and running build separately. Invite the owner to review a real Topic and report whether the heading, context and scope were clear. Approval remains their choice. Record feedback without mail content, identifiers or private screenshots. Resolve blockers and reverify. **The iteration is done when the installed plugin works in an existing Mailbox and the owner has tried it and given feedback.**

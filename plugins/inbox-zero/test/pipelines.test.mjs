@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
-import { deckRpc } from '../deck-contract.ts';
+import { deckRpc, groupSelection } from '../deck-contract.ts';
 import { mailboxPipelines, pipelineMigration } from '../pipelines.ts';
 import { harness, scope, inbox, date } from './folder-fixture.mjs';
 
@@ -217,8 +217,10 @@ const sharedId = 'Mvenue';
 const venueId = 'Tvenue';
 const annexId = 'Tannex';
 const annexEmail = 'Mannex';
+const headline = title => title === layout ? 'Lantern Hall moved the workshop closing time to 8 pm' :
+  title === renewal ? 'Check the renewal fee before replying' : 'Paper Kite Arts changed its access standards';
 const idea = (title, evidenceIds, conversationIds) => ({
-  title, question: 'Decide ' + title, reason: 'A verified venue message raises this decision.',
+  title, heading: headline(title), reason: 'A verified venue message raises this decision.',
   evidenceIds, conversationIds,
   screening: { handling: 'Review', routing: 'Current routing', responsible: 'Owner', remaining: title },
 });
@@ -253,7 +255,7 @@ function alignedVenue(t, options = {}) {
     },
   });
   const hThreadBusy = threadId => f.h.threads.get(threadId)?.busy;
-  const row = (id, title) => f.board(id).conversations.find(row => row.question === 'Decide ' + title);
+  const row = (id, title) => f.board(id).conversations.find(row => row.heading === headline(title));
   async function ready(sessionId, rowId, topic, extra = {}) {
     const deck = f.manager.get(sessionId);
     await f.until(() => f.board(sessionId).conversations.some(row =>
@@ -262,7 +264,7 @@ function alignedVenue(t, options = {}) {
     await deck.searchMail(threadId, sessionId, rowId, { filter: { text: 'fixture' } });
     for (const emailId of new Set([...topic.evidenceIds, ...extra.independent?.flatMap(item => item.evidenceIds) ?? []]))
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
-    const result = await deck.selectGroup(threadId, sessionId, rowId, { conversationIds: [], topic, ...extra });
+    const result = await deck.selectGroup(threadId, sessionId, rowId, groupSelection.parse({ conversationIds: [], topic, ...extra }));
     for (const member of result.covered) for (const emailId of member.emailIds)
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
     await deck.ready(threadId, sessionId, rowId, { brief: 'Venue update.' });
@@ -290,6 +292,41 @@ function alignedVenue(t, options = {}) {
   return { ...f, get manager() { return f.manager; }, row, prepare, ready, approve,
     changeInventory(value) { inventory = value; } };
 }
+
+test('group selection requires a single bounded headline per Plan, including legacy workers', () => {
+  const { heading, ...fields } = idea(layout, [sharedId]);
+  const parse = values => groupSelection.safeParse({ conversationIds: [], topic: { ...fields, ...values } });
+  for (const invalid of [{}, { heading: ' ' }, { question: '' }, { heading: 'x'.repeat(601) },
+    { heading, question: 'Conflicting text?' }]) assert.equal(parse(invalid).success, false);
+  assert.equal(parse({ heading: '  ' + heading }).data.topic.heading, heading);
+  assert.equal(parse({ question: 'Which date?' }).success, true);
+  assert.equal(groupSelection.safeParse({ conversationIds: [], topic: { ...fields, heading }, independent: [fields] }).success, false);
+});
+
+test('old and new workers share duplicate checks and prepare separate Plans on the same email', async t => {
+  const f = alignedVenue(t);
+  const id = (await f.manager.add(scope)).session.id;
+  const { heading, ...fields } = idea(renewal, [sharedId], [venueId]);
+  const legacy = { ...fields, question: heading };
+  const main = idea(layout, [sharedId]);
+  await assert.rejects(f.ready(id, venueId, main, {
+    independent: [legacy, { ...fields, heading: heading.toUpperCase() }],
+  }), /duplicates/);
+  assert.equal(f.board(id).conversations.filter(row => row.planId).length, 0);
+  await f.ready(id, venueId, main, { independent: [legacy] });
+  const sibling = f.row(id, renewal);
+  assert.equal(sibling.question, heading);
+  await f.until(() => f.row(id, renewal).threadId);
+  const { prompt } = f.h.threads.get(f.row(id, renewal).threadId);
+  assert.match(prompt, /Never invent a decision/);
+  const { discovery } = JSON.parse(prompt.split('Review assignment (data): ')[1]);
+  assert.equal(discovery.assigned.heading, heading);
+  assert.equal(discovery.assigned.title, renewal);
+  await f.ready(id, sibling.conversationId, { ...fields, heading });
+  assert.deepEqual(f.row(id, layout).archiveScope, []);
+  assert.deepEqual(f.row(id, renewal).archiveScope, []);
+  assert.deepEqual(f.h.writes, []);
+});
 
 for (const first of [layout, renewal]) test(`the shared venue stays through Later and restart when ${first} goes first`, async t => {
   const f = alignedVenue(t);
@@ -329,6 +366,8 @@ for (const first of [layout, renewal]) test(`the shared venue stays through Late
   // The last Plan archived the shared email once and leads Done.
   assert.deepEqual(done().map(entry => entry.conversationId), [f.row(id, second).conversationId, f.row(id, first).conversationId]);
   assert.equal(done()[0].outcome, f.row(id, second).result.sentence);
+  const found = f.manager.get(id).done({ sessionId: id, query: 'CLOSING TIME' });
+  assert.deepEqual(found.entries.map(entry => [entry.topic, entry.heading]), [[layout, headline(layout)]]);
   assert.equal(f.row(id, second).result.archiveState, 'confirmed');
 });
 
@@ -414,12 +453,14 @@ test('a verified Topic remembers an earlier decision, late GTD capture and owner
   f.h.inFolder.add(survey.emailId);
   f.inventories.get('screener').push(survey);
   t.mock.timers.tick(61_000);
-  const follow = await f.ready(id, 'T2', { ...idea(title, ['M1', 'M2']), topicId, question: 'Which studio first?' });
+  const follow = await f.ready(id, 'T2', { ...idea(title, ['M1', 'M2']), topicId, heading: 'Which studio first?' });
   assert.equal(follow.discovery.topics[0].id, topicId);
   assert.equal(follow.discovery.earlier[0].outcome, 'Archived the email.');
   const board = f.board(id);
   const topic = board.topicCatalog[0];
   const next = board.conversations.find(row => row.conversationId === 'T2');
+  assert.equal(next.heading, 'Which studio first?');
+  assert.equal(next.topics[0].title, title);
   assert.deepEqual(next.archiveScope.map(row => row.id), ['M2']);
   await f.manager.get(id).changeAssociation({ sessionId: id, topicId, revision: topic.revision, target: null });
   await f.restart();
@@ -479,6 +520,9 @@ test('mixed upgrade keeps exact 009 approvals and Later and routes legacy blocks
   session.version = 7;
   session.topicPipeline = true;
   for (const row of session.conversations.filter(row => ['ready', 'applying'].includes(row.status))) {
+    // The pre-upgrade worker wrote question, including on the already approved Plan.
+    row.claim.question = row.claim.heading;
+    delete row.claim.heading;
     row.topicStatus = row.status;
     row.status = 'blocked';
   }

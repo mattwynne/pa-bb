@@ -115,7 +115,7 @@ function BoardRows({ session, tab, busy, showReview, openThread, recheck, markDo
         {plans.map(row => <button key={row.conversationId} type="button" className="topic-plan-link" data-conversation={row.conversationId}
           onClick={event => showReview(row, event.currentTarget)} disabled={busy}>
           <Icon name="MessageSquare" aria-hidden="true" />
-          {plans.length === 1 ? label : <span>{row.question ?? planPreview(row)}</span>}
+          {plans.length === 1 ? label : <span>{row.heading ?? row.question ?? planPreview(row)}</span>}
           <small className="deck-muted">{row.emailCount} {row.emailCount === 1 ? 'email' : 'emails'}</small>
           <Icon name="ChevronRight" aria-hidden="true" />
         </button>)}
@@ -491,7 +491,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
   const readyRows = session?.conversations.filter(row => row.lane === 'now' && !row.later && !row.attention) ?? [];
   const holdingPlans = (ids: string[]) => [...new Set(ids)].map(id => {
     const other = session?.conversations.find(candidate => candidate.conversationId === id);
-    return other ? `${other.topics?.[0]?.title ?? other.question ?? subjectOf(other)} (${other.later ? 'Later' : other.attention ? 'Needs you' : other.status === 'applying' ? 'Applying' : 'Open'})` : 'A Plan in another Mailbox';
+    return other ? `${other.topics?.[0]?.title ?? other.heading ?? other.question ?? subjectOf(other)} (${other.later ? 'Later' : other.attention ? 'Needs you' : other.status === 'applying' ? 'Applying' : 'Open'})` : 'A Plan in another Mailbox';
   }).join(' · ');
   const holding = (row: Row) => row.held?.length ? 'Shared email held for ' + holdingPlans(row.held.flatMap(entry => entry.plans)) : '';
   const laterRows = session?.conversations.filter(row => row.later) ?? [];
@@ -574,7 +574,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
             <summary>{readyRows.length ? 'Later · ' + laterRows.length : laterRows.length + ' left for later'}</summary>
             <ul className="deck-results">{laterRows.map(row => <li key={row.conversationId}>
               <button className="topic-plan-link" type="button" disabled={request} onClick={() => void resumePlan(row)}>
-                <strong>{row.question ?? subjectOf(row)}</strong><small>Resume Plan</small><Icon name="ChevronRight" aria-hidden="true" />
+                <strong>{row.heading ?? row.question ?? subjectOf(row)}</strong><small>Resume Plan</small><Icon name="ChevronRight" aria-hidden="true" />
               </button>
             </li>)}</ul>
           </details>}

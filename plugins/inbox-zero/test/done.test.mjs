@@ -58,6 +58,8 @@ test('a checked archive-only Approval survives Done, restart and receipt replay 
   assert.equal(f.sends.filter(approvedPrompt).length, 1);
   const state = f.store.read();
   const example = state.session.receipts[approval.requestId].example;
+  assert.equal(example.heading, f.entry().heading);
+  assert.ok(example.match.contextTerms.includes('successful'));
   assert.equal(example.archiveOnly, true);
   assert.equal(example.archivedEmails, 1);
   assert.equal(example.stepCount, 0);
@@ -73,9 +75,13 @@ test('a checked archive-only Approval survives Done, restart and receipt replay 
         match: exampleMatch([{ subject: 'School concert' }]) },
     };
   }
+  const legacy = state.session.receipts['unrelated-6'].example;
+  legacy.question = 'Which concert date works?';
+  delete legacy.heading;
   db.prepare('INSERT INTO iz_pipelines VALUES (?, ?, ?, ?)').run(f.sessionId(), 'account', 'inbox', JSON.stringify(state));
   const read = storedPlanExamples(db);
   assert.equal(read(f.sessionId(), 'private-mailbox').length, 5);
+  assert.equal(read(f.sessionId(), 'private-mailbox')[0].heading, legacy.question);
   assert.ok(!read(f.sessionId(), 'private-mailbox').some(item => item.id === approval.requestId));
   const incoming = { thread: 'thr_later', originals: [{ subject: 'Paper Kite sign-in receipt' }] };
   assert.deepEqual(read(f.sessionId(), 'private-mailbox', incoming).map(item => item.id), [approval.requestId]);
@@ -442,6 +448,9 @@ test('upgrade moves Outcomes into Done once, keeps owner removals out and archiv
   const legacy = seed.store.read();
   const { session } = legacy;
   session.version = 8;
+  const claim = session.conversations[0].claim;
+  claim.question = 'Which studio should we inspect first?';
+  delete claim.heading;
   delete session.done;
   for (const row of session.conversations) delete row.doneId;
   session.cleanup.archives = [
@@ -458,6 +467,7 @@ test('upgrade moves Outcomes into Done once, keeps owner removals out and archiv
     [['rule', true, null], ['plan', true, null]]);
   assert.deepEqual(entries[0].emails, [{ id: 'Mnews', subject: 'Paper Kite Arts newsletter' }]);
   assert.equal(entries[1].thread, 'waiting');
+  assert.equal(f.done({ query: 'inspect first' }).entries[0].heading, claim.question);
   assert.deepEqual(f.store.read().session.receipts, receipts);
   assert.equal(f.store.read().session.version, 9);
   assert.ok(f.logs.some(line => line.includes('stage=done_upgrade reason=recorded')));
