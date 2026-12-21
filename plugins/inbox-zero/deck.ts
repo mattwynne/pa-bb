@@ -12,7 +12,7 @@ import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnosti
 import { exampleMatch, type ReadPlanExamples, type StoredPlanExample } from './coaching-evidence.ts';
 import type { ThreadArchiveOutcome } from './thread-archive.ts';
 
-import { legacyProjectDeclaration, type LegacyPlan } from './legacy-gtd-match.ts';
+import { legacyProjectLink, type LegacyPlan } from './legacy-gtd-match.ts';
 import { matchingCandidateLimit, sameTarget } from './gtd-matching.ts';
 import { assessTopic, newTopic, normalizedTitle, resolveTopic, withHeading, type Claim, type Inventory, type Match, type Original, type Topic, type Topics } from './topics.ts';
 
@@ -392,7 +392,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     if (item.status !== 'ready' || item.approved || item.refresh || item.topicOwner || item.topicDispute ||
         item.threadBinding || !item.threadId || !item.revision || item.prep !== 'sent' || item.prompts !== 1 ||
         !item.preparationId || item.groupChecked !== item.preparationId || !item.brief || !item.claim ||
-        item.claim.topicMatch || item.claim.uncaptured || !legacyProjectDeclaration(item.brief.brief)) return;
+        item.claim.topicMatch || item.claim.uncaptured || !legacyProjectLink(item.brief.brief)) return;
     const covered = coverageOf(item);
     if (covered.some(({ conversationId }) => {
       const member = session.topics.memberships[conversationId];

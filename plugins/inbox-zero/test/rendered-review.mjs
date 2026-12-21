@@ -14,6 +14,7 @@ import { promisify } from 'node:util';
 import { renderedHistory } from './rendered-history.mjs';
 import { renderedHistoryLoading } from './rendered-history-loading.mjs';
 import { renderedHistoryTouch } from './rendered-history-touch.mjs';
+import { inductionBrief, inlineSteps } from './legacy-gtd-fixture.mjs';
 import { venue } from './plan-fixture.mjs';
 
 const script = fileURLToPath(import.meta.url);
@@ -24,7 +25,8 @@ const relatedSubject = 'Venue confirmation from the workshop coordinator';
 const otherSubject = 'March venue newsletter';
 const layoutHeading = 'The studio fits all 24 people on 14 March';
 const pair = process.argv.includes('--pair');
-const legacyProof = process.argv.includes('--legacy-association');
+const legacyRecheck = process.argv.includes('--legacy-recheck');
+const legacyProof = process.argv.includes('--legacy-association') || legacyRecheck;
 const associationProof = process.argv.includes('--association') || legacyProof;
 const induction = 'Studio induction';
 const lanternProject = '🚀 Onboard with Lantern Arts';
@@ -192,15 +194,19 @@ async function agent() {
               return response;
             };
             const prepareJson = async (name, args) => JSON.parse((await prepareTool(name, args)).content[0].text);
+            const heading = independent ? renewalHeading : layoutHeading;
             const topic = { title: independent ? renewalTitle : associationProof ? induction : subject,
-              heading: independent ? renewalHeading : layoutHeading,
+              ...(legacyProof ? { question: heading } : { heading }),
               reason: 'Dana confirmed the room and asked separately about membership renewal.',
               evidenceIds: ['Mvenue', 'Mprevious'],
               screening: { handling: 'Review the room confirmation.', routing: 'Keep the current routing.',
                 responsible: 'The owner confirms the venue.', remaining: independent ? renewalStep : layoutStep } };
             await prepareJson('inbox_review_search', { filter: { text: 'venue' } });
-            for (const emailId of [...new Set([...emailIds, 'Mvenue', 'Mprevious', ...(independent ? [] : ['Mrelay'])])])
-              await prepareJson('inbox_review_original', { emailId });
+            let booking;
+            for (const emailId of [...new Set([...emailIds, 'Mvenue', 'Mprevious', ...(independent ? [] : ['Mrelay'])])]) {
+              const original = await prepareJson('inbox_review_original', { emailId });
+              if (emailId === 'Mvenue') booking = original;
+            }
             if (associationProof && !legacyProof && !independent) {
               assert.match((await prepareJson('inbox_review_original', { emailId: 'Mvenue' })).text, /Lantern Arts.*onboarding/);
               const inventory = await json(bridge, 'inbox_review_match_candidates', {});
@@ -210,6 +216,7 @@ async function agent() {
               topic.topicMatch = { state: 'matched', inventoryRevision: inventory.inventoryRevision,
                 target: { kind, source, id }, evidenceIds: ['Mvenue'] };
             }
+            const detail = legacyProof && await prepareJson('gtd_resolve_detail_link', { kind: 'project', source: 'synthetic', id: 'project-fixture' });
             const group = await prepareJson('inbox_review_select_group', {
               conversationIds: independent ? [] : ['Trelay'], topic,
               ...(!legacyProof && !independent && { independent: [{ ...topic, topicMatch: undefined, title: renewalTitle, heading: renewalHeading,
@@ -217,13 +224,11 @@ async function agent() {
             });
             for (const member of group.covered) for (const emailId of member.emailIds)
               await prepareJson('inbox_review_original', { emailId });
-            const detail = legacyProof && await prepareJson('gtd_resolve_detail_link', { kind: 'project', source: 'synthetic', id: 'project-fixture' });
-            await prepareTool('todo_write', { todos: list(legacyProof ?
-              ['Add the induction checklist to Onboard with Lantern Arts.'] : independent ? [renewalStep] : layoutSteps) });
+            await prepareTool('todo_write', { todos: list(legacyProof ? inlineSteps : independent ? [renewalStep] : layoutSteps) });
             const recommendation = independent ? 'Dana asked whether to renew the venue membership.' :
               'The studio fits all 24 people. Both emails verify the layout.';
             await prepareJson('inbox_review_plan_ready', { brief: detail ?
-              inductionText + '\n\nProject: [' + detail.title + '](' + detail.href + ')' : independent ?
+              inductionBrief(booking.url, detail.href) : independent ?
               'Dana asked whether to renew the venue membership. The reply can be drafted separately.' :
               'Dana confirmed that the studio is free on 14 March and fits all 24 people. The coordinator sent the layout separately.',
               ...(refreshId && { refreshId }), ...(recheckKey && { recheckKey }) });
@@ -426,6 +431,7 @@ async function renderedReview() {
   const learnTrace = join(learning ? artifacts : root, 'learn-trace.jsonl');
   const journal = join(root, 'journal.md');
   const prepare = join(root, 'prepare');
+  const holdInventory = join(root, 'hold-inventory');
   const drift = join(root, 'drift');
   const needsOwner = join(root, 'needs-owner');
   const moved = join(root, 'moved');
@@ -619,6 +625,7 @@ export default bb => {
     }));
     await writeFile(join(directory, 'server.js'), `
 import { z } from 'zod';
+import { existsSync } from 'node:fs';
 const methods = ['browseInventory', 'inventoryRevision', 'readCorrespondence'];
 export default bb => {
 bb.agents.registerTool({ name: 'gtd_resolve_detail_link', description: 'Read a synthetic GTD reference.', parameters:
@@ -630,7 +637,7 @@ bb.agents.registerTool({ name: 'gtd_resolve_detail_link', description: 'Read a s
 });
 bb.agents.configure(() => ({ tools: ['gtd_resolve_detail_link'], skills: [] }));
 bb.rpc.register(Object.fromEntries(methods.map(method => [method, { input: z.unknown(), output: z.unknown() }])), {
-  inventoryRevision: () => 'b588cf30-6bbe-4da1-b20e-3785b7191a67:1',
+  inventoryRevision: () => existsSync(${JSON.stringify(holdInventory)}) ? null : 'b588cf30-6bbe-4da1-b20e-3785b7191a67:1',
   browseInventory: () => ({ projects: { source: { id: 'synthetic' }, projects: [{ id: 'project-fixture', title: ${JSON.stringify(associationProof ? lanternProject : subject)}, status: 'done' }], complete: true },
     areas: { source: { id: 'synthetic' }, areas: [{ id: 'area-fixture', title: 'Workshops' }], complete: true } }),
   readCorrespondence: () => ({ active: { links: [] }, archived: { links: [] }, snoozed: { links: [] } }),
@@ -946,16 +953,29 @@ bb.rpc.register(Object.fromEntries(methods.map(method => [method, { input: z.unk
         const venue = session => session.conversations.find(row => row.conversationId === 'Tvenue');
         const saved = venue(await board());
         assert.equal(saved.topics[0].title, induction);
+        const row = deck.locator('button[data-conversation=Tvenue]');
         if (legacyProof) {
           assert.equal(saved.topics[0].association, undefined);
+          if (legacyRecheck) await writeFile(holdInventory, '');
           await copyInboxZero(pkg);
           await cli('plugin', 'reload', 'inbox-zero');
           await page.goto(reviewPage);
           await openMailbox('Screener');
+          if (legacyRecheck) {
+            await row.getByText('GTD unavailable', { exact: true }).waitFor();
+            await row.press('Enter');
+            await modal.getByRole('button', { name: 'Change Project or Area · GTD unavailable' }).press('Enter');
+            const recheck = modal.getByRole('dialog').getByRole('button', { name: 'Recheck match' });
+            await recheck.waitFor();
+            await screenshot('legacy-recheck', recheck);
+            await rm(holdInventory);
+            await recheck.press('Enter');
+            await modal.getByRole('button', { name: 'Change Project or Area · ' + lanternProject }).waitFor();
+            await modal.getByRole('button', { name: 'Topics', exact: true }).press('Enter');
+          }
           await waitFor(async () => venue(await board()).topics[0].association?.title === lanternProject,
             'The upgrade did not recover the Project from preparation receipts');
         } else assert.equal(saved.topics[0].association?.title, lanternProject);
-        const row = deck.locator('button[data-conversation=Tvenue]');
         const matchLabel = 'Project · ' + lanternProject;
         await row.getByText(matchLabel, { exact: true }).waitFor();
         await screenshot('association-topics', row);
@@ -986,7 +1006,8 @@ bb.rpc.register(Object.fromEntries(methods.map(method => [method, { input: z.unk
         await modal.getByRole('button', { name: 'Topics', exact: true }).press('Enter');
         if (legacyProof) {
           assert.deepEqual(errors, []);
-          console.log('Legacy Ready Plan recovered its Project after upgrade and reload without changing its fingerprint. Screenshots: ' + artifacts);
+          console.log('Legacy Ready Plan recovered its inline Project through ' + (legacyRecheck ? 'Recheck match' : 'the background check') +
+            ' and kept its fingerprint through restart. Screenshots: ' + artifacts);
           return;
         }
         await deck.locator('button[data-conversation]').filter({ hasText: 'No clear GTD match' }).press('Enter');

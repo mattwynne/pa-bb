@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { legacyGtdMatch, legacyEventQuery } from '../legacy-gtd-match.ts';
-import { brief, href, inventory, legacyTranscript, target, title } from './legacy-gtd-fixture.mjs';
+import { brief, href, inlineBrief, inlineSteps, inventory, legacyTranscript, target, title } from './legacy-gtd-fixture.mjs';
 
 const plan = { accountId: 'synthetic', conversationId: 'Tstudio', topicId: 'topic-legacy', brief, evidenceIds: ['Mstudio'],
   covered: [{ conversationId: 'Tstudio', emailIds: ['Mstudio'] }] };
@@ -12,6 +12,48 @@ test('a bounded original Preparation can corroborate a differently titled Projec
   assert.deepEqual(legacyGtdMatch(legacyTranscript(plan), plan, inventory), {
     state: 'matched', target, inventoryRevision: inventory.revision, evidenceIds: ['Mstudio'],
   });
+});
+
+test('the original inline legacy link and targeted Checklist recover the exact Project', () => {
+  const saved = { ...plan, brief: inlineBrief };
+  const events = legacyTranscript(saved, { inline: true });
+  assert.deepEqual(legacyGtdMatch(events, saved, inventory), {
+    state: 'matched', target, inventoryRevision: inventory.revision, evidenceIds: ['Mstudio'],
+  });
+});
+
+test('each directed Checklist action corroborates the inline Project on its own', () => {
+  const saved = { ...plan, brief: inlineBrief };
+  for (const content of inlineSteps) {
+    const events = legacyTranscript(saved, { inline: true, steps: [content] });
+    assert.deepEqual(legacyGtdMatch(events, saved, inventory)?.target, target);
+  }
+});
+
+test('an inline link cannot supply intent when the surrounding evidence is weak or contrary', () => {
+  const link = '[Onboard with Lantern Arts](<' + href + '>)';
+  for (const text of [
+    'For background, see ' + link + '.',
+    'This is not work for ' + link + '.',
+    'This work belongs outside ' + link + '.',
+    'The earlier message said “Use ' + link + '.”',
+    'The earlier message said "Use ' + link + '."',
+    '> The older plan said to use ' + link + '.',
+    'Use ' + link + '. If needed see [this Area](/plugins/gtd/areas/other).',
+  ]) {
+    const candidate = { ...plan, brief: text };
+    assert.equal(legacyGtdMatch(legacyTranscript(candidate, { inline: true }), candidate, inventory), undefined, text);
+  }
+  for (const steps of [
+    ['Draft a reply to the organiser.'],
+    ['Review notes about Onboard with Lantern Arts.'],
+    ['Save the booking on Onboard with Lantern Arts or file it elsewhere.'],
+    [inlineSteps[0], 'Do not save the booking on Onboard with Lantern Arts.'],
+    [inlineSteps[0], 'Avoid filing this message on Onboard with Lantern Arts.'],
+  ]) {
+    const candidate = { ...plan, brief: inlineBrief };
+    assert.equal(legacyGtdMatch(legacyTranscript(candidate, { inline: true, steps }), candidate, inventory), undefined, steps.join(' '));
+  }
 });
 
 test('a shortened ACP label qualifies only with the group tool’s exact inputs and result', () => {

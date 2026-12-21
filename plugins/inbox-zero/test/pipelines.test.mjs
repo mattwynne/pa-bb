@@ -3,7 +3,7 @@ import { CutoverRefused, migrateTopics, topicsMigration } from '../migrate-topic
 import { historyMigration, reviewHistory } from '../review-history.ts';
 import { syntheticTopic } from './synthetic-topic.mjs';
 import { legacyGtdMatch } from '../legacy-gtd-match.ts';
-import { brief as legacyBrief, inventory as legacyInventory, legacyTranscript, title as legacyProject } from './legacy-gtd-fixture.mjs';
+import { inlineBrief as legacyBrief, inventory as legacyInventory, legacyTranscript, title as legacyProject } from './legacy-gtd-fixture.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -999,7 +999,7 @@ for (const manual of [false, true]) {
       const checked = [];
       const mail = { emailId: 'Mstudio', conversationId: 'Tstudio', subject: 'Induction checklist' };
       const f = alignedVenue(t, { screenerRows: [mail], discoveryInterval: 60_000,
-        legacyMatch: async (plan, inventory) => { checked.push(plan); return legacyGtdMatch(legacyTranscript(plan), plan, inventory); },
+        legacyMatch: async (plan, inventory) => { checked.push(plan); return legacyGtdMatch(legacyTranscript(plan, { inline: true }), plan, inventory); },
       });
       f.changeInventory({ ...legacyInventory, complete: false });
       const sessionId = (await f.manager.add(scope)).session.id;
@@ -1048,7 +1048,7 @@ test('a late legacy receipt cannot undo the owner’s removal', async t => {
   const f = alignedVenue(t, { screenerRows: [mail], legacyMatch: async (plan, inventory) => {
     entered();
     await pending;
-    return legacyGtdMatch(legacyTranscript(plan), plan, inventory);
+    return legacyGtdMatch(legacyTranscript(plan, { inline: true }), plan, inventory);
   } });
   f.changeInventory({ ...legacyInventory, complete: false });
   const sessionId = (await f.manager.add(scope)).session.id;
