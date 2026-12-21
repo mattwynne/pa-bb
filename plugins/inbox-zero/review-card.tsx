@@ -110,6 +110,7 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
   const checklist = useRef<HTMLElement>(null);
   const [chatPreference, setChatOpen] = useState(resume?.chatOpen);
   const decisionFocus = useRef(false);
+  const chatToggle = useRef<HTMLButtonElement>(null);
   const [chatFocus, setChatFocus] = useState(0);
   const [learnFor, setLearnFor] = useState(resume?.learnFor);
   const thread = experimental_useThread(row.threadId ?? '');
@@ -246,6 +247,9 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
     remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
   });
   useLayoutEffect(() => {
+    if (chatOpen && chatFocus) chatToggle.current?.scrollIntoView({ block: 'start' });
+  }, [chatOpen, chatFocus]);
+  useLayoutEffect(() => {
     if (chatOpen || !decisionFocus.current) return;
     decisionFocus.current = false;
     const decision = checklist.current?.querySelector<HTMLElement>('.topic-learning, .topic-plan-actions') ?? checklist.current;
@@ -309,7 +313,7 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
               {entry.outcome && <p className="deck-muted">{entry.outcome}</p>}</div>)}
           </details>}
           {row.threadId && !missingChat && <div className="topic-bar topic-chat-tools">
-            <button type="button" className="deck-secondary topic-chat-toggle" aria-expanded={chatOpen && !missingChat}
+            <button ref={chatToggle} type="button" className="deck-secondary topic-chat-toggle" aria-expanded={chatOpen && !missingChat}
               onClick={() => {
                 if (chatOpen) decisionFocus.current = true;
                 else setChatFocus(previous => previous + 1);

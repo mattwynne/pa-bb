@@ -333,7 +333,7 @@ li > .topic-label { padding-block: 10px 2px; }
 .deck-link-button { border: 0; padding: 0; background: none; color: var(--primary); font: inherit; cursor: pointer; text-decoration: underline; }
 
 .topic-chat-toggle { align-self: flex-start; }
-.topic-chat { height: clamp(19rem, 54dvh, 36rem); flex: none; min-width: 0; margin-block: 5px; border-block: 1px solid var(--border); }
+.topic-chat { height: clamp(32rem, 65dvh, 46rem); flex: none; min-width: 0; margin-block: 5px; border-block: 1px solid var(--border); }
 .topic-learning blockquote { margin: 4px 0; padding-inline-start: 8px; border-inline-start: 2px solid var(--border); }
 .topic-learning blockquote p { margin: 3px 0; }
 

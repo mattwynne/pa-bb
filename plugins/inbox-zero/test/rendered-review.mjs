@@ -908,11 +908,20 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         await composer.waitFor();
         const topicThread = (await board()).conversations.find(row => row.conversationId === 'Tvenue').threadId;
         await cli('thread', 'tell', topicThread, 'Why archive both?', '--json');
-        await chat.getByText('The studio and the coordinator confirmed the same layout.', { exact: false }).waitFor();
-        await page.locator('.topic-plan-scroll').evaluate(node => { node.scrollTop = 0; });
+        const reply = chat.getByText('The studio and the coordinator confirmed the same layout.', { exact: false });
+        await reply.waitFor();
         for (const theme of ['light', 'dark']) for (const width of [320, 390, 751, 1280]) {
           await page.emulateMedia({ colorScheme: theme });
           await page.setViewportSize({ width, height: width <= 390 ? 744 : 920 });
+          await reply.scrollIntoViewIfNeeded();
+          const visible = await reply.evaluate(node => new Promise(resolve => {
+            const observer = new IntersectionObserver(([entry]) => {
+              observer.disconnect();
+              resolve(entry.intersectionRatio);
+            });
+            observer.observe(node);
+          }));
+          assert.ok(visible >= 0.9, `The assistant reply is clipped at ${width}px in ${theme} mode`);
           await page.screenshot({ path: join(artifacts, `native-chat-${theme}-${width}.png`) });
         }
         await page.setViewportSize({ width: 390, height: 525 });
@@ -936,7 +945,18 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         await focused.getByRole('button', { name: 'Discuss Plan', exact: true }).click();
         await composer.waitFor();
         assert.match(await composer.evaluate(node => node.value ?? node.textContent), /How does this affect renewal/);
-        console.log('Native Topic chat and reader draft return in stock BB. Screenshots: ' + artifacts);
+        const originalPlan = (await board()).conversations.find(row => row.conversationId === 'Tvenue');
+        await focused.getByRole('button', { name: 'Open thread' }).click();
+        const returnToPlan = page.getByRole('button', { name: 'Back to Inbox Zero' });
+        await returnToPlan.waitFor();
+        await page.screenshot({ path: join(artifacts, 'full-thread-return.png') });
+        await returnToPlan.click();
+        await composer.waitFor();
+        assert.match(await composer.evaluate(node => node.value ?? node.textContent), /How does this affect renewal/);
+        const returned = (await board()).conversations.find(row => row.conversationId === 'Tvenue');
+        assert.equal(returned.planId, originalPlan.planId);
+        assert.equal(returned.card.plan.fingerprints.archive, originalPlan.card.plan.fingerprints.archive);
+        console.log('Visible Topic replies, reader return and full-thread return in stock BB. Screenshots: ' + artifacts);
         return;
       }
       for (const width of [390, 751, 1280, 320]) {
