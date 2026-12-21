@@ -2593,6 +2593,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
 
   function observeChecklist(sessionId: string, item: Conversation,
     observation: { todos?: Todo[]; issue?: Conversation['checklistIssue'] }, keyed?: Progress) {
+    // Shutdown can abort a read in flight. Its result cannot revise the saved proposal.
+    if (disposed) return;
     const current = read().session;
     const row = current?.id === sessionId ? lookup(current, item.conversationId) : undefined;
     if (!row || row.ownerPlan || row.status !== item.status || row.revision !== item.revision || row.threadId !== item.threadId ||

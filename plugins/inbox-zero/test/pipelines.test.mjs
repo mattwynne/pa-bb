@@ -19,7 +19,7 @@ const emails = [
   { emailId: 'Mextra', conversationId: 'Textra', subject: 'Related message' },
   { emailId: 'Mother', conversationId: 'Tother', subject: 'Second mailbox' },
 ];
-function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInterval = 0, independentThreads, inventory, legacyMatch, inboxRows = emails.slice(3), configureReview } = {}) {
+function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInterval = 0, independentThreads, inventory, legacyMatch, checklistProgress, inboxRows = emails.slice(3), configureReview } = {}) {
   const db = new DatabaseSync(':memory:');
   db.exec(pipelineMigration);
   const h = harness(cleanup, { inventoryRows: [...screenerRows, ...inboxRows] });
@@ -35,6 +35,7 @@ function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInter
       matches: async (thread, session, id) => thread === session + id && h.threads.has(thread),
     }),
     ...(configureReview && { review: configureReview(h) }),
+    ...(checklistProgress && { progress: keys => checklistProgress(keys, base.progress) }),
     async page(mailbox, ...args) {
       seen.push(mailbox.mailboxId);
       const rows = inventories.get(mailbox.mailboxId);
@@ -1062,4 +1063,35 @@ test('a late legacy receipt cannot undo the owner’s removal', async t => {
   await assert.rejects(result, /Topic changed/);
   assert.equal(f.board(sessionId).topicCatalog[0].associationState, 'removed');
   assert.deepEqual(f.h.writes, []);
+});
+
+test('an in-flight Checklist read cancelled by reload cannot revise a Ready Plan', async t => {
+  let checkpoint;
+  const f = fixture(t, {
+    screenerRows: [emails[0]], discoveryInterval: 60_000,
+    async checklistProgress(keys, read) {
+      if (checkpoint) {
+        checkpoint.started();
+        await checkpoint.pending;
+      }
+      return read(keys);
+    },
+  });
+  const id = (await f.manager.add(scope)).session.id;
+  await f.until(() => f.board(id).conversations[0]?.threadId);
+  await f.prepare(id, 'Tlead');
+  await f.tick();
+  const before = f.board(id).conversations[0];
+  assert.equal(before.card.plan.state, 'available');
+  let started, abort;
+  const entered = new Promise(resolve => { started = resolve; });
+  checkpoint = { started, pending: new Promise((_, reject) => { abort = reject; }) };
+  const polling = f.tick();
+  await entered;
+  const restarting = f.restart();
+  abort(new Error('Synthetic reload cancelled the read'));
+  await Promise.all([polling, restarting]);
+  const after = f.board(id).conversations[0];
+  assert.equal(after.revision, before.revision);
+  assert.deepEqual(after.card, before.card);
 });
