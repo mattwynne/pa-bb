@@ -12,9 +12,8 @@ import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnosti
 import { exampleMatch, type ReadPlanExamples, type StoredPlanExample } from './coaching-evidence.ts';
 import type { ThreadArchiveOutcome } from './thread-archive.ts';
 
-import { legacyProjectLink, type LegacyPlan } from './legacy-gtd-match.ts';
 import { matchingCandidateLimit, sameTarget } from './gtd-matching.ts';
-import { assessTopic, newTopic, normalizedTitle, resolveTopic, withHeading, type Claim, type Inventory, type Match, type Original, type Topic, type Topics } from './topics.ts';
+import { assessTopic, newTopic, normalizedTitle, resolveTopic, withHeading, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
 type Mailbox = z.infer<typeof mailbox>;
 type Status = NonNullable<View['session']>['conversations'][number]['status'];
@@ -136,7 +135,6 @@ export type DeckPorts = {
   learningEpoch?(sessionId: string): string;
   planExamples?: ReadPlanExamples;
   inventory?(hints: { titles: string[]; indexLinks: boolean }): Promise<Inventory | undefined>;
-  legacyMatch?(plan: LegacyPlan, inventory: Inventory): Promise<Match | undefined>;
   review: ReturnType<typeof reviewMail>;
 };
 export class DeckError extends Error {}
@@ -383,61 +381,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         peers.some(peer => peer.topics.memberships[id]?.topicIds.some(other => other !== topic.id)))) topic.independent = true;
     return memberships.flatMap(([, member]) => member.evidence);
   }
-  function legacyPlan(session: Session, topic: Topic, peers: Session[]): LegacyPlan | undefined {
-    if (!ports.legacyMatch || !automaticallyChecked(topic) || topic.finding || topic.association ||
-        topic.independent || !session.parentThreadId) return;
-    const plans = session.conversations.filter(item => item.topicId === topic.id && !item.coveredBy && outstanding(item));
-    if (plans.length !== 1) return;
-    const [item] = plans;
-    if (item.status !== 'ready' || item.approved || item.refresh || item.topicOwner || item.topicDispute ||
-        item.threadBinding || !item.threadId || !item.revision || item.prep !== 'sent' || item.prompts !== 1 ||
-        !item.preparationId || item.groupChecked !== item.preparationId || !item.brief || !item.claim ||
-        item.claim.topicMatch || item.claim.uncaptured || !legacyProjectLink(item.brief.brief)) return;
-    const covered = coverageOf(item);
-    if (covered.some(({ conversationId }) => {
-      const member = session.topics.memberships[conversationId];
-      return member?.corrected || member?.topicIds.length !== 1 || member.topicIds[0] !== topic.id ||
-        peers.some(peer => peer.topics.memberships[conversationId]?.topicIds.some(other => other !== topic.id));
-    })) return;
-    const evidenceIds = item.claim.evidenceIds.filter(id => item.originalsRead?.some(message => message.id === id));
-    if (evidenceIds.length) return {
-      threadId: item.threadId, parentThreadId: session.parentThreadId, projectId: session.projectId,
-      sessionId: session.id, accountId: session.mailbox.accountId, conversationId: item.conversationId,
-      topicId: topic.id, revision: item.revision, ...item.brief, covered, evidenceIds,
-    };
-  }
-
-  const legacyAttempts = new Set<string>();
-  async function recoverLegacy(session: Session, batch: Topic[], current: Inventory | undefined, force = false) {
-    const matches = new Map<string, { plan: LegacyPlan; finding: Match }>();
-    if (!current?.complete || !ports.legacyMatch || disposed) return matches;
-    const peers = options.accountTopics?.(session) ?? [];
-    let reads = 0;
-    for (const topic of batch) {
-      if (disposed || reads === 4) break;
-      const plan = legacyPlan(session, topic, peers);
-      if (!plan) continue;
-      const key = JSON.stringify([plan.threadId, plan.revision, current.revision]);
-      if (!force && legacyAttempts.has(key)) continue;
-      if (legacyAttempts.size >= 512) legacyAttempts.clear();
-      legacyAttempts.add(key);
-      reads++;
-      try {
-        const finding = await ports.legacyMatch(plan, current);
-        if (finding) matches.set(topic.id, { plan, finding });
-      } catch { if (!disposed) ports.diagnose('topic_legacy_evidence', 'unavailable'); }
-    }
-    return matches;
-  }
-
-  function settleAssociation(session: Session, topic: Topic, current: Inventory | undefined, peers: Session[],
-    recovered?: { plan: LegacyPlan; finding: Match }) {
-    const originals = topicOriginals(session, topic, peers);
-    if (recovered && isDeepStrictEqual(recovered.plan, legacyPlan(session, topic, peers))) {
-      assessTopic(topic, recovered.finding, current?.revision, originals, current);
-    }
-    resolveTopic(topic, originals, current);
-  }
   function saveTopicMetadata(sessionId: string, change: (graph: Topics, session: Session) => void) {
     const state = read();
     if (disposed || state.session?.id !== sessionId || !state.session.topics) return;
@@ -462,18 +405,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     if (!topics?.length) return;
     nextInventoryAt = Date.now() + 60_000;
     const batch = Array.from({ length: Math.min(32, topics.length) }, () => topics[topicCursor++ % topics.length]!);
-    inventoryTask = readInventory(batch.map(topic => topic.title), true).then(async next => {
-      const session = read().session;
-      if (disposed || session?.id !== sessionId) return;
-      const recovered = await recoverLegacy(session, batch, next);
-      // Re-read after checking BB so a changed or deleted Project cannot inherit a late finding.
-      const current = recovered.size ? await readInventory([], false) : next;
+    inventoryTask = readInventory(batch.map(topic => topic.title), true).then(next => {
       saveTopicMetadata(sessionId, (graph, session) => {
         const peers = options.accountTopics?.(session) ?? [];
         for (const prior of batch) {
           const topic = graph.topics.find(topic => topic.id === prior.id && topic.revision === prior.revision);
-          if (topic && isDeepStrictEqual(topic.finding, prior.finding))
-            settleAssociation(session, topic, current, peers, recovered.get(topic.id));
+          if (topic && isDeepStrictEqual(topic.finding, prior.finding)) resolveTopic(topic, topicOriginals(session, topic, peers), next);
         }
       });
     }).catch(() => { inventory = undefined; ports.diagnose('topic_gtd_lookup', 'unavailable'); })
@@ -1438,17 +1375,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   }
 
   async function recheckAssociation({ sessionId, topicId, revision }: z.output<typeof deckRpc.deckRecheckAssociation.input>) {
-    const saved = live(sessionId);
-    const previous = saved.topics.topics.find(topic => topic.id === topicId);
+    const previous = live(sessionId).topics.topics.find(topic => topic.id === topicId);
     if (!previous || previous.revision !== revision || !automaticallyChecked(previous))
       throw new DeckChanged('The Topic changed. Open it again.');
-    const next = await readInventory([previous.title], true);
-    const recovered = await recoverLegacy(saved, [previous], next, true);
-    const current = recovered.size ? await readInventory([], false) : next;
+    const current = await readInventory([previous.title], true);
     saveTopicMetadata(sessionId, (graph, session) => {
       const topic = graph.topics.find(row => row.id === topicId);
       if (!topic || topic.revision !== revision) throw new DeckChanged('The Topic changed. Open it again.');
-      settleAssociation(session, topic, current, options.accountTopics?.(session) ?? [], recovered.get(topic.id));
+      resolveTopic(topic, topicOriginals(session, topic), current);
     });
     return view();
   }

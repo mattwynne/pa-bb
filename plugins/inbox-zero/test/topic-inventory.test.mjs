@@ -119,11 +119,8 @@ test('inventory changed during inspection returns no verifiable candidate snapsh
   assert.equal(await read({ titles: [], indexLinks: false }), undefined);
 });
 
-test('catalog-only revalidation after a legacy match retains the indexed correspondence and its conflicts', async () => {
-  const { legacyGtdMatch } = await import('../legacy-gtd-match.ts');
-  const { inlineBrief, legacyTranscript, target, title } = await import('./legacy-gtd-fixture.mjs');
+test('a catalog-only read retains indexed correspondence and its conflicts', async () => {
   const revision = 'b588cf30-6bbe-4da1-b20e-3785b7191a67:1';
-  const catalogSource = { id: target.source };
   const linked = { id: 'project-bookings', title: 'Manage studio bookings' };
   const competing = { id: 'project-renewal', title: 'Renew the venue membership' };
   const shared = { ...original, id: 'Mdual', url: 'https://app.fastmail.com/mail/Archive/Tdual.Mdual' };
@@ -132,15 +129,12 @@ test('catalog-only revalidation after a legacy match retains the indexed corresp
   const read = topicInventory({ sdk: { plugins: { async callRpc({ method, input, outputSchema }) {
     methods.push(method);
     const result = method === 'inventoryRevision' ? revision : method === 'browseInventory' ?
-      { projects: { source: catalogSource, projects: [{ id: target.id, title }, linked, competing], complete: true },
-        areas: { source: catalogSource, areas: [], complete: true } } :
+      { projects: { source, projects: [linked, competing], complete: true },
+        areas: { source, areas: [], complete: true } } :
       { ...urls, active: { links: (savedUrls.get(input.id) ?? []).map(url => ({ url })) } };
     return outputSchema.parse(result);
   } } } }, new AbortController().signal, assert.fail);
-  const prep = { accountId: 'synthetic', conversationId: 'Tstudio', topicId: 'topic-legacy', brief: inlineBrief, evidenceIds: ['Mstudio'],
-    covered: [{ conversationId: 'Tstudio', emailIds: ['Mstudio'] }] };
-  const initial = await read({ titles: ['Studio induction'], indexLinks: true });
-  assert.deepEqual(legacyGtdMatch(legacyTranscript(prep, { inline: true }), prep, initial)?.target, target);
+  const initial = await read({ titles: ['Room booking'], indexLinks: true });
   methods.length = 0;
   const revalidated = await read({ titles: [], indexLinks: false });
   assert.deepEqual(methods, ['inventoryRevision', 'inventoryRevision']);
