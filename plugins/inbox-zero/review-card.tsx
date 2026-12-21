@@ -256,7 +256,7 @@ export function FocusedPlan({ row, busy, checking = false, checkFailed, resume, 
   const scope = row.archiveScope ?? [];
   const archiveFolders = [...new Set(row.archiveRemovals?.flatMap(removal => removal.folders) ?? [])];
   const unverified = checkFailed || row.freshness === 'unverified';
-  const showScope = Boolean(approval && !checking && !unverified && !refreshing && !missingChat && !talking);
+  const showScope = Boolean(approval && thread.status === 'ready' && !checking && !unverified && !refreshing && !talking);
   return <section className="topic-focus" data-archive-only={archiveOnly} aria-labelledby={titleId}>
     <div ref={scroller} className="topic-plan-scroll" onScroll={() => {
       if (pendingScroll.current === undefined) remember?.({ ...position.current, scrollTop: scroller.current?.scrollTop ?? 0 });
