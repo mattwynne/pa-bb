@@ -103,6 +103,8 @@ This needs a recent Codex CLI: it is tested with 0.179.0. One too old for these 
 
 A call has 60 seconds. All the checks that fall due together have 270. If the helper times out, fails or is unsure, no card appears, and GTD does not ask another model. The log names only a category, such as `helper_timeout`, `helper_rate_limited`, `helper_not_found` or `helper_failed`. With more than 500 active projects and Areas in total, GTD makes no suggestion and logs `too_many_candidates`.
 
+Inbox Zero uses the same meaning-based matching policy and duplicate-title check with its existing preparation agent and GTD's read-only inventory. Topic Associations are local to Inbox Zero. Its child threads do not enter this suggestion workflow and their mail does not go to the GTD helper. Keep the copies of the shared policy in sync with `node scripts/sync-gtd-matching.mjs` from the repository root.
+
 `node --import tsx test/thread-suggestion-eval.ts` measures the helper on synthetic conversations. It calls the model, so it is not part of `npm test`.
 
 ## Project title emojis

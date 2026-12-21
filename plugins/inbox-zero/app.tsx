@@ -654,6 +654,10 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
             accept(await rpc.call('deckChangeAssociation', { sessionId: session.id, topicId: topic.id, revision: topic.revision, target: reference }));
             return true;
           }, 'Could not save the Association. Review the current Topic.'))}
+          recheck={async topic => Boolean(await perform(async () => {
+            accept(await rpc.call('deckRecheckAssociation', { sessionId: session.id, topicId: topic.id, revision: topic.revision }));
+            return true;
+          }, 'Could not recheck the Topic. Open the current association.'))}
           correct={async (membership, topicIds, newTitle) => Boolean(await perform(async () => {
             accept(await rpc.call('deckCorrectTopics', { sessionId: session.id, conversationId: membership.conversationId,
               revision: membership.revision, topicIds, newTitle }));

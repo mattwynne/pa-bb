@@ -264,7 +264,14 @@ function alignedVenue(t, options = {}) {
     await deck.searchMail(threadId, sessionId, rowId, { filter: { text: 'fixture' } });
     for (const emailId of new Set([...topic.evidenceIds, ...extra.independent?.flatMap(item => item.evidenceIds) ?? []]))
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
-    const result = await deck.selectGroup(threadId, sessionId, rowId, groupSelection.parse({ conversationIds: [], topic, ...extra }));
+    const candidates = await deck.matchCandidates(threadId, sessionId, rowId);
+    const { finding, atReady, beforeReady, ...group } = extra;
+    const selected = finding ?? (topic.uncaptured ? { state: 'uncaptured' } :
+      topic.title === layout ? { state: 'matched', target: { kind: 'project', source: 'synthetic', id: 'p-layout' } } : undefined);
+    const topicMatch = selected && candidates.state === 'available' ? { ...selected,
+      inventoryRevision: candidates.inventoryRevision, evidenceIds: topic.evidenceIds } : undefined;
+    const result = await deck.selectGroup(threadId, sessionId, rowId, groupSelection.parse({ conversationIds: [],
+      topic: { ...topic, ...(!atReady && topicMatch && { topicMatch }) }, ...group }));
     if (result.owner) {
       await assert.rejects(deck.ready(threadId, sessionId, rowId, { brief: 'Old result' }), /preparing a Plan|owns/);
       f.h.threads.get(threadId).busy = false;
@@ -272,7 +279,8 @@ function alignedVenue(t, options = {}) {
     }
     for (const member of result.covered) for (const emailId of member.emailIds)
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
-    await deck.ready(threadId, sessionId, rowId, { brief: 'Venue update.' });
+    await beforeReady?.(result.discovery.topics[0]);
+    await deck.ready(threadId, sessionId, rowId, { brief: 'Venue update.', ...(atReady && { topicMatch }) });
     f.h.threads.get(threadId).busy = false;
     return result;
   }
@@ -886,5 +894,97 @@ test('an interrupted ownership upgrade rolls back evidence and can rebuild the s
   assert.equal(rows.find(row => row.conversationId === 'Tright').planId, saved[1].planId);
   assert.equal(rows.find(row => row.conversationId === 'Tright').coveredBy, 'Tleft');
   assert.equal(f.board(id).conversations[0].emailCount, 2);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('Studio induction accepts a verified readiness finding and shares owner removal without touching peer Plans', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const mail = { emailId: 'Mstudio', conversationId: 'Tstudio', subject: 'Induction checklist' };
+  const project = { kind: 'project', id: 'project-lantern', source: 'synthetic', title: '🚀 Onboard with Lantern Arts' };
+  const area = { kind: 'area', id: 'area-studios', source: 'synthetic', title: 'Studio operations' };
+  const catalog = { revision: 'catalog-one', complete: true, linksComplete: true, entries: [project, area], correspondence: [] };
+  const f = alignedVenue(t, { screenerRows: [mail], inboxRows: [], discoveryInterval: 60_000 });
+  f.changeInventory(catalog);
+  const first = (await f.manager.add(scope)).session.id;
+  const peer = (await f.manager.add(inbox)).session.id;
+  const ref = ({ kind, source, id }) => ({ kind, source, id });
+  await f.ready(first, mail.conversationId, idea('Studio induction', [mail.emailId]),
+    { finding: { state: 'matched', target: ref(project) }, atReady: true });
+  const original = () => f.board(first).conversations[0];
+  const fingerprint = original().card.plan.fingerprints.archive;
+  assert.equal(original().topics[0].association.id, project.id);
+  assert.equal(f.board(first).topicCatalog[0].association.title, project.title);
+
+  // A v9 persisted peer Topic can predate verified matching. It has no outstanding Plan for this Topic.
+  const persisted = f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
+  function seedCopy(sessionId, from) {
+    const state = JSON.parse(persisted.get(sessionId).body);
+    state.session.topics = structuredClone(from);
+    f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(state), sessionId);
+  }
+  seedCopy(peer, JSON.parse(persisted.get(first).body).session.topics);
+  await f.restart();
+  t.mock.timers.tick(61_000);
+  await f.tick();
+  assert.equal(original().topics[0].association.id, project.id);
+  assert.equal(original().card.plan.fingerprints.archive, fingerprint);
+  const change = target => {
+    const entry = f.board(peer).topicCatalog[0];
+    return f.manager.get(peer).changeAssociation({ sessionId: peer, topicId: entry.id, revision: entry.revision, target });
+  };
+  await change(ref(area));
+  assert.equal(original().topics[0].association.id, area.id);
+  await change(null);
+  assert.equal(original().topics[0].associationState, 'removed');
+  await f.restart();
+  await f.tick();
+  assert.equal(original().topics[0].associationState, 'removed');
+  assert.equal(original().card.plan.fingerprints.archive, fingerprint);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('a bounded recheck recovers an older ready Plan from saved correspondence without changing its stored work', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const mail = { emailId: 'Mstudio', conversationId: 'Tstudio', subject: 'Induction checklist' };
+  const project = { kind: 'project', id: 'project-lantern', source: 'synthetic', title: '🚀 Onboard with Lantern Arts' };
+  const f = alignedVenue(t, { screenerRows: [mail], discoveryInterval: 60_000 });
+  const sessionId = (await f.manager.add(scope)).session.id;
+  await f.ready(sessionId, mail.conversationId, idea('Studio induction', [mail.emailId]));
+  const persisted = f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
+  const state = JSON.parse(persisted.get(sessionId).body);
+  const topic = state.session.topics.topics[0];
+  topic.associationState = 'unresolved';
+  topic.lookupDigest = 'legacy-lookup';
+  f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(state), sessionId);
+  const before = f.board(sessionId).conversations[0];
+  await f.restart();
+  f.changeInventory({ revision: 'verified', complete: true, linksComplete: true, entries: [project],
+    correspondence: [{ project, urls: ['https://app.fastmail.com/mail/Archive/Tstudio.Mprior'] }] });
+  await f.manager.get(sessionId).recheckAssociation({ sessionId, topicId: topic.id, revision: topic.revision });
+  const after = f.board(sessionId).conversations[0];
+  assert.equal(after.topics[0].association.title, project.title);
+  assert.deepEqual(after.card, before.card);
+  const saved = JSON.parse(persisted.get(sessionId).body).session;
+  assert.deepEqual(saved.conversations, state.session.conversations);
+  assert.deepEqual(saved.receipts, state.session.receipts);
+  assert.deepEqual(saved.planVersions, state.session.planVersions);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('a readiness result arriving after the owner removes an Association preserves the removal', async t => {
+  const mail = { emailId: 'Mstudio', conversationId: 'Tstudio', subject: 'Studio induction' };
+  const project = { kind: 'project', id: 'project-lantern', source: 'synthetic' };
+  const f = alignedVenue(t, { screenerRows: [mail] });
+  f.changeInventory({ revision: 'verified', complete: true, linksComplete: true,
+    entries: [{ ...project, title: '🚀 Onboard with Lantern Arts' }], correspondence: [] });
+  const sessionId = (await f.manager.add(scope)).session.id;
+  await f.ready(sessionId, mail.conversationId, idea('Studio induction', [mail.emailId]), {
+    atReady: true, finding: { state: 'matched', target: project },
+    beforeReady: ({ id, revision }) => f.manager.get(sessionId).changeAssociation({ sessionId, topicId: id, revision, target: null }),
+  });
+  const plan = f.board(sessionId).conversations[0];
+  assert.equal(plan.status, 'ready');
+  assert.equal(plan.topics[0].associationState, 'removed');
+  assert.equal(plan.topics[0].association, undefined);
   assert.deepEqual(f.h.writes, []);
 });

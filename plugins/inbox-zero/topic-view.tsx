@@ -14,8 +14,15 @@ function associationUrl(association: Association) {
   const record = btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
   return `/plugins/gtd/${association.kind === 'project' ? 'projects' : 'areas'}/${record}`;
 }
-export const associationStatus = (topic?: Topic) => topic?.associationState === 'removed' ? 'Association removed' :
-  topic?.associationState === 'uncaptured' ? 'Uncaptured Topic' : 'Project or Area unconfirmed';
+export function associationStatus(topic?: Topic) {
+  switch (topic?.associationState) {
+    case 'removed': return 'Association removed';
+    case 'uncaptured': return 'Uncaptured Topic';
+    case 'ambiguous': return 'Several GTD matches';
+    case 'unavailable': return 'GTD unavailable';
+    default: return 'No clear GTD match';
+  }
+}
 export function MailboxTrend({ observations, open }: { observations: Session['observations']; open: () => void }) {
   const id = useId();
   const last = observations?.at(-1);
@@ -69,10 +76,11 @@ export function MailboxTrend({ observations, open }: { observations: Session['ob
   </div>;
 }
 
-export function TopicContext({ part, busy, error, row, topics, load, associate, correct, whyOpen, remember }: {
+export function TopicContext({ part, busy, error, row, topics, load, associate, recheck, correct, whyOpen, remember }: {
   busy: boolean; error: string; part: 'project' | 'why'; row: Row; topics: Topic[]; whyOpen?: boolean; remember?: (open: boolean) => void;
   load: () => Promise<Association[]>;
   associate: (topic: Topic, target: Association | null) => Promise<boolean>;
+  recheck: (topic: Topic) => Promise<boolean>;
   correct: (membership: NonNullable<Row['topicMemberships']>[number], topicIds: string[], newTitle?: string) => Promise<boolean>;
 }) {
   const topic = row.topics?.[0];
@@ -99,6 +107,7 @@ export function TopicContext({ part, busy, error, row, topics, load, associate, 
         setOpened(topic);
         dialog.current?.showModal();
         setLoading(true);
+        setChoices(undefined);
         setRemoving(false);
         try {
           const items = await load();
@@ -135,6 +144,8 @@ export function TopicContext({ part, busy, error, row, topics, load, associate, 
           <button type="submit" className="deck-secondary" disabled={!choice || busy}>Save Association</button>
         </form> : <p role="status">No verified projects or areas available.</p>}
         {association && <button type="button" onClick={() => setRemoving(true)}>Remove</button>}
+        {!association && opened && opened.associationState !== 'removed' &&
+          <button type="button" disabled={busy} onClick={async () => { if (await recheck(opened)) close(); }}>Recheck match</button>}
       </>}
       <button type="button" onClick={close}>Cancel</button>
     </dialog>}

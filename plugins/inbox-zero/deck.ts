@@ -12,7 +12,8 @@ import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnosti
 import { exampleMatch, type ReadPlanExamples, type StoredPlanExample } from './coaching-evidence.ts';
 import type { ThreadArchiveOutcome } from './thread-archive.ts';
 
-import { newTopic, normalizedTitle, resolveTopic, withHeading, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
+import { matchingCandidateLimit, sameTarget } from './gtd-matching.ts';
+import { assessTopic, newTopic, normalizedTitle, resolveTopic, withHeading, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
 type Mailbox = z.infer<typeof mailbox>;
 type Status = NonNullable<View['session']>['conversations'][number]['status'];
@@ -344,7 +345,7 @@ export function pipelineSummary(session: Session) {
 const discoveryStatus = (session: Session) => session.discovery.loadingError ? 'retrying' as const :
   session.discovery.total !== null || session.nextDiscoveryAt ? 'verified' as const : 'loading' as const;
 
-export function decisionDeck(store: { read(): DeckState; save(state: DeckState): void }, ports: DeckPorts,
+export function decisionDeck(store: { read(): DeckState; save(state: DeckState, topicsOnly?: true): void }, ports: DeckPorts,
   options: { discoveryInterval?: number; otherPlans?(session: Session, emailId: string): string[];
     accountTopics?(session: Session): Session[];
     /** When an Outcome recorded before Done finished, if history knows. */
@@ -367,29 +368,51 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   const opening = new Map<string, Promise<Opened>>();
   type SearchRow = Extract<z.output<typeof reviewSearchPage>, { status: 'page' }>['rows'][number];
   const searches = new Map<string, { id: string; results: Map<string, SearchRow>; read: Set<string>;
-    evidence: Map<string, Original>; searched: boolean }>();
+    evidence: Map<string, Original>; searched: boolean; inventoryRevision?: string; topicId?: string }>();
   let inventory: Inventory | undefined;
   let nextInventoryAt = 0;
   let inventoryTask: Promise<void> | undefined;
 
-  function checkInventory(sessionId: string, force = false, requested: string[] = []) {
-    if (!ports.inventory || !force && Date.now() < nextInventoryAt) return;
+  let topicCursor = 0;
+  const automaticallyChecked = (topic: Topic) => !['removed', 'owner'].includes(topic.associationState);
+  function topicOriginals(session: Session, topic: Topic, peers = options.accountTopics?.(session) ?? []) {
+    const memberships = Object.entries(session.topics.memberships).filter(([, member]) => member.topicIds.includes(topic.id));
+    if (memberships.some(([id, member]) => member.topicIds.length > 1 ||
+        peers.some(peer => peer.topics.memberships[id]?.topicIds.some(other => other !== topic.id)))) topic.independent = true;
+    return memberships.flatMap(([, member]) => member.evidence);
+  }
+  function saveTopicMetadata(sessionId: string, change: (graph: Topics, session: Session) => void) {
+    const state = read();
+    if (disposed || state.session?.id !== sessionId || !state.session.topics) return;
+    const graph = state.session.topics;
+    const before = structuredClone(graph.topics);
+    change(graph, state.session);
+    if (isDeepStrictEqual(before, graph.topics)) return;
+    state.revision++;
+    store.save(state, true);
+  }
+
+  async function readInventory(titles: string[], indexLinks: boolean) {
+    try { inventory = await ports.inventory?.({ titles, indexLinks }); }
+    catch { inventory = undefined; ports.diagnose('topic_gtd_lookup', 'unavailable'); }
+    return inventory;
+  }
+
+  function checkInventory(sessionId: string) {
+    if (!ports.inventory || Date.now() < nextInventoryAt) return;
     if (inventoryTask) return inventoryTask;
+    const topics = read().session?.topics?.topics.filter(automaticallyChecked);
+    if (!topics?.length) return;
     nextInventoryAt = Date.now() + 60_000;
-    const existing = read().session?.topics?.topics ?? [];
-    const titles = [...requested, ...existing.filter(topic => !['removed', 'owner'].includes(topic.associationState)).map(topic => topic.title)];
-    inventoryTask = ports.inventory({ titles, indexLinks: Boolean(requested.length || existing.some(topic =>
-      !['removed', 'owner'].includes(topic.associationState))) }).then(next => {
-      inventory = next;
-      const session = read().session;
-      if (disposed || session?.id !== sessionId || !session.topics) return;
-      const graph = session.topics;
-      const before = JSON.stringify(graph.topics);
-      for (const topic of graph.topics) {
-        resolveTopic(topic, Object.values(graph.memberships).filter(member => member.topicIds.includes(topic.id))
-          .flatMap(member => member.evidence), next);
-      }
-      if (before !== JSON.stringify(graph.topics)) update(state => { state.session!.topics = graph; });
+    const batch = Array.from({ length: Math.min(32, topics.length) }, () => topics[topicCursor++ % topics.length]!);
+    inventoryTask = readInventory(batch.map(topic => topic.title), true).then(next => {
+      saveTopicMetadata(sessionId, (graph, session) => {
+        const peers = options.accountTopics?.(session) ?? [];
+        for (const prior of batch) {
+          const topic = graph.topics.find(topic => topic.id === prior.id && topic.revision === prior.revision);
+          if (topic && isDeepStrictEqual(topic.finding, prior.finding)) resolveTopic(topic, topicOriginals(session, topic, peers), next);
+        }
+      });
     }).catch(() => { inventory = undefined; ports.diagnose('topic_gtd_lookup', 'unavailable'); })
       .finally(() => { inventoryTask = undefined; });
     return inventoryTask;
@@ -1172,7 +1195,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     const claims = [assigned, ...(independent ?? [])].map(withHeading);
     if (claims.some(claim => !claim.evidenceIds.length || claim.evidenceIds.some(id => !run.evidence.has(id))))
       throw new DeckError('Read each cited original before selecting its Topic.');
-    await checkInventory(sessionId, !inventory?.linksComplete, claims.map(claim => claim.title));
+    const checkedInventory = await readInventory(claims.map(claim => claim.title), true);
     const result = edit(sessionId, conversationId, (lead, current) => {
       const refreshId = lead.refresh?.status === 'sent' ? lead.refresh.id : undefined;
       if (disposed || lead.coveredBy || lead.archivePending ||
@@ -1196,7 +1219,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       }
       lead.selected = true;
       lead.groupChecked = run.id;
-      const discovery = saveTopics(current, lead, claims, related ?? [], run.evidence);
+      const discovery = saveTopics(current, lead, claims, related ?? [], run.evidence, run.inventoryRevision, checkedInventory);
+      run.topicId = lead.topicId;
       return { covered: coverageOf(lead), unavailable: wanted.filter(id => !added.includes(id)),
         discovery };
     });
@@ -1210,7 +1234,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     for (const peer of [session, ...(options.accountTopics?.(session) ?? [])]) {
       const topicIds = new Set(Object.entries(peer.topics.memberships).flatMap(([id, membership]) =>
         ids.has(id) || membership.evidence.some(original => originals.has(original.id)) ? membership.topicIds : []));
-      for (const topic of peer.topics.topics) if (topicIds.has(topic.id)) matches.set(topic.id, topic);
+      for (const topic of peer.topics.topics) {
+        const previous = matches.get(topic.id);
+        if (topicIds.has(topic.id) && (!previous || automaticallyChecked(previous) && !automaticallyChecked(topic)))
+          matches.set(topic.id, topic);
+      }
     }
     return [...matches.values()];
   }
@@ -1229,8 +1257,22 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       ...(examples?.length && { examples }) };
   }
 
+  async function matchCandidates(threadId: string, sessionId: string, conversationId: string) {
+    const { run } = await preparation(threadId, sessionId, conversationId);
+    if (!run.evidence.size) throw new DeckError('Read a verified original before checking GTD matches.');
+    const current = await readInventory([], false);
+    if (!current?.complete || current.entries.length > matchingCandidateLimit) {
+      delete run.inventoryRevision;
+      return { state: 'unavailable' };
+    }
+    run.inventoryRevision = current.revision;
+    return { state: 'available', inventoryRevision: current.revision, candidates: current.entries.map(entry => ({
+      ...entry, ...(entry.kind === 'project' && { status: current.projectStatuses?.[entry.id] }),
+    })) };
+  }
+
   function saveTopics(session: Session, lead: Conversation, claims: ReturnType<typeof withHeading>[],
-    related: NonNullable<z.output<typeof groupSelection>['related']>, originals: Map<string, Original>) {
+    related: NonNullable<z.output<typeof groupSelection>['related']>, originals: Map<string, Original>, issuedRevision: string | undefined, inventory: Inventory | undefined) {
     const graph = session.topics ??= { topics: [], memberships: {}, related: [] };
     const groups = coverageOf(lead);
     const selected: Topic[] = [];
@@ -1272,8 +1314,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         for (const message of sourceMessages) merged.set(message.id, message);
         membership.evidence = [...merged.values()];
       }
-      resolveTopic(chosen, [...evidence, ...Object.values(graph.memberships)
-        .filter(member => member.topicIds.includes(chosen.id)).flatMap(member => member.evidence)], inventory);
+      assessTopic(chosen, claim.topicMatch, issuedRevision, evidence, inventory);
+      resolveTopic(chosen, [...evidence, ...topicOriginals(session, chosen)], inventory);
       if (index === 0) {
         lead.planId ??= randomUUID();
         Object.assign(lead, { topicId: chosen.id, claim, evidence });
@@ -1311,22 +1353,36 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
 
   async function associations(sessionId: string) {
     live(sessionId);
-    await checkInventory(sessionId, !inventory);
-    if (!inventory?.complete) throw new DeckError('GTD’s Projects and Areas could not be verified. Try again when GTD is available.');
-    return inventory.entries;
+    const current = await readInventory([], false);
+    if (!current?.complete) throw new DeckError('GTD’s Projects and Areas could not be verified. Try again when GTD is available.');
+    return current.entries;
   }
 
   async function changeAssociation({ sessionId, topicId, revision, target }: z.output<typeof deckRpc.deckChangeAssociation.input>) {
     const selected = target ? (await associations(sessionId)).find(row =>
-      row.kind === target.kind && row.source === target.source && row.id === target.id) : undefined;
+      sameTarget(row, target)) : undefined;
     if (target && !selected) throw new DeckChanged('That GTD Project or Area is no longer in the verified list.');
-    update(state => {
-      const topic = state.session?.id === sessionId && state.session.topics?.topics.find(row => row.id === topicId);
+    saveTopicMetadata(sessionId, graph => {
+      const topic = graph.topics.find(row => row.id === topicId);
       if (!topic || topic.revision !== revision) throw new DeckChanged('The Topic changed. Open it again.');
       topic.revision = randomUUID();
       if (selected) topic.association = selected;
       else delete topic.association;
       topic.associationState = selected ? 'owner' : 'removed';
+      delete topic.finding;
+    });
+    return view();
+  }
+
+  async function recheckAssociation({ sessionId, topicId, revision }: z.output<typeof deckRpc.deckRecheckAssociation.input>) {
+    const previous = live(sessionId).topics.topics.find(topic => topic.id === topicId);
+    if (!previous || previous.revision !== revision || !automaticallyChecked(previous))
+      throw new DeckChanged('The Topic changed. Open it again.');
+    const current = await readInventory([previous.title], true);
+    saveTopicMetadata(sessionId, (graph, session) => {
+      const topic = graph.topics.find(row => row.id === topicId);
+      if (!topic || topic.revision !== revision) throw new DeckChanged('The Topic changed. Open it again.');
+      resolveTopic(topic, topicOriginals(session, topic), current);
     });
     return view();
   }
@@ -1344,6 +1400,15 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
         const topic = newTopic(newTitle);
         graph.topics.push(topic);
         topicIds = [...topicIds, topic.id];
+      }
+      const removed = new Set(membership.evidence.map(original => original.id));
+      for (const topic of graph.topics.filter(topic => membership.topicIds.includes(topic.id) && !topicIds.includes(topic.id))) {
+        if (!automaticallyChecked(topic)) continue;
+        if (topic.finding?.evidenceIds.some(id => removed.has(id))) delete topic.finding;
+        topic.lookupEvidence = topic.lookupEvidence?.filter(original => !removed.has(original.id));
+        delete topic.association;
+        topic.associationState = 'unresolved';
+        topic.revision = randomUUID();
       }
       membership.revision = randomUUID();
       membership.corrected = true;
@@ -1479,7 +1544,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
     await bound(threadId, sessionId, conversationId);
     const before = lookup(live(sessionId), conversationId);
     const observed = await readPlan(threadId);
-    const { refreshId, recheckKey, lesson, ...brief } = input;
+    const { refreshId, recheckKey, lesson, topicMatch, ...brief } = input;
+    const checkedInventory = topicMatch ? await readInventory([], false) : undefined;
+    const discoveryRun = searches.get(threadId);
     edit(sessionId, conversationId, (item, session) => {
       if (disposed || item.coveredBy || item.threadId && item.threadId !== threadId ||
           (item.status !== 'preparing' && item.status !== 'ready') || !membersOf(item).some(member => member.source) ||
@@ -1500,6 +1567,17 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
       const assigned = refresh?.status === 'sent' ? { ...item, ...refresh.preparation, emailIds: refresh.emailIds } : item;
       if ((item.status === 'preparing' || refreshId) && (!run || run.id !== item.groupChecked || membersOf(assigned).some(member => member.emailIds.some(id => !run.read.has(id)))))
         throw new DeckError('Read every covered message before marking the plan ready.');
+      // The result belongs to the Topic selected in this preparation. An owner correction can move
+      // the Plan while an inventory read is pending. Approved work and old readiness calls have no matching authority.
+      if (topicMatch && run && run === discoveryRun && run.id === item.groupChecked && run.topicId === item.topicId &&
+          !item.approved && (item.status === 'preparing' || refreshId)) {
+        const graph = session.topics;
+        const topic = graph.topics.find(topic => topic.id === item.topicId)!;
+        const originals = [...new Set([...coverageOf(assigned).flatMap(member => member.emailIds), ...item.claim.evidenceIds])]
+          .flatMap(id => run.evidence.get(id) ?? []);
+        assessTopic(topic, topicMatch, run.inventoryRevision, originals, checkedInventory);
+        resolveTopic(topic, [...originals, ...topicOriginals(session, topic)], checkedInventory);
+      }
       if (refresh?.status === 'sent') {
         Object.assign(item, refresh.preparation);
         item.emailIds = refresh.emailIds;
@@ -3011,7 +3089,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState):
   }
   return { view, threadReview, start, email, open, approve, revise, changeLesson, resolveEdits, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone,
     done: doneList, reopen: reopenDone,
-    reviewNext, later, resume, associations, changeAssociation, correctTopics, topicContext, reconcileArchive,
+    reviewNext, later, resume, associations, changeAssociation, correctTopics, recheckAssociation, topicContext, matchCandidates, reconcileArchive,
     ready, waitForOwner, owns, wake, searchMail, selectGroup, regroupReview, reviewOriginal,
     async dispose() {
       disposed = true;

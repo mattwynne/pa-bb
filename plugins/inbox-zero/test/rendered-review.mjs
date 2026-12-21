@@ -24,6 +24,10 @@ const relatedSubject = 'Venue confirmation from the workshop coordinator';
 const otherSubject = 'March venue newsletter';
 const layoutHeading = 'The studio fits all 24 people on 14 March';
 const pair = process.argv.includes('--pair');
+const associationProof = process.argv.includes('--association');
+const induction = 'Studio induction';
+const lanternProject = '🚀 Onboard with Lantern Arts';
+const inductionText = 'Dana at Lantern Arts confirmed the studio induction. Your remaining onboarding steps are orientation and collecting the studio key.';
 const learning = process.argv.includes('--learn');
 const broadLesson = 'Suggest archiving routine Google sign-in confirmations. Flag unfamiliar activity and warnings.';
 const figmaLesson = 'Suggest archiving routine Google sign-in confirmations for Figma only. Flag unfamiliar activity, security warnings and requests for action.';
@@ -175,7 +179,7 @@ async function agent() {
           if (process.argv.includes('--topics')) {
             await waitForFile(argument('--prepare'));
             const independent = discovery?.assigned?.title === renewalTitle;
-            const topic = { title: independent ? renewalTitle : subject,
+            const topic = { title: independent ? renewalTitle : associationProof ? induction : subject,
               heading: independent ? renewalHeading : layoutHeading,
               reason: 'Dana confirmed the room and asked separately about membership renewal.',
               evidenceIds: ['Mvenue', 'Mprevious'],
@@ -184,9 +188,18 @@ async function agent() {
             await json(bridge, 'inbox_review_search', { filter: { text: 'venue' } });
             for (const emailId of [...new Set([...emailIds, 'Mvenue', 'Mprevious', ...(independent ? [] : ['Mrelay'])])])
               await json(bridge, 'inbox_review_original', { emailId });
+            if (associationProof && !independent) {
+              assert.match((await json(bridge, 'inbox_review_original', { emailId: 'Mvenue' })).text, /Lantern Arts.*onboarding/);
+              const inventory = await json(bridge, 'inbox_review_match_candidates', {});
+              assert.equal(inventory.state, 'available');
+              const { kind, source, id, status } = inventory.candidates.find(row => row.title === lanternProject);
+              assert.equal(status, 'done');
+              topic.topicMatch = { state: 'matched', inventoryRevision: inventory.inventoryRevision,
+                target: { kind, source, id }, evidenceIds: ['Mvenue'] };
+            }
             const group = await json(bridge, 'inbox_review_select_group', {
               conversationIds: independent ? [] : ['Trelay'], topic,
-              ...(!independent && { independent: [{ ...topic, title: renewalTitle, heading: renewalHeading,
+              ...(!independent && { independent: [{ ...topic, topicMatch: undefined, title: renewalTitle, heading: renewalHeading,
                 conversationIds: ['Tvenue'], screening: { ...topic.screening, remaining: renewalStep } }] }),
             });
             for (const member of group.covered) for (const emailId of member.emailIds)
@@ -375,7 +388,7 @@ async function renderedReview() {
   const checklist = process.env.BB_REVIEW_CHECKLIST_ROOT;
   const updateKind = process.env.BB_REVIEW_UPDATE ?? 'incoming';
   assert.ok(['incoming', 'owner', 'uncertain'].includes(updateKind));
-  const topicsOnly = pair || process.argv.includes('--topics') || process.argv.includes('--chat-proof') || process.argv.length === 2;
+  const topicsOnly = associationProof || pair || process.argv.includes('--topics') || process.argv.includes('--chat-proof') || process.argv.length === 2;
   const historyOnly = process.argv.includes('--history');
   const mailboxesOnly = process.argv.includes('--mailboxes');
   const updatesOnly = process.argv.includes('--updates');
@@ -439,9 +452,9 @@ const hash = value => createHash('sha256').update(JSON.stringify(value)).digest(
 const effect = operation => appendFile(${JSON.stringify(effects)}, JSON.stringify(operation) + '\\n');
 const accountId = ${JSON.stringify(accountId)};
 const updateKind = ${JSON.stringify(updateKind)};
-const rows = [...Object.entries(${JSON.stringify(standingSubjects)}).map(([action, subject]) =>
+const rows = [...Object.entries(${JSON.stringify(associationProof ? {} : standingSubjects)}).map(([action, subject]) =>
     ({ emailId: 'M-' + action, conversationId: 'T-' + action, subject })),
-  { emailId: 'Mvenue', conversationId: 'Tvenue', subject: ${JSON.stringify(subject)} },
+  { emailId: 'Mvenue', conversationId: 'Tvenue', subject: ${JSON.stringify(subject)}, text: ${JSON.stringify(associationProof ? inductionText : null)} },
   { emailId: 'Mrelay', conversationId: 'Trelay', subject: ${JSON.stringify(relatedSubject)} },
   { emailId: 'Mprevious', conversationId: 'Tprevious', subject: 'Existing venue correspondence' },
   { emailId: 'Mnews', conversationId: 'Tnews', subject: ${JSON.stringify(otherSubject)} },
@@ -593,7 +606,7 @@ import { z } from 'zod';
 const methods = ['browseInventory', 'inventoryRevision', 'readCorrespondence'];
 export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [method, { input: z.unknown(), output: z.unknown() }])), {
   inventoryRevision: () => 'b588cf30-6bbe-4da1-b20e-3785b7191a67:1',
-  browseInventory: () => ({ projects: { source: { id: 'synthetic' }, projects: [{ id: 'project-fixture', title: 'Spring workshop venue' }], complete: true },
+  browseInventory: () => ({ projects: { source: { id: 'synthetic' }, projects: [{ id: 'project-fixture', title: ${JSON.stringify(associationProof ? lanternProject : subject)}, status: 'done' }], complete: true },
     areas: { source: { id: 'synthetic' }, areas: [{ id: 'area-fixture', title: 'Workshops' }], complete: true } }),
   readCorrespondence: () => ({ active: { links: [] }, archived: { links: [] }, snoozed: { links: [] } }),
 });`);
@@ -636,7 +649,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
       args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner, '--requeued', requeued,
-        ...(updatesOnly ? ['--updates'] : []), ...(currentOnly ? ['--current'] : []), ...(topicsOnly ? ['--topics'] : []), ...(pair ? ['--pair'] : []),
+        ...(updatesOnly ? ['--updates'] : []), ...(currentOnly ? ['--current'] : []), ...(topicsOnly ? ['--topics'] : []), ...(pair ? ['--pair'] : []), ...(associationProof ? ['--association'] : []),
         ...(learning ? ['--learn', '--learn-trace', learnTrace] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
@@ -900,6 +913,52 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         return [layoutHeading, renewalHeading].every(heading => rows.some(row => row.heading === heading && row.status === 'ready'));
       }, 'The two independent venue Plans did not get ready');
       assert.equal((await board()).conversations.find(row => row.heading === layoutHeading).emailCount, 2);
+      if (associationProof) {
+        const venue = session => session.conversations.find(row => row.conversationId === 'Tvenue');
+        const saved = venue(await board());
+        assert.equal(saved.topics[0].title, induction);
+        assert.equal(saved.topics[0].association?.title, lanternProject);
+        const row = deck.locator('button[data-conversation=Tvenue]');
+        const matchLabel = 'Project · ' + lanternProject;
+        await row.getByText(matchLabel, { exact: true }).waitFor();
+        await screenshot('association-topics', row);
+        await cli('plugin', 'reload', 'inbox-zero');
+        await page.goto(reviewPage);
+        await openMailbox('Screener');
+        await row.getByText(matchLabel, { exact: true }).waitFor();
+        const reloaded = venue(await board());
+        assert.equal(reloaded.topics[0].association.id, saved.topics[0].association.id);
+        assert.equal(reloaded.revision, saved.revision);
+        assert.equal(reloaded.card.plan.fingerprints.archive, saved.card.plan.fingerprints.archive);
+        await row.press('Enter');
+        const picker = modal.getByRole('button', { name: 'Change Project or Area · ' + lanternProject });
+        await picker.waitFor();
+        await screenshot('association-plan', picker);
+        await picker.press('Enter');
+        await modal.getByRole('dialog').getByRole('combobox').waitFor();
+        await screenshot('association-picker');
+        await page.keyboard.press('Escape');
+        await picker.and(page.locator(':focus-visible')).waitFor();
+        await modal.getByRole('button', { name: 'Read 2 emails' }).press('Enter');
+        await deck.getByRole('link', { name: matchLabel }).waitFor();
+        await deck.locator('button[data-email=Mvenue]').press('Enter');
+        await deck.getByText(inductionText, { exact: true }).waitFor();
+        await screenshot('association-reader');
+        await deck.getByRole('button', { name: 'Back to Plan' }).press('Enter');
+        await picker.waitFor();
+        await modal.getByRole('button', { name: 'Topics', exact: true }).press('Enter');
+        await deck.locator('button[data-conversation]').filter({ hasText: 'No clear GTD match' }).press('Enter');
+        const unclear = modal.getByRole('button', { name: 'Change Project or Area · No clear GTD match' });
+        await unclear.press('Enter');
+        await modal.getByRole('dialog').getByRole('button', { name: 'Recheck match' }).waitFor();
+        await screenshot('association-recovery');
+        await modal.getByRole('dialog').getByRole('button', { name: 'Recheck match' }).press('Enter');
+        await unclear.and(page.locator(':focus-visible')).waitFor();
+        assert.equal(venue(await board()).card.plan.fingerprints.archive, saved.card.plan.fingerprints.archive);
+        assert.deepEqual(errors, []);
+        console.log('Association survives a plugin restart in disposable BB and appears in Topics, Plan and reader. Screenshots: ' + artifacts);
+        return;
+      }
       if (chatProof) {
         await deck.locator('button[data-conversation=Tvenue]').click();
         await deck.getByRole('button', { name: 'Discuss Plan' }).click();

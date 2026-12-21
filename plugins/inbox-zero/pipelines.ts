@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { z } from 'zod';
 import { DeckChanged, DeckError, absorbTopic, decisionDeck, coverageOf, outstanding, ownsTopic, pipelineSummary, type DeckPorts, type DeckState } from './deck.ts';
@@ -161,18 +162,58 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
     }
   }
 
+  // A Topic ID represents the same work across this account. Copy association metadata
+  // transactionally, without passing peer Plans through the ownership or approval machinery.
+  function saveTopicAssociations(before: Session | null, after: Session) {
+    const previous = new Map(before?.topics.topics.map(topic => [topic.id, topic]));
+    const changed = new Map(after.topics.topics.filter(topic => {
+      const prior = previous.get(topic.id);
+      return !prior || prior.revision !== topic.revision || !isDeepStrictEqual(prior.finding, topic.finding) ||
+        prior.independent !== topic.independent;
+    }).map(topic => [topic.id, topic]));
+    if (!changed.size) return;
+    for (const row of all.all()) {
+      const state = fromRow(row);
+      const peer = state.session;
+      if (!peer || peer.id === after.id || peer.mailbox.accountId !== after.mailbox.accountId) continue;
+      let copied = false;
+      for (const topic of peer.topics.topics) {
+        const next = changed.get(topic.id);
+        if (!next) continue;
+        if ((topic.associationState === 'owner' || topic.associationState === 'removed') &&
+            next.associationState !== 'owner' && next.associationState !== 'removed') continue;
+        if (next.independent) topic.independent = true;
+        topic.revision = next.revision;
+        topic.associationState = next.associationState;
+        if (next.association) topic.association = next.association;
+        else delete topic.association;
+        topic.lookupEvidence = next.lookupEvidence;
+        if (next.finding) topic.finding = next.finding;
+        else delete topic.finding;
+        copied = true;
+      }
+      if (copied) {
+        state.revision++;
+        putState(state);
+      }
+    }
+  }
+
   function make(initialId?: string) {
     let id = initialId;
     return decisionDeck({
       read: () => fromRow(id ? read.get(id) : undefined),
-      save(state) {
+      save(state, topicsOnly) {
         const session = state.session!;
         const attached = triageTransaction(db, () => {
           const previous = fromRow(id ? read.get(id) : undefined);
           if (id && previous.revision !== state.revision - 1) throw new DeckChanged('The Mailbox changed. Read it again.');
-          const attached = claimTopics(previous.session, session);
-          guardArchive(previous.session, session);
-          events.record(previous.session, session);
+          saveTopicAssociations(previous.session, session);
+          const attached = !topicsOnly && claimTopics(previous.session, session);
+          if (!topicsOnly) {
+            guardArchive(previous.session, session);
+            events.record(previous.session, session);
+          }
           putState(state);
           if (!id) saveSelection.run(session.id);
           return attached;

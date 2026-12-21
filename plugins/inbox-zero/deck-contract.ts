@@ -16,12 +16,26 @@ export const keyedProgress = z.record(z.string(), progress);
 export const lessonText = z.string().trim().min(1).max(600);
 export const lessonConsent = z.strictObject({ id, text: lessonText });
 export const lessonProposal = z.object({ revision: id, text: lessonText.optional(), pending: z.boolean().optional() });
+export const association = z.strictObject({
+  source: z.string().min(1).max(1100), id: z.string().min(1).max(1024),
+  kind: z.enum(['project', 'area']), title: z.string().min(1).max(400),
+});
+const associationTarget = association.pick({ kind: true, source: true, id: true });
+const matchFields = {
+  inventoryRevision: z.string().min(1).max(80),
+  evidenceIds: z.array(mailId).min(1).max(25),
+};
+export const topicMatch = z.discriminatedUnion('state', [
+  z.strictObject({ ...matchFields, state: z.literal('matched'), target: associationTarget }),
+  z.strictObject({ ...matchFields, state: z.enum(['ambiguous', 'no_clear_match', 'uncaptured']) }),
+]);
 export const planReady = z.strictObject({
   brief: z.string().trim().min(1).max(4000),
   excerpt: z.string().trim().min(1).max(600).optional(),
   refreshId: id.optional(),
   recheckKey: fingerprint.optional(),
   lesson: lessonText.optional(),
+  topicMatch: topicMatch.optional(),
 });
 export const ownerAction = z.strictObject({
   reason: stepText, nextStep: stepText,
@@ -78,10 +92,6 @@ export const emailDetail = message.extend({
   sender: z.email().nullable(), text: z.string(), partial: z.literal(true).optional(),
   attachments: z.array(z.object({ name: z.string().nullable() })).optional(),
 });
-export const association = z.strictObject({
-  source: z.string().min(1).max(1100), id: z.string().min(1).max(1024),
-  kind: z.enum(['project', 'area']), title: z.string().min(1).max(400),
-});
 const explanation = z.string().trim().min(1).max(600);
 const topicFields = z.strictObject({
   topicId: id.optional(), title: z.string().trim().min(1).max(400),
@@ -90,6 +100,7 @@ const topicFields = z.strictObject({
   screening: z.strictObject({ handling: explanation, routing: explanation, responsible: explanation, remaining: explanation }),
   areaContext: z.string().trim().min(1).max(400).optional(),
   uncaptured: z.boolean().optional(),
+  topicMatch: topicMatch.optional(),
 });
 export const topicClaim = z.union([
   topicFields.extend({ heading: explanation.describe('A concise headline with the news, advice or a helpful question for this Plan.') }),
@@ -98,7 +109,7 @@ export const topicClaim = z.union([
 
 const topic = z.object({
   id, title: z.string(), revision: id, association: association.optional(),
-  associationState: z.enum(['automatic', 'owner', 'removed', 'unresolved', 'uncaptured']),
+  associationState: z.enum(['automatic', 'owner', 'removed', 'unresolved', 'uncaptured', 'ambiguous', 'unavailable', 'no_clear_match']),
   areaContext: z.string().optional(),
 });
 export const fileScope = z.array(message);
@@ -279,9 +290,10 @@ export const deckRpc = {
   deckReviewNext: { input: mailboxSelection, output: view },
   deckLater: { input: refresh, output: view },
   deckResume: { input: refresh, output: deckOpenOutput },
+  deckRecheckAssociation: { input: mailboxSelection.extend({ topicId: id, revision: id }), output: view },
   deckAssociations: { input: mailboxSelection, output: z.array(association) },
   deckChangeAssociation: { input: mailboxSelection.extend({ topicId: id, revision: id,
-    target: association.pick({ kind: true, source: true, id: true }).nullable() }), output: view },
+    target: associationTarget.nullable() }), output: view },
   deckCorrectTopics: { input: mailboxSelection.extend({ conversationId: mailId, revision: id,
     topicIds: z.array(id).max(25), newTitle: topicFields.shape.title.optional() }), output: view },
   deckRefresh: { input: refresh, output: view },

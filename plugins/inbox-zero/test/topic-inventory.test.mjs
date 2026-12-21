@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { topicInventory } from '../topic-inventory.ts';
-import { newTopic, resolveTopic } from '../topics.ts';
+import { assessTopic, newTopic, resolveTopic } from '../topics.ts';
 
 const source = { id: 'fictional' };
 const projects = Array.from({ length: 176 }, (_, i) => ({ id: `project-${i}`, title: `Fictional project ${i}` }));
@@ -24,7 +24,10 @@ test('a complete catalogue can resolve a confirmed title beyond the first 150 Pr
   assert.equal(catalog.linksComplete, false);
   assert.ok(requests.some(call => call.method === 'readCorrespondence' && call.input.id === projects.at(-1).id));
   assert.equal(requests.filter(call => call.method === 'readCorrespondence').length, 8);
-  const topic = newTopic(title);
+  const topic = newTopic('Studio induction');
+  const target = catalog.entries.at(-1);
+  assessTopic(topic, { state: 'matched', inventoryRevision: catalog.revision, evidenceIds: [original.id],
+    target: { kind: target.kind, source: target.source, id: target.id } }, catalog.revision, [original], catalog);
   resolveTopic(topic, [original], catalog);
   assert.equal(topic.association.id, projects.at(-1).id);
   for (let batch = 0; batch < Math.ceil(projects.length / 8); batch++)
@@ -43,9 +46,11 @@ test('shared Conversation links do not select a Project for an independent renew
   resolveTopic(renewal, [original], base);
   assert.equal(renewal.association, undefined);
   const candidate = newTopic(other.title);
+  assessTopic(candidate, { state: 'matched', target: other, inventoryRevision: 'fixture', evidenceIds: [original.id] },
+    'fixture', [original], base);
   resolveTopic(candidate, [original], base);
   assert.equal(candidate.association, undefined);
-  assert.equal(candidate.associationState, 'unresolved');
+  assert.equal(candidate.associationState, 'ambiguous');
 });
 
 test('partial GTD and errors with private content cannot establish a miss or log that content', async () => {
@@ -56,5 +61,60 @@ test('partial GTD and errors with private content cannot establish a miss or log
   assert.deepEqual(output, [['topic_gtd_lookup', 'unavailable']]);
   const topic = newTopic('Uncaptured work', { uncaptured: true });
   resolveTopic(topic, [], { revision: 'fixture', complete: false, linksComplete: true, entries: [], correspondence: [] });
-  assert.equal(topic.associationState, 'unresolved');
+  assert.equal(topic.associationState, 'unavailable');
+});
+
+test('semantic findings require current inventory and exact cited originals, and carry no title-only fallback', () => {
+  const project = { kind: 'project', source: 'fixture', id: 'lantern', title: '🚀 Onboard with Lantern Arts' };
+  const area = { kind: 'area', source: 'fixture', id: 'studio', title: 'Studio operations' };
+  const inventory = { revision: 'current', entries: [project, area], complete: true, linksComplete: true, correspondence: [] };
+  const state = (topic, current = inventory) => {
+    resolveTopic(topic, [original], current);
+    return topic.associationState;
+  };
+  const finding = { state: 'matched', inventoryRevision: 'current', evidenceIds: [original.id], target: project };
+  const topic = newTopic('Studio induction');
+  for (const [submitted, issued] of [[finding, undefined], [{ ...finding, inventoryRevision: 'old' }, 'current'],
+    [{ ...finding, evidenceIds: ['unread'] }, 'current'], [{ ...finding, target: { ...project, source: 'other' } }, 'current']]) {
+    assessTopic(topic, submitted, issued, [original], inventory);
+    assert.equal(state(topic), 'no_clear_match');
+  }
+  assert.equal(state(newTopic(project.title)), 'no_clear_match');
+
+  assessTopic(topic, { ...finding, target: area }, 'current', [original], inventory);
+  assert.equal(state(topic), 'automatic');
+  assert.equal(topic.association.id, area.id);
+  assessTopic(topic, finding, 'current', [original], inventory);
+  assessTopic(topic, { ...finding, target: area }, 'current', [original], inventory);
+  assert.equal(state(topic), 'automatic');
+  assert.equal(topic.association.id, project.id, 'prefer a specific Project over Area context');
+
+  assert.equal(state(topic, { ...inventory, complete: false }), 'unavailable');
+  assert.equal(state(topic, { ...inventory, revision: 'next', entries: [{ ...project, title: 'Lantern Arts induction' }] }), 'automatic');
+  assert.equal(topic.association.title, 'Lantern Arts induction');
+  assert.equal(state(topic, { ...inventory, entries: [area] }), 'no_clear_match');
+  assert.equal(state(topic, { ...inventory, entries: [...inventory.entries, { ...project, id: 'duplicate' }] }), 'ambiguous');
+
+  const context = newTopic('A new studio', { areaContext: area.title });
+  assessTopic(context, { state: 'uncaptured', inventoryRevision: 'current', evidenceIds: [original.id] }, 'current', [original], inventory);
+  assert.equal(state(context), 'uncaptured');
+  assert.equal(context.areaContext, area.title);
+  assert.equal(context.association, undefined);
+  assert.equal(state(context, { ...inventory, linksComplete: false }), 'no_clear_match');
+
+  const oneOff = newTopic('Print one form');
+  assessTopic(oneOff, { ...finding, state: 'no_clear_match' }, 'current', [original], inventory);
+  assert.equal(state(oneOff), 'no_clear_match');
+  const ambiguous = newTopic('Studio induction');
+  assessTopic(ambiguous, { ...finding, state: 'ambiguous' }, 'current', [original], inventory);
+  assert.equal(state(ambiguous), 'ambiguous');
+});
+
+test('inventory changed during inspection returns no verifiable candidate snapshot', async () => {
+  let calls = 0;
+  const read = topicInventory({ sdk: { plugins: { async callRpc({ method, outputSchema }) {
+    return outputSchema.parse(method === 'inventoryRevision' ? `b588cf30-6bbe-4da1-b20e-3785b7191a67:${++calls}` :
+      { projects: { projects, source, complete: true }, areas: { areas: [], source, complete: true } });
+  } } } }, new AbortController().signal, assert.fail);
+  assert.equal(await read({ titles: [], indexLinks: false }), undefined);
 });
