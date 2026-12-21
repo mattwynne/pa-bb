@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { CutoverRefused, migrateTopics, topicsMigration } from '../migrate-topics.ts';
 import { historyMigration, reviewHistory } from '../review-history.ts';
 import { syntheticTopic } from './synthetic-topic.mjs';
+import { legacyGtdMatch } from '../legacy-gtd-match.ts';
+import { brief as legacyBrief, inventory as legacyInventory, legacyTranscript, title as legacyProject } from './legacy-gtd-fixture.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,7 +19,7 @@ const emails = [
   { emailId: 'Mextra', conversationId: 'Textra', subject: 'Related message' },
   { emailId: 'Mother', conversationId: 'Tother', subject: 'Second mailbox' },
 ];
-function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInterval = 0, independentThreads, inventory, inboxRows = emails.slice(3), configureReview } = {}) {
+function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInterval = 0, independentThreads, inventory, legacyMatch, inboxRows = emails.slice(3), configureReview } = {}) {
   const db = new DatabaseSync(':memory:');
   db.exec(pipelineMigration);
   const h = harness(cleanup, { inventoryRows: [...screenerRows, ...inboxRows] });
@@ -26,7 +28,7 @@ function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInter
   const base = h.ports;
   const inventories = new Map([['screener', screenerRows], ['inbox', inboxRows]]);
   const ports = {
-    ...base, ...(inventory && { inventory }),
+    ...base, ...(inventory && { inventory }), ...(legacyMatch && { legacyMatch }),
     ...(independentThreads && {
       find: async (_project, session, id) => h.threads.has(session + id) ? session + id : undefined,
       spawn: async (project, session, id, ...args) => base.spawn(project, session, session + id, ...args),
@@ -265,7 +267,7 @@ function alignedVenue(t, options = {}) {
     for (const emailId of new Set([...topic.evidenceIds, ...extra.independent?.flatMap(item => item.evidenceIds) ?? []]))
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
     const candidates = await deck.matchCandidates(threadId, sessionId, rowId);
-    const { finding, atReady, beforeReady, ...group } = extra;
+    const { finding, atReady, beforeReady, brief = 'Venue update.', ...group } = extra;
     const selected = finding ?? (topic.uncaptured ? { state: 'uncaptured' } :
       topic.title === layout ? { state: 'matched', target: { kind: 'project', source: 'synthetic', id: 'p-layout' } } : undefined);
     const topicMatch = selected && candidates.state === 'available' ? { ...selected,
@@ -280,7 +282,7 @@ function alignedVenue(t, options = {}) {
     for (const member of result.covered) for (const emailId of member.emailIds)
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
     await beforeReady?.(result.discovery.topics[0]);
-    await deck.ready(threadId, sessionId, rowId, { brief: 'Venue update.', ...(atReady && { topicMatch }) });
+    await deck.ready(threadId, sessionId, rowId, { brief, ...(atReady && { topicMatch }) });
     f.h.threads.get(threadId).busy = false;
     return result;
   }
@@ -986,5 +988,78 @@ test('a readiness result arriving after the owner removes an Association preserv
   assert.equal(plan.status, 'ready');
   assert.equal(plan.topics[0].associationState, 'removed');
   assert.equal(plan.topics[0].association, undefined);
+  assert.deepEqual(f.h.writes, []);
+});
+
+for (const manual of [false, true]) {
+  test('legacy Ready Topic with original preparation receipts recovers through ' + (manual ? 'Recheck match' : 'the bounded poll'),
+    async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const checked = [];
+      const mail = { emailId: 'Mstudio', conversationId: 'Tstudio', subject: 'Induction checklist' };
+      const f = alignedVenue(t, { screenerRows: [mail], discoveryInterval: 60_000,
+        legacyMatch: async (plan, inventory) => { checked.push(plan); return legacyGtdMatch(legacyTranscript(plan), plan, inventory); },
+      });
+      f.changeInventory({ ...legacyInventory, complete: false });
+      const sessionId = (await f.manager.add(scope)).session.id;
+      await f.ready(sessionId, mail.conversationId, idea('Studio induction', [mail.emailId]), { brief: legacyBrief });
+      const dbRow = f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
+      const stored = () => JSON.parse(dbRow.get(sessionId).body).session;
+      const original = stored();
+      const topic = original.topics.topics[0];
+      const plan = original.conversations[0];
+      // Shape saved by v9 before topicMatch existed. Keep its row and the prior owner's edit.
+      Object.assign(topic, { associationState: 'unresolved', lookupDigest: 'old-verification-digest' });
+      delete topic.finding;
+      assert.ok(plan.preparationId && plan.preparationId === plan.groupChecked);
+      if (manual) {
+        plan.later = true;
+        plan.ownerPlan = { revision: randomUUID(), todos: [{ content: 'Keep the edited steps.', status: 'pending' }] };
+      }
+      const before = JSON.parse(dbRow.get(sessionId).body);
+      before.session = original;
+      f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(before), sessionId);
+      const oldCard = f.board(sessionId).conversations[0].card;
+      await f.restart();
+      f.changeInventory(legacyInventory);
+      if (manual) await f.manager.get(sessionId).recheckAssociation({ sessionId, topicId: topic.id, revision: topic.revision });
+      else await f.until(() => f.board(sessionId).topicCatalog[0].association?.title === legacyProject);
+      assert.equal(checked.length, 1);
+      assert.equal(f.board(sessionId).topicCatalog[0].association.title, legacyProject);
+      assert.deepEqual(f.board(sessionId).conversations[0].card, oldCard);
+      assert.deepEqual(stored().conversations, original.conversations);
+      assert.deepEqual(stored().planVersions, original.planVersions);
+      assert.deepEqual(stored().receipts, original.receipts);
+      assert.deepEqual(f.h.writes, []);
+      await f.restart();
+      await f.tick();
+      assert.equal(f.board(sessionId).topicCatalog[0].association.title, legacyProject);
+      assert.equal(checked.length, 1, 'a recovered association survives without repeating the history read');
+    });
+}
+
+test('a late legacy receipt cannot undo the owner’s removal', async t => {
+  const mail = { emailId: 'Mstudio', conversationId: 'Tstudio', subject: 'Induction checklist' };
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  let entered;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const f = alignedVenue(t, { screenerRows: [mail], legacyMatch: async (plan, inventory) => {
+    entered();
+    await pending;
+    return legacyGtdMatch(legacyTranscript(plan), plan, inventory);
+  } });
+  f.changeInventory({ ...legacyInventory, complete: false });
+  const sessionId = (await f.manager.add(scope)).session.id;
+  await f.ready(sessionId, mail.conversationId, idea('Studio induction', [mail.emailId]), { brief: legacyBrief });
+  f.changeInventory(legacyInventory);
+  const { id: topicId, revision } = f.board(sessionId).topicCatalog[0];
+  const deck = f.manager.get(sessionId);
+  const result = deck.recheckAssociation({ sessionId, topicId, revision });
+  await ready;
+  await deck.changeAssociation({ sessionId, topicId, revision, target: null });
+  release();
+  await assert.rejects(result, /Topic changed/);
+  assert.equal(f.board(sessionId).topicCatalog[0].associationState, 'removed');
   assert.deepEqual(f.h.writes, []);
 });

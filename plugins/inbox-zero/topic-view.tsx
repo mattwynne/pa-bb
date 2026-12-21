@@ -2,6 +2,7 @@ import React, { useId, useState } from 'react';
 import { experimental_Icon as Icon, UrlLink } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { deckRpc } from './deck-contract.ts';
+import { associationUrl } from './topic-link.ts';
 import { readFailure, reviewNotices, type Row } from './review-state.ts';
 import { shortVancouverDate, shortVancouverTime, vancouverDate, vancouverTime } from './vancouver.ts';
 
@@ -9,11 +10,6 @@ type Session = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>;
 type Topic = NonNullable<Row['topics']>[number];
 type Association = z.output<typeof deckRpc.deckAssociations.output>[number];
 
-function associationUrl(association: Association) {
-  const bytes = new TextEncoder().encode(JSON.stringify([association.source, association.id]));
-  const record = btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
-  return `/plugins/gtd/${association.kind === 'project' ? 'projects' : 'areas'}/${record}`;
-}
 export function associationStatus(topic?: Topic) {
   switch (topic?.associationState) {
     case 'removed': return 'Association removed';
