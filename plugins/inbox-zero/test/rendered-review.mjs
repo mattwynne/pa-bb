@@ -748,7 +748,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await page.setViewportSize({ width: 390, height: 844 });
       await target?.scrollIntoViewIfNeeded();
       await page.screenshot({ path: join(artifacts, name + '-narrow.png') });
-      assert.ok(await (await deck.isVisible() ? deck : decision).evaluate(node => node.scrollWidth <= node.clientWidth + 1), name + ' overflows narrow board');
+      assert.ok(await (await deck.isVisible() ? deck : page.locator('.deck-thread-return')).evaluate(node => node.scrollWidth <= node.clientWidth + 1), name + ' overflows narrow board');
       await page.setViewportSize({ width: 1280, height: 960 });
     };
     const board = async () => {
@@ -1112,7 +1112,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
           'The relabelled venue email was not prepared again');
         await writeFile(departed, '');
         await openCard(subject);
-        await decision.getByText('Already moved out of Screener.').waitFor();
+        await page.locator('.deck-thread-return').getByText('Already moved out of Screener.').waitFor();
         assert.equal(await approve.count(), 0);
         await screenshot('current-moved');
         await backToTopics.press('Enter');

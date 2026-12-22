@@ -65,6 +65,7 @@ function ReviewHeader({ threadId }: { threadId: string }) {
     </Button>
     <bdi title={folder}>{folder}</bdi>
     {progress && <small>{progress.approved}/{progress.total} approved</small>}
+    {row.status === 'done' && row.result && <small role="status">{row.result.sentence}</small>}
     {row.card && <Button type="button" variant="ghost" size="sm" onClick={() =>
       navigate.toPluginPanel('inbox-zero', { subPath: sessionId + '/' + conversationId + '/emails' })}>
       <Icon name="Mail" aria-hidden="true" /> {row.emailCount === 1 ? 'Read email' : 'Read ' + row.emailCount + ' emails'}
@@ -163,6 +164,7 @@ function Decision({ threadId }: { threadId: string }) {
     }, later ? 'Could not confirm Later. Check Topics.' : 'Approval unconfirmed. Check the current Plan and Activity before retrying.');
   }
 
+  if (row.status === 'done') return null;
   if (!revision && !row.editConflict && !notices.length && !error && !row.attention) return null;
   return <div className="deck-decision">
     {notices.map(note => <p key={note} role="status">{note}</p>)}
