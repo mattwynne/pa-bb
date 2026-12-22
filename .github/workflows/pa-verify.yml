@@ -1,0 +1,115 @@
+name: PA verification
+on:
+  pull_request:
+  push:
+    branches: [main, 'verify/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  affected:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.select.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 scripts/verification/affected.py | tee -a "$GITHUB_OUTPUT"
+
+  verify:
+    needs: affected
+    if: needs.affected.outputs.jobs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.affected.outputs.jobs) }}
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BB_DATA_DIR: ${{ github.workspace }}/.disposable-bb
+      npm_config_audit: 'false'
+      npm_config_fund: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+      - name: Install stock BB matching the plugin SDK
+        env:
+          BB_VERSION: ${{ (matrix.target == 'gtd' || matrix.target == 'toolsmith') && '0.50.1' || '0.52.0' }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          npm install --global npm@11.19.0
+          npm install --global "bb-app@$BB_VERSION"
+          bb --version
+      - name: Verify shared copies
+        if: matrix.target == 'gtd' || matrix.target == 'inbox-zero'
+        run: |
+          node scripts/sync-gtd-matching.mjs --check
+          node scripts/sync-connection-ui.mjs --check
+          node scripts/sync-mail-dispatch.mjs --check
+          node scripts/sync-owned-helper.mjs --check
+      - name: Install Obsidian for GTD agreement tests
+        if: matrix.target == 'gtd'
+        run: npm ci --include=dev --prefix plugins/obsidian
+      - name: Build Fastmail for Inbox Zero contract tests
+        if: matrix.target == 'inbox-zero'
+        working-directory: plugins/fastmail
+        run: |
+          npm ci --include=dev
+          bb plugin build
+      - name: Install plugin dependencies
+        working-directory: plugins/${{ matrix.target == 'workshop' && 'inbox-zero' || matrix.target }}
+        run: npm ci --include=dev
+      - name: Strict typecheck
+        if: matrix.target != 'workshop'
+        working-directory: plugins/${{ matrix.target }}
+        run: npm run typecheck
+      - name: Build
+        working-directory: plugins/${{ matrix.target == 'workshop' && 'inbox-zero' || matrix.target }}
+        run: npm run build
+      - name: Unit and contract tests
+        if: matrix.target != 'workshop'
+        working-directory: plugins/${{ matrix.target }}
+        run: npm test
+      - name: Fastmail account change during review
+        if: matrix.target == 'inbox-zero'
+        run: node --test plugins/inbox-zero/test/review-fastmail.mjs
+      - name: GTD Cucumber specifications
+        if: matrix.target == 'gtd'
+        run: npm --prefix plugins/gtd run spec
+      - name: GTD UI
+        if: matrix.target == 'gtd'
+        run: npm --prefix plugins/gtd run test:ui
+      - name: Fetch Checklist 0.3.1
+        if: matrix.target == 'workshop'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: YasserRabee/bb-plugins
+          ref: 4b1a0368b64a416361ccf7dded6f309bd9226409
+          path: checklist-source
+          persist-credentials: false
+      - name: Review fictional workshop mail in stock BB
+        if: matrix.target == 'workshop'
+        run: bash scripts/verification/workshop.sh
+      - name: Keep only synthetic screenshots on failure
+        if: failure() && matrix.target == 'workshop'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: workshop-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workshop-shots/*.png
+          retention-days: 3
+          if-no-files-found: ignore

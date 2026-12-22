@@ -422,6 +422,8 @@ async function renderedReview() {
   const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
   await writeFile(join(bin, 'codex'), '#!/bin/sh\nexec ' + [process.execPath,
     fileURLToPath(new URL('./review-codex.mjs', import.meta.url)), codexStarts].map(quote).join(' ') + ' "$@"\n', { mode: 0o700 });
+  // The hosted toolchain's Node can differ from /usr/bin/node.
+  await symlink(process.execPath, join(bin, 'node'));
   const env = { PATH: bin + ':/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
     ...(process.env.npm_config_cache ? { npm_config_cache: process.env.npm_config_cache } : {}), BB_SERVER_PORT: String(port),
     BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
@@ -1430,6 +1432,15 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
     }
     throw new Error('Use --topics, --current, --updates, --thread-return, --mailboxes, --history, --unsubscribe or --learn.');
   } catch (error) {
+    if (process.env.GITHUB_ACTIONS === 'true') {
+      // Keep the synthetic view and source location. Debug dumps can include host and bridge state.
+      const page = browser?.contexts()[0]?.pages()[0];
+      if (page?.url().startsWith(base + '/'))
+        await page.screenshot({ path: join(artifacts, 'failure.png'), timeout: 5000 }).catch(() => {});
+      const frames = error.stack?.match(/rendered-review\.mjs:\d+:\d+/g) ?? [];
+      const kind = ['AssertionError', 'TimeoutError'].includes(error.name) ? error.name : 'Review failed';
+      throw new Error(kind + ' at ' + frames.join(', '));
+    }
     if (process.env.BB_REVIEW_DEBUG) {
       for (const page of browser?.contexts().flatMap(context => context.pages()) ?? []) {
         await page.screenshot({ path: join(artifacts, 'failure.png'), timeout: 5000 }).catch(() => {});
