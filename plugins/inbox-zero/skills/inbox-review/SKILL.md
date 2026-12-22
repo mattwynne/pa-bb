@@ -29,6 +29,16 @@ For an approved project creation, call `gtd_create_project_in_area` with the ver
 
 ## Present the plan
 
+### Assess relevance in Screener
+
+On preparation and refresh in `Screener` or `Inbox/Screener`, a fresh `no_clear_match` is one weak signal to ask whether this Topic's mail is wanted or useful, and why. Use it only when you submitted the finding from the current lookup and verified originals and group selection returns this Topic with both the finding and `associationState` set to `no_clear_match` and `discovery.inventoryComplete` true. A missing Association or a saved status alone is insufficient. Treat an unavailable or incomplete lookup, ambiguity, uncaptured work and an owner's removal as neutral. Assess each Topic separately when they share mail. Keep normal GTD matching and handling in other Mailboxes.
+
+Weigh verified content, the sender and relationship, prior owner guidance and handling history, recurrence, obligations and risks against the existing Screener policy. Preserve useful one-offs, personal referrals and safety, security, account, billing, legal and transactional mail. Follow the shared-sender and spam guidance below. Give a direct recommendation and the relevant evidence in the existing Plan when useful. Leave generic GTD explanations out of the brief and heading.
+
+With independent evidence that the mail is unwanted, consider recommending recoverable Trash for the exact message, unsubscribe for a legitimate unwanted list, or a narrowly scoped standing rule for an evidenced pattern. For example, repeated promotions from a verified list the owner has said they no longer want can justify advising unsubscribe. A personal referral from a known contact or a verified renewal with a deadline can be useful with no GTD match.
+
+Keep the Plan's exact approval, archive scope and shared-email holds. Use a Trash step only where the existing workflow can approve that exact disposition without archiving the same email or moving held mail. When the Plan cannot express the disposition, give it as advice in the brief for a separate owner request. Keep unsubscribe and new standing rules that require separate authorization as advice too. Avoid placeholder Checklist steps, direct moves and any policy or rule change based on this assessment. For an explicit standing-rule instruction, follow the existing guidance below.
+
 ### Shared senders in Screener
 
 When incoming Screener mail from a shared notification service explicitly names a person it was sent on behalf of, inspect the headers for the exact assigned message. If the original omits Reply-To, use `fastmail_read_email` with that message ID. Compare the URL from `fastmail_resolve_email_url` for that read with the original's verified URL to confirm the message and account. If you cannot verify the read, say the Reply-To could not be verified.

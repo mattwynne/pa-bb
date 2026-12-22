@@ -5,7 +5,9 @@ import { syntheticTopic } from './synthetic-topic.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { resolve } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { deckRpc, groupSelection } from '../deck-contract.ts';
 import { mailboxPipelines, pipelineMigration } from '../pipelines.ts';
@@ -17,7 +19,7 @@ const emails = [
   { emailId: 'Mextra', conversationId: 'Textra', subject: 'Related message' },
   { emailId: 'Mother', conversationId: 'Tother', subject: 'Second mailbox' },
 ];
-function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInterval = 0, independentThreads, inventory, checklistProgress, inboxRows = emails.slice(3), configureReview } = {}) {
+function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInterval = 0, independentThreads, inventory, checklistProgress, inboxRows = emails.slice(3), configureReview, initialPipelines = mailboxPipelines } = {}) {
   const db = new DatabaseSync(':memory:');
   db.exec(pipelineMigration);
   const h = harness(cleanup, { inventoryRows: [...screenerRows, ...inboxRows] });
@@ -45,8 +47,8 @@ function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInter
     skim: async (_mailbox, ids) => [...h.inventory.values()].filter(row => ids.includes(row.emailId)).map(row =>
       ({ ...row, inFolder: true, skim: { sender: 'member@example.test', receivedAt: date } })),
   };
-  const make = () => mailboxPipelines(db, ports, { record: (before, after) => recorded.push([before, after]) }, discoveryInterval);
-  let manager = make();
+  const make = (create = mailboxPipelines) => create(db, ports, { record: (before, after) => recorded.push([before, after]) }, discoveryInterval);
+  let manager = make(initialPipelines);
   t.after(async () => { await manager.dispose(); await h.deck.dispose(); db.close(); });
   const tick = async () => { await manager.wake(); await setImmediate(); };
   async function until(condition) {
@@ -266,7 +268,7 @@ function alignedVenue(t, options = {}) {
     for (const emailId of new Set([...topic.evidenceIds, ...extra.independent?.flatMap(item => item.evidenceIds) ?? []]))
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
     const candidates = await deck.matchCandidates(threadId, sessionId, rowId);
-    const { finding, atReady, beforeReady, ...group } = extra;
+    const { finding, atReady, beforeReady, refreshId, brief = 'Venue update.', ...group } = extra;
     const selected = finding ?? (topic.uncaptured ? { state: 'uncaptured' } :
       topic.title === layout ? { state: 'matched', target: { kind: 'project', source: 'synthetic', id: 'p-layout' } } : undefined);
     const topicMatch = selected && candidates.state === 'available' ? { ...selected,
@@ -281,7 +283,7 @@ function alignedVenue(t, options = {}) {
     for (const member of result.covered) for (const emailId of member.emailIds)
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
     await beforeReady?.(result.discovery.topics[0]);
-    await deck.ready(threadId, sessionId, rowId, { brief: 'Venue update.', ...(atReady && { topicMatch }) });
+    await deck.ready(threadId, sessionId, rowId, { brief, ...(refreshId && { refreshId }), ...(atReady && { topicMatch }) });
     f.h.threads.get(threadId).busy = false;
     return result;
   }
@@ -306,6 +308,60 @@ function alignedVenue(t, options = {}) {
   return { ...f, get manager() { return f.manager; }, row, prepare, ready, approve,
     changeInventory(value) { inventory = value; } };
 }
+
+test('Screener refresh after restart uses the current prompt and preserves both Plans and the owner edit', async t => {
+  const oldSource = process.env.BB_REVIEW_OLD_INBOX_ZERO;
+  const initialPipelines = oldSource
+    ? (await import(pathToFileURL(resolve(oldSource, 'pipelines.ts')).href)).mailboxPipelines
+    : mailboxPipelines;
+  const f = alignedVenue(t, { initialPipelines, inboxRows: [] });
+  f.h.controls.readChecklist = () => [{ content: 'Save the venue layout.', status: 'pending' }];
+  const sessionId = (await f.manager.add(scope)).session.id;
+  await f.prepare(sessionId);
+  const original = f.row(sessionId, layout);
+  const originalPrompt = f.h.threads.get(original.threadId).prompt;
+  const guidance = /For each Screener Topic you prepare or refresh/;
+  if (oldSource) assert.doesNotMatch(originalPrompt, guidance);
+  const key = { sessionId, conversationId: original.conversationId };
+  const deck = f.manager.get(sessionId);
+  const { id: topicId, revision: topicRevision } = original.topics[0];
+  await deck.changeAssociation({ sessionId, topicId, revision: topicRevision, target: null });
+  await deck.revise({ ...key, fingerprint: original.card.plan.fingerprints.archive,
+    change: { action: 'edit', index: 0, text: 'Save the layout alongside the booking confirmation.' } });
+  const before = f.row(sessionId, layout);
+  const sibling = f.row(sessionId, renewal);
+  assert.equal(before.topics[0].associationState, 'removed');
+  assert.deepEqual(before.held, [{ emailId: sharedId, plans: [sibling.conversationId] }]);
+
+  await f.restart();
+  assert.deepEqual(f.row(sessionId, layout), before);
+  const current = f.manager.get(sessionId);
+  assert.equal((await current.open(key)).outcome, 'current');
+  current.refresh({ ...key, revision: before.revision });
+  const refreshedPrompt = () => f.h.threads.get(before.threadId).prompt;
+  await f.until(() => refreshedPrompt() !== originalPrompt);
+  assert.match(refreshedPrompt(), guidance);
+  const { refreshId, covered } = JSON.parse(refreshedPrompt().split('Review assignment (data): ')[1]);
+  assert.ok(refreshId);
+  assert.deepEqual(covered, before.covered);
+
+  const originalChecklist = f.h.controls.readChecklist;
+  f.h.controls.readChecklist = id => id === before.threadId
+    ? [{ content: 'Save the layout as a loose file.', status: 'pending' }]
+    : originalChecklist(id);
+  const brief = 'Keep the layout with the booking. The hall confirmed the new closing time.';
+  await f.ready(sessionId, key.conversationId, { ...idea(layout, [sharedId, annexEmail]), topicId },
+    { refreshId, brief, finding: { state: 'no_clear_match' } });
+  const after = f.row(sessionId, layout);
+  assert.notEqual(after.revision, before.revision);
+  for (const field of ['conversationId', 'planId', 'threadId', 'covered', 'originals', 'archiveScope', 'held', 'topics', 'topicMemberships', 'earlier'])
+    assert.deepEqual(after[field], before[field], field);
+  assert.equal(after.card.brief, brief);
+  assert.equal(after.card.archive, before.card.archive);
+  assert.deepEqual(after.card.plan.todos, before.card.plan.todos);
+  assert.deepEqual(f.row(sessionId, renewal), sibling);
+  assert.deepEqual(f.h.writes, []);
+});
 
 test('group selection requires a single bounded headline per Plan, including legacy workers', () => {
   const { heading, ...fields } = idea(layout, [sharedId]);

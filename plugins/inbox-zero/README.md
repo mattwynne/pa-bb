@@ -25,6 +25,8 @@ Agents use `inbox_review_mailboxes` to list configured Mailboxes, and `inbox_rev
 
 The [scam email reference](skills/inbox-zero/references/recognizing-scam-email.md) covers common impersonation patterns, how to check them independently, and when Inbox Zero proposes Trash or asks for verification.
 
+When preparing or refreshing a Topic in Screener or Inbox/Screener, a verified lack of a clear GTD match can prompt a closer look at whether the mail is wanted or useful. The recommendation rests on the message, relationship, history, obligations and Screener policy. A recommendation can mention alternatives that need a separate owner request. Approval still covers the exact displayed steps and archive scope. [Screener guidance](skills/inbox-review/SKILL.md#assess-relevance-in-screener)
+
 ### Verify upgrades on existing Inbox Zero work
 
 A reload and a fresh fixture can pass while a resumed BB thread still has the previous tools. Existing Ready Plans stay as prepared until refreshed. In disposable BB, prepare a synthetic Topic and Ready Plan on the old version, then upgrade that same installation and exercise the same thread and Plan. Include two Topics sharing a Conversation and a saved owner edit in the fixture.
@@ -33,6 +35,8 @@ A reload and a fresh fixture can pass while a resumed BB thread still has the pr
 2. **Restart one eligible thread.** After capturing essential context, run `bb thread clear <thread-id>` on the exact idle thread in the installation being upgraded. BB keeps its durable thread history and starts a fresh model session on the next prompt. Stopping the thread or refreshing the Plan can reuse the previous session. Restore the exact assignment and owner guidance as context for preparation. Where two Topics share a Conversation, specify the assigned Topic ID and Plan row key and preserve both Plans and their shared-email holds.
 3. **Refresh that Ready Plan.** With the owner's authorization, read the exact unapproved Ready Plan again with `inbox_review_read`. Pass its current `sessionId`, Plan row key as `conversationId`, and current `revision` to `inbox_review_refresh`. Let Inbox Zero dispatch preparation. Inspect the board and bound thread for queued, failed or uncertain work before considering a retry.
 4. **Verify before expanding.** Check the thread for actual use of the new tool or changed behavior and the live board for the regenerated Plan, preserved identity and scope, and owner edits and decisions. A Topic can legitimately have no GTD match. Any new effects still require their usual authorization, including approval of the current Plan and archive choice. After one verified result, proceed in small authorized batches. Report loaded code separately from verified adoption, including partial results and work deferred for authorization or safety.
+
+For an in-process upgrade check, set `BB_REVIEW_OLD_INBOX_ZERO` to the pre-change plugin source directory with its dependencies available and run `node --test --test-name-pattern="Screener refresh after restart" test/pipelines.test.mjs`. This exercises the saved Plans and the prompt dispatched on refresh using synthetic ports. The disposable BB procedure above also covers the host's model-session reset and installed skill delivery.
 
 ### Review history
 
