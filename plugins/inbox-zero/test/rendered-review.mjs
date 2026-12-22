@@ -750,7 +750,11 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       const header = deck.locator('.topic-views');
       await header.getByRole('button', { name: /^Activity/ }).click();
       await panel.getByRole('heading', { name: 'Activity', exact: true }).waitFor();
-      assert.equal(await panel.getByText('Archived the email.', { exact: true }).count(), 0, 'Activity has no Outcomes');
+      const recent = panel.getByRole('region', { name: 'Recent results' });
+      await recent.getByRole('link', { name: renewalHeading, exact: true }).waitFor();
+      await recent.getByRole('link', { name: layoutHeading, exact: true }).waitFor();
+      await recent.getByText('Archived the email.', { exact: true }).waitFor();
+      assert.equal(await recent.getByText('Archived by Workshop digests.', { exact: true }).count(), 0);
       assert.equal(await panel.getByRole('button', { name: /Archive BB thread|Dismiss result/ }).count(), 0);
       await page.screenshot({ path: join(artifacts, 'activity-320.png') });
       const doneTab = header.getByRole('button', { name: 'Done', exact: true });
