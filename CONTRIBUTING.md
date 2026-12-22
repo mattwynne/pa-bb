@@ -16,6 +16,41 @@ Replace `fastmail` with `google-workspace`, `icloud` or `obsidian` as appropriat
 
 Tests use generated data and fake credentials. Real native iCloud tests need an explicit pinned `RCLONE_TEST_BINARY`; without it, their platform/binary gates skip them. A default passing test run is not proof of native sync or a successful provider call.
 
+## Verify a candidate on GitHub
+
+Use [PA verification](.github/workflows/pa-verify.yml) before applying a candidate on a live BB server. This workflow runs on GitHub-hosted Ubuntu with read-only repository contents. It needs no provider accounts or repository secrets. The existing Docker workflow runs independently.
+
+From a clean isolated worktree, review and commit only the intended changes. Fetch `origin/main`, reconcile any intervening changes, then inspect the commits and diff again. The following push publishes the candidate to the repository and starts all four checks without moving main or reloading BB. Use it only with publication authorization and synthetic data.
+
+```sh
+git fetch origin main
+git status --short
+git log --oneline origin/main..HEAD
+git diff --stat origin/main...HEAD
+sha=$(git rev-parse HEAD)
+branch=verify/$sha
+git push origin "$sha:refs/heads/$branch"
+gh run list -R "$(git remote get-url origin)" --workflow pa-verify.yml \
+  --event push --branch "$branch" --commit "$sha" --json databaseId,headSha,status,conclusion,url
+```
+
+If indexing takes a few seconds, repeat the list command. An unchanged push does not start another run. Use the returned `databaseId` as `RUN_ID` below. These commands need GitHub CLI access to Actions and `jq`.
+
+```sh
+gh run watch "$RUN_ID" -R "$(git remote get-url origin)" --exit-status
+bash scripts/verification/check-candidate.sh "$RUN_ID"
+```
+
+Only proceed on exit code zero from the checker. It prints the run link, SHA and job outcomes and requires a clean tree, a successful candidate push run for HEAD and success from every expected job. Inspect failures with `gh run view "$RUN_ID" --log-failed` or the run link. Missing access, an absent run, a skipped job or a changed SHA leaves verification outstanding. Report access problems without changing permissions or running heavy checks on the live server. After edits or a rebase, verify the new SHA. Follow the normal delivery and live review steps for the verified revision. After delivery delete only your own temporary branch with `git push origin --delete "$branch"`.
+
+### Coverage
+
+On pull requests the selector compares the merge revision with the base. On main it compares the push with its previous tip. [Affected paths](scripts/verification/affected.py) include Fastmail for Inbox Zero, Obsidian and integration fixtures for GTD, generated policies and their sync scripts, and Toolsmith for its own changes. Unrelated changes run only the selector. Workflow changes, pushes under `verify/` and manual runs check everything. Use `gh workflow run pa-verify.yml --ref BRANCH` for a manual run on an existing branch, and inspect its actual head SHA. The candidate checker specifically requires a push.
+
+Each plugin runs its locked development install, strict typecheck, BB build and test script. GTD and Toolsmith use BB 0.50.1 for SDK 0.6.157. Inbox Zero uses BB 0.52.0 for SDK 0.6.255. GTD also runs Cucumber, its Obsidian agreement and integration checks and Vitest UI tests. Inbox Zero includes Cucumber and a synthetic account-change test against built Fastmail.
+
+The [workshop job](scripts/verification/workshop.sh) runs the existing `--topics` review in Playwright Chromium with pinned Checklist, loopback stock BB, a temporary home and data directory, synthetic services and a scripted agent. It checks setup, two Plans sharing fictional venue mail, keyboard navigation, reader focus, Later, approval and archive effects at desktop and phone sizes. Failure screenshots are retained for three days when available. Keep debug dumps, traces, logs and BB state out of artifacts. This pilot leaves live provider behavior, upgrade of existing sessions, other rendered modes and human visual review to separate checks.
+
 ## Local-path development
 
 Use stock BB with plugins permanently installed from a Git checkout through its supported local-path mode. The public marketplace remains available for people who want managed Git installations; it is not the source workspace for local development. No PA updater or BB fork is required.

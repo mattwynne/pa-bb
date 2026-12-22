@@ -23,7 +23,8 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          python3 scripts/verification/affected.py | tee -a "$GITHUB_OUTPUT"
+          python3 -m unittest discover -s scripts/verification
+          python3 scripts/verification/affected.py >> "$GITHUB_OUTPUT"
 
   verify:
     needs: affected
@@ -88,6 +89,10 @@ jobs:
       - name: Fastmail account change during review
         if: matrix.target == 'inbox-zero'
         run: node --test plugins/inbox-zero/test/review-fastmail.mjs
+      - name: GTD and Obsidian integration fixtures
+        if: matrix.target == 'gtd'
+        working-directory: plugins/gtd
+        run: node --import tsx --test ../../fixtures/gtd-*.test.mjs
       - name: GTD Cucumber specifications
         if: matrix.target == 'gtd'
         run: npm --prefix plugins/gtd run spec

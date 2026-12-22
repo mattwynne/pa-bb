@@ -1178,7 +1178,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       const count = (mailboxes.result ?? mailboxes).mailboxes[0];
       assert.equal(count.total, 1);
       await deck.getByText('1 left for later').waitFor();
-      await deck.getByText('1 of 2 plans approved').waitFor();
+      await deck.getByText('1 of 2 Plans completed', { exact: true }).waitFor();
       await page.screenshot({ path: join(artifacts, 'later-320.png') });
       await deck.getByRole('button', { name: 'Resume Plan' }).click();
       await deck.getByRole('heading', { name: renewalHeading }).waitFor();

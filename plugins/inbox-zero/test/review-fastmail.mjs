@@ -27,7 +27,6 @@ test('Fastmail account churn during preview and the original body read still yie
   t.after(() => host.harness.lifecycle.dispose());
   let writes = 0;
   let bodyReads = 0;
-  let busy = true;
   let memberIds = [emailId];
   let state = 0;
   await fastmail(host.bb, undefined, async (url, init) => {
@@ -76,7 +75,7 @@ test('Fastmail account churn during preview and the original body read still yie
       (await call('inboxZeroReviewMetadata', { accountId, mailboxId, emailIds, skim: false })).rows,
     find: async () => undefined, parent: async () => 'parent', reopen: async () => true,
     spawn: async () => 'thread', matches: async threadId => threadId === 'thread',
-    state: async () => ({ busy, pending: [] }), send: async () => {}, archive: async () => assert.fail('Unexpected thread archive'),
+    state: async () => ({ busy: true, pending: [] }), send: async () => {}, archive: async () => assert.fail('Unexpected thread archive'),
     checklist: async () => [], progress: async keys => Object.fromEntries(keys.map(key => [key, { done: 0, total: 0 }])),
   });
   t.after(() => deck.dispose());
@@ -92,9 +91,8 @@ test('Fastmail account churn during preview and the original body read still yie
   await until(() => view().conversations[0]?.threadId === 'thread');
   const sessionId = view().id;
   await deck.searchMail('thread', sessionId, conversationId, { filter: { subject: message.subject } });
-  await deck.reviewOriginal('thread', sessionId, conversationId, emailId);
-  await deck.selectGroup('thread', sessionId, conversationId, { conversationIds: [], topic: syntheticTopic(message.subject, [emailId]) });
   const body = await deck.reviewOriginal('thread', sessionId, conversationId, emailId);
+  await deck.selectGroup('thread', sessionId, conversationId, { conversationIds: [], topic: syntheticTopic(message.subject, [emailId]) });
   assert.equal(body.text, 'The venue is available on Saturday.');
   assert.equal(bodyReads, 1);
   await deck.ready('thread', sessionId, conversationId, { brief: 'Venue availability confirmed.', excerpt: body.text });
@@ -106,8 +104,9 @@ test('Fastmail account churn during preview and the original body read still yie
   assert.equal(writes, 0);
 
   memberIds = [...memberIds, 'Mnew'];
-  await deck.approve({ sessionId, conversationId, fingerprint: card.card.plan.fingerprints.archive, requestId: randomUUID(), archive: true }, 'thread');
-  busy = false;
-  await until(() => view().conversations[0].status === 'needs_you');
+  // Approval checks the reviewed conversation again before accepting the decision.
+  await assert.rejects(deck.approve({ sessionId, conversationId, fingerprint: card.card.plan.fingerprints.archive,
+    requestId: randomUUID(), archive: true }, 'thread'), /The plan changed, look again/);
+  assert.equal(view().conversations[0].status, 'preparing');
   assert.equal(writes, 0, 'a reply in the reviewed conversation prevents the archive');
 });
