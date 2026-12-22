@@ -63,6 +63,11 @@ jobs:
           node scripts/sync-connection-ui.mjs --check
           node scripts/sync-mail-dispatch.mjs --check
           node scripts/sync-owned-helper.mjs --check
+      - name: Install Codex for the loopback-only GTD isolation test
+        if: matrix.target == 'gtd'
+        run: |
+          npm install --global @openai/codex@0.179.0
+          codex --version
       - name: Install Obsidian for GTD agreement tests
         if: matrix.target == 'gtd'
         run: npm ci --include=dev --prefix plugins/obsidian
@@ -80,6 +85,7 @@ jobs:
         working-directory: plugins/${{ matrix.target }}
         run: npm run typecheck
       - name: Build
+        id: build
         working-directory: plugins/${{ matrix.target == 'workshop' && 'inbox-zero' || matrix.target }}
         run: npm run build
       - name: Unit and contract tests
@@ -87,17 +93,17 @@ jobs:
         working-directory: plugins/${{ matrix.target }}
         run: npm test
       - name: Fastmail account change during review
-        if: matrix.target == 'inbox-zero'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.target == 'inbox-zero' }}
         run: node --test plugins/inbox-zero/test/review-fastmail.mjs
       - name: GTD and Obsidian integration fixtures
-        if: matrix.target == 'gtd'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.target == 'gtd' }}
         working-directory: plugins/gtd
         run: node --import tsx --test ../../fixtures/gtd-*.test.mjs
       - name: GTD Cucumber specifications
-        if: matrix.target == 'gtd'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.target == 'gtd' }}
         run: npm --prefix plugins/gtd run spec
       - name: GTD UI
-        if: matrix.target == 'gtd'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.target == 'gtd' }}
         run: npm --prefix plugins/gtd run test:ui
       - name: Fetch Checklist 0.3.1
         if: matrix.target == 'workshop'

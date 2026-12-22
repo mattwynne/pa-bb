@@ -427,8 +427,16 @@ async function renderedReview() {
   const env = { PATH: bin + ':/usr/bin:/bin', HOME: home, NODE_ENV: 'production', BB_DATA_DIR: join(root, 'data'),
     ...(process.env.npm_config_cache ? { npm_config_cache: process.env.npm_config_cache } : {}), BB_SERVER_PORT: String(port),
     BB_SERVER_BIND_HOST: '127.0.0.1', BB_SERVER_URL: base, BB_HOST_DAEMON_PORT: String(port + 1) };
-  const cli = async (...args) => (await promisify(execFile)(process.execPath, [join(bb, 'host-daemon/dist/bb'), ...args],
-    { cwd: root, env, timeout: 120000 })).stdout;
+  const cli = async (...args) => {
+    try {
+      return (await promisify(execFile)(process.execPath, [join(bb, 'host-daemon/dist/bb'), ...args],
+        { cwd: root, env, timeout: 120000 })).stdout;
+    } catch (error) {
+      // Preserve the call site without including the command, input or output in Actions.
+      if (process.env.GITHUB_ACTIONS === 'true') throw new Error('Disposable BB CLI failed');
+      throw error;
+    }
+  };
   const processes = [];
   function start(name, entry, ...args) {
     const file = openSync(join(root, name + '.log'), 'w', 0o600);
@@ -738,6 +746,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
     const reviewPage = base + '/plugins/inbox-zero/inbox-zero';
     // Finished Plans and standing-rule results leave Activity and clear into Done; Reopen returns a Plan's BB Thread.
     async function renderedDone() {
+      await writeFile(doneInput, JSON.stringify({ sessionId: (await board()).id }));
       const header = deck.locator('.topic-views');
       await header.getByRole('button', { name: /^Activity/ }).click();
       await panel.getByRole('heading', { name: 'Activity', exact: true }).waitFor();
@@ -755,7 +764,8 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await waitFor(async () => {
         const result = JSON.parse(await cli('plugin', 'rpc', 'call', 'inbox-zero', 'deckDone', '--input-file', doneInput, '--json'));
         const { entries } = result.result ?? result;
-        return entries.filter(entry => entry.kind === 'plan').every(entry => entry.thread === 'archived');
+        const plans = entries.filter(entry => entry.kind === 'plan');
+        return plans.length === 2 && plans.every(entry => entry.thread === 'archived');
       }, 'Done BB Threads were not archived once idle');
       await list.getByText('BB Thread archived').first().waitFor();
       await deck.evaluate(node => node.scrollTo(0, 0));
@@ -763,7 +773,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       const search = panel.getByRole('searchbox', { name: 'Search Done' });
       await search.fill('renewal');
       await panel.getByText(/^1 match$/).waitFor();
-      await list.getByText(renewalTitle).waitFor();
+      await list.locator('.deck-row-title').getByText(renewalTitle, { exact: true }).waitFor();
       await screenshot('done-search');
       await search.fill('no such festival');
       await panel.getByText('Nothing in Done matches this search.').waitFor();
