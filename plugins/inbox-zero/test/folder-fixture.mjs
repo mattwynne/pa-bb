@@ -85,7 +85,7 @@ export function harness(cleanup, { plain = false, inventoryRows = rows, contextI
         return 'confirmed';
       },
     },
-    checklist: async id => controls.readChecklist ? controls.readChecklist(id) : [],
+    checklist: async id => ({ pinned: true, todos: controls.readChecklist ? await controls.readChecklist(id) : [] }),
     progress: async keys => Object.fromEntries(keys.map(key => [key, { done: 0, total: 0 }])),
     find: async (_project, _session, id) => threads.has(id) ? id : undefined,
     matches: async (thread, _session, id) => thread === id && threads.has(id),

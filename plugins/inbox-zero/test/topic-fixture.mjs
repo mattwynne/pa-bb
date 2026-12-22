@@ -158,7 +158,7 @@ export function topicFixture(world = mailWorld()) {
       thread.prompts.push(prompt);
       thread.busy = true;
     },
-    checklist: async threadId => structuredClone(threads.get(threadId)?.todos ?? []),
+    checklist: async threadId => ({ pinned: true, todos: structuredClone(threads.get(threadId)?.todos ?? []) }),
     progress: async keys => Object.fromEntries(keys.map(key => [key, planProgress(threads.get(key)?.todos ?? [])])),
     diagnose: reviewDiagnostics(message => logs.push(message)),
     review: reviewMail(mail),

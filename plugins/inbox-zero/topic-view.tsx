@@ -274,8 +274,8 @@ export function TopicEmails({ row, emailId, back, open, read, folder, holding, c
     } else buttons[Math.min(buttons.length - 1, Math.max(0, from + direction))]?.focus();
   }}>
     <div className="topic-bar topic-focus-nav">
-      <button type="button" onClick={() => back(true)} aria-label={'Back to Plan · ' + topic}>
-        <Icon name="ChevronLeft" aria-hidden="true" /> {topic || 'Back to Plan'}
+      <button type="button" onClick={() => back(true)} aria-label={'Back to thread · ' + topic}>
+        <Icon name="ChevronLeft" aria-hidden="true" /> Back to thread
       </button>
       {emailId && <button type="button" onClick={() => back()}>Emails</button>}
     </div>
@@ -291,8 +291,8 @@ export function TopicEmails({ row, emailId, back, open, read, folder, holding, c
         associationStatus(row.topics?.[0])}</span>
     </div>
     {unverified ? <div role="status">Couldn’t verify the messages in Fastmail.
-      <button className="deck-secondary" type="button" onClick={() => back(true)}>Return to plan to check again</button>
-    </div> : !available ? <p role="status">{reviewNotices(row)[0] ?? 'This email is no longer available here. Return to the plan.'}</p> :
+      <button className="deck-secondary" type="button" onClick={() => back(true)}>Return to thread to check again</button>
+    </div> : !available ? <p role="status">{reviewNotices(row)[0] ?? 'This email is no longer available here. Return to the thread.'}</p> :
       emailId ? selected ? <article className="topic-original-message">
         <div className="topic-label">
           <strong>{result?.sender ?? selected.sender}</strong>

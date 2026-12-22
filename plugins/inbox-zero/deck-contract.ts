@@ -274,8 +274,11 @@ export const deckRpc = {
   deckRead: { input: mailboxSelection.nullable(), output: view },
   deckThreadReview: {
     input: z.strictObject({ threadId: z.string().min(1).max(256) }),
-    output: z.object({ sessionId: id, conversationId: mailId, folder: z.string() }).nullable(),
+    output: z.object({ sessionId: id, conversationId: mailId, folder: z.string(), row,
+      progress: view.shape.session.unwrap().shape.reviewProgress, learningAvailable: z.boolean(),
+      synced: z.boolean() }).nullable(),
   },
+  deckSyncChecklist: { input: skip.extend({ fingerprint }), output: z.object({ requested: z.literal(true) }) },
   deckStart: { input: mailbox, output: view },
   deckEmail: { input: refresh.extend({ emailId: mailId }), output: emailDetail },
   deckOpenTopic: {

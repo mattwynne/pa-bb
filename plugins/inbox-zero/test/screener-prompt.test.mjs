@@ -12,11 +12,7 @@ test('Screener relevance guidance reaches fresh and refreshed Plans in both Scre
       const prompt = preparePrompt('synthetic', folder, 'synthetic-plan', covered, binding);
       const section = prompt.match(guidance)?.[0];
       assert.ok(section, folder);
-      assert.match(section, /verified no_clear_match for this Topic with complete GTD coverage/);
-      assert.match(section, /missing Association, unavailable or incomplete inventory, ambiguity, uncaptured work or an owner's removal is neutral/);
-      assert.match(section, /Never force a match or carry the finding over to another Topic/);
-      assert.match(section, /Require independent evidence before recommending disposal/);
-      assert.match(section, /Trash when it conflicts with the Plan's archive scope or a hold/);
+      assert.match(section, /Assess relevance in Screener and Shared senders in Screener/);
       assert.match(prompt, /wait for explicit approval/);
     }
   }

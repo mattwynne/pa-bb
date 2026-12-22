@@ -73,7 +73,7 @@ export function planFixture({ history, initial, title = subject, rows = [{ ...ro
     checklist: id => reviewCheck('plan_read', async () => {
       reads.push(['checklist_get', id]);
       if (control.checklistIssue === 'unavailable') throw new Error('SYNTHETIC_SECRET', { cause: 'PRIVATE_BODY' });
-      return checklist.parse({ pinned: true, todos: control.checklistIssue ?? control.todos }).todos;
+      return checklist.parse({ pinned: control.pinned ?? true, todos: control.checklistIssue ?? control.todos });
     }),
     progress: keys => reviewCheck('plan_read', async () => {
       reads.push(['checklist_progress', keys]);

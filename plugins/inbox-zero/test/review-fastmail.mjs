@@ -76,7 +76,7 @@ test('Fastmail account churn during preview and the original body read still yie
     find: async () => undefined, parent: async () => 'parent', reopen: async () => true,
     spawn: async () => 'thread', matches: async threadId => threadId === 'thread',
     state: async () => ({ busy: true, pending: [] }), send: async () => {}, archive: async () => assert.fail('Unexpected thread archive'),
-    checklist: async () => [], progress: async keys => Object.fromEntries(keys.map(key => [key, { done: 0, total: 0 }])),
+    checklist: async () => ({ pinned: true, todos: [] }), progress: async keys => Object.fromEntries(keys.map(key => [key, { done: 0, total: 0 }])),
   });
   t.after(() => deck.dispose());
   const view = () => deck.view().session;

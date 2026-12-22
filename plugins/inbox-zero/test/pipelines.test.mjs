@@ -311,9 +311,11 @@ function alignedVenue(t, options = {}) {
 
 test('Screener refresh after restart uses the current prompt and preserves both Plans and the owner edit', async t => {
   const oldSource = process.env.BB_REVIEW_OLD_INBOX_ZERO;
-  const initialPipelines = oldSource
-    ? (await import(pathToFileURL(resolve(oldSource, 'pipelines.ts')).href)).mailboxPipelines
-    : mailboxPipelines;
+  const previous = oldSource && (await import(pathToFileURL(resolve(oldSource, 'pipelines.ts')).href)).mailboxPipelines;
+  // Previous releases took just the steps at the Checklist boundary.
+  const initialPipelines = previous ? (db, ports, ...rest) => previous(db, {
+    ...ports, checklist: async id => (await ports.checklist(id)).todos,
+  }, ...rest) : mailboxPipelines;
   const f = alignedVenue(t, { initialPipelines, inboxRows: [] });
   f.h.controls.readChecklist = () => [{ content: 'Save the venue layout.', status: 'pending' }];
   const sessionId = (await f.manager.add(scope)).session.id;
@@ -321,7 +323,7 @@ test('Screener refresh after restart uses the current prompt and preserves both 
   const original = f.row(sessionId, layout);
   const originalPrompt = f.h.threads.get(original.threadId).prompt;
   const guidance = /For each Screener Topic you prepare or refresh/;
-  if (oldSource) assert.doesNotMatch(originalPrompt, guidance);
+  if (oldSource) assert.doesNotMatch(originalPrompt, /pin the returned checklist/);
   const key = { sessionId, conversationId: original.conversationId };
   const deck = f.manager.get(sessionId);
   const { id: topicId, revision: topicRevision } = original.topics[0];
@@ -341,6 +343,7 @@ test('Screener refresh after restart uses the current prompt and preserves both 
   const refreshedPrompt = () => f.h.threads.get(before.threadId).prompt;
   await f.until(() => refreshedPrompt() !== originalPrompt);
   assert.match(refreshedPrompt(), guidance);
+  assert.match(refreshedPrompt(), /pin the returned checklist/);
   const { refreshId, covered } = JSON.parse(refreshedPrompt().split('Review assignment (data): ')[1]);
   assert.ok(refreshId);
   assert.deepEqual(covered, before.covered);

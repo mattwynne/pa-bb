@@ -423,8 +423,10 @@ test('reopened cards distinguish an exact sent reply from uncertain authorship',
     const prompt = f.sends.at(-1);
     const assignment = JSON.parse(prompt.split('Review assignment (data): ')[1]);
     assert.deepEqual(assignment.ownerReply, update.ownerReply);
-    assert.match(prompt, /lead with what it resolved or what remains/);
-    assert.match(prompt, /verified sent time is 0 to 15 minutes ago/);
+    assert.match(prompt, /Planning — New mail in inbox-review/);
+    const skill = (await import('node:fs')).readFileSync(new URL('../skills/inbox-review/SKILL.md', import.meta.url), 'utf8');
+    assert.match(skill, /what their reply resolved or what remains/);
+    assert.match(skill, /verified .*sentAt.* is 0 to 15 minutes ago/);
     await f.ready([]);
     assert.equal(f.email().notice, notice + ' Review the updated plan.');
     assert.deepEqual(f.writes, []);

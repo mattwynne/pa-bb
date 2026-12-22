@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
 import type { approval, automaticResult, deckRpc, DoneEntry, doneQuery, doneReopen, laneCounts, mailbox, OwnerAction, PlanReady, progress, recheck, refresh, regroup, reviewSearch, reviewSearchPage, reviseLesson, revisePlan, skip, skim, Todo, View } from './deck-contract.ts';
 import { standingResultSentence, groupSelection } from './deck-contract.ts';
+import { archiveAction, checklistPrompt, matchesChecklist, ordinarySteps, proposedChecklist } from './review-checklist.ts';
 import { approvedPrompt, preparePrompt } from './deck-prompts.ts';
 import { pageSize, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import { isStandingAction, type CleanupTarget, type startupCleanup } from './startup-cleanup.ts';
@@ -33,6 +34,7 @@ type Progress = z.output<typeof progress>;
 type Approved = {
   requestId: string; fingerprint: string; archive: boolean; steps: string[];
   revised?: true;
+  archiveTodo?: Todo;
   archiveIds: string[];
   removals?: { emailId: string; mailboxIds: string[] }[];
   planId: string; version: string;
@@ -80,6 +82,7 @@ type Conversation = {
   resultArchived?: true;
   /** The Done entry recorded when this Plan finished. */
   doneId?: string;
+  finishChecklist?: true;
   /** The last open check of this revision could not read Fastmail. */
   checked?: { revision: string; status: 'unverified' };
 };
@@ -128,7 +131,7 @@ export type DeckPorts = {
   state(threadId: string): Promise<ThreadState>;
   matches(threadId: string, sessionId: string, conversationId: string, newBinding?: boolean): Promise<boolean>;
   send(threadId: string, prompt: string): Promise<void>;
-  checklist(threadId: string): Promise<Todo[]>;
+  checklist(threadId: string): Promise<{ todos: Todo[]; pinned: boolean }>;
   progress(keys: string[]): Promise<Record<string, Progress>>;
   diagnose: Diagnose;
   learningScope?(sessionId: string, parent?: string): string | undefined;
@@ -775,7 +778,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   }
 
   async function readChecklist(threadId: string) {
-    try { return { todos: await ports.checklist(threadId) }; }
+    try {
+      const { todos: raw, pinned } = await ports.checklist(threadId);
+      return { todos: ordinarySteps(raw), raw, pinned };
+    }
     catch (error) {
       const issue = checklistFailure(error);
       return { issue } as const;
@@ -858,7 +864,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     return view();
   }
 
-  async function approve(input: z.output<typeof approval>, callingThread?: string) {
+  async function approve(input: z.output<typeof approval>, callingThread?: string, requirePinned = false) {
     const { sessionId, conversationId, requestId, archive } = input;
     // Settle an open check first. A Topic it moves or prepares again is no longer eligible.
     await checks.get(sessionId + '/' + conversationId)?.catch(() => {});
@@ -889,7 +895,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const inThread = !item.archiveOnly && callingThread === item.threadId;
     const threadId = item.threadId;
     if (!await matches(threadId, sessionId, conversationId)) throw new DeckError('The email’s BB conversation could not be verified.');
-    const observed = item.ownerPlan ?? await readPlan(threadId);
+    const widget = await readPlan(threadId);
+    const observed = item.ownerPlan ?? widget;
     const host = await ports.state(threadId);
     if (host.pending.length || callingThread !== threadId && !idle(host)) throw changed();
     if (host.failed) throw changed();
@@ -909,10 +916,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       if (!item.ownerPlan) observeChecklist(sessionId, current, observed);
       throw changed();
     }
+    // The banner approves only what is actually pinned, including saved owner edits.
+    const expected = observed.todos.map(({ content }) => ({ content, status: 'pending' as const }));
+    const final = archive ? archiveAction(archiveIds.length) : undefined;
+    const projected = 'raw' in widget && widget.raw && (widget.pinned || !widget.raw.length) && matchesChecklist(final ? [...expected, final] : expected, widget.raw);
+    if (requirePinned && !projected) throw changed();
     const approved: Approved = { requestId, fingerprint: input.fingerprint, archive, steps: planSteps(observed.todos), covered: coverageOf(current),
       planId: current.planId, version: input.fingerprint, archiveIds, removals: removals(checkedSession, current, archiveIds),
       ...(item.ownerPlan && { revised: true as const }),
-      dispatch: inThread || item.archiveOnly ? 'sent' : 'queued' };
+      ...(projected && final && { archiveTodo: final }),
+      dispatch: inThread || item.archiveOnly || projected && final && !expected.length ? 'sent' : 'queued' };
     edit(sessionId, conversationId, (live, review) => {
       if (!eligible(review, live) || live.revision !== item.revision ||
           proposalFingerprint(review, live, observed.todos!) !== input.fingerprint || review.receipts?.[requestId] ||
@@ -1631,7 +1644,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       savePlan(item, observed.todos, observed.issue);
     });
     searches.delete(threadId);
-    return { ready: true, available: !observed.issue };
+    const row = view().session!.conversations.find(row => row.conversationId === conversationId);
+    return { ready: true, available: !observed.issue, checklist: row && proposedChecklist(row), sessionId, conversationId };
   }
 
   async function waitForOwner(threadId: string, sessionId: string, conversationId: string, action?: OwnerAction) {
@@ -1868,6 +1882,25 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         return editDone(sessionId, entry.id, live => { if (live.thread === 'waiting') live.thread = 'archived'; });
       }
       if (!host.idle || host.busy || host.failed || host.interaction || host.pending.length) return retryDone(entry, 30_000);
+      // Checklist has a read-only RPC. Its thread agent owns todo_write.
+      // Consume this display request once, after every approved removal was verified.
+      const item = lookup(live(sessionId), entry.conversationId);
+      if (item?.finishChecklist && item.doneId === entry.id && item.approved?.archiveTodo) {
+        if (!await matches(entry.threadId, sessionId, entry.conversationId)) return retryDone(entry, 300_000);
+        const claimed = edit(sessionId, entry.conversationId, (row, session) => {
+          if (!row.finishChecklist || row.doneId !== entry.id || dependsOn(session, entry) ||
+              !session.done?.some(other => other.id === entry.id && other.thread === 'waiting')) return false;
+          delete row.finishChecklist;
+          return true;
+        });
+        if (claimed) {
+          const todos: Todo[] = item.approved.steps.map(content => ({ content, status: 'completed' }));
+          todos.push({ ...item.approved.archiveTodo, status: 'completed' });
+          try { await ports.send(entry.threadId, checklistPrompt(todos, true)); }
+          catch { ports.diagnose('checklist_finish', 'unconfirmed'); }
+        }
+        return retryDone(entry, 10_000);
+      }
       // Checkpoint before dispatch. A lost reply or restart is settled by reading BB.
       const claimed = editDone(sessionId, entry.id, (live, session) => {
         // A Reopen of any entry for this Thread keeps it open.
@@ -2622,7 +2655,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   const idle = (host: ThreadState) => !host.busy && !host.pending.length && !host.interaction;
   const complete = (approved: Approved, todos: Todo[] | undefined) =>
     Boolean(todos && (todos.length || !approved.steps.length) && todos.every(todo => todo.status === 'completed') &&
-      (!approved.revised || isDeepStrictEqual(approved.steps, planSteps(todos))));
+      (!(approved.revised || approved.archiveTodo) || isDeepStrictEqual(approved.steps, planSteps(todos))));
   const finished = (item: Conversation, archiveState: Result['archiveState'], sentence: string) => {
     item.status = 'done';
     item.result = { status: 'done', archiveState, sentence };
@@ -2846,6 +2879,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       finished(row, count ? 'confirmed' : held ? 'not_run' : 'already_moved', count ?
         (count === 1 ? 'Archived the email.' : `Archived ${count} emails.`) + (held ? ' Shared email was held for the other Plan.' : '') :
         held ? 'Plan completed. Shared email was held for the other Plan.' : `Already moved out of ${folderName(current)} before Inbox Zero archived it.`);
+      if (approved.archiveTodo && approved.archiveIds.every(id => row.archivedIds?.includes(id)))
+        row.finishChecklist = true;
       if (!approved.learning || learningWasSettled || !exactSteps || found.departed) return;
       const confirmedHeld = [...present].filter(id => !row.archivedIds?.includes(id));
       if (receipt && !receipt.example && row.threadId && row.brief && row.claim &&
@@ -3102,9 +3137,29 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     return working;
   }
 
+  async function syncChecklist(input: z.output<typeof deckRpc.deckSyncChecklist.input>, callingThread?: string) {
+    const { sessionId, conversationId, fingerprint } = input;
+    const item = lookup(live(sessionId), conversationId);
+    if (!item?.threadId || !await matches(item.threadId, sessionId, conversationId) ||
+        callingThread !== item.threadId && !idle(await ports.state(item.threadId))) throw new DeckChanged('Wait until the review thread is idle.');
+    const row = view().session!.conversations.find(row => row.conversationId === conversationId);
+    if (!row || row.threadId !== item.threadId || row.later || row.refresh || row.card?.plan.state !== 'available' ||
+        row.card.plan.fingerprints.archive !== fingerprint) throw new DeckChanged('The Plan changed. Look again.');
+    const todos = proposedChecklist(row)!;
+    if (todos.length > 50) throw new DeckError('Shorten the Plan to make room for the archive.');
+    if (callingThread === item.threadId) return { requested: true as const, checklist: todos };
+    try { await ports.send(item.threadId, checklistPrompt(todos)); }
+    catch {
+      ports.diagnose('checklist_sync', 'unconfirmed');
+      throw new DeckError('Could not confirm the Checklist request. Check the thread.');
+    }
+    return { requested: true as const };
+  }
+
   function threadReview(conversationId: string, threadId: string) {
     const { session } = read();
-    const item = session?.conversations.find(row => row.threadId === threadId && outstanding(row) &&
+    const item = session?.conversations.find(row => row.threadId === threadId &&
+      (outstanding(row) || row.result?.archiveState === 'already_moved') &&
       (row.threadBinding ?? row.conversationId) === conversationId);
     if (!session || !item) return null;
     return { sessionId: session.id, conversationId: item.conversationId, folder: session.folder };
@@ -3120,7 +3175,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       ports.diagnose('done_upgrade', 'recorded');
     }
   }
-  return { view, threadReview, start, email, open, approve, revise, changeLesson, resolveEdits, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone,
+  return { view, threadReview, syncChecklist, start, email, open, approve, revise, changeLesson, resolveEdits, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone,
     done: doneList, reopen: reopenDone,
     reviewNext, later, resume, associations, changeAssociation, correctTopics, recheckAssociation, topicContext, matchCandidates, reconcileArchive,
     ready, waitForOwner, owns, wake, searchMail, selectGroup, regroupReview, reviewOriginal,
