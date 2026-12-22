@@ -136,9 +136,6 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
     return changed.size > 0;
   }
 
-  const otherPlans = (session: Session, emailId: string) => accountPeers(session).flatMap(peer =>
-    activeClaims(peer).filter(row => coveredIds(row).includes(emailId)).map(row => row.conversationId));
-
   const dispatchIds = (row: Session['conversations'][number]) => row.archivePending ? [row.archivePending.source.emailId] : [];
 
   // Called inside the same SQLite write transaction as the dispatch checkpoint.
@@ -221,7 +218,7 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
         id = session.id;
         if (attached) for (const [peerId, peer] of decks) if (peerId !== id) void peer.wake();
       },
-    }, ports, { discoveryInterval, otherPlans, accountTopics: accountPeers, finishedAt: events.finishedAt });
+    }, ports, { discoveryInterval, accountPeers, finishedAt: events.finishedAt });
   }
   function get(id: string) {
     const deck = decks.get(id);

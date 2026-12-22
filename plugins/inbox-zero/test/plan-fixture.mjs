@@ -100,7 +100,11 @@ export function planFixture({ history, initial, title = subject, rows = [{ ...ro
       },
     },
   };
-  let deck = decisionDeck(store, ports, { otherPlans });
+  const accountPeers = otherPlans && (() => [{
+    topics: { topics: [], memberships: {} },
+    conversations: otherPlans().map(conversationId => ({ conversationId, status: 'ready', emailIds: [emailId] })),
+  }]);
+  let deck = decisionDeck(store, ports, { accountPeers });
   const view = () => {
     const value = deck.view();
     assert.deepEqual(value, JSON.parse(JSON.stringify(value)), 'BB RPC returns JSON');
@@ -142,6 +146,6 @@ export function planFixture({ history, initial, title = subject, rows = [{ ...ro
   return {
     get deck() { return deck; }, prepare, ready, email, view, tick, until, steps, decision, threadId, conversationId,
     host, control, logs, reads, sends, writes, store, threadArchives, reopens,
-    async restart() { await deck.dispose(); deck = decisionDeck(store, ports, { otherPlans }); },
+    async restart() { await deck.dispose(); deck = decisionDeck(store, ports, { accountPeers }); },
   };
 }

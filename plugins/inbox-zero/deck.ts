@@ -346,8 +346,8 @@ const discoveryStatus = (session: Session) => session.discovery.loadingError ? '
   session.discovery.total !== null || session.nextDiscoveryAt ? 'verified' as const : 'loading' as const;
 
 export function decisionDeck(store: { read(): DeckState; save(state: DeckState, topicsOnly?: true): void }, ports: DeckPorts,
-  options: { discoveryInterval?: number; otherPlans?(session: Session, emailId: string): string[];
-    accountTopics?(session: Session): Session[];
+  options: { discoveryInterval?: number;
+    accountPeers?(session: Session): Session[];
     /** When an Outcome recorded before Done finished, if history knows. */
     finishedAt?(sessionId: string, conversationId: string): number | undefined } = {}) {
   let disposed = false;
@@ -375,7 +375,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
 
   let topicCursor = 0;
   const automaticallyChecked = (topic: Topic) => !['removed', 'owner'].includes(topic.associationState);
-  function topicOriginals(session: Session, topic: Topic, peers = options.accountTopics?.(session) ?? []) {
+  function topicOriginals(session: Session, topic: Topic, peers = options.accountPeers?.(session) ?? []) {
     const memberships = Object.entries(session.topics.memberships).filter(([, member]) => member.topicIds.includes(topic.id));
     if (memberships.some(([id, member]) => member.topicIds.length > 1 ||
         peers.some(peer => peer.topics.memberships[id]?.topicIds.some(other => other !== topic.id)))) topic.independent = true;
@@ -407,7 +407,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const batch = Array.from({ length: Math.min(32, topics.length) }, () => topics[topicCursor++ % topics.length]!);
     inventoryTask = readInventory(batch.map(topic => topic.title), true).then(next => {
       saveTopicMetadata(sessionId, (graph, session) => {
-        const peers = options.accountTopics?.(session) ?? [];
+        const peers = options.accountPeers?.(session) ?? [];
         for (const prior of batch) {
           const topic = graph.topics.find(topic => topic.id === prior.id && topic.revision === prior.revision);
           if (topic && isDeepStrictEqual(topic.finding, prior.finding)) resolveTopic(topic, topicOriginals(session, topic, peers), next);
@@ -459,22 +459,37 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     });
   }
 
-  function otherPlans(session: Session, item: Conversation, emailId: string) {
-    return [...session.conversations.filter(row => row.conversationId !== item.conversationId &&
-      outstanding(row) && [...membersOf(row), ...(row.pendingTopicMembers ?? [])].some(member => member.emailIds.includes(emailId))).map(row => row.conversationId),
-      ...(options.otherPlans?.(session, emailId) ?? [])];
-  }
-  function archiveScope(session: Session, item: Conversation) {
-    return [...new Set(coverageOf(item).flatMap(member => member.emailIds))]
-      .filter(id => !item.archivedIds?.includes(id) && !otherPlans(session, item, id).length);
+  // One synchronous pass only. A later view, approval or archive checkpoint
+  // must see any claims added or released in the meantime.
+  function planClaims(session: Session, peers = options.accountPeers?.(session) ?? []) {
+    type Claimant = { local: boolean; conversationId: string };
+    const byEmail = new Map<string, Claimant[]>();
+    for (const mailbox of [session, ...peers]) for (const row of mailbox.conversations) {
+      if (!outstanding(row)) continue;
+      const claim = { local: mailbox === session, conversationId: row.conversationId };
+      for (const member of [...membersOf(row), ...(row.pendingTopicMembers ?? [])]) {
+        for (const id of member.emailIds) {
+          const claims = byEmail.get(id);
+          if (!claims) byEmail.set(id, [claim]);
+          // A single Plan can cover the same email in multiple folders.
+          else if (claims.at(-1) !== claim) claims.push(claim);
+        }
+      }
+    }
+    const other = (item: Conversation) => (claim: Claimant) => !claim.local || claim.conversationId !== item.conversationId;
+    const otherPlans = (item: Conversation, emailId: string) =>
+      byEmail.get(emailId)?.filter(other(item)).map(claim => claim.conversationId) ?? [];
+    const archiveScope = (item: Conversation) => [...new Set(membersOf(item).flatMap(member => member.emailIds))]
+      .filter(id => !item.archivedIds?.includes(id) && !byEmail.get(id)?.some(other(item)));
+    return { otherPlans, archiveScope };
   }
   function removals(session: Session, item: Conversation, emailIds: string[]) {
     return emailIds.map(emailId => ({ emailId, mailboxIds: [...new Set(membersOf(item)
       .filter(member => member.emailIds.includes(emailId)).map(member => member.mailboxId ?? session.mailbox.mailboxId))].sort() }));
   }
-  function proposalFingerprint(session: Session, item: Conversation, todos: Todo[]) {
+  function proposalFingerprint(session: Session, item: Conversation, todos: Todo[], archiveIds = planClaims(session).archiveScope(item)) {
     if (!item.planId) throw new DeckError('This work has no saved Plan.');
-    return fingerprint(session.id, item, item.planId, todos, archiveScope(session, item));
+    return fingerprint(session.id, item, item.planId, todos, archiveIds);
   }
   function earlier(item: Conversation): Earlier | undefined {
     if (!item.planId || !item.topicId || !item.brief || (!item.approved && item.status !== 'done')) return;
@@ -490,8 +505,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     if (current && eligible(session, current)) return current.conversationId;
     return session.conversations.find(item => eligible(session, item))?.conversationId;
   };
-  function update<T>(change: (state: DeckState) => T) {
-    const state = read();
+  function update<T>(change: (state: DeckState) => T, state = read()) {
     // Keep the visible card when updating a session saved before Now was persisted.
     if (state.session) state.session.current ??= currentOf(state.session);
     const result = change(state);
@@ -499,13 +513,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       const session = state.session;
       recordDone(session);
       session.current = currentOf(session);
+      let claims: ReturnType<typeof planClaims> | undefined;
       for (const item of session.conversations) {
         const todos = item.ownerPlan?.todos ?? item.todos;
         if (!item.planId || item.status !== 'ready' || !item.revision || !item.brief || !todos) continue;
-        const key = proposalFingerprint(session, item, todos);
+        claims ??= planClaims(session);
+        const archiveIds = claims.archiveScope(item);
+        const key = proposalFingerprint(session, item, todos, archiveIds);
         const versions = session.planVersions ??= {};
         versions[key] ??= { planId: item.planId, brief: item.brief.brief, steps: planSteps(todos),
-          covered: coverageOf(item), archiveIds: archiveScope(session, item) };
+          covered: coverageOf(item), archiveIds };
       }
     }
     state.revision++;
@@ -545,10 +562,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const { revision, session } = read();
     if (!session) return { revision, session: null };
     const visible = session.conversations.filter(item => !item.coveredBy);
+    const peers = session.conversations.length ? options.accountPeers?.(session) ?? [] : [];
+    const claims = planClaims(session, peers);
     const topicLinks = session.conversations.flatMap(item => {
       const owner = item.topicOwner;
       if (!owner || owner.sessionId === session.id) return [];
-      const peer = options.accountTopics?.(session).find(peer => peer.id === owner.sessionId);
+      const peer = peers.find(peer => peer.id === owner.sessionId);
       const target = peer?.conversations.find(row => row.conversationId === owner.conversationId && outstanding(row));
       if (!peer || !target) return [];
       return [{ ...owner, topicId: target.topicId, folder: peer.folder, title: target.claim?.title ?? target.subject }];
@@ -570,7 +589,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       const originals = membersOf(item).flatMap(member => member.source ?
         [{ conversationId: providerId(member), messages: (member.source.messages ?? [member.source.mail.message]).map(enrich) }] : []);
       const sourceMessages = originals.flatMap(member => member.messages);
-      const archiveIds = item.planId ? archiveScope(session, item) : [];
+      const archiveIds = item.planId ? claims.archiveScope(item) : [];
       const graph = session.topics;
       const memberships = coverageOf(item).flatMap(({ conversationId }) => {
         const membership = graph?.memberships[conversationId];
@@ -619,7 +638,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
               membersOf(item).find(member => member.mailboxId === id)?.folder ?? id),
           })),
           held: [...new Set(coverageOf(item).flatMap(member => member.emailIds))].flatMap(id => {
-            const plans = otherPlans(session, item, id);
+            const plans = claims.otherPlans(item, id);
             return plans.length ? [{ emailId: id, plans }] : [];
           }), ...(item.later ? { later: item.later } : {}), ...(item.skim ? { skim: item.skim } : {}), ...(work ? { work } : {}), ...(attention ? { attention } : {}),
         ...(item.chatArchive ? { chatArchive: item.chatArchive } : {}),
@@ -632,7 +651,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
           brief: item.brief.brief, ...(item.brief.excerpt ? { excerpt: item.brief.excerpt } : {}), archive: archiveIds.length > 0,
           plan: !item.topicId || item.topicDispute || !item.claim || !proposal || archiveIds.some(id => !sourceMessages.some(message => message.id === id)) ? { state: 'unavailable' as const } : {
             state: 'available' as const, todos: proposal,
-            fingerprints: { archive: proposalFingerprint(session, item, proposal) },
+            fingerprints: { archive: proposalFingerprint(session, item, proposal, archiveIds) },
             ...(item.ownerPlan?.removed && { undoIndex: item.ownerPlan.removed.index }),
           },
         } } : {}),
@@ -885,8 +904,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       observeChecklist(sessionId, current, observed);
       throw new DeckError('The plan is unavailable. Check Checklist in BB and look again.');
     }
-    const archiveIds = archiveScope(checkedSession, current);
-    if (archive !== Boolean(archiveIds.length) || proposalFingerprint(checkedSession, current, observed.todos) !== input.fingerprint) {
+    const archiveIds = planClaims(checkedSession).archiveScope(current);
+    if (archive !== Boolean(archiveIds.length) || proposalFingerprint(checkedSession, current, observed.todos, archiveIds) !== input.fingerprint) {
       if (!item.ownerPlan) observeChecklist(sessionId, current, observed);
       throw changed();
     }
@@ -1231,7 +1250,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
 
   function matchingTopics(session: Session, ids: Set<string>, originals: Set<string>) {
     const matches = new Map<string, Topic>();
-    for (const peer of [session, ...(options.accountTopics?.(session) ?? [])]) {
+    for (const peer of [session, ...(options.accountPeers?.(session) ?? [])]) {
       const topicIds = new Set(Object.entries(peer.topics.memberships).flatMap(([id, membership]) =>
         ids.has(id) || membership.evidence.some(original => originals.has(original.id)) ? membership.topicIds : []));
       for (const topic of peer.topics.topics) {
@@ -1247,7 +1266,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const { session, item, run } = await preparation(threadId, sessionId, conversationId);
     const topics = matchingTopics(session, new Set([providerId(item)]), run.read);
     const matches = new Set(topics.map(topic => topic.id));
-    const decisions = [session, ...(options.accountTopics?.(session) ?? [])].flatMap(peer =>
+    const decisions = [session, ...(options.accountPeers?.(session) ?? [])].flatMap(peer =>
       [...(peer.retiredPlans ?? []), ...peer.conversations.flatMap(row => earlier(row) ?? [])]);
     const scope = ports.learningScope?.(session.id, session.parentThreadId);
     const assigned = item.refresh?.status === 'sent' ? { ...item, ...item.refresh.preparation, emailIds: item.refresh.emailIds } : item;
@@ -2525,29 +2544,41 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     }
   }
 
-  function observeChecklist(sessionId: string, item: Conversation,
-    observation: { todos?: Todo[]; issue?: Conversation['checklistIssue'] }, keyed?: Progress) {
-    // Shutdown can abort a read in flight. Its result cannot revise the saved proposal.
-    if (disposed) return;
-    const current = read().session;
-    const row = current?.id === sessionId ? lookup(current, item.conversationId) : undefined;
-    if (!row || row.ownerPlan || row.status !== item.status || row.revision !== item.revision || row.threadId !== item.threadId ||
-        row.approved?.requestId !== item.approved?.requestId) return;
-    // The old Checklist may still be visible while the agent initializes the revised one.
-    if (row.approved?.revised && observation.todos && !isDeepStrictEqual(row.approved.steps, planSteps(observation.todos))) {
-      if (row.todos) ports.diagnose('plan_drift', 'changed');
-      observation = { todos: undefined };
+  type ChecklistObservation = { todos?: Todo[]; issue?: Conversation['checklistIssue'] };
+  function observeChecklist(sessionId: string, item: Conversation, observation: ChecklistObservation) {
+    observeChecklists(sessionId, [{ item, observation }]);
+  }
+
+  function observeChecklists(sessionId: string, results: {
+    item: Conversation; observation: ChecklistObservation; keyed?: Progress;
+  }[]) {
+    // Read after the batch settles. Share the checked revision only until a save,
+    // which can also change other rows through transactional Topic ownership.
+    let state: DeckState | undefined;
+    for (let { item, observation, keyed } of results) {
+      if (disposed) return;
+      state ??= read();
+      const current = state.session;
+      const row = current?.id === sessionId ? lookup(current, item.conversationId) : undefined;
+      if (!row || row.ownerPlan || row.status !== item.status || row.revision !== item.revision || row.threadId !== item.threadId ||
+          row.approved?.requestId !== item.approved?.requestId) continue;
+      // The old Checklist may still be visible while the agent initializes the revised one.
+      if (row.approved?.revised && observation.todos && !isDeepStrictEqual(row.approved.steps, planSteps(observation.todos))) {
+        if (row.todos) ports.diagnose('plan_drift', 'changed');
+        observation = { todos: undefined };
+      }
+      if (row.checklistIssue === observation.issue && isDeepStrictEqual(row.todos, observation.todos)) continue;
+      if (observation.issue && row.checklistIssue !== observation.issue) ports.diagnose('plan_read', observation.issue);
+      if (row.approved && observation.todos && !isDeepStrictEqual(row.approved.steps, planSteps(observation.todos)) &&
+          !isDeepStrictEqual(row.todos && planSteps(row.todos), planSteps(observation.todos))) ports.diagnose('plan_drift', 'changed');
+      update(() => {
+        if (row.status === 'ready' && !isDeepStrictEqual(row.todos && planSteps(row.todos),
+          observation.todos && planSteps(observation.todos))) row.revision = randomUUID();
+        savePlan(row, observation.todos, observation.issue, keyed);
+        if (row.approved?.revised && !row.progress) row.progress = { done: 0, total: row.approved.steps.length };
+      }, state);
+      state = undefined;
     }
-    if (row.checklistIssue === observation.issue && isDeepStrictEqual(row.todos, observation.todos)) return;
-    if (observation.issue && row.checklistIssue !== observation.issue) ports.diagnose('plan_read', observation.issue);
-    if (row.approved && observation.todos && !isDeepStrictEqual(row.approved.steps, planSteps(observation.todos)) &&
-        !isDeepStrictEqual(row.todos && planSteps(row.todos), planSteps(observation.todos))) ports.diagnose('plan_drift', 'changed');
-    edit(sessionId, row.conversationId, live => {
-      if (live.status === 'ready' && !isDeepStrictEqual(live.todos && planSteps(live.todos),
-        observation.todos && planSteps(observation.todos))) live.revision = randomUUID();
-      savePlan(live, observation.todos, observation.issue, keyed);
-      if (live.approved?.revised && !live.progress) live.progress = { done: 0, total: live.approved.steps.length };
-    });
   }
 
   function checklistFailure(error: unknown) {
@@ -2575,16 +2606,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       try { keyed = await ports.progress(keys); }
       catch (error) {
         const issue = checklistFailure(error);
-        for (const item of batch) observeChecklist(session.id, item, { issue });
+        observeChecklists(session.id, batch.map(item => ({ item, observation: { issue } })));
         continue;
       }
-      await Promise.all(batch.map(async item => {
-        if (!Object.hasOwn(keyed, item.threadId!)) return observeChecklist(session.id, item, { issue: 'invalid_response' });
-        const observation = await readChecklist(item.threadId!);
-        if (observation.issue) return observeChecklist(session.id, item, observation);
+      const results = await Promise.all(batch.map(async item => {
+        const id = item.threadId!;
+        if (!Object.hasOwn(keyed, id)) return { item, observation: { issue: 'invalid_response' as const } };
         // A write between the reads can make the summary stale. The full list is authoritative.
-        observeChecklist(session.id, item, observation, keyed[item.threadId!]);
+        return { item, observation: await readChecklist(id), keyed: keyed[id] };
       }));
+      observeChecklists(session.id, results);
     }
   }
 
@@ -2764,7 +2795,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       const scope = removeMailboxIds.length === 1 ? removeMailboxIds[0] : removeMailboxIds;
       let claimed = false;
       item = checkpoint((row, current) => {
-        if (row.archivePending || row.pendingTopicMembers?.length || row.ownerAction || !archiveScope(current, row).includes(source.emailId)) return;
+        if (row.archivePending || row.pendingTopicMembers?.length || row.ownerAction || !planClaims(current).archiveScope(row).includes(source.emailId)) return;
         row.archiveStarted = true;
         row.archivePending = { source, requestId: approved.requestId, removeMailboxIds };
         claimed = true;
@@ -2795,7 +2826,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       const learningWasSettled = receipt?.learningSettled;
       if (receipt?.approval.learn) receipt.learningSettled = true;
       const present = new Set(found.sources.map(source => source.emailId));
-      const needsApproval = archiveScope(current, row).some(id => present.has(id));
+      const needsApproval = planClaims(current).archiveScope(row).some(id => present.has(id));
       if (needsApproval) {
         // Other Plans may have finished since this Approval. Offer the newly
         // available scope, without running completed work again.
