@@ -744,7 +744,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       return (result.result ?? result).session;
     };
     const reviewPage = base + '/plugins/inbox-zero/inbox-zero';
-    // Finished Plans and standing-rule results leave Activity and clear into Done; Reopen returns a Plan's BB Thread.
+    // Activity links recent Plan results. Done also lists standing rules and can reopen a BB Thread.
     async function renderedDone() {
       await writeFile(doneInput, JSON.stringify({ sessionId: (await board()).id }));
       const header = deck.locator('.topic-views');
@@ -795,8 +795,9 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       }, 'Reopen was not recorded');
       await page.screenshot({ path: join(artifacts, 'done-reopened-thread.png') });
       assert.equal((await readFile(effects, 'utf8')).trim().split('\n').length, before, 'Reopen repeats no effect');
-      await page.goto(reviewPage + '/' + (await board()).id);
-      await panel.waitFor();
+      // Return via the mailbox picker. A direct board URL can open a completed result.
+      await page.goto(reviewPage);
+      await openMailbox('Screener');
       await deck.locator('.topic-views').getByRole('button', { name: 'Done', exact: true }).click();
       await panel.getByRole('list', { name: 'Done' }).getByText('Reopened', { exact: true }).waitFor();
       await page.setViewportSize({ width: 320, height: 568 });
