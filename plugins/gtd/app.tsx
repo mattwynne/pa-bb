@@ -473,13 +473,16 @@ function useComposerRecord({ threadId }: ExperimentalThreadContextSegmentInput) 
 
 function ComposerRecordSummary({ input, kind }: { input: ExperimentalThreadContextSegmentInput; kind: 'Project' | 'Area' }) {
   const record = useComposerRecord(input);
-  const inventory = useInventory(true, record?.kind === 'Project' && kind === 'Project');
+  const inventory = useInventory(true, record?.kind === kind);
   if (record?.kind !== kind) return null;
-  const project = kind === 'Project' && inventory.source === record.source
-    ? inventory.projects.find(item => item.id === record.id) : undefined;
+  const sameSource = inventory.source === record.source;
+  const project = kind === 'Project' && sameSource ? inventory.projects.find(item => item.id === record.id) : undefined;
+  const area = kind === 'Area' && sameSource ? inventory.areas.find(item => item.id === record.id) : undefined;
   const areas = projectAreas(inventory.areas, project);
   const name = record.id.replace(/\/$/, '').split('/').at(-1);
-  const title = project?.title ?? ((record.id.endsWith('/') ? name : name?.replace(/\.md$/, '')) || record.id);
+  const fallback = kind === 'Area' && !record.id.includes('/') && !record.id.endsWith('.md')
+    ? 'Area' : (record.id.endsWith('/') ? name : name?.replace(/\.md$/, '')) || record.id;
+  const title = project?.title ?? area?.title ?? fallback;
   const references = areas.map(area => ({ title: area.title, href: panelHref(recordDestination('areas', record.source, area.id)) }));
   const main = { title, href: panelHref(recordDestination(record.panel, record.source, record.id)) };
   return <RecordReference areas={references} main={main} renderLink={({ title, href }) =>

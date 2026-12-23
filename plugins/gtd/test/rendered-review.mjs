@@ -312,6 +312,8 @@ try {
     let unread = 2, areaUnread = true;
     const composerArea = { id: 'Areas/Practice/Café #50%.md', title: 'Café #50%' };
     const composerAreaRef = { source: 'one', id: composerArea.id };
+    const garden = { id: 'area-11111111-1111-4111-8111-111111111111', title: 'Gardening', notePath: 'Areas/Gardening.md' };
+    let directArea = composerAreaRef;
     const homeArea = mode === 'project-actions' ? { id: 'Areas/🏡 Home.md', title: '🏡 Home' } : { id: 'Areas/Home.md', title: 'Home' };
     let assignedAreas = ['Areas/Learning.md'], projectStatus = 'active', projectId = `Projects/${title}.md`;
     // The Obsidian view's state; every page's tab reads it, and only the in-step mode changes it.
@@ -345,6 +347,8 @@ try {
         ...(mode === 'composer-project' && id === 'fixture2' ? { parentThreadId: 'fixture1' } : {}) }),
       activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 },
       queuedWork: 'none',
+      workEnvironmentIds: [],
+      failedTurn: null,
       hasPendingInteraction: false,
       pinSortKey: null,
       environmentHostId: null,
@@ -423,7 +427,7 @@ try {
     const threadLink = threadId => {
       if (mode === 'composer-project') {
         if (threadId === 'unlinked' && acceptedArea) return { area: acceptedArea };
-        if (threadId === 'area1') return { area: composerAreaRef };
+        if (threadId === 'area1') return { area: directArea };
         if (threadId === 'fixture1' || threadId === 'fixture2') return { project: ref, area: composerAreaRef };
       }
       if (mode === 'area-relationship-review' && threadId === 'fixture1' && reviewCreations.length > 1) {
@@ -540,7 +544,7 @@ try {
           { id: 'Projects/Skipped.md', title: 'Skipped check', status: 'active', areaId: assignedAreas[0] },
         );
         const areas = [{ id: 'Areas/Learning.md', title: 'Learning' }];
-        if (mode === 'composer-project') areas.push(composerArea);
+        if (mode === 'composer-project') areas.push(composerArea, garden);
         if (mode === 'empty') areas.length = 0;
         if (mode === 'project-actions' || mode === 'browser-flow') areas.push(homeArea);
         if (mode === 'area-standard' || mode === 'area-actions' || mode === 'people-relationships')
@@ -915,6 +919,20 @@ try {
         assert.equal(await areaLink.getAttribute('title'), composerArea.title);
         await page.reload();
         await openComposerPill(areaLink, areaPath(composerArea.id), composerArea.title, 'composer-area');
+        directArea = { source: 'one', id: garden.id };
+        let resume;
+        heldRead = new Promise(resolve => { resume = resolve; });
+        await openThread('area1', 'Area conversation');
+        const gardenLink = gtdLink.getByRole('link');
+        await gardenLink.waitFor();
+        assert.equal(await gardenLink.textContent(), 'Area');
+        assert.equal(await gardenLink.getAttribute('title'), 'Area');
+        resume();
+        heldRead = undefined;
+        await gtdLink.getByRole('link', { name: garden.title, exact: true }).waitFor();
+        assert.equal(await gardenLink.textContent(), garden.title);
+        assert.equal(await gardenLink.getAttribute('title'), garden.title);
+        await openComposerPill(gardenLink, areaPath(garden.id), garden.title, 'composer-stable-area');
         await openThread('fixture2', 'Practice joints');
         await composerContext.getByRole('link', { name: 'Choose tools' }).waitFor();
         assert.equal(await gtdLink.count(), 0);
