@@ -19,14 +19,21 @@ const projects = [
   'Interview ten customers', 'Run pricing experiment', 'Fix failing nightly builds', 'Upgrade database to version 17', 'Write incident response guide',
   'Choose secondary school for Leo', 'Support Leo’s maths exams', 'Find a piano teacher', 'Repair the sailing dinghy', 'Build a treehouse',
   'Adopt a rescue dog', 'Reduce household energy use', 'Help Dad move house',
-].map(title => ({ kind: 'project' as const, title }));
+].map(title => ({ kind: 'project' as const, areaNumbers: [], title }));
 const areas = ['Health', 'Finances', 'Home maintenance', 'Family', 'Friends', 'Professional development', 'Consulting', 'Product',
   'Marketing', 'Studio operations', 'Community volunteering', 'Travel'].map(title => ({ kind: 'area' as const, title }));
-const catalog = [...projects, ...areas].map(entry => ({ ...entry, source: 'synthetic', id: entry.title }));
+const areaNumber = (name: string) => areas.findIndex(area => area.title === name) + 1;
+const catalog = [...areas, ...projects,
+  { kind: 'project' as const, title: 'Revise swimming class waivers for clients', areaNumbers: [areaNumber('Consulting')] },
+  { kind: 'project' as const, title: 'Claim reimbursement for children’s swim lessons', areaNumbers: [areaNumber('Finances'), areaNumber('Family')] },
+].map(entry => ({ ...entry, source: 'synthetic', id: entry.title }));
 
 /** `want` lists every acceptable title; none means the helper should abstain. `reply` is the agent's synthetic first reply. */
 export type Case = { group: string; prompts: string[]; want: string[]; reply?: string };
 export const tuning: Case[] = [
+  { group: 'responsibility', prompts: ["I signed a waiver for my child's past swimming class. That's settled, no follow-up."], want: ['Family'] },
+  { group: 'responsibility', prompts: ["Get the waiver for my child's past swimming class for our lesson reimbursement claim."], want: ['Claim reimbursement for children’s swim lessons'] },
+  { group: 'responsibility', prompts: ['Can you find the waiver?'], want: [] },
   { group: 'wording', prompts: ['help me plan the garden redesign'], want: ['Plan garden redesign'] },
   { group: 'wording', prompts: ['Can you compare a couple of routers that would cover the whole house?'], want: ['Replace home router'] },
   { group: 'plural', prompts: ['I need to renew my passport'], want: ['Renew passports'] },

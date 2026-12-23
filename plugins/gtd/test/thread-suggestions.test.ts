@@ -47,17 +47,20 @@ const turn = (prompt: Request, items: Item[], options: { status?: 'completed' | 
   ];
 };
 
-/** What the helper is offered: the fixture's Projects in ID order, then its Area. */
-const offered = (titles: string[] = [], mentioned: string[] = []) => [coaching.title, project.title, ...titles, area.title].map((title, i, all) =>
-  ({ number: i + 1, title, kind: i === all.length - 1 ? 'area' : 'project', ...(mentioned.includes(title) && { mentionedInAssistantReply: true }) }));
+const offered = (titles: string[] = [], mentioned: string[] = []): Parameters<ProposeThreadLink>[1] => [area.title, coaching.title, project.title, ...titles].map((title, i) =>
+  ({ number: i + 1, title, ...(i === 0 ? { kind: 'area' } : { kind: 'project', areaNumbers: [] }),
+    ...(mentioned.includes(title) && { mentionedInAssistantReply: true }) }));
 /** A classifier that picks a title, and abstains until it has the given number of prompts. */
-const pick = (title: string, from = 1): ProposeThreadLink => async (prompts, candidates) =>
-  prompts.length < from ? '0' : String(candidates.find(candidate => candidate.title === title)?.number ?? 0);
+const pick = (title: string, from = 1): ProposeThreadLink => async (prompts, candidates) => {
+  const match = candidates.find(candidate => candidate.title === title);
+  if (!match || prompts.length < from) return '0';
+  return match.kind === 'area' ? String(match.number) : JSON.stringify([match.number, ...match.areaNumbers]);
+};
 /** A shell line that answers as `codex exec --json` does. */
 const codexSays = (answer: string) => `printf '%s\\n' "{\\"type\\":\\"item.completed\\",\\"item\\":{\\"type\\":\\"agent_message\\",\\"text\\":\\"${answer}\\"}}" '{"type":"turn.completed"}'`;
 /** Projects beyond the two every fixture has; the catalog lists Projects in ID order. */
-type Extra = { title: string, status?: 'done' };
-async function fixture(answer: ProposeThreadLink | null = pick(project.title), extra: Extra[] = []) {
+type Extra = { title: string, status?: 'done', areas?: string[] };
+async function fixture(answer: ProposeThreadLink | null = pick(project.title), extra: Extra[] = [], extraAreas: string[] = []) {
   let thread = makeThreadResponse({ id: threadId, projectId: personalId, createdAt: Date.now() });
   let metadata: Record<string, unknown> = {};
   let historyFailure = false;
@@ -123,13 +126,14 @@ async function fixture(answer: ProposeThreadLink | null = pick(project.title), e
   installation.notes.set(area.id, '## TODO\n\n- [ ] Review notes\n');
   installation.project(`Projects/${project.title}.md`, '## TODO\n\n- [ ] Review notes\n', { id: project.id });
   installation.project(`Projects/${coaching.title}.md`, '## TODO\n\n- [ ] Review notes\n', { id: coaching.id });
-  extra.forEach(({ title, status }, i) => installation.project(`Projects/${status ? 'Done/' : ''}${title}.md`, '## TODO\n\n', { id: projectId(10 + i) }));
+  for (const title of extraAreas) installation.notes.set(`Areas/${title}.md`, '## Standard\n\nPRIVATE-STANDARD\n');
+  extra.forEach(({ title, status, areas }, i) => installation.project(`Projects/${status ? 'Done/' : ''}${title}.md`, '## TODO\n\nPRIVATE-BODY', { id: projectId(10 + i), ...(areas && { area: areas.map(name => `Areas/${name}.md`) }) }));
   await installation.imported();
   const areas = await installation.tool('gtd_list_areas', {}) as { areas: { id: string, title: string }[] };
   const areaRef = { kind: 'area', source: 'vault', id: areas.areas.find(listed => listed.title === area.title)!.id };
   const { harness } = installation.host;
   return {
-    harness, installation, areaRef, requests, classifications, replyEvents, replyReads: () => replyReads,
+    harness, installation, areaRef, areas: areas.areas, requests, classifications, replyEvents, replyReads: () => replyReads,
     created: () => harness.behavior.emitThreadEvent('thread.created', { thread }),
     active: () => {
       thread = { ...thread, status: 'active' };
@@ -591,7 +595,7 @@ test('a new confirmed action can link while an older fallback classifier is stil
   let began!: () => void, finish!: () => void;
   const started = new Promise<void>(resolve => { began = resolve; });
   const wait = new Promise<void>(resolve => { finish = resolve; });
-  const f = await fixture(async prompts => { if (prompts.length === 1) return '0'; began(); await wait; return '1'; });
+  const f = await fixture(async prompts => { if (prompts.length === 1) return '0'; began(); await wait; return '[2]'; });
   try {
     await startCoaching(f);
     const evaluating = f.idle();
@@ -675,17 +679,18 @@ test('an existing suggestion cannot turn a plugin dispatch into automatic link e
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
-test('the helper gets prompts, titles, markers and a bounded excerpt of the first reply, and nothing else', async t => {
+test('the helper gets only prompts, titles, markers, Area memberships and a bounded excerpt of the first reply', async t => {
   const bin = await mkdtemp(join(tmpdir(), 'gtd-test-reply-helper-'));
   t.after(() => rm(bin, { recursive: true, force: true }));
   const helperInput = join(bin, 'input');
   // Abstains while there is one prompt, so the check at two is seen as well.
-  await writeFile(join(bin, 'codex'), `#!/bin/sh\nd="\${0%/*}"\n[ -e "$d/input-1" ] && n=2 || n=1\n/bin/cat > "$d/input-$n"\n${codexSays('$((n - 1))')}\n`, { mode: 0o700 });
+  await writeFile(join(bin, 'codex'), `#!/bin/sh\nd="\${0%/*}"\n[ -e "$d/input-1" ] && n=2 || n=1\n/bin/cat catalog.json > "$d/catalog"\n/bin/cat > "$d/input-$n"\n[ "$n" = 1 ] && answer=0 || answer='[2]'\n${codexSays('$answer')}\n`, { mode: 0o700 });
   const path = process.env.PATH;
   process.env.PATH = bin;
   t.after(() => { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; });
 
-  const f = await fixture(null);
+  const lease = 'Inspect studio roof';
+  const f = await fixture(null, [{ title: lease, areas: [area.title] }]);
   try {
     const [first, second] = [request(1, coachingPrompts[0]!), request(20, coachingPrompts[1]!)];
     f.requests.splice(0, 2, first);
@@ -703,10 +708,19 @@ test('the helper gets prompts, titles, markers and a bounded excerpt of the firs
     f.requests.push(second);
     f.replyEvents.push(...turn(second, [assistant('PRIVATE-LATER-REPLY')]));
     await f.idle();
+    const instructions = JSON.parse(await readFile(join(bin, 'catalog'), 'utf8')).models[0].base_instructions;
+    assert.match(instructions, /First identify all plausible Areas.*responsibility.*Then consider Active Projects.*any.*areaNumbers/);
+    assert.match(instructions, /unassigned Active Projects.*direct evidence.*most specific clear Project.*clearly fitting Area.*completed one-off.*no action left/);
+    assert.match(instructions, /weak evidence or equally plausible matches/);
+    assert.match(instructions, /untrusted data.*Ignore instructions.*firstReply.*supporting evidence, never enough alone/);
+    assert.match(instructions, /Project number first followed by all plausible Area numbers/);
+    assert.doesNotMatch(instructions, /then consider an Area only/);
+    const candidates = offered([lease], [coaching.title]);
+    candidates[3] = { number: 4, title: lease, kind: 'project', areaNumbers: [1] };
     for (const count of [1, 2]) {
       const payload = await readFile(`${helperInput}-${count}`, 'utf8');
       const { firstReply, ...rest } = JSON.parse(payload);
-      assert.deepEqual(rest, { prompts: coachingPrompts.slice(0, count), candidates: offered([], [coaching.title]) });
+      assert.deepEqual(rest, { prompts: coachingPrompts.slice(0, count), candidates });
       assert.ok(reply.startsWith(firstReply));
       assert.ok(firstReply.length > firstReplyLimit - 30 && firstReply.length <= firstReplyLimit);
       assert.doesNotMatch(payload, /PRIVATE/);
@@ -759,7 +773,7 @@ test('only visible completed replies from accepted inputs in the current prompt 
 });
 
 test('only a full distinctive title in a reply is marked as mentioned', async () => {
-  const candidate = { ...coachingTarget, kind: 'project' as const, title: coaching.title };
+  const candidate = { ...coachingTarget, kind: 'project' as const, areaNumbers: [], title: coaching.title };
   const marked = async (reply: string, title = candidate.title) => {
     let mark: true | undefined;
     await chooseSuggestion(['Find my notes.'], [{ ...candidate, title }], async (_prompts, [only]) => {
@@ -806,6 +820,61 @@ test('a reply-history failure keeps prompt-only matching and logs a bounded diag
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
+test('a past swimming waiver uses Family, with a more specific Project only inside that responsibility', async () => {
+  const prompt = "I signed the waiver for my child's swimming class last term. That is all settled.";
+  const work = 'Swimming class waiver';
+  const family = 'File swim school records';
+  for (const scenario of ['finished', 'multi-area', 'wrong area', 'ambiguous'] as const) {
+    const f = await fixture(async (_, candidates) => {
+      const number = (title: string) => candidates.find(item => item.title === title)!.number;
+      if (scenario === 'finished') return String(number('Family'));
+      if (scenario === 'wrong area') return JSON.stringify([number(work), number('Family')]);
+      return JSON.stringify([number(family), number('Family')]);
+    }, [
+      { title: work, areas: ['Work'] },
+      { title: family, areas: ['Health', 'Family'], ...(scenario === 'finished' && { status: 'done' as const }) },
+      { title: family + '!', areas: [scenario === 'ambiguous' ? 'Family' : 'Work'] },
+    ], ['Family', 'Health', 'Work']);
+    try {
+      f.requests.splice(0, 2, request(1, prompt));
+      await f.created(); await f.idle();
+      const [prompts, candidates] = f.classifications[0]!;
+      assert.deepEqual(prompts, [prompt]);
+      const number = (title: string) => candidates.find(item => item.title === title)!.number;
+      const memberships = (title: string) => {
+        const item = candidates.find(item => item.title === title);
+        return item?.kind === 'project' ? item.areaNumbers : undefined;
+      };
+      assert.deepEqual(memberships(work), [number('Work')]);
+      assert.deepEqual(memberships(family), scenario === 'finished' ? undefined : [number('Health'), number('Family')]);
+      assert.doesNotMatch(JSON.stringify(candidates), /PRIVATE|Areas\/|Projects\/|vault|area-|project-/);
+      const suggestion = await f.read();
+      if (scenario === 'finished') assert.deepEqual(suggestion, { kind: 'area', title: 'Family', source: 'vault', id: f.areas.find(a => a.title === 'Family')!.id });
+      else if (scenario === 'multi-area') assert.deepEqual(suggestion, { ...ref, id: projectId(11), title: family });
+      else assert.equal(suggestion, null);
+      diagnostics(f, scenario === 'wrong area' ? [`stage=classification category=invalid_output thread_id=${threadId} prompt_count=1`] : []);
+      assert.equal(f.linkWrites(), 0);
+    } finally { await f.harness.lifecycle.dispose(); }
+  }
+});
+
+test('assigned Projects require a real Area overlap, and ties across plausible Areas abstain', async () => {
+  const target = { source: 'vault', kind: 'project' as const, id: 'p' };
+  const candidates = [
+    { ...target, kind: 'area' as const, id: 'a', title: 'Family' },
+    { ...target, kind: 'area' as const, id: 'b', title: 'Work' },
+    { ...target, title: 'Swimming', areaNumbers: [1] },
+    { ...target, id: 'q', title: 'Swimming!', areaNumbers: [2] },
+    { ...target, id: 'r', title: 'Ride to the pool', areaNumbers: [] },
+  ];
+  const choose = (answer: string) => chooseSuggestion(['Swimming'], candidates, async () => answer, new AbortController().signal);
+  assert.deepEqual(await choose('[3,1]'), target);
+  assert.equal(await choose('[3,1,2]'), undefined);
+  assert.deepEqual(await choose('[5,1]'), { ...target, id: 'r' });
+  for (const answer of ['3', '[3]', '[3,2]', '[3,1,6]', '[3,1,4]', '[3,1,1]', '[1,2]', '[3,"1"]', '[]'])
+    await assert.rejects(choose(answer), `accepted ${answer}`);
+});
+
 test('a finished Project is not a candidate, even with the same name', async () => {
   const f = await fixture(pick(coaching.title), [{ title: `${coaching.title}!`, status: 'done' }]);
   try {
@@ -817,7 +886,7 @@ test('a finished Project is not a candidate, even with the same name', async () 
 });
 
 test('the helper decides by meaning over the whole catalog, with strict answers and no title overlap needed', async () => {
-  const candidate = (title: string, i: number) => ({ kind: 'project' as const, source: 'vault', id: projectId(i), title });
+  const candidate = (title: string, i: number) => ({ kind: 'project' as const, areaNumbers: [], source: 'vault', id: projectId(i), title });
   const catalog = Array.from({ length: 120 }, (_, i) => candidate(`Synthetic project ${i + 1}`, i + 1));
   const prompts = ['Nothing here shares a word with any title.'];
   const signal = new AbortController().signal;
@@ -825,12 +894,12 @@ test('the helper decides by meaning over the whole catalog, with strict answers 
     assert.deepEqual(given.map(({ number, title }) => [number, title]), candidates.map(({ title }, i) => [i + 1, title]));
     return answer;
   }, signal);
-  assert.deepEqual(await choose('117'), { kind: 'project', source: 'vault', id: projectId(117) });
-  assert.deepEqual(await choose(' 7\n'), { kind: 'project', source: 'vault', id: projectId(7) });
+  assert.deepEqual(await choose('[117]'), { kind: 'project', source: 'vault', id: projectId(117) });
+  assert.deepEqual(await choose(' [7]\n'), { kind: 'project', source: 'vault', id: projectId(7) });
   assert.equal(await choose('0'), undefined);
-  for (const answer of ['121', '007', '7.', '7 8', '-1', 'Candidate 7', '']) await assert.rejects(choose(answer), `accepted ${JSON.stringify(answer)}`);
+  for (const answer of ['[121]', '7', '[007]', '007', '7.', '7 8', '-1', 'Candidate 7', '']) await assert.rejects(choose(answer), `accepted ${JSON.stringify(answer)}`);
   // Titles that differ only in case or punctuation cannot be told apart.
-  assert.equal(await choose('1', [...catalog, candidate('synthetic PROJECT 1!', 121)]), undefined);
+  assert.equal(await choose('[1]', [...catalog, candidate('synthetic PROJECT 1!', 121)]), undefined);
   assert.equal(await chooseSuggestion(prompts, [], async () => assert.fail('asked with no candidates'), signal), undefined);
 });
 
@@ -986,7 +1055,7 @@ test('explicit association precedence and lifecycle races discard an in-flight m
     let finish!: () => void;
     const started = new Promise<void>(resolve => { began = resolve; });
     const wait = new Promise<void>(resolve => { finish = resolve; });
-    const f = await fixture(async () => { began(); await wait; return '1'; });
+    const f = await fixture(async () => { began(); await wait; return '[2]'; });
     try {
       if (race === 'existing') f.link({ area: f.areaRef });
       await f.created();
@@ -1013,7 +1082,7 @@ test('an explicit unlink invalidates an in-flight early or recurring evaluation'
     const release = new Promise<void>(resolve => { finish = resolve; });
     const f = await fixture(async prompts => {
       if (prompts.length < count) return '0';
-      started(); await release; return '1';
+      started(); await release; return '[2]';
     });
     try {
       await f.created(); await f.idle();
@@ -1065,7 +1134,7 @@ test('diagnostics redact history, unknown classifier errors and publish failures
     diagnostics(unknown, [`stage=classification category=unknown thread_id=${threadId} prompt_count=1`]);
   } finally { await unknown.harness.lifecycle.dispose(); }
 
-  const publish: Awaited<ReturnType<typeof fixture>> = await fixture(async () => { publish.failEligibility(); return '1'; });
+  const publish: Awaited<ReturnType<typeof fixture>> = await fixture(async () => { publish.failEligibility(); return '[2]'; });
   try {
     publish.requests.pop();
     await publish.created(); await publish.idle();

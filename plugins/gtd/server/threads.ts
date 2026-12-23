@@ -1,3 +1,4 @@
+import { agentThreadGuidance } from '../core/thread-matching.ts';
 import { threadLinkOperations, type ThreadLinkTarget } from '../application/thread-links.ts';
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
@@ -135,7 +136,7 @@ export function threadSurface(guarded: BbPluginApi, gtd: Gtd, { actions }: Actio
     name: 'gtd_link_thread', parameters: z.object({ threadId: z.string().min(1).max(128).optional(), project: reference.nullable().optional(),
       area: reference.optional().describe('An existing GTD Area, by the exact {source,id} gtd_list_areas returned. Give it instead of project.'),
       agentInitiated: z.literal(true).optional().describe('True only when you link your own thread on your own initiative, not at the user\'s request: give exactly one of project (an Active Project from gtd_list_projects) or area (from gtd_list_areas). GTD refuses when the thread is already linked, the user unlinked it or dismissed a suggestion, it is not a top-level Personal thread, the Project is not Active, or the Area is unknown. A refusal is final for this thread.') }).strict(),
-    description: 'Link one BB thread to an existing GTD project or Area, or remove its GTD link with project null, on the user\'s request or as a scheduled GTD follow-up\'s first step. Give exactly one of project or area. threadId defaults to the calling thread. Supply the exact {source,id} returned by gtd_list_projects or gtd_list_areas. A manual change supersedes any suggestion. With agentInitiated, link your own unlinked Personal thread to the one Active project its work clearly centres on, or to an Area only when the work centres on that Area and no single project fits; never while still comparing targets. On uncertainty inspect the thread before another change.',
+    description: `On request, link one BB thread to an existing GTD Project or Area, or unlink with project null. A scheduled GTD follow-up links its thread first. Give exactly one of project or area, using the exact {source,id} from inventory. threadId defaults to the calling thread. A manual change supersedes any suggestion. On uncertainty inspect the thread before another change. For agent-initiated links only, follow this rule. ${agentThreadGuidance}`,
     presentation: { label: { pending: 'Linking thread to GTD project', completed: 'Updated GTD project link' } } },
     async (input, context) => {
       if (input.agentInitiated) return agentLink(input, context);

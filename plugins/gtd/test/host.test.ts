@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makePluginAgentConfigurationContext } from '@get-bb/plugin-sdk/testing';
@@ -44,13 +45,18 @@ test('ongoing work guidance reaches ordinary Personal agents, including Area-lin
   const project = { kind: 'personal' as const };
   const ordinary = { project, thread: { parentThreadId: null, sourceThreadId: null }, origin: { kind: null, pluginId: null } };
   for (const areaLinked of [false, true]) {
-    const { instructions } = await config({ ...ordinary,
+    const { instructions, tools } = await config({ ...ordinary,
       pluginMetadata: areaLinked ? { area: { source: 'vault', id: 'area-test' } } : {} });
     assert.match(instructions!, /ongoing work normally belongs to a GTD Project.*Quick capture and one-off actions/);
     assert.match(instructions!, /six genuine user prompts.*gtd_read_thread_suggestion.*gtd_list_projects/);
     assert.match(instructions!, /An Area link or suggestion.*suggest a specific new GTD Project.*once for that outcome/);
     assert.match(instructions!, /Wait for the user to request creation, or any link other than an agent-initiated link/);
-    assert.match(instructions!, /unlinked Personal thread.*agentInitiated: true; link an Area that way only when.*no single project fits.*still comparing several targets.*refusal as final/);
+    const skill = await readFile(new URL('../skills/gtd-projects/SKILL.md', import.meta.url), 'utf8');
+    for (const guidance of [instructions!, tools.find(tool => tool.name === 'gtd_link_thread')!.description!, skill]) {
+      assert.match(guidance, /unlinked Personal thread.*?first identify all plausible Areas.*?responsibility.*?Active Project.*?any.*?areaIds.*?areaId.*?absent/is);
+      assert.match(guidance, /unassigned Active Projects.*?direct evidence.*?most specific clear Project.*?clearly fitting Area.*?completed one-off.*?no action left/s);
+      assert.match(guidance, /weak evidence or equally plausible matches.*?agentInitiated: true.*?still comparing targets.*?refusal.*?final/is);
+    }
   }
   for (const other of [
     { ...ordinary, project: { kind: 'standard' as const } },
@@ -58,7 +64,7 @@ test('ongoing work guidance reaches ordinary Personal agents, including Area-lin
     { ...ordinary, origin: { pluginId: 'automation' } },
     { ...ordinary, pluginMetadata: { actionProjectNaming: true } },
   ]) {
-    assert.doesNotMatch((await config(other)).instructions ?? '', /ongoing work normally belongs/);
+    assert.doesNotMatch((await config(other)).instructions ?? '', /ongoing work normally belongs|agentInitiated: true/);
   }
 });
 
