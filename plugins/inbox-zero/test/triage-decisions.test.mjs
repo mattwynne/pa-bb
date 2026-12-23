@@ -78,6 +78,28 @@ function fixture(t, { state, sessionId, checklist, coachingRules } = {}) {
   };
 }
 
+test('Mailbox and Topics tools share the board’s last folder check and stage counts', async t => {
+  const plan = planFixture();
+  t.after(() => plan.deck.dispose());
+  await plan.prepare();
+  await plan.ready();
+  const { sessionId } = plan.decision();
+  const state = plan.store.read();
+  state.session.folderCount = { at: Date.now(), total: 4 };
+  const f = fixture(t, { state, sessionId, checklist: plan.control.todos });
+  const list = await f.tool('inbox_review_mailboxes', {});
+  assert.deepEqual(list, await f.rpc('deckMailboxes', null));
+  const board = await f.tool('inbox_review_read', { sessionId });
+  const ui = await f.rpc('deckRead', { sessionId });
+  for (const key of ['reviewCounts', 'stageEmails', 'folderCount', 'discovery', 'activity']) {
+    assert.deepEqual(board.session[key], list.mailboxes[0][key]);
+    assert.deepEqual(board.session[key], ui.session[key]);
+  }
+  assert.equal(board.session.reviewCounts.now, 1);
+  assert.equal(board.session.stageEmails.now, 1);
+  assert.equal(board.session.folderCount.total, 4);
+});
+
 test('board and agent revise the same proposal and the agent receives only the newly approved list', async t => {
   const plan = planFixture();
   t.after(() => plan.deck.dispose());

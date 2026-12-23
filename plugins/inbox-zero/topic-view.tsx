@@ -2,6 +2,7 @@ import React, { useId, useState } from 'react';
 import { experimental_Icon as Icon, UrlLink } from '@get-bb/plugin-sdk/app';
 import type { z } from 'zod';
 import type { deckRpc } from './deck-contract.ts';
+import { FolderReading } from './mailbox-list.tsx';
 import { readFailure, reviewNotices, type Row } from './review-state.ts';
 import { shortVancouverDate, shortVancouverTime, vancouverDate, vancouverTime } from './vancouver.ts';
 
@@ -24,7 +25,10 @@ export function associationStatus(topic?: Topic) {
     default: return 'No clear GTD match';
   }
 }
-export function MailboxTrend({ observations, open }: { observations: Session['observations']; open: () => void }) {
+export function MailboxTrend({ session, open }: { session: Session; open: () => void }) {
+  const { folderCount } = session;
+  const samples = session.observations ?? [];
+  const observations = folderCount && samples.at(-1)?.at !== folderCount.at ? [...samples, folderCount] : samples;
   const id = useId();
   const last = observations?.at(-1);
   const today = last && observations?.filter(sample => vancouverDate(sample.at) === vancouverDate(last.at));
@@ -55,11 +59,10 @@ export function MailboxTrend({ observations, open }: { observations: Session['ob
       setExpanded(!expanded);
       try { sessionStorage.setItem('inbox-zero:trend', expanded ? 'closed' : 'open'); } catch { /* Optional preference. */ }
     }}>
-      {last ? <>
-        <span><strong>{last.total}</strong> {last.total === 1 ? 'email' : 'emails'} <small className="deck-muted">observed</small></span>
-        {change !== undefined && <span className="topic-delta" data-falling={change < 0}>
-          {change < 0 ? '↓ ' : change > 0 ? '↑ ' : ''}{Math.abs(change)} since {vancouverTime(first!.at).slice(-5)}
-        </span>}</> : <span className="deck-muted">Mailbox count pending</span>}
+      <FolderReading reading={folderCount} />
+      {change !== undefined && <span className="topic-delta" data-falling={change < 0}>
+        {change < 0 ? '↓ ' : change > 0 ? '↑ ' : ''}{Math.abs(change)} since {vancouverTime(first!.at).slice(-5)}
+      </span>}
       {!expanded && today && today.length > 1 && <svg className="topic-trend-mini" viewBox="0 0 100 30" aria-hidden="true">
         {series}
       </svg>}

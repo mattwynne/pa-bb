@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import { archiveReviews, returnRemainingMail, type ArchiveReview } from './archive-review.ts';
 import type { z } from 'zod';
 import type { approval, automaticResult, deckRpc, DoneEntry, doneQuery, doneReopen, laneCounts, mailbox, OwnerAction, PlanReady, progress, recheck, refresh, regroup, reviewSearch, reviewSearchPage, reviseLesson, revisePlan, skip, skim, Todo, View } from './deck-contract.ts';
 import { standingResultSentence, groupSelection } from './deck-contract.ts';
@@ -99,6 +100,7 @@ export type Session = {
   conversations: Conversation[];
   nextDiscoveryAt?: number;
   retired?: string[];
+  archiveReviews?: ArchiveReview[];
   screenedEmailIds?: string[];
   separateConversations?: string[];
   topics: Topics;
@@ -106,6 +108,7 @@ export type Session = {
   planVersions?: Record<string, PlanVersion>;
   reviewBatch?: string[];
   observations?: { at: number; total: number }[];
+  folderCount?: { at: number; total: number };
   receipts?: Record<string, { conversationId: string; approval: Approved; example?: StoredPlanExample; learningSettled?: true }>;
   /** Finished Plans and standing-rule results, oldest first. Entries are only appended. */
   done?: DoneEntry[];
@@ -194,6 +197,8 @@ export function absorbTopic(ownerSession: Session, owner: Conversation, sourceSe
       evidence: mergeOriginals(prior?.evidence, local.evidence), ...(prior?.corrected && { corrected: true }),
     };
   }
+  if (source.completedWork)
+    owner.completedWork = [...new Set([...(owner.completedWork ?? []), ...source.completedWork])];
   owner.evidence = mergeOriginals(owner.evidence, source.evidence);
   owner.originalsRead = mergeOriginals(owner.originalsRead, source.originalsRead);
   const conflict = owner.ownerPlan && source.ownerPlan &&
@@ -324,29 +329,44 @@ function laneFor(item: Conversation): Row['lane'] {
   return 'preparing';
 }
 
-export function pipelineSummary(session: Session) {
+export function pipelineSummary(session: Session, checkingRules = false) {
   const counts: z.output<typeof laneCounts> = { up_next: 0, preparing: 0, now: 0, applying: 0 };
+  const reviewCounts = { ...counts, screening: 0, attention: 0, later: 0 };
   const counted = new Set<string>();
-  const count = (lane: keyof typeof counts, ids: string[]) => {
-    for (const id of ids) {
+  const stageEmails = { ...reviewCounts };
+  const byStage = new Map<keyof typeof reviewCounts, Set<string>>();
+  // Count work independently of unique email. Two independent Plans can share one email.
+  for (const item of session.conversations) {
+    if (!outstanding(item)) continue;
+    const lane = laneFor(item);
+    const stage = item.later ? 'later' : !lane ? null :
+      item.attention || item.status === 'blocked' || item.status === 'needs_you' ? 'attention' :
+      item.status === 'screening' ? 'screening' : lane;
+    if (!stage) continue;
+    reviewCounts[stage]++;
+    // The meter assigns each email once. Each stage reports its own distinct
+    // coverage, even when another Plan also needs that email.
+    const covered = byStage.get(stage) ?? new Set<string>();
+    byStage.set(stage, covered);
+    for (const member of membersOf(item)) for (const id of member.emailIds) {
+      covered.add(id);
       if (counted.has(id)) continue;
       counted.add(id);
-      counts[lane]++;
+      counts[stage] = (counts[stage] ?? 0) + 1;
     }
-  };
-  const visible = session.conversations.filter(item => !item.coveredBy);
-  for (const item of visible) {
-    const lane = laneFor(item);
-    if (lane) count(lane, coverageOf(item).flatMap(member => member.emailIds));
   }
-  for (const item of visible.filter(row => row.later))
-    for (const id of coverageOf(item).flatMap(member => member.emailIds)) counted.add(id);
+  for (const [stage, emails] of byStage) stageEmails[stage] = emails.size;
+  const discovery = session.discovery.loadingError ? 'retrying' as const :
+    session.discovery.total === null ? 'loading' as const : 'verified' as const;
+  const activity: NonNullable<View['session']>['activity'] = [];
+  if (checkingRules) activity.push('rules');
+  if (discovery === 'loading') activity.push('discovering');
+  for (const stage of ['screening', 'preparing', 'applying'] as const)
+    if (reviewCounts[stage]) activity.push(stage);
+  const folderCount = session.folderCount ?? session.observations?.at(-1) ?? null;
   return { id: session.id, mailbox: session.mailbox, folder: session.folder, enabled: true as const,
-    counts, total: counted.size, discovery: discoveryStatus(session) };
+    counts, total: counted.size, folderCount, discovery, activity, reviewCounts, stageEmails };
 }
-
-const discoveryStatus = (session: Session) => session.discovery.loadingError ? 'retrying' as const :
-  session.discovery.total !== null || session.nextDiscoveryAt ? 'verified' as const : 'loading' as const;
 
 export function decisionDeck(store: { read(): DeckState; save(state: DeckState, topicsOnly?: true): void }, ports: DeckPorts,
   options: { discoveryInterval?: number;
@@ -563,6 +583,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     return { revision: lesson?.revision ?? item.revision! };
   }
 
+  const summary = (session: Session) => pipelineSummary(session, Boolean(ports.cleanup && rules?.sessionId !== session.id));
+
   function view(): View {
     const { revision, session } = read();
     if (!session) return { revision, session: null };
@@ -578,12 +600,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       return [{ ...owner, topicId: target.topicId, folder: peer.folder, title: target.claim?.title ?? target.subject }];
     });
     const reviewable = visible.filter(item => !item.result?.automatic);
-    const activity: NonNullable<View['session']>['activity'] = [];
-    if (ports.cleanup && rules?.sessionId !== session.id) activity.push('rules');
-    if (session.discovery.total === null) activity.push('discovering');
-    if (session.conversations.some(item => item.status === 'screening')) activity.push('screening');
-    if (visible.some(item => item.status === 'preparing')) activity.push('preparing');
-    if (session.conversations.some(item => item.status === 'applying' && !item.attention)) activity.push('applying');
+    const { counts: emailCounts, activity, reviewCounts, stageEmails, folderCount, discovery } = summary(session);
     const current = currentOf(session);
     const conversations: Row[] = visible.map(item => {
       const { lane, recheckKey, attention } = flag(item);
@@ -617,7 +634,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       const heading = item.claim && withHeading(item.claim).heading;
       return {
         conversationId: item.conversationId, subject: item.subject, status: lane === 'applying' && !attention ? 'applying' : item.status,
-        emailCount: emailCount(item), ...(item.related?.length ? { covered: coverageOf(item) } : {}),
+        emailCount: emailCount(item), ...(item.related?.length || item.providerConversationId ? { covered: coverageOf(item) } : {}),
         lane, ...(item.completedWork && { completedWork: item.completedWork }),
         ...(previous && item.status === 'ready' && { previousApproval: { steps: previous.approval.steps, covered: previous.approval.covered } }),
         ...(item.planId && { planId: item.planId }),
@@ -677,7 +694,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const cleanupRows = (rows: CleanupResult[]) => rows.map(({ resultArchived: _archived, doneId: _done, ...row }) => row);
     return { revision, session: {
       id: session.id, mailbox: session.mailbox, folder: session.folder,
-      emailCounts: pipelineSummary(session).counts,
+      emailCounts, reviewCounts, stageEmails, folderCount,
       ...(session.parentThreadId ? { parentThreadId: session.parentThreadId } : {}),
       learningAvailable: Boolean(ports.learningScope?.(session.id, session.parentThreadId)),
       current: current ?? null,
@@ -701,7 +718,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         automatic: session.conversations.filter(item => item.result?.automatic).length,
         moved: reviewable.filter(item => item.status === 'moved').length, complete: total !== null,
       },
-      discovery: discoveryStatus(session),
+      discovery,
       activity, cleanup: { ...session.cleanup, archives: cleanupRows(session.cleanup.archives),
         ...(session.cleanup.trashes ? { trashes: cleanupRows(session.cleanup.trashes) } : {}) },
       conversations,
@@ -749,7 +766,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   function newSession(next: Next): Session {
     searches.clear();
     return { version: deckVersion, id: randomUUID(), mailbox: next.mailbox, folder: next.folder, projectId: next.projectId, inbox: next.inbox,
-      conversations: [], topics: { topics: [], memberships: {}, related: [] },
+      conversations: [], archiveReviews: [], topics: { topics: [], memberships: {}, related: [] },
       discovery: { before: new Date().toISOString(), total: null, slots: [] },
       cleanup: { archived: 0, archives: [], ambiguous: 0, blocked: 0, uncertain: 0 } };
   }
@@ -913,6 +930,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       observeChecklist(sessionId, current, observed);
       throw new DeckError('The plan is unavailable. Check Checklist in BB and look again.');
     }
+    if (observed.todos.some(todo => current.completedWork?.includes(todo.content)))
+      throw new DeckError('Leave completed work out of the revised Plan.');
     const archiveIds = planClaims(checkedSession).archiveScope(current);
     if (archive !== Boolean(archiveIds.length) || proposalFingerprint(checkedSession, current, observed.todos, archiveIds) !== input.fingerprint) {
       if (!item.ownerPlan) observeChecklist(sessionId, current, observed);
@@ -1759,13 +1778,15 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         throw new DeckError('Inbox Zero is updating this conversation. Try again once it finishes.');
       if (item.status === 'applying' && item.threadId && !idle(await ports.state(item.threadId)))
         throw new DeckError('The email’s BB conversation is still active or waiting for a response.');
-      edit(sessionId, conversationId, current => {
+      edit(sessionId, conversationId, (current, board) => {
         if (markDoneKey(current) !== resultKey) throw new DeckError('This result changed. Read the Mailbox again.');
+        const stopped = current.result?.archiveState === 'not_run';
         current.status = 'done';
         current.markDoneReceipt = resultKey;
         delete current.attention;
         current.result = { ...(current.result ?? { sentence: 'Handled manually.', archiveState: 'not_run' }),
           status: 'done', markedDoneAt: Date.now() };
+        if (stopped) (board.archiveReviews ??= []).push(...archiveReviews(board, current));
       });
     }
     return { view: view(), outcome: 'done' as const };
@@ -2140,10 +2161,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
           if (skim && inFolder && item?.emailIds.at(-1) === emailId) item.skim = skim;
         }
         if (rows.length === next.total) {
+          if (current.archiveReviews?.length)
+            returnRemainingMail(current, rows, options.accountPeers?.(current) ?? []);
           current.discovery.total = current.discovery.slots.length;
           delete current.discovery.inventory;
           current.nextDiscoveryAt = Date.now() + (options.discoveryInterval ?? 60_000);
           const at = Date.parse(discovery.before);
+          // The trend is sampled. Always expose the last complete provider inventory.
+          current.folderCount = { at, total: next.total };
           const observations = current.observations ??= [];
           if (!observations.length || at - observations.at(-1)!.at >= 60_000)
             current.observations = [...observations.slice(-2879), { at, total: next.total }];
@@ -2458,7 +2483,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         } };
       });
       const prompt = preparePrompt(session.mailbox.accountId, session.folder, item.conversationId,
-        assigned.covered, { discovery: assigned.discovery, ...(request ? { recheckKey: request.key } : {}), ...(item.newMail ? { newMail: true, ownerReply: item.newMail.ownerReply } : {}) });
+        assigned.covered, { discovery: assigned.discovery, ...(item.completedWork && { followUp: true }), ...(request ? { recheckKey: request.key } : {}), ...(item.newMail ? { newMail: true, ownerReply: item.newMail.ownerReply } : {}) });
       if (existing) {
         stage = 'thread_send';
         await ports.send(existing, prompt);
@@ -2595,7 +2620,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         }
         live.refresh = { ...request, status: 'sent', preparation: context, emailIds };
         return preparePrompt(session.mailbox.accountId, session.folder, item.conversationId,
-          coverageOf({ ...live, ...context, emailIds }), { refreshId: request.id });
+          coverageOf({ ...live, ...context, emailIds }), { refreshId: request.id,
+            ...(live.completedWork && { followUp: true, discovery: { completedWork: live.completedWork } }) });
       });
       if (prompt) await ports.send(threadId, prompt);
     } catch (error) {
@@ -3202,7 +3228,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       ports.diagnose('done_upgrade', 'recorded');
     }
   }
-  return { view, threadReview, syncChecklist, start, email, open, approve, revise, changeLesson, resolveEdits, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone,
+  return { view, summary, threadReview, syncChecklist, start, email, open, approve, revise, changeLesson, resolveEdits, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone,
     done: doneList, reopen: reopenDone,
     reviewNext, later, resume, associations, associationOptions, changeAssociation, correctTopics, recheckAssociation, topicContext, matchCandidates, reconcileArchive,
     ready, waitForOwner, owns, wake, searchMail, selectGroup, regroupReview, reviewOriginal,

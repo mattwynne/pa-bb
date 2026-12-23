@@ -6,6 +6,40 @@ import { historyMigration, reviewHistory } from '../review-history.ts';
 import { deckRpc } from '../deck-contract.ts';
 import { date, harness, rows, scope, supplier } from './folder-fixture.mjs';
 
+test('only complete inventories update the folder reading, even between trend samples', async t => {
+  const h = harness(undefined, { inventoryRows: rows.slice(0, 26) });
+  t.after(() => h.deck.dispose());
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const page = h.ports.page;
+  let fail = true;
+  h.ports.page = (...args) => {
+    if (fail && args[2]) throw new Error('Synthetic failure');
+    return page(...args);
+  };
+  assert.equal((await h.deck.start(scope)).session.folderCount, null);
+  await h.until(() => h.view().discovery === 'retrying');
+  assert.equal(h.view().folderCount, null);
+  fail = false;
+  t.mock.timers.tick(3100);
+  await h.until(() => h.view().discovery === 'verified');
+  assert.deepEqual(h.view().folderCount, { at: start, total: 26 });
+  const saved = h.store.read();
+  saved.session.nextDiscoveryAt = 1;
+  h.store.save(saved);
+  fail = true;
+  await h.until(() => h.view().discovery === 'retrying');
+  assert.deepEqual(h.view().folderCount, { at: start, total: 26 });
+  h.inFolder.clear();
+  h.controls.queryChange = true;
+  fail = false;
+  t.mock.timers.tick(3100);
+  await h.until(() => h.view().discovery === 'verified');
+  assert.deepEqual(h.view().folderCount, { at: start + 3100, total: 0 });
+  assert.deepEqual(h.view().observations, [{ at: start, total: 26 }]);
+  assert.deepEqual(h.writes, []);
+});
+
 test('oldest-first discovery accounts for every starting conversation and later arrivals', async t => {
   const h = harness(undefined, { plain: true });
   t.after(() => h.deck.dispose());

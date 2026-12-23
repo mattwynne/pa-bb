@@ -6,7 +6,7 @@ import type { deckRpc, DoneEntry } from './deck-contract.ts';
 import { DoneView } from './done-view.tsx';
 import { planPreview, PlanSteps, RowMetadata, subjectOf,
   type Row } from './review-card.tsx';
-import { MailboxList, stages } from './mailbox-list.tsx';
+import { MailboxList, ReviewStatus } from './mailbox-list.tsx';
 import { ThreadReviewRow, ReviewBanner } from './thread-review.tsx';
 import { associationStatus, MailboxTrend, TopicContext, TopicEmails } from './topic-view.tsx';
 import { HistoryPanel } from './history-panel.tsx';
@@ -21,7 +21,7 @@ import './deck.css';
 type State = z.output<typeof deckRpc.deckRead.output>;
 type Session = NonNullable<State['session']>;
 type Catalog = z.output<typeof deckRpc.deckFolders.output>;
-type Tab = typeof stages[number][0];
+type Tab = NonNullable<Row['lane']>;
 type BoardView = 'topics' | 'activity' | 'done';
 const boardViews = [['topics', 'Topics'], ['activity', 'Activity'], ['done', 'Done']] as const;
 type Mailboxes = z.output<typeof deckRpc.deckMailboxes.output>;
@@ -350,10 +350,10 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
   }
 
   const progress = session?.reviewProgress;
-  const progressText = progress && <p className="topic-progress" role="status">
-    <span>{progress.completed ?? progress.approved} of {progress.total} {progress.total === 1 ? 'Plan' : 'Plans'} completed</span>
+  const progressText = progress && progress.total > 0 && <p className="topic-progress" role="status">
+    <span>Review batch · {progress.approved} of {progress.total} approved</span>
     <span className="topic-ticks" aria-hidden="true">{Array.from({ length: Math.min(14, progress.total) }, (_, index) =>
-      <i key={index} data-approved={index < Math.floor((progress.completed ?? progress.approved) * Math.min(progress.total, 14) / progress.total)} />)}</span>
+      <i key={index} data-approved={index < Math.floor(progress.approved * Math.min(progress.total, 14) / progress.total)} />)}</span>
     {progress.newReady > 0 && <small>{progress.newReady} new {progress.newReady === 1 ? 'Plan' : 'Plans'} ready</small>}
   </p>;
   const readyRows = session?.conversations.filter(row => row.lane === 'now' && !row.later && !row.attention) ?? [];
@@ -410,9 +410,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           </button>)}
         </div>
       </header>}
-      {!visibleReview && <MailboxTrend observations={session.observations} open={() => navigate.toPluginPanel('history')} />}
-      {session.discovery === 'retrying' && <Alert variant="destructive" role="status">Could not check for email. Inbox Zero is retrying.</Alert>}
-      {session.discovery === 'loading' && <p className="deck-muted" role="status">Checking for email…</p>}
+      {!visibleReview && <MailboxTrend session={session} open={() => navigate.toPluginPanel('history')} />}
       {!visibleReview && session.cleanup.issue && <p className="deck-muted">{session.cleanup.issue}</p>}
       {!visibleReview && <div ref={board} className="topic-board" role="region" aria-label="Mailbox" tabIndex={0}>
           <div className="topic-bar topic-board-header">
@@ -427,7 +425,10 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
               }, 'Could not open the next Plan. Try again.')}>{progress?.approved ? 'Continue reviewing' : 'Review next'}</Button>}
             </div>
           </div>
-          {boardView !== 'done' && progressText}
+          {boardView === 'topics' && <ReviewStatus status={session} />}
+          {boardView !== 'topics' && session.discovery === 'retrying' &&
+            <Alert variant="destructive" role="status">Folder check failed. Retrying…</Alert>}
+          {boardView !== 'done' && (readyRows.length > 0 || session.reviewCounts.applying > 0) && progressText}
           {boardView === 'topics' && Boolean(session.topicLinks?.length) && <ul className="deck-results">
             {session.topicLinks!.map(link => <li key={link.sessionId + '/' + link.conversationId}>
               <UrlLink href={'/plugins/inbox-zero/inbox-zero/' + link.sessionId + '/' + link.conversationId}>{link.title}</UrlLink>
@@ -436,13 +437,6 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           </ul>}
           {boardView === 'done' && <DoneView sessionId={session.id} doneCount={session.doneCount} busy={request || readError}
             reopen={reopenDone} />}
-          {boardView === 'topics' && !readyRows.length && <div>{!laterRows.length && <h3>No Plans ready</h3>}
-            {session.activity.some(stage => stage === 'preparing' || stage === 'screening' || stage === 'discovering') &&
-              <p className="deck-muted" role="status">Inbox Zero is checking email and preparing Plans.</p>}
-            {session.emailCounts && session.emailCounts.up_next > 0 && <p className="deck-muted">
-              {session.emailCounts.up_next} queued {session.emailCounts.up_next === 1 ? 'email' : 'emails'}
-            </p>}
-          </div>}
           {boardView === 'topics' && laterRows.length > 0 && <details className="topic-later" open={!readyRows.length}>
             <summary>{readyRows.length ? 'Later · ' + laterRows.length : laterRows.length + ' left for later'}</summary>
             <ul className="deck-results">{laterRows.map(row => <li key={row.conversationId}>
@@ -454,7 +448,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           </details>}
         {boardView !== 'done' && (activity ? ([
           ['attention', 'Needs you'], ['applying', 'Applying'], ['preparing', 'Preparing'], ['up_next', 'Up next'],
-        ] as const) : ([['now', readyRows.length ? 'Ready to review' : 'No Plans ready']] as const)).filter(([tab]) => (tab === 'attention' ? session.attentionCount :
+        ] as const) : ([['now', 'Ready to review']] as const)).filter(([tab]) => (tab === 'attention' ? session.attentionCount :
           session.conversations.some(row => row.lane === tab && !row.attention && !row.later)))
           .map(([tab, label]) => <section key={tab} className="deck-lane" data-stage={tab} aria-labelledby={'deck-lane-' + tab}>
           <h3 id={'deck-lane-' + tab}><span className="deck-stage-dot" data-stage={tab} />{label}

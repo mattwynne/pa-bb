@@ -85,11 +85,21 @@ const result = z.object({
   markedDoneAt: z.number().int().positive().optional(),
 });
 export const lanes = ['up_next', 'preparing', 'now', 'applying'] as const;
-export const laneCounts = z.object(Object.fromEntries(lanes.map(lane => [lane, z.number().int().nonnegative()])) as
-  Record<typeof lanes[number], z.ZodNumber>);
+const count = z.number().int().nonnegative();
+const reviewCounts = z.object({
+  up_next: count, screening: count, preparing: count, now: count, applying: count, attention: count, later: count,
+});
+export const laneCounts = reviewCounts.partial({ screening: true, attention: true, later: true });
+const folderCount = z.object({ at: z.number(), total: count });
+const mailboxStatus = {
+  folderCount: folderCount.nullable(),
+  discovery: z.enum(['loading', 'retrying', 'verified']),
+  activity: z.array(z.enum(['rules', 'discovering', 'screening', 'preparing', 'applying'])),
+  reviewCounts, stageEmails: reviewCounts,
+};
 const pipeline = z.object({
   id, mailbox, folder: z.string(), enabled: z.boolean(), counts: laneCounts, total: z.number().int().nonnegative(),
-  discovery: z.enum(['loading', 'retrying', 'verified']),
+  ...mailboxStatus,
 });
 export const mailboxList = z.object({ selected: id.nullable(), mailboxes: z.array(pipeline) });
 export const mailboxSelection = z.strictObject({ sessionId: id });
@@ -184,14 +194,13 @@ const view = z.object({
     current: mailId.nullable(),
     topicCatalog: z.array(topic).optional(),
     topicLinks: z.array(z.object({ sessionId: id, conversationId: mailId, topicId: id.optional(), folder: z.string(), title: z.string() })).optional(),
-    observations: z.array(z.object({ at: z.number(), total: z.number() })).optional(),
+    observations: z.array(folderCount).optional(),
     reviewProgress: z.object({ total: z.number(), approved: z.number(), completed: z.number().optional(), newReady: z.number() }).optional(),
     recentOutcomes: z.array(z.object({ id, planId: mailId, title: z.string(), outcome: z.string(), preference: lessonText.optional() })).optional(),
     attentionCount: z.number().int().nonnegative(),
     counts: z.object({ total: z.number().int().nonnegative(), finished: z.number().int().nonnegative(),
       automatic: z.number().int().nonnegative(), moved: z.number().int().nonnegative(), complete: z.boolean() }),
-    discovery: z.enum(['loading', 'retrying', 'verified']),
-    activity: z.array(z.enum(['rules', 'discovering', 'screening', 'preparing', 'applying'])),
+    ...mailboxStatus,
     doneCount: z.number().int().nonnegative(),
     cleanup: z.object({ archives: z.array(automaticResult), trashes: z.array(automaticResult).optional(),
       archived: z.number().int().nonnegative(),

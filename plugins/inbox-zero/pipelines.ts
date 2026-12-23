@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { z } from 'zod';
 import { DeckChanged, DeckError, absorbTopic, decisionDeck, coverageOf, outstanding, ownsTopic, pipelineSummary, type DeckPorts, type DeckState } from './deck.ts';
+import { archiveReviews } from './archive-review.ts';
 import type { mailbox } from './deck-contract.ts';
 import { triageTransaction } from './triage-decisions.ts';
 
@@ -102,9 +103,18 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
     };
     const peers = all.all().map(fromRow).filter(state => state.session?.mailbox.accountId === after.mailbox.accountId &&
       state.session?.id !== after.id);
+    // A Plan can own mail in another monitored folder. Queue the check
+    // there in the transaction that records the manual finish.
+    const finished = after.conversations.filter(row => row.result?.markedDoneAt && row.related?.some(member => member.mailboxId) &&
+      before?.conversations.some(old => old.conversationId === row.conversationId &&
+        old.result?.archiveState === 'not_run' && !old.result.markedDoneAt));
     for (const state of peers) {
-      const peer = state.session;
-      if (!peer || peer.id === after.id || peer.mailbox.accountId !== after.mailbox.accountId) continue;
+      const peer = state.session!;
+      const checks = finished.flatMap(row => archiveReviews(peer, row, after));
+      if (checks.length) {
+        changed.set(state, structuredClone(peer));
+        (peer.archiveReviews ??= []).push(...checks);
+      }
       for (const row of peer.conversations.filter(ownsTopic)) remember(peer, row, state);
     }
     // A correction into an existing Topic keeps the incumbent regardless of queue order.
@@ -230,7 +240,10 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
   for (const { id } of all.all() as { id: string }[]) decks.set(id, make(id));
 
   function list() {
-    return { selected: selected(), mailboxes: all.all().map(row => pipelineSummary(fromRow(row).session!)) };
+    return { selected: selected(), mailboxes: all.all().map(row => {
+      const session = fromRow(row).session!;
+      return (decks.get(session.id)?.summary ?? pipelineSummary)(session);
+    }) };
   }
   function view(id = selected()) {
     return id ? get(id).view() : { revision: 0, session: null };

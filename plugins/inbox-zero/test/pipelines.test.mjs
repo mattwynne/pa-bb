@@ -9,9 +9,15 @@ import { resolve } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { archiveReviews, returnRemainingMail } from '../archive-review.ts';
+import { pipelineSummary } from '../deck.ts';
 import { deckRpc, groupSelection } from '../deck-contract.ts';
 import { mailboxPipelines, pipelineMigration } from '../pipelines.ts';
 import { harness, scope, inbox, date } from './folder-fixture.mjs';
+
+const oldPlugin = process.env.BB_REVIEW_OLD_INBOX_ZERO;
+const oldRpc = oldPlugin && (await import(pathToFileURL(resolve(oldPlugin, 'deck-contract.ts')).href)).deckRpc;
+const initialPipelines = oldPlugin ? (await import(pathToFileURL(resolve(oldPlugin, 'pipelines.ts')).href)).mailboxPipelines : mailboxPipelines;
 
 const emails = [
   { emailId: 'Mlead', conversationId: 'Tlead', subject: 'Shared project' },
@@ -58,7 +64,8 @@ function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInter
     }
     assert.fail('Pipelines did not reach the expected state');
   }
-  const board = id => deckRpc.deckRead.output.parse(manager.view(id)).session;
+  const oldManager = initialPipelines !== mailboxPipelines ? manager : undefined;
+  const board = id => (manager === oldManager ? oldRpc : deckRpc).deckRead.output.parse(manager.view(id)).session;
   async function prepare(id, subject, group = [], recheckKey) {
     const deck = manager.get(id);
     const row = board(id).conversations.find(row => row.conversationId === subject);
@@ -172,6 +179,21 @@ test('a saved overfull mailbox keeps its ready cards even when a queued row come
   assert.equal(f.board(id).emailCounts.now, 5);
 });
 
+test('Applying counts each shared email once even across stages', () => {
+  const summary = pipelineSummary({ discovery: { total: 4 }, folderCount: { at: 123, total: 4 }, conversations: [
+    { status: 'ready', later: true, emailIds: ['M1'] },
+    { status: 'applying', emailIds: ['M1', 'M2'], related: [{ emailIds: ['M2', 'M3'] }] },
+    { status: 'applying', emailIds: ['M3'] },
+    { status: 'applying', emailIds: ['M4'], attention: { reason: 'Check it.' } },
+  ] });
+  assert.equal(summary.total, 4);
+  assert.equal(summary.reviewCounts.applying, 2);
+  assert.equal(summary.stageEmails.applying, 3);
+  assert.equal(summary.stageEmails.later, 1);
+  assert.equal(summary.stageEmails.attention, 1);
+  assert.deepEqual(summary.activity, ['applying']);
+});
+
 test('exact mailbox keys, durable selection, background discovery and grouped unique counts', async t => {
   const f = fixture(t);
   const [a, duplicate] = await Promise.all([f.manager.add(scope), f.manager.add(scope)]);
@@ -196,6 +218,13 @@ test('exact mailbox keys, durable selection, background discovery and grouped un
   const approval = await f.manager.get(first).approve(input, row.threadId);
   assert.equal(approval.inThread, true);
   assert.deepEqual(approval.approved.covered.map(row => row.emailIds), [['Mlead', 'Mlead2'], ['Mextra']]);
+  for (const status of [approval.view.session, f.manager.list().mailboxes.find(row => row.id === first)]) {
+    assert.equal(status.folderCount.total, 3);
+    assert.equal(status.reviewCounts.applying, 1);
+    assert.equal(status.stageEmails.applying, 3);
+    assert.equal(status.reviewCounts.now, 0);
+    assert.ok(status.activity.includes('applying'));
+  }
   await f.restart();
   assert.equal(f.manager.list().selected, second);
   assert.equal((await f.manager.get(first).approve(input, row.threadId)).inThread, false);
@@ -251,6 +280,7 @@ function alignedVenue(t, options = {}) {
         }),
         reconcileArchive: async ({ emailId }) => h.inFolder.has(emailId) ? 'uncertain' : 'confirmed',
         archive: async (source, mailbox, signal) => {
+          if (h.controls.verificationFailed) return 'changed';
           const result = await review.archive(source, mailbox, signal);
           return h.controls.lost === source.emailId ? 'uncertain' : result;
         },
@@ -310,9 +340,6 @@ function alignedVenue(t, options = {}) {
 }
 
 test('Screener refresh after restart uses the current prompt and preserves both Plans and the owner edit', async t => {
-  const oldSource = process.env.BB_REVIEW_OLD_INBOX_ZERO;
-  const previous = oldSource && (await import(pathToFileURL(resolve(oldSource, 'pipelines.ts')).href)).mailboxPipelines;
-  const initialPipelines = previous ?? mailboxPipelines;
   const f = alignedVenue(t, { initialPipelines, inboxRows: [] });
   f.h.controls.readChecklist = () => [{ content: 'Save the venue layout.', status: 'pending' }];
   const sessionId = (await f.manager.add(scope)).session.id;
@@ -320,7 +347,7 @@ test('Screener refresh after restart uses the current prompt and preserves both 
   const original = f.row(sessionId, layout);
   const originalPrompt = f.h.threads.get(original.threadId).prompt;
   const guidance = /For each Screener Topic you prepare or refresh/;
-  if (oldSource) assert.doesNotMatch(originalPrompt, /correspondenceReview/);
+  if (oldPlugin) assert.equal(f.board(sessionId).stageEmails, undefined);
   const key = { sessionId, conversationId: original.conversationId };
   const deck = f.manager.get(sessionId);
   const { id: topicId, revision: topicRevision } = original.topics[0];
@@ -334,6 +361,8 @@ test('Screener refresh after restart uses the current prompt and preserves both 
 
   await f.restart();
   assert.deepEqual(f.row(sessionId, layout), before);
+  assert.equal(f.board(sessionId).stageEmails.now, 2);
+  assert.equal(f.board(sessionId).reviewCounts.now, 2);
   const current = f.manager.get(sessionId);
   assert.equal((await current.open(key)).outcome, 'current');
   current.refresh({ ...key, revision: before.revision });
@@ -361,7 +390,7 @@ test('Screener refresh after restart uses the current prompt and preserves both 
   assert.equal(after.card.brief, brief);
   assert.equal(after.card.archive, before.card.archive);
   assert.deepEqual(after.card.plan.todos, before.card.plan.todos);
-  assert.deepEqual(f.row(sessionId, renewal), sibling);
+  assert.deepEqual(f.row(sessionId, renewal), { ...sibling, covered: [{ conversationId: venueId, emailIds: [sharedId] }] });
   assert.deepEqual(f.h.writes, []);
 });
 
@@ -1219,15 +1248,13 @@ for (const atReady of [false, true]) test('loan terms resolve competing filings 
 });
 
 test('old ambiguous loan Topic offers verified alternatives on opening, without preparing it again', async t => {
-  const oldSource = process.env.BB_REVIEW_OLD_INBOX_ZERO;
-  const initialPipelines = oldSource ? (await import(pathToFileURL(resolve(oldSource, 'pipelines.ts')).href)).mailboxPipelines : mailboxPipelines;
   const f = alignedVenue(t, { screenerRows: [loan], initialPipelines });
   f.changeInventory(loanInventory);
   const sessionId = (await f.manager.add(scope)).session.id;
   await f.ready(sessionId, loan.conversationId, idea(loan.subject, [loan.emailId]), { finding: { ...loanFinding, reason: undefined } });
   const before = f.board(sessionId).conversations[0];
   assert.equal(before.topics[0].associationState, 'ambiguous');
-  if (oldSource) assert.equal(before.topics[0].shortlist, undefined);
+  if (oldPlugin && !oldRpc.deckAssociationOptions) assert.equal(before.topics[0].shortlist, undefined);
   await f.restart();
   const deck = f.manager.get(sessionId);
   const topic = () => f.board(sessionId).conversations[0].topics[0];
@@ -1249,4 +1276,184 @@ test('old ambiguous loan Topic offers verified alternatives on opening, without 
   assert.equal(topic().associationState, 'removed');
   assert.deepEqual(f.board(sessionId).conversations[0].card, before.card);
   assert.deepEqual(f.h.writes, []);
+});
+
+for (const priorCutover of [true, false]) test(`a verified leftover from ${priorCutover ? 'an earlier' : 'a new'} cutover gets one fresh review`, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const rows = queueRows(9);
+  const screened = [];
+  const f = fixture(t, { screenerRows: rows, discoveryInterval: 60_000, cleanup: {
+    load: async () => ({ rules: [{ action: 'archive' }] }),
+    async screen(target) { screened.push(...target.rows); },
+  } });
+  const { db } = f;
+  const { migrate, history } = setupCutover(db);
+  const id = randomUUID();
+  const old = rows.map(({ emailId, conversationId, subject }, index) => {
+    const emailIds = [emailId];
+    const approved = { requestId: randomUUID(), archive: index !== 1, dispatch: index === 2 ? 'uncertain' : 'sent',
+      covered: [{ conversationId, emailIds }], steps: ['Save the workshop booking.'],
+      ...(index === 3 && { archiveIds: [] }) };
+    return { conversationId, subject, emailIds, status: 'done', threadId: 'old-' + conversationId,
+      startingIds: emailIds, approved, result: { status: 'done', markedDoneAt: 10,
+        archiveState: ({ 4: 'unconfirmed', 5: 'confirmed', 6: 'partial', 7: 'already_moved' })[index] ?? 'not_run',
+        sentence: 'Earlier result.' } };
+  });
+  if (priorCutover) {
+    migrate();
+    for (const evidence of old) history.preserve(id, { evidence, conversationId: evidence.conversationId });
+  }
+  const session = { version: priorCutover ? 9 : 7, id, mailbox: scope, folder: 'Screener', projectId: 'personal',
+    inbox: false, topics: { topics: [], memberships: {}, related: [] },
+    discovery: { before: date, total: 9, slots: rows.map(row => row.emailId) },
+    cleanup: { archived: 0, archives: [], ambiguous: 0, blocked: 0, uncertain: 0 },
+    ...(priorCutover ? { retired: rows.map(row => row.emailId), conversations: [] }
+      : { permanent: true, conversations: old }) };
+  db.prepare('INSERT INTO iz_pipelines VALUES (?, ?, ?, ?)').run(id, scope.accountId, scope.mailboxId,
+    JSON.stringify({ revision: 6, session }));
+  const absent = rows.pop();
+  f.h.inFolder.delete(absent.emailId);
+  migrate();
+  const events = () => history.read({ sessionId: id, limit: 100 }).events;
+  assert.deepEqual(events().filter(event => event.evidence).map(event => event.evidence), old);
+  await f.restart();
+  const live = () => f.board(id).conversations;
+  await f.until(() => live()[0]?.threadId);
+  const [row] = live();
+  assert.notEqual(row.conversationId, rows[0].conversationId);
+  assert.notEqual(row.threadId, old[0].threadId);
+  assert.deepEqual(row.completedWork, old[0].approved.steps);
+  assert.deepEqual(row.covered, old[0].approved.covered);
+  assert.match(f.h.threads.get(row.threadId).prompt, /Never repeat completedWork/);
+  const deck = f.manager.get(id);
+  const args = [row.threadId, id, row.conversationId];
+  await deck.searchMail(...args, { filter: { text: 'fixture' } });
+  await deck.reviewOriginal(...args, rows[0].emailId);
+  await deck.selectGroup(...args, { conversationIds: [], topic: syntheticTopic(row.subject, [rows[0].emailId]) });
+  f.h.controls.readChecklist = () => [{ content: row.completedWork[0], status: 'pending' }];
+  await assert.rejects(deck.ready(...args, { brief: 'Old work.' }), /completed work/);
+  f.h.controls.readChecklist = () => [];
+  const result = await deck.ready(...args, { brief: 'Only the archive remains.' });
+  assert.deepEqual(result.checklist.map(todo => todo.content), ['Archive the reviewed email']);
+  const [ready] = live();
+  deck.later({ sessionId: id, conversationId: row.conversationId, revision: ready.revision });
+  rows.push(absent);
+  f.h.inFolder.add(absent.emailId);
+  migrate();
+  await f.restart();
+  for (let i = 0; i < 6; i++) { t.mock.timers.tick(61_000); await f.tick(); }
+  assert.equal(live().length, 1);
+  assert.equal(live()[0].later, true);
+  assert.equal(live()[0].planId, ready.planId);
+  assert.deepEqual(live()[0].archiveScope.map(mail => mail.id), [rows[0].emailId]);
+  assert.equal(f.h.threads.size, 1);
+  assert.deepEqual(screened, []);
+  assert.deepEqual(f.h.reopened, []);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('a new manual finish after verification failed leaves Done and its receipt intact and needs fresh approval', async t => {
+  const rows = queueRows(1);
+  let fail = true;
+  const f = fixture(t, { screenerRows: rows, configureReview: h => ({ ...h.ports.review,
+    archive: async (...args) => fail ? 'changed' : h.ports.review.archive(...args),
+  }) });
+  const id = (await f.manager.add(scope)).session.id;
+  const review = mailboxReview(f, id);
+  await review.prepare(1);
+  const first = review.row(1);
+  const { approved } = await review.approve(1);
+  await f.until(() => review.row(1).markDoneKey);
+  assert.equal(review.row(1).result.archiveState, 'not_run');
+  const finish = { sessionId: id, conversationId: first.conversationId, resultKey: review.row(1).markDoneKey };
+  const deck = f.manager.get(id);
+  await deck.markDone(finish);
+  await deck.markDone(finish);
+  fail = false;
+  await f.restart();
+  const board = () => f.board(id);
+  await f.until(() => board().conversations[1]?.threadId);
+  const [saved, next] = board().conversations;
+  assert.equal(saved.status, 'done');
+  assert.equal(board().doneCount, 1);
+  const current = f.manager.get(id);
+  assert.deepEqual((await current.approve({ sessionId: id, conversationId: first.conversationId,
+    requestId: approved.requestId, archive: true, fingerprint: approved.fingerprint })).approved, approved);
+  const args = [next.threadId, id, next.conversationId];
+  await current.searchMail(...args, { filter: { text: 'fixture' } });
+  await current.reviewOriginal(...args, rows[0].emailId);
+  await current.selectGroup(...args, { conversationIds: [], topic: syntheticTopic(next.subject, [rows[0].emailId]) });
+  await current.ready(...args, { brief: 'Archive this email.' });
+  f.h.threads.get(next.threadId).busy = false;
+  const ready = board().conversations[1];
+  assert.notEqual(ready.planId, first.planId);
+  assert.notEqual(ready.card.plan.fingerprints.archive, approved.fingerprint);
+  await assert.rejects(current.approve({ sessionId: id, conversationId: next.conversationId, requestId: randomUUID(),
+    archive: true, fingerprint: approved.fingerprint }), /plan changed/);
+  for (let i = 0; i < 4; i++) await f.tick();
+  assert.equal(board().conversations.length, 2);
+  assert.deepEqual(f.h.writes, []);
+  await current.approve({ sessionId: id, conversationId: next.conversationId, requestId: randomUUID(),
+    archive: true, fingerprint: ready.card.plan.fingerprints.archive }, next.threadId);
+  await f.until(() => board().doneCount === 2);
+  for (let i = 0; i < 4; i++) await f.tick();
+  assert.equal(board().conversations.length, 2);
+  assert.deepEqual(f.h.writes, ['Mqueue1']);
+});
+
+test('a fresh review follows the exact remaining membership of a Plan across Mailboxes', async t => {
+  const primary = { emailId: 'Mbooking', conversationId: 'Tbooking', subject: 'Venue booking W7' };
+  const secondary = { emailId: 'Mlayout', conversationId: 'Tlayout', subject: 'Layout for W7' };
+  const f = alignedVenue(t, { screenerRows: [primary], inboxRows: [secondary], independentThreads: true });
+  const first = (await f.manager.add(scope)).session.id;
+  const second = (await f.manager.add(inbox)).session.id;
+  const claim = await f.ready(first, primary.conversationId, idea(layout, [primary.emailId]));
+  const topicId = claim.discovery.topics[0].id;
+  const both = { ...idea(layout, [primary.emailId, secondary.emailId]), topicId };
+  await f.ready(second, secondary.conversationId, both);
+  await f.ready(first, primary.conversationId, both);
+  f.h.controls.verificationFailed = true;
+  const { approved } = await f.approve(first, layout);
+  assert.equal(approved.removals.length, 2);
+  await f.until(() => f.row(first, layout).markDoneKey);
+  const failed = f.row(first, layout);
+  f.inventories.set(scope.mailboxId, []);
+  f.h.inFolder.delete(primary.emailId);
+  await f.manager.get(first).markDone({ sessionId: first, conversationId: failed.conversationId, resultKey: failed.markDoneKey });
+  await f.restart();
+  await f.until(() => f.board(second).conversations[0]?.threadId);
+  for (let i = 0; i < 5; i++) await f.tick();
+  const [next] = f.board(second).conversations;
+  assert.equal(f.board(first).conversations.length, 1);
+  assert.equal(f.board(first).doneCount, 1);
+  assert.equal(f.board(second).conversations.length, 1);
+  assert.deepEqual(next.covered, [{ conversationId: secondary.conversationId, emailIds: [secondary.emailId] }]);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('only the approved subset can return and peers keep their holds during repeated scans', () => {
+  const inventory = queueRows(1);
+  const { conversationId, emailId } = inventory[0];
+  const emailIds = [emailId, 'Mheld'];
+  const session = { mailbox: scope, conversations: [], topics: { memberships: {} },
+    discovery: { before: date, slots: [] } };
+  const row = { conversationId, emailIds, status: 'done', result: { markedDoneAt: 10, archiveState: 'not_run' },
+    approved: { archive: true, dispatch: 'sent', steps: [], covered: [{ conversationId, emailIds }], archiveIds: [emailId] } };
+  for (const patch of [{ archivePending: {} }, { topicDispute: true }, { ownerAction: {} },
+    { result: { archiveState: 'not_run' } }, { todos: [{ status: 'pending' }] }])
+    assert.deepEqual(archiveReviews(session, { ...row, ...patch }), []);
+  session.archiveReviews = archiveReviews(session, row);
+  assert.deepEqual(session.archiveReviews[0].emailIds, [emailId]);
+  for (const work of [{ status: 'ready', later: true }, { status: 'applying', archivePending: {} },
+    { status: 'needs_you', result: { archiveState: 'unconfirmed' } }]) {
+    const peer = { conversations: [{ conversationId, emailIds, ...work }] };
+    const before = structuredClone(peer);
+    returnRemainingMail(session, inventory, [peer]);
+    assert.deepEqual(peer, before);
+    assert.equal(session.conversations.length, 0);
+  }
+  returnRemainingMail(session, inventory, []);
+  returnRemainingMail(session, inventory, []);
+  assert.equal(session.conversations.length, 1);
+  assert.deepEqual(session.conversations[0].emailIds, [emailId]);
 });

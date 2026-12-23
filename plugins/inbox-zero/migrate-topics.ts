@@ -1,4 +1,5 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { archiveReviews } from './archive-review.ts';
 import { coverageOf, deckVersion, type DeckState } from './deck.ts';
 import { importStandingReceipts } from './standing-archive.ts';
 import { triageTransaction } from './triage-decisions.ts';
@@ -41,7 +42,7 @@ export function migrateTopics(db: Db, history: {
   preserve(sessionId: string, evidence: object): void;
 }) {
   triageTransaction(db, () => {
-    if (db.prepare('SELECT 1 FROM iz_topics_cutover WHERE id=1').get()) return;
+    if (db.prepare('SELECT 1 FROM iz_topics_cutover WHERE id=1').get()) return restoreArchiveReviews(db);
     const pipelines = db.prepare('SELECT id, body FROM iz_pipelines ORDER BY rowid').all() as { id: string; body: string }[];
     const singleton = db.prepare('SELECT body FROM decision_deck_v1 WHERE id=1').get() as { body: string } | undefined;
     const original = db.prepare('SELECT body FROM decision_review_v1 WHERE id=1').get() as { body: string } | undefined;
@@ -147,5 +148,51 @@ export function migrateTopics(db: Db, history: {
     if (!selection?.id || !active.includes(selection.id))
       db.prepare('INSERT INTO iz_pipeline_selection VALUES (1, ?) ON CONFLICT(key) DO UPDATE SET id=excluded.id').run(active[0] ?? null);
     db.exec('DROP TABLE decision_deck_v1; DROP TABLE decision_review_v1; INSERT INTO iz_topics_cutover VALUES (1);');
+    restoreArchiveReviews(db);
   });
+}
+
+// Run after either a prior or a new cutover. Only the preserved row is evidence
+// of archive intent. A retired ID, historical singleton or receipt alone isn't.
+function restoreArchiveReviews(db: Db) {
+  const missing = db.prepare(`SELECT id, body FROM iz_pipelines
+    WHERE json_type(body, '$.session.archiveReviews') IS NULL`).all() as { id: string; body: string }[];
+  const evidence = db.prepare(`SELECT json_extract(body, '$.evidence') AS row FROM iz_review_history
+    WHERE session=? AND json_extract(body, '$.event')='retired_review_evidence'
+    AND json_type(body, '$.evidence')='object' ORDER BY seq`);
+  const save = db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?');
+  const states = missing.map(({ body }) => JSON.parse(body) as DeckState);
+  for (const state of states) {
+    const session = state.session!;
+    const { id } = session;
+    const retired = new Set(session.retired);
+    const legacy = retired.size ? (evidence.all(id) as { row: string }[]).map(entry => JSON.parse(entry.row) as Row) : [];
+    // A later disposition or live claim supersedes any earlier check for the same email.
+    const seen = new Set<string>();
+    session.archiveReviews = [];
+    for (const rows of [session.conversations, legacy]) for (const row of rows.slice().reverse()) {
+      if (row.coveredBy || !row.emailIds) continue;
+      for (const review of archiveReviews(session, row)) {
+        review.emailIds = review.emailIds.filter(emailId => !seen.has(emailId) && (rows !== legacy || retired.has(emailId)));
+        if (review.emailIds.length) session.archiveReviews.push(review);
+      }
+      for (const member of coverageOf(row)) for (const emailId of member.emailIds) seen.add(emailId);
+    }
+    // Cross-Mailbox ownership arrived after legacy cutover. The owner
+    // holds the only approval for its absorbed Conversations.
+    for (const { session: peer } of states) {
+      if (!peer || peer === session || peer.mailbox.accountId !== session.mailbox.accountId) continue;
+      for (const row of peer.conversations.slice().reverse()) {
+        if (row.coveredBy || !row.related?.length) continue;
+        for (const review of archiveReviews(session, row, peer)) {
+          review.emailIds = review.emailIds.filter(emailId => !seen.has(emailId));
+          if (review.emailIds.length) session.archiveReviews.push(review);
+        }
+        for (const member of row.related) if (member.mailboxId === session.mailbox.mailboxId)
+          for (const emailId of member.emailIds) seen.add(emailId);
+      }
+    }
+    state.revision++;
+    save.run(JSON.stringify(state), id);
+  }
 }

@@ -377,19 +377,31 @@ async function renderedMailboxes({ page, base, artifacts }) {
   const rpc = '**/api/v1/plugins/inbox-zero/rpc/deckMailboxes';
   const inboxId = '12f24e01-756d-4d7c-9490-160e66f74dee';
   const receiptsId = '12f24e01-756d-4d7c-9490-160e66f74def';
-  const row = (id, folder, counts, total) => ({ id, folder, counts, total, enabled: true, discovery: 'verified',
-    mailbox: { accountId, mailboxId: folder.toLowerCase() } });
+  const at = Date.now();
+  const row = (id, folder, counts, total, folderTotal = total) => ({ id, folder, counts, total, enabled: true, discovery: 'verified',
+    activity: ['screening', 'preparing', 'applying'].filter(stage => counts[stage]),
+    stageEmails: { screening: 0, later: 0, attention: 0, ...counts },
+    reviewCounts: { screening: 0, later: 0, attention: 0, ...counts, applying: counts.applying ? 1 : 0 },
+    folderCount: { at, total: folderTotal }, mailbox: { accountId, mailboxId: folder.toLowerCase() } });
   const counts = { up_next: 0, preparing: 0, now: 1, applying: 0 };
   const receiptRow = row(receiptsId, 'Receipts', { ...counts, up_next: 1, preparing: 1, applying: 1 }, 4);
-  let inbox = row(inboxId, 'Inbox', counts, 1);
+  let inbox = row(inboxId, 'Inbox', counts, 1, 4);
   await page.route(rpc, route => route.fulfill({ json: { ok: true, result: {
     selected: inbox.id, mailboxes: [inbox, receiptRow],
   } } }));
-  const headline = page.getByRole('button', { name: /^Inbox, .* remaining\. Show all stage counts$/ });
+  const headline = page.getByRole('button', { name: /^Inbox, .* in review\. Show all stage counts$/ });
   const meter = page.getByRole('group', { name: 'Inbox stage counts' });
   const ready = meter.locator('[data-stage="now"]');
   const disclosed = page.locator('#deck-counts-' + inboxId).getByRole('listitem');
-  // Done work clears itself, so Mailboxes count only the email still in the pipeline.
+  const folder = page.locator('.deck-folder-reading').first();
+  const work = page.locator('.deck-work').first();
+  const fits = async () => assert.ok(await page.locator('.deck').evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  async function checkStatus(label, count) {
+    await work.getByText(label, { exact: true }).waitFor();
+    await folder.getByText(count, { exact: true }).waitFor();
+    await folder.getByText(/Checked .*PCT/).waitFor();
+    await fits();
+  }
   async function checkHeadline(label, readyCount, width) {
     await page.getByRole('button', { name: `Inbox, ${label}. Show all stage counts`, exact: true }).waitFor();
     assert.equal(await headline.innerText(), label);
@@ -400,7 +412,8 @@ async function renderedMailboxes({ page, base, artifacts }) {
     assert.equal(await disclosed.filter({ hasText: /^Done/ }).count(), 0);
   }
 
-  await checkHeadline('1 email remaining', 1, '25%');
+  await checkHeadline('1 email in review', 1, '25%');
+  await checkStatus('1 Plan ready to review', '4 emails in folder');
   await page.getByRole('button', { name: 'Inbox', exact: true }).focus();
   await page.keyboard.press('Tab');
   await headline.and(page.locator(':focus-visible')).waitFor();
@@ -408,14 +421,62 @@ async function renderedMailboxes({ page, base, artifacts }) {
   await disclosed.filter({ hasText: /^Ready to review/ }).getByText('1', { exact: true }).waitFor();
   await page.screenshot({ path: join(artifacts, 'mailboxes-remaining-desktop.png') });
 
-  inbox = row(inboxId, 'Inbox', { ...counts, now: 0 }, 0);
-  await checkHeadline('0 emails remaining', 0);
+  const empty = { ...counts, now: 0 };
+  const applying = row(inboxId, 'Inbox', { ...empty, applying: 3 }, 3, 4);
+  inbox = applying;
+  await checkHeadline('3 emails in review', 0);
   await page.keyboard.press('Escape');
   assert.equal(await headline.getAttribute('aria-expanded'), 'false');
+  await checkStatus('Applying 1 Plan to 3 emails', '4 emails in folder');
   await page.setViewportSize({ width: 390, height: 844 });
-  await checkHeadline('0 emails remaining', 0);
-  assert.ok(await page.locator('.deck').evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await checkStatus('Applying 1 Plan to 3 emails', '4 emails in folder');
+  await page.screenshot({ path: join(artifacts, 'mailboxes-applying-narrow.png') });
+  const idle = row(inboxId, 'Inbox', empty, 0, 1);
+  inbox = idle;
+  await checkHeadline('0 emails in review', 0);
+  await checkStatus('Idle · No Plans ready', '1 email in folder');
   await page.screenshot({ path: join(artifacts, 'mailboxes-remaining-narrow.png') });
+  inbox = { ...idle, discovery: 'retrying' };
+  await checkStatus('Folder check failed. Retrying…', '1 email in folder');
+  inbox = { ...idle, folderCount: null, discovery: 'loading', activity: ['discovering'] };
+  await work.getByText('Checking folder…').waitFor();
+  await page.getByText('Folder count unavailable').waitFor();
+
+  inbox = applying;
+  const board = route => route.fulfill({ json: { ok: true, result: { revision: 2, session: { ...inbox,
+    attentionCount: inbox.reviewCounts.attention, cleanup: {}, conversations: [], current: null, doneCount: 0,
+    observations: [{ at: at - 60_000, total: 7 }], emailCounts: inbox.counts,
+    reviewProgress: { total: 1, approved: 1, completed: 0, newReady: 0 } } } } });
+  for (const method of ['deckSelect', 'deckRead']) await page.route('**/api/v1/plugins/inbox-zero/rpc/' + method, board);
+  await page.getByRole('button', { name: 'Inbox', exact: true }).press('Enter');
+  await page.getByRole('heading', { name: 'Topics' }).waitFor();
+  await checkStatus('Applying 1 Plan to 3 emails', '4 emails in folder');
+  await page.getByText('Review batch · 1 of 1 approved').waitFor();
+  await page.screenshot({ path: join(artifacts, 'topics-applying-narrow.png') });
+  await page.locator('.topic-flow-toggle').press('Enter');
+  await page.locator('.topic-trend').getByRole('button', { name: 'Mail flow', exact: true }).waitFor();
+  await page.locator('.topic-flow-toggle').press('Enter');
+  inbox = row(inboxId, 'Inbox', { ...empty, attention: 1 }, 1);
+  await checkStatus('Needs you · 1', '1 email in folder');
+  inbox = { ...idle, discovery: 'retrying' };
+  await checkStatus('Folder check failed. Retrying…', '1 email in folder');
+  await page.screenshot({ path: join(artifacts, 'topics-retrying-narrow.png') });
+  await page.route('**/api/v1/plugins/inbox-zero/rpc/deckDone', route =>
+    route.fulfill({ json: { ok: true, result: { entries: [] } } }));
+  const tabs = page.getByRole('group', { name: 'Mailbox views' });
+  for (const name of ['Activity', 'Done', 'Topics']) {
+    await tabs.getByRole('button', { name, exact: true }).press('Enter');
+    await page.getByRole('heading', { name, exact: true }).waitFor();
+    await page.getByText('Folder check failed. Retrying…', { exact: true }).waitFor();
+    await fits();
+  }
+  inbox = idle;
+  await checkStatus('Idle · No Plans ready', '1 email in folder');
+  await page.setViewportSize({ width: 1280, height: 960 });
+  await checkStatus('Idle · No Plans ready', '1 email in folder');
+  await page.screenshot({ path: join(artifacts, 'topics-idle-desktop.png') });
+  inbox = row(inboxId, 'Inbox', empty, 0);
+  await checkStatus('Idle · No Plans ready', '0 emails in folder');
 }
 
 async function renderedReview() {
@@ -717,7 +778,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
     if (mailboxesOnly) {
       await renderedMailboxes({ page, base, artifacts });
       assert.deepEqual(errors, []);
-      console.log('Rendered Mailboxes remaining counts passed. Screenshots: ' + artifacts);
+      console.log('Rendered Mailboxes and Topics status passed. Screenshots: ' + artifacts);
       return;
     }
     if (unsubscribe) {
@@ -950,7 +1011,8 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await page.getByText('Add a Fastmail mailbox to start reviewing email.').waitFor();
       await screenshot('first-run');
       await addMailbox('screener');
-      await deck.getByRole('heading', { name: 'No Plans ready' }).waitFor();
+      if (previous) await deck.getByRole('heading', { name: 'No Plans ready' }).waitFor();
+      else await deck.locator('.deck-work').getByText(/Preparing|Screening|Checking|Queued/).first().waitFor();
       await screenshot('preparing');
       await writeFile(prepare, '');
       await waitFor(async () => {
@@ -973,7 +1035,11 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         await cli('plugin', 'build', inboxZero);
         await cli('plugin', 'reload', 'inbox-zero', '--json');
         await page.goto(reviewPage + '/' + session.id);
-        const restored = (await board()).conversations.find(item => item.threadId === row.threadId);
+        const upgraded = await board();
+        assert.equal(upgraded.folderCount.total, session.observations.at(-1).total);
+        assert.equal(upgraded.reviewCounts.now, 2);
+        assert.equal(upgraded.stageEmails.now, 2);
+        const restored = upgraded.conversations.find(item => item.threadId === row.threadId);
         assert.deepEqual(restored.held, row.held);
         assert.equal(restored.card.plan.todos[0].content, savedStep);
       }
@@ -1076,6 +1142,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await approve.press('Enter');
       assert.deepEqual((await retry).postDataJSON(), (await noReply).postDataJSON());
       await page.waitForURL(url => url.href.includes(next.threadId));
+      await header.getByRole('button', { name: 'Read email', exact: true }).waitFor();
       await banner.getByRole('button', { name: 'Later' }).press('Enter');
       await panel.waitFor();
       await waitFor(async () => (await board()).conversations.find(item => item.conversationId === row.conversationId)?.status === 'done',
