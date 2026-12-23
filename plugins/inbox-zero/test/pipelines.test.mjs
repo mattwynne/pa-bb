@@ -312,10 +312,7 @@ function alignedVenue(t, options = {}) {
 test('Screener refresh after restart uses the current prompt and preserves both Plans and the owner edit', async t => {
   const oldSource = process.env.BB_REVIEW_OLD_INBOX_ZERO;
   const previous = oldSource && (await import(pathToFileURL(resolve(oldSource, 'pipelines.ts')).href)).mailboxPipelines;
-  // Previous releases took just the steps at the Checklist boundary.
-  const initialPipelines = previous ? (db, ports, ...rest) => previous(db, {
-    ...ports, checklist: async id => (await ports.checklist(id)).todos,
-  }, ...rest) : mailboxPipelines;
+  const initialPipelines = previous ?? mailboxPipelines;
   const f = alignedVenue(t, { initialPipelines, inboxRows: [] });
   f.h.controls.readChecklist = () => [{ content: 'Save the venue layout.', status: 'pending' }];
   const sessionId = (await f.manager.add(scope)).session.id;
@@ -323,7 +320,7 @@ test('Screener refresh after restart uses the current prompt and preserves both 
   const original = f.row(sessionId, layout);
   const originalPrompt = f.h.threads.get(original.threadId).prompt;
   const guidance = /For each Screener Topic you prepare or refresh/;
-  if (oldSource) assert.doesNotMatch(originalPrompt, /pin the returned checklist/);
+  if (oldSource) assert.doesNotMatch(originalPrompt, /applicableAreaIds/);
   const key = { sessionId, conversationId: original.conversationId };
   const deck = f.manager.get(sessionId);
   const { id: topicId, revision: topicRevision } = original.topics[0];
@@ -343,6 +340,7 @@ test('Screener refresh after restart uses the current prompt and preserves both 
   const refreshedPrompt = () => f.h.threads.get(before.threadId).prompt;
   await f.until(() => refreshedPrompt() !== originalPrompt);
   assert.match(refreshedPrompt(), guidance);
+  assert.match(refreshedPrompt(), /applicableAreaIds/);
   assert.match(refreshedPrompt(), /pin the returned checklist/);
   const { refreshId, covered } = JSON.parse(refreshedPrompt().split('Review assignment (data): ')[1]);
   assert.ok(refreshId);
@@ -1154,4 +1152,23 @@ test('an in-flight Checklist read cancelled by reload cannot revise a Ready Plan
   const after = f.board(id).conversations[0];
   assert.equal(after.revision, before.revision);
   assert.deepEqual(after.card, before.card);
+});
+
+test('a parent waiver for a completed swimming course stays with Family in an archive-only Plan', async t => {
+  const mail = { emailId: 'Mwaiver', conversationId: 'Tcourse', subject: 'Parent waiver for last summer’s swimming course' };
+  const area = { kind: 'area', id: 'family', source: 'synthetic', title: 'Family' };
+  const work = { ...area, id: 'work', title: 'Work' };
+  const project = { kind: 'project', id: 'office', source: 'synthetic', title: mail.subject };
+  const f = alignedVenue(t, { screenerRows: [mail], inboxRows: [] });
+  f.changeInventory({ revision: 'waivers', complete: true, linksComplete: true, entries: [project, area, work],
+    projectDetails: { office: { status: 'active', areaIds: ['work'] } }, correspondence: [] });
+  const session = (await f.manager.add(scope)).session.id;
+  await f.ready(session, mail.conversationId, {
+    title: 'Swimming course waiver', heading: 'The course has finished', reason: mail.subject, evidenceIds: [mail.emailId],
+    screening: { handling: 'Archive', routing: 'Leave unchanged', responsible: 'Parent', remaining: 'None' },
+  }, { brief: 'No action remains.', finding: { state: 'matched', target: { kind: 'area', id: area.id, source: area.source } } });
+  const row = f.board(session).conversations[0];
+  assert.equal(row.card.archive, true);
+  assert.deepEqual(row.topics[0].association, area);
+  assert.deepEqual(f.h.writes, []);
 });

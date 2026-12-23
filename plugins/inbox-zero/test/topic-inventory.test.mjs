@@ -148,3 +148,37 @@ test('a catalog-only read retains indexed correspondence and its conflicts', asy
   assert.equal(uncertain.associationState, 'ambiguous');
   assert.equal(uncertain.association, undefined);
 });
+
+test('Project matches use all applicable Areas, including legacy membership, without guessing from a title', async () => {
+  const areas = ['family', 'work', 'sport'].map(id => ({ id, title: id }));
+  const projects = [
+    { id: 'office', title: 'Pool waivers', areaId: 'work', status: 'active' },
+    { id: 'course', title: 'Pool waivers', areaIds: ['sport', 'family'], status: 'done' },
+    { id: 'trip', title: 'Lakeside trip', status: 'done' },
+  ];
+  const read = topicInventory({ sdk: { plugins: { async callRpc({ method, outputSchema }) {
+    return outputSchema.parse(method === 'inventoryRevision' ? 'b588cf30-6bbe-4da1-b20e-3785b7191a67:1' :
+      method === 'browseInventory' ? { projects: { projects, source, complete: true },
+        areas: { areas, source, complete: true } } : urls);
+  } } } }, new AbortController().signal, assert.fail);
+  const inventory = await read({ titles: [], indexLinks: true });
+  assert.deepEqual(inventory.projectDetails, {
+    office: { status: 'active', areaIds: ['work'] }, course: { status: 'done', areaIds: ['sport', 'family'] },
+    trip: { status: 'done', areaIds: [] },
+  });
+  const assess = (id, applicableAreaIds) => {
+    const topic = newTopic('Parent consent');
+    const waiver = { ...original, subject: 'Parent waiver for last summer’s swimming course' };
+    assessTopic(topic, { state: 'matched', inventoryRevision: inventory.revision, applicableAreaIds,
+      evidenceIds: [waiver.id], target: { kind: 'project', source: source.id, id } }, inventory.revision, [waiver], inventory);
+    resolveTopic(topic, [waiver], inventory);
+    return topic;
+  };
+  assert.equal(assess('course', ['family']).association.id, 'course');
+  assert.equal(assess('office', ['family']).associationState, 'ambiguous');
+  assert.equal(assess('course', ['family', 'work']).associationState, 'ambiguous');
+  assert.equal(assess('trip', []).association.id, 'trip');
+  assert.equal(assess('course', ['gone']).association, undefined);
+  assert.equal(assess('office', undefined).association, undefined);
+  assert.equal(assess('office', []).association, undefined);
+});

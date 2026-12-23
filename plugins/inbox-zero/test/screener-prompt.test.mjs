@@ -38,3 +38,16 @@ test('Screener skill grounds the advice in contrasting synthetic cases and limit
   assert.match(section, /without archiving the same email or moving held mail/);
   assert.match(section, /unsubscribe and new standing rules that require separate authorization as advice/);
 });
+
+test('preparation and review start with responsibility even for completed work', () => {
+  const skill = readFileSync(new URL('../skills/inbox-review/SKILL.md', import.meta.url), 'utf8');
+  for (const guidance of [preparePrompt('synthetic', 'Inbox', 'fixture', covered), skill]) {
+    assert.match(guidance, /First identify all plausible Areas.*responsibility.*Standard.*People relationships[\s\S]*Then check Projects including Done.*areaIds/);
+    assert.match(guidance, /applicableAreaIds/);
+    assert.match(guidance, /unassigned Project/);
+    assert.match(guidance, /If no(?:ne| Project) fits, match .*Area/);
+    assert.match(guidance, /handling and routing separate from Association/);
+    assert.doesNotMatch(guidance, /then consider an Area only|Projects including Done, then Areas/);
+  }
+  assert.match(skill, /past swimming course belongs to Family/);
+});

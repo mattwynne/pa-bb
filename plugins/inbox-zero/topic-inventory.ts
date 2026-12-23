@@ -6,8 +6,14 @@ import { normalizedTitle, type Association, type Inventory } from './topics.ts';
 // Read projections of GTD's public browseInventory and readCorrespondence contracts.
 const entry = z.object({ id: z.string(), title: z.string() });
 const snapshot = z.object({ source: z.object({ id: z.string() }), complete: z.boolean() });
+const areaId = z.string().min(1).max(1024);
+const project = entry.extend({
+  status: z.enum(['active', 'deferred', 'someday', 'done']).optional(),
+  areaId: areaId.optional(),
+  areaIds: z.array(areaId).max(8).optional(),
+});
 const catalog = z.object({
-  projects: snapshot.extend({ projects: z.array(entry.extend({ status: z.enum(['active', 'deferred', 'someday', 'done']).optional() })).max(5000) }),
+  projects: snapshot.extend({ projects: z.array(project).max(5000) }),
   areas: snapshot.extend({ areas: z.array(entry).max(5000) }).nullable(),
 }).or(z.object({ waiting: z.unknown() }));
 const links = z.object({ links: z.array(z.object({ url: z.string() })) });
@@ -16,7 +22,7 @@ const correspondence = z.object({ active: links, archived: links, snoozed: links
 const inventoryRevision = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
 
 export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose: Diagnose) {
-  let current: { revision: string; entries: Association[]; projects: Association[]; complete: boolean; projectStatuses: Record<string, string> } | undefined;
+  let current: Omit<Inventory, 'correspondence' | 'linksComplete'> & { projects: Association[] } | undefined;
   const indexed = new Map<string, { project: Association; urls: string[]; readAt: number }>();
   let cursor = 0;
   let pending: Promise<Inventory | undefined> | undefined;
@@ -38,13 +44,15 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
         ...area, source: snapshot.areas!.source.id, kind: 'area',
       })) ?? [];
       current = { revision, entries: [...projects, ...areas], projects,
-        projectStatuses: Object.fromEntries(snapshot.projects.projects.flatMap(project => project.status ? [[project.id, project.status]] : [])),
+        // Mirror GTD's projectAreaIds, including the legacy single-Area representation.
+        projectDetails: Object.fromEntries(snapshot.projects.projects.map(({ id, status, areaIds, areaId }) =>
+          [id, { status, areaIds: areaIds ?? (areaId ? [areaId] : []) }])),
         complete: Boolean(snapshot.projects.complete && snapshot.areas?.complete) };
       const known = new Set(projects.map(key));
       for (const id of indexed.keys()) if (!known.has(id)) indexed.delete(id);
       cursor = 0;
     }
-    const { projects, entries, complete, projectStatuses } = current;
+    const { projects, entries, complete, projectDetails } = current;
     const names = new Set(titles.map(normalizedTitle));
     const targets = projects.filter(project => names.has(normalizedTitle(project.title)) &&
       Date.now() - (indexed.get(key(project))?.readAt ?? 0) >= 60_000).slice(0, 4);
@@ -74,7 +82,7 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
     if (confirmed !== revision) return;
     if ((!complete || failed) && !warned && !lifetime.aborted) diagnose('topic_gtd_lookup', 'incomplete');
     warned = !complete || failed;
-    return { revision, entries, complete, projectStatuses, linksComplete: indexed.size === projects.length,
+    return { revision, entries, complete, projectDetails, linksComplete: indexed.size === projects.length,
       correspondence: projects.flatMap(project => {
         const found = indexed.get(key(project));
         return found ? [{ project, urls: found.urls }] : [];

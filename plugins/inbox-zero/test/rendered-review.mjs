@@ -202,10 +202,13 @@ async function agent() {
               assert.match((await json(bridge, 'inbox_review_original', { emailId: 'Mvenue' })).text, /Lantern Arts.*onboarding/);
               const inventory = await json(bridge, 'inbox_review_match_candidates', {});
               assert.equal(inventory.state, 'available');
-              const { kind, source, id, status } = inventory.candidates.find(row => row.title === lanternProject);
+              const [area] = inventory.candidates;
+              assert.equal(area.kind, 'area');
+              const { kind, source, id, status } = inventory.candidates.find(row =>
+                row.areaIds?.includes(area.id) && row.title === lanternProject);
               assert.equal(status, 'done');
               topic.topicMatch = { state: 'matched', inventoryRevision: inventory.inventoryRevision,
-                target: { kind, source, id }, evidenceIds: ['Mvenue'] };
+                target: { kind, source, id }, applicableAreaIds: [area.id], evidenceIds: ['Mvenue'] };
             }
             const group = await json(bridge, 'inbox_review_select_group', {
               conversationIds: independent ? [] : ['Trelay'], topic,
@@ -625,7 +628,7 @@ import { z } from 'zod';
 const methods = ['browseInventory', 'inventoryRevision', 'readCorrespondence'];
 export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [method, { input: z.unknown(), output: z.unknown() }])), {
   inventoryRevision: () => 'b588cf30-6bbe-4da1-b20e-3785b7191a67:1',
-  browseInventory: () => ({ projects: { source: { id: 'synthetic' }, projects: [{ id: 'project-fixture', title: ${JSON.stringify(associationProof ? lanternProject : subject)}, status: 'done' }], complete: true },
+  browseInventory: () => ({ projects: { source: { id: 'synthetic' }, projects: [{ id: 'project-fixture', title: ${JSON.stringify(associationProof ? lanternProject : subject)}, status: 'done', areaIds: ['area-fixture'] }], complete: true },
     areas: { source: { id: 'synthetic' }, areas: [{ id: 'area-fixture', title: 'Workshops' }], complete: true } }),
   readCorrespondence: () => ({ active: { links: [] }, archived: { links: [] }, snoozed: { links: [] } }),
 });`);

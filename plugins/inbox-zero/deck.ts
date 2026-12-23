@@ -1298,9 +1298,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       return { state: 'unavailable' };
     }
     run.inventoryRevision = current.revision;
-    return { state: 'available', inventoryRevision: current.revision, candidates: current.entries.map(entry => ({
-      ...entry, ...(entry.kind === 'project' && { status: current.projectStatuses?.[entry.id] }),
-    })) };
+    const candidates = [
+      ...current.entries.filter(entry => entry.kind === 'area'),
+      ...current.entries.filter(entry => entry.kind === 'project').map(entry =>
+        ({ ...entry, ...current.projectDetails?.[entry.id] })),
+    ];
+    return { state: 'available', inventoryRevision: current.revision, candidates };
   }
 
   function saveTopics(session: Session, lead: Conversation, claims: ReturnType<typeof withHeading>[],

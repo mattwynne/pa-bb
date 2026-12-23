@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
 import type { association, reviewMessage, topicClaim, topicMatch } from './deck-contract.ts';
 
-import { sameTarget, validateTarget } from './gtd-matching.ts';
+import { sameTarget, validateTarget, type Target } from './gtd-matching.ts';
 
 export type Match = z.output<typeof topicMatch>;
 export type Association = z.output<typeof association>;
@@ -33,7 +33,7 @@ export type Topics = {
   memberships: Record<string, { revision: string; topicIds: string[]; corrected?: true; evidence: Original[] }>;
   related: { from: string; to: string; reason: string }[];
 };
-type Finding = ({ state: 'ambiguous' | 'no_clear_match' | 'uncaptured' } | { state: 'matched'; target: Association }) &
+type Finding = ({ state: 'ambiguous' | 'no_clear_match' | 'uncaptured' } | { state: 'matched'; target: Association; applicableAreaIds?: string[] }) &
   { evidenceIds: string[] };
 
 export type Inventory = {
@@ -42,7 +42,7 @@ export type Inventory = {
   correspondence: { project: Association; urls: string[] }[];
   complete: boolean;
   linksComplete?: boolean;
-  projectStatuses?: Record<string, string>;
+  projectDetails?: Record<string, { status?: string; areaIds: string[] }>;
 };
 
 export const normalizedTitle = (title: string) =>
@@ -55,13 +55,30 @@ export function newTopic(title: string, claim?: Claim): Topic {
 
 const ownerDecided = (topic: Topic) => topic.associationState === 'owner' || topic.associationState === 'removed';
 
+// Earlier findings have no Area scope. Keep the original checks for those
+// and for verified correspondence, which is independent of semantic matching.
+function validateFinding(inventory: Inventory, { target, applicableAreaIds }: { target: Target; applicableAreaIds?: string[] }) {
+  if (target.kind === 'area' || !applicableAreaIds) return validateTarget(inventory.entries, target);
+  const areas = new Set(inventory.entries.filter(entry => entry.kind === 'area').map(entry => entry.id));
+  const applicable = new Set(applicableAreaIds);
+  const eligible = (id: string) => {
+    const membership = inventory.projectDetails?.[id]?.areaIds;
+    return !membership?.length || membership.some(area => applicable.has(area));
+  };
+  if (!inventory.entries.some(entry => sameTarget(entry, target))) return { state: 'missing' as const };
+  if (applicableAreaIds.some(id => !areas.has(id)) || !eligible(target.id)) return { state: 'ambiguous' as const };
+  return validateTarget(inventory.entries.filter(entry => entry.kind === 'project' && eligible(entry.id)), target);
+}
+
 /** Accept a finding only against the inventory and original reads issued to this preparation. */
 export function assessTopic(topic: Topic, match: Match | undefined, issuedRevision: string | undefined,
   originals: Original[], inventory: Inventory | undefined) {
   if (ownerDecided(topic) || !match || !inventory?.complete || issuedRevision !== inventory.revision ||
       match.inventoryRevision !== issuedRevision || match.evidenceIds.some(id => !originals.some(original => original.id === id))) return;
   if (match.state === 'matched') {
-    const verified = validateTarget(inventory.entries, match.target);
+    // A new assigned Project needs a verified overlap. Never infer responsibility from its title.
+    const applicableAreaIds = match.target.kind === 'project' ? match.applicableAreaIds ?? [] : undefined;
+    const verified = validateFinding(inventory, { target: match.target, applicableAreaIds });
     if (verified.state === 'missing') return;
     const previous = topic.finding?.state === 'matched' && topic.finding.target;
     if (previous && verified.state === 'matched' && !sameTarget(previous, verified.target) &&
@@ -72,7 +89,8 @@ export function assessTopic(topic: Topic, match: Match | undefined, issuedRevisi
         return;
       }
     }
-    topic.finding = { ...verified, evidenceIds: match.evidenceIds };
+    topic.finding = { ...verified, evidenceIds: match.evidenceIds,
+      ...(verified.state === 'matched' && applicableAreaIds && { applicableAreaIds }) };
   } else if (match.state === 'ambiguous' || topic.finding?.state !== 'matched') {
     topic.finding = { state: match.state, evidenceIds: match.evidenceIds };
   }
@@ -81,8 +99,8 @@ export function assessTopic(topic: Topic, match: Match | undefined, issuedRevisi
 export function resolveTopic(topic: Topic, originals: Original[], inventory: Inventory | undefined) {
   if (ownerDecided(topic)) return;
   const before = { state: topic.associationState, association: topic.association };
-  const remembered = topic.finding?.state === 'matched' ? topic.finding.target : undefined;
-  const verified = remembered && inventory?.complete ? validateTarget(inventory.entries, remembered) : undefined;
+  const remembered = topic.finding?.state === 'matched' ? topic.finding : undefined;
+  const verified = remembered && inventory?.complete ? validateFinding(inventory, remembered) : undefined;
   // Provider-verified URLs can point at different messages in the same Conversation.
   const conversation = (url: string) => url.replace(/\.[A-Za-z0-9_-]+(?=$|[?#])/u, '');
   const evidence = [...new Map([...(topic.lookupEvidence ?? []), ...originals].map(row => [row.id, row])).values()].slice(-100);

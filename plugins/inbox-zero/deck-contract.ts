@@ -26,7 +26,8 @@ const matchFields = {
   evidenceIds: z.array(mailId).min(1).max(25),
 };
 export const topicMatch = z.discriminatedUnion('state', [
-  z.strictObject({ ...matchFields, state: z.literal('matched'), target: associationTarget }),
+  z.strictObject({ ...matchFields, state: z.literal('matched'), target: associationTarget,
+    applicableAreaIds: z.array(association.shape.id).max(500).optional() }),
   z.strictObject({ ...matchFields, state: z.enum(['ambiguous', 'no_clear_match', 'uncaptured']) }),
 ]);
 export const planReady = z.strictObject({
