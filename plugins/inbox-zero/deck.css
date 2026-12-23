@@ -201,7 +201,11 @@ li > .topic-label { padding-block: 10px 2px; }
   color: var(--foreground); padding: 1.2rem; border-radius: .75rem; }
 .topic-picker::backdrop { background: #0005; }
 .topic-picker[open], .topic-picker form, .topic-picker label { display: grid; gap: 12px; }
-.topic-picker select { width: 100%; padding: 8px; background: var(--background); }
+.topic-picker, .topic-picker form, .topic-picker label, .topic-suggestions { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.topic-picker select { width: 100%; padding: 8px; background: var(--background); border: 1px solid var(--border); border-radius: 6px; }
+.topic-suggestions { display: grid; gap: 8px; }
+.topic-suggestions button { display: grid; gap: 3px; text-align: start; padding: 10px; border: 1px solid var(--border); background: var(--background); }
+.topic-suggestions button > * { min-width: 0; }
 .topic-findings { display: grid; grid-template-columns: auto 1fr; gap: .25rem .65rem; }
 .topic-findings dt { font-weight: 600; }
 .topic-findings dd { margin: 0; min-width: 0; }

@@ -180,6 +180,25 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
   const available = catalog?.folders.filter(folder => !list?.mailboxes.some(row =>
     row.mailbox.accountId === catalog.accountId && row.mailbox.mailboxId === folder.id)) ?? [];
 
+  const topicContext = (part: 'project' | 'why') => session && visibleReview && <TopicContext key={part} part={part} error={error} busy={request} row={visibleReview} topics={session.topicCatalog ?? []}
+    load={topic => perform(() => rpc.call('deckAssociationOptions', {
+      sessionId: session.id, topicId: topic.id, revision: topic.revision,
+    }), 'Could not verify GTD choices. Close and reopen the picker.')}
+    associate={async (topic, target) => Boolean(await perform(async () => {
+      const reference = target && { kind: target.kind, source: target.source, id: target.id };
+      accept(await rpc.call('deckChangeAssociation', { sessionId: session.id, topicId: topic.id, revision: topic.revision, target: reference }));
+      return true;
+    }, 'Could not save the Association. Review the current Topic.'))}
+    recheck={async topic => Boolean(await perform(async () => {
+      accept(await rpc.call('deckRecheckAssociation', { sessionId: session.id, topicId: topic.id, revision: topic.revision }));
+      return true;
+    }, 'Could not recheck the Topic. Open the current association.'))}
+    correct={async (membership, topicIds, newTitle) => Boolean(await perform(async () => {
+      accept(await rpc.call('deckCorrectTopics', { sessionId: session.id, conversationId: membership.conversationId,
+        revision: membership.revision, topicIds, newTitle }));
+      return true;
+    }, 'Could not save the Topic correction. Review the current Conversation.'))} />;
+
   function accept(next: State) {
     if (next.session?.id !== selection.current) return;
     if (latest.current?.session?.id === next.session?.id && next.revision < latest.current!.revision) return;
@@ -473,7 +492,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
           </ul>
         </section>}
       </div>}
-      {visibleReview && emailRoute && <TopicEmails row={visibleReview} emailId={messageId}
+      {visibleReview && emailRoute && <TopicEmails picker={topicContext('project')} row={visibleReview} emailId={messageId}
         checkFailed={checkFailed === visibleReview.conversationId}
         folder={session.folder} holding={holdingPlans} back={direct => {
           if ((direct || !messageId) && visibleReview.threadId) return navigate.toThread(visibleReview.threadId);
@@ -485,23 +504,7 @@ function ReviewPanel({ subPath }: PluginNavPanelProps) {
         })} />}
       {visibleReview && !messageId && <>
         {error && <Alert variant="destructive">{error}</Alert>}
-        {(['project', 'why'] as const).map(part => <TopicContext key={part} part={part} error={error} busy={request} row={visibleReview} topics={session.topicCatalog ?? []}
-          load={async () => await perform(() => rpc.call('deckAssociations', { sessionId: session.id }),
-            'Could not verify GTD Projects and Areas.') ?? []}
-          associate={async (topic, target) => Boolean(await perform(async () => {
-            const reference = target && { kind: target.kind, source: target.source, id: target.id };
-            accept(await rpc.call('deckChangeAssociation', { sessionId: session.id, topicId: topic.id, revision: topic.revision, target: reference }));
-            return true;
-          }, 'Could not save the Association. Review the current Topic.'))}
-          recheck={async topic => Boolean(await perform(async () => {
-            accept(await rpc.call('deckRecheckAssociation', { sessionId: session.id, topicId: topic.id, revision: topic.revision }));
-            return true;
-          }, 'Could not recheck the Topic. Open the current association.'))}
-          correct={async (membership, topicIds, newTitle) => Boolean(await perform(async () => {
-            accept(await rpc.call('deckCorrectTopics', { sessionId: session.id, conversationId: membership.conversationId,
-              revision: membership.revision, topicIds, newTitle }));
-            return true;
-          }, 'Could not save the Topic correction. Review the current Conversation.'))} />)}
+        {topicContext('why')}
         {visibleReview.earlier?.map((entry, i) => <details key={i}><summary>Earlier decision {i+1}</summary>
           <p>{entry.brief}</p><p>{entry.outcome}</p></details>)}
         {visibleReview.relatedTopics?.map(topic => <UrlLink key={topic.id}

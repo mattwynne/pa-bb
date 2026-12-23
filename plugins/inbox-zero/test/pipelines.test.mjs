@@ -269,7 +269,7 @@ function alignedVenue(t, options = {}) {
       await deck.reviewOriginal(threadId, sessionId, rowId, emailId);
     const candidates = await deck.matchCandidates(threadId, sessionId, rowId);
     const { finding, atReady, beforeReady, refreshId, brief = 'Venue update.', ...group } = extra;
-    const selected = finding ?? (topic.uncaptured ? { state: 'uncaptured' } :
+    const selected = typeof finding === 'function' ? finding(candidates) : finding ?? (topic.uncaptured ? { state: 'uncaptured' } :
       topic.title === layout ? { state: 'matched', target: { kind: 'project', source: 'synthetic', id: 'p-layout' } } : undefined);
     const topicMatch = selected && candidates.state === 'available' ? { ...selected,
       inventoryRevision: candidates.inventoryRevision, evidenceIds: topic.evidenceIds } : undefined;
@@ -320,7 +320,7 @@ test('Screener refresh after restart uses the current prompt and preserves both 
   const original = f.row(sessionId, layout);
   const originalPrompt = f.h.threads.get(original.threadId).prompt;
   const guidance = /For each Screener Topic you prepare or refresh/;
-  if (oldSource) assert.doesNotMatch(originalPrompt, /applicableAreaIds/);
+  if (oldSource) assert.doesNotMatch(originalPrompt, /correspondenceReview/);
   const key = { sessionId, conversationId: original.conversationId };
   const deck = f.manager.get(sessionId);
   const { id: topicId, revision: topicRevision } = original.topics[0];
@@ -341,6 +341,7 @@ test('Screener refresh after restart uses the current prompt and preserves both 
   await f.until(() => refreshedPrompt() !== originalPrompt);
   assert.match(refreshedPrompt(), guidance);
   assert.match(refreshedPrompt(), /applicableAreaIds/);
+  assert.match(refreshedPrompt(), /correspondenceReview/);
   assert.match(refreshedPrompt(), /pin the returned checklist/);
   const { refreshId, covered } = JSON.parse(refreshedPrompt().split('Review assignment (data): ')[1]);
   assert.ok(refreshId);
@@ -1105,7 +1106,7 @@ test('a stored Studio induction finding survives polling, Recheck match and rest
     assert.deepEqual(f.h.writes, []);
   }
 
-  const verifiedLookup = { titles: [topic.title], indexLinks: true };
+  const verifiedLookup = { titles: [topic.title], indexLinks: true, review: 'verify' };
   async function poll() {
     const from = lookups.length;
     t.mock.timers.tick(discoveryInterval + 1);
@@ -1170,5 +1171,82 @@ test('a parent waiver for a completed swimming course stays with Family in an ar
   const row = f.board(session).conversations[0];
   assert.equal(row.card.archive, true);
   assert.deepEqual(row.topics[0].association, area);
+  assert.deepEqual(f.h.writes, []);
+});
+
+const loan = { emailId: 'Mloan', conversationId: 'Tloan', subject: 'Arts centre loan terms' };
+const arts = { kind: 'area', id: 'arts', source: 'synthetic', title: 'Community arts' };
+const launch = { kind: 'project', id: 'launch', source: 'synthetic', title: 'Launch the arts centre' };
+const financing = { ...launch, id: 'financing', title: 'Finance the arts centre' };
+const exactRef = ({ kind, source, id }) => ({ kind, source, id });
+const loanInventory = {
+  revision: 'arts-one', complete: true, linksComplete: true, entries: [launch, financing, arts],
+  projectDetails: { launch: { areaIds: ['arts'] }, financing: { areaIds: ['arts'] } },
+  correspondence: [launch, financing].map(project => ({ project, urls: ['https://app.fastmail.com/mail/Archive/Tloan.Mprior'] })),
+};
+const loanFinding = { state: 'matched', target: exactRef(financing), applicableAreaIds: [arts.id],
+  reason: 'The loan repayment terms belong to financing.' };
+
+for (const atReady of [false, true]) test('loan terms resolve competing filings ' + (atReady ? 'at readiness' : 'at selection'), async t => {
+  const f = alignedVenue(t, { screenerRows: [loan] });
+  f.changeInventory(loanInventory);
+  const sessionId = (await f.manager.add(scope)).session.id;
+  await f.ready(sessionId, loan.conversationId, idea(loan.subject, [loan.emailId]), { atReady, finding: candidates => {
+    assert.deepEqual(candidates.savedCorrespondence, [launch, financing].map(target => ({ target, evidenceIds: [loan.emailId] })));
+    assert.equal(candidates.candidates[0].kind, 'area');
+    return { ...loanFinding, correspondenceReview: candidates.correspondenceReview };
+  } });
+  const row = () => f.board(sessionId).conversations[0];
+  const input = () => ({ sessionId, topicId: row().topics[0].id, revision: row().topics[0].revision });
+  assert.deepEqual(row().topics[0].association, financing);
+  const plan = row().card;
+  await f.restart();
+  await f.manager.get(sessionId).recheckAssociation(input());
+  assert.deepEqual(row().topics[0].association, financing);
+  const before = input();
+  const unrelated = { ...loanInventory, revision: 'people-updated' };
+  f.changeInventory(unrelated);
+  await f.manager.get(sessionId).recheckAssociation(input());
+  assert.deepEqual(row().topics[0].association, financing);
+  assert.deepEqual(input(), before);
+  f.changeInventory({ ...unrelated, correspondence: loanInventory.correspondence.slice(0, 1) });
+  await f.manager.get(sessionId).recheckAssociation(input());
+  assert.equal(row().topics[0].associationState, 'ambiguous');
+  assert.equal(row().topics[0].association, undefined);
+  await assert.rejects(f.manager.get(sessionId).changeAssociation({ ...before, target: exactRef(launch) }), /Topic changed/);
+  assert.deepEqual(row().card, plan);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('old ambiguous loan Topic offers verified alternatives on opening, without preparing it again', async t => {
+  const oldSource = process.env.BB_REVIEW_OLD_INBOX_ZERO;
+  const initialPipelines = oldSource ? (await import(pathToFileURL(resolve(oldSource, 'pipelines.ts')).href)).mailboxPipelines : mailboxPipelines;
+  const f = alignedVenue(t, { screenerRows: [loan], initialPipelines });
+  f.changeInventory(loanInventory);
+  const sessionId = (await f.manager.add(scope)).session.id;
+  await f.ready(sessionId, loan.conversationId, idea(loan.subject, [loan.emailId]), { finding: { ...loanFinding, reason: undefined } });
+  const before = f.board(sessionId).conversations[0];
+  assert.equal(before.topics[0].associationState, 'ambiguous');
+  if (oldSource) assert.equal(before.topics[0].shortlist, undefined);
+  await f.restart();
+  const deck = f.manager.get(sessionId);
+  const topic = () => f.board(sessionId).conversations[0].topics[0];
+  const input = () => ({ sessionId, topicId: topic().id, revision: topic().revision });
+  const options = deckRpc.deckAssociationOptions.output.parse(await deck.associationOptions(input()));
+  assert.deepEqual(options.shortlist.map(item => item.target), [financing, launch]);
+  assert.ok(options.shortlist.every(item => item.reason));
+  assert.equal(topic().associationState, 'ambiguous');
+  assert.equal(topic().association, undefined);
+  await deck.recheckAssociation(input());
+  assert.deepEqual(topic().shortlist, options.shortlist);
+  const stale = input();
+  await deck.changeAssociation({ ...input(), target: exactRef(options.shortlist[1].target) });
+  assert.deepEqual(topic().association, launch);
+  await assert.rejects(deck.associationOptions(stale), /Topic changed/);
+  assert.equal(topic().shortlist, undefined);
+  await deck.changeAssociation({ ...input(), target: null });
+  assert.deepEqual((await deck.associationOptions(input())).shortlist, []);
+  assert.equal(topic().associationState, 'removed');
+  assert.deepEqual(f.board(sessionId).conversations[0].card, before.card);
   assert.deepEqual(f.h.writes, []);
 });

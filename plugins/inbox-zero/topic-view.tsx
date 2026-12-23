@@ -7,6 +7,7 @@ import { shortVancouverDate, shortVancouverTime, vancouverDate, vancouverTime } 
 
 type Session = NonNullable<z.output<typeof deckRpc.deckRead.output>['session']>;
 type Topic = NonNullable<Row['topics']>[number];
+type Options = z.output<typeof deckRpc.deckAssociationOptions.output>;
 type Association = z.output<typeof deckRpc.deckAssociations.output>[number];
 
 function associationUrl(association: Association) {
@@ -18,7 +19,7 @@ export function associationStatus(topic?: Topic) {
   switch (topic?.associationState) {
     case 'removed': return 'Association removed';
     case 'uncaptured': return 'Uncaptured Topic';
-    case 'ambiguous': return 'Several GTD matches';
+    case 'ambiguous': return 'Possible GTD matches';
     case 'unavailable': return 'GTD unavailable';
     default: return 'No clear GTD match';
   }
@@ -78,14 +79,25 @@ export function MailboxTrend({ observations, open }: { observations: Session['ob
 
 export function TopicContext({ part, busy, error, row, topics, load, associate, recheck, correct, whyOpen, remember }: {
   busy: boolean; error: string; part: 'project' | 'why'; row: Row; topics: Topic[]; whyOpen?: boolean; remember?: (open: boolean) => void;
-  load: () => Promise<Association[]>;
+  load: (topic: Topic) => Promise<Options | undefined>;
   associate: (topic: Topic, target: Association | null) => Promise<boolean>;
   recheck: (topic: Topic) => Promise<boolean>;
   correct: (membership: NonNullable<Row['topicMemberships']>[number], topicIds: string[], newTitle?: string) => Promise<boolean>;
 }) {
   const topic = row.topics?.[0];
   const [showWhy, setShowWhy] = useState(Boolean(whyOpen));
-  const [choices, setChoices] = useState<Association[]>();
+  const [options, setOptions] = useState<Options>();
+  const choices = options?.choices;
+  const suggestions = options?.shortlist ?? [];
+  const labels = new Map<string, number>();
+  for (const item of choices ?? []) {
+    const key = item.kind + item.title;
+    labels.set(key, (labels.get(key) ?? 0) + 1);
+  }
+  const label = (item: Association) => {
+    const duplicate = (labels.get(item.kind + item.title) ?? 0) > 1;
+    return (item.kind === 'project' ? 'Project' : 'Area') + ' · ' + item.title + (duplicate ? ' · ' + item.id : '');
+  };
   const [loading, setLoading] = useState(false);
   const [choice, setChoice] = useState('');
   const [removing, setRemoving] = useState(false);
@@ -99,6 +111,10 @@ export function TopicContext({ part, busy, error, row, topics, load, associate, 
   const dialog = React.useRef<HTMLDialogElement>(null);
   const trigger = React.useRef<HTMLButtonElement>(null);
   const close = () => dialog.current?.close();
+  React.useLayoutEffect(() => {
+    if (dialog.current?.open && options && !loading)
+      dialog.current.querySelector<HTMLElement>('.topic-suggestions button, select')?.focus();
+  }, [options, loading]);
   if (part === 'project') return <div className="topic-context">
     <button className="topic-association" ref={trigger} type="button" disabled={!topic} aria-haspopup="dialog"
       aria-label={'Change Project or Area · ' + (association?.title ?? associationStatus(topic))}
@@ -107,13 +123,15 @@ export function TopicContext({ part, busy, error, row, topics, load, associate, 
         setOpened(topic);
         dialog.current?.showModal();
         setLoading(true);
-        setChoices(undefined);
+        setOptions(undefined);
         setRemoving(false);
         try {
-          const items = await load();
+          const result = await load(topic);
+          if (!result) return;
+          const items = result.choices;
           const current = items.findIndex(item => item.kind === association?.kind && item.source === association.source && item.id === association.id);
           setChoice(current === -1 ? '' : String(current));
-          setChoices(items);
+          setOptions(result);
         } finally { setLoading(false); }
       }}>
       <Icon name="ListTodo" aria-hidden="true" />
@@ -123,6 +141,7 @@ export function TopicContext({ part, busy, error, row, topics, load, associate, 
     </button>
     {topic?.areaContext && !association && <p className="deck-muted">Area context · {topic.areaContext}</p>}
     {topic && <dialog ref={dialog} className="topic-picker" aria-label="Change Project or Area"
+      onKeyDown={event => event.stopPropagation()}
       onClose={() => trigger.current?.focus({ preventScroll: true })}>
       <h3>{topic.title}</h3>
       {error && <p role="alert" className="deck-error">{error}</p>}
@@ -131,18 +150,27 @@ export function TopicContext({ part, busy, error, row, topics, load, associate, 
         <p>Remove the association with {association?.title}?</p>
         <button className="deck-secondary" type="button" disabled={busy} onClick={async () => { if (opened && await associate(opened, null)) close(); }}>Remove Association</button>
       </> : loading ? <p role="status">Checking GTD…</p> : <>
+        {options?.unavailable && <p role="status">Couldn’t verify all GTD matches. Try again later.</p>}
+        {suggestions.length > 0 && <section className="topic-suggestions" aria-label="Possible matches">
+          <p>Choose a match to save it for this Topic.</p>
+          {suggestions.map(({ target, reason }) => <button type="button" key={JSON.stringify(target)} disabled={busy}
+            onClick={async () => { if (opened && await associate(opened, target)) close(); }}>
+            <strong>{label(target)}</strong>
+            <span className="deck-muted">{reason}</span>
+          </button>)}
+        </section>}
         {choices?.length ? <form onSubmit={async event => {
           event.preventDefault();
           if (choice && opened && await associate(opened, choices[Number(choice)])) close();
         }}>
-          <label>Project or Area<select required value={choice} onChange={event => setChoice(event.target.value)}>
+          <label>{suggestions.length ? 'All Projects and Areas' : 'Project or Area'}<select required value={choice} onChange={event => setChoice(event.target.value)}>
             <option value="">Choose a Project or Area</option>
-            {choices.map((item, index) => <option key={item.kind + item.id} value={index}>
-              {item.kind === 'project' ? 'Project' : 'Area'} · {item.title}
+            {choices.map((item, index) => <option key={index} value={index}>
+              {label(item)}
             </option>)}
           </select></label>
           <button type="submit" className="deck-secondary" disabled={!choice || busy}>Save Association</button>
-        </form> : <p role="status">No verified projects or areas available.</p>}
+        </form> : !error && !options?.unavailable && <p role="status">No verified projects or areas available.</p>}
         {association && <button type="button" onClick={() => setRemoving(true)}>Remove</button>}
         {!association && opened && opened.associationState !== 'removed' &&
           <button type="button" disabled={busy} onClick={async () => { if (await recheck(opened)) close(); }}>Recheck match</button>}
@@ -195,8 +223,8 @@ export function TopicContext({ part, busy, error, row, topics, load, associate, 
 }
 
 type Detail = z.output<typeof deckRpc.deckEmail.output>;
-export function TopicEmails({ row, emailId, back, open, read, folder, holding, checkFailed }: {
-  row: Row; checkFailed: boolean; folder: string; holding: (ids: string[]) => string;
+export function TopicEmails({ picker, row, emailId, back, open, read, folder, holding, checkFailed }: {
+  picker: React.ReactNode; row: Row; checkFailed: boolean; folder: string; holding: (ids: string[]) => string;
   emailId?: string;
   back: (direct?: boolean) => void;
   open: (id: string) => void;
@@ -286,9 +314,9 @@ export function TopicEmails({ row, emailId, back, open, read, folder, holding, c
     </div>}
     <div className="topic-bar topic-board-header">
       <h2 ref={heading} tabIndex={-1}>{selected ? selected.subject || '(No subject)' : `${messages.length} ${messages.length === 1 ? 'email' : 'emails'}`}</h2>
-      <span className="deck-muted">{association ?
+      {!emailId ? picker : <span className="deck-muted">{association ?
         <UrlLink href={associationUrl(association)}>{association.kind === 'project' ? 'Project' : 'Area'} · {association.title}</UrlLink> :
-        associationStatus(row.topics?.[0])}</span>
+        associationStatus(row.topics?.[0])}</span>}
     </div>
     {unverified ? <div role="status">Couldn’t verify the messages in Fastmail.
       <button className="deck-secondary" type="button" onClick={() => back(true)}>Return to thread to check again</button>

@@ -21,14 +21,19 @@ export const association = z.strictObject({
   kind: z.enum(['project', 'area']), title: z.string().min(1).max(400),
 });
 const associationTarget = association.pick({ kind: true, source: true, id: true });
+const matchReason = z.string().trim().min(1).max(180);
+const areaScope = z.array(association.shape.id).max(500).optional();
+const shortlist = z.array(z.strictObject({ target: association, reason: matchReason })).max(5);
 const matchFields = {
   inventoryRevision: z.string().min(1).max(80),
   evidenceIds: z.array(mailId).min(1).max(25),
 };
 export const topicMatch = z.discriminatedUnion('state', [
   z.strictObject({ ...matchFields, state: z.literal('matched'), target: associationTarget,
-    applicableAreaIds: z.array(association.shape.id).max(500).optional() }),
-  z.strictObject({ ...matchFields, state: z.enum(['ambiguous', 'no_clear_match', 'uncaptured']) }),
+    applicableAreaIds: areaScope, correspondenceReview: id.optional(), reason: matchReason.optional() }),
+  z.strictObject({ ...matchFields, state: z.literal('ambiguous'), applicableAreaIds: areaScope,
+    alternatives: z.array(z.strictObject({ target: associationTarget, reason: matchReason })).min(2).max(5).optional() }),
+  z.strictObject({ ...matchFields, state: z.enum(['no_clear_match', 'uncaptured']) }),
 ]);
 export const planReady = z.strictObject({
   brief: z.string().trim().min(1).max(4000),
@@ -110,6 +115,7 @@ export const topicClaim = z.union([
 
 const topic = z.object({
   id, title: z.string(), revision: id, association: association.optional(),
+  shortlist: shortlist.optional(),
   associationState: z.enum(['automatic', 'owner', 'removed', 'unresolved', 'uncaptured', 'ambiguous', 'unavailable', 'no_clear_match']),
   areaContext: z.string().optional(),
 });
@@ -295,6 +301,8 @@ export const deckRpc = {
   deckLater: { input: refresh, output: view },
   deckResume: { input: refresh, output: deckOpenOutput },
   deckRecheckAssociation: { input: mailboxSelection.extend({ topicId: id, revision: id }), output: view },
+  deckAssociationOptions: { input: mailboxSelection.extend({ topicId: id, revision: id }),
+    output: z.object({ choices: z.array(association), shortlist, unavailable: z.boolean() }) },
   deckAssociations: { input: mailboxSelection, output: z.array(association) },
   deckChangeAssociation: { input: mailboxSelection.extend({ topicId: id, revision: id,
     target: associationTarget.nullable() }), output: view },

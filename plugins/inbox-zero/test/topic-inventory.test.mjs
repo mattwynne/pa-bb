@@ -112,11 +112,13 @@ test('semantic findings require current inventory and exact cited originals, and
 
 test('inventory changed during inspection returns no verifiable candidate snapshot', async () => {
   let calls = 0;
+  const output = [];
   const read = topicInventory({ sdk: { plugins: { async callRpc({ method, outputSchema }) {
     return outputSchema.parse(method === 'inventoryRevision' ? `b588cf30-6bbe-4da1-b20e-3785b7191a67:${++calls}` :
       { projects: { projects, source, complete: true }, areas: { areas: [], source, complete: true } });
-  } } } }, new AbortController().signal, assert.fail);
+  } } } }, new AbortController().signal, (...args) => output.push(args));
   assert.equal(await read({ titles: [], indexLinks: false }), undefined);
+  assert.deepEqual(output, [['topic_gtd_lookup', 'incomplete']]);
 });
 
 test('a catalog-only read retains indexed correspondence and its conflicts', async () => {
@@ -181,4 +183,99 @@ test('Project matches use all applicable Areas, including legacy membership, wit
   assert.equal(assess('course', ['gone']).association, undefined);
   assert.equal(assess('office', undefined).association, undefined);
   assert.equal(assess('office', []).association, undefined);
+});
+
+test('a cold foreground lookup finds late filings before judging and never presents partial results as a miss', async () => {
+  const diagnostics = [];
+  let failed = false;
+  const read = topicInventory({ sdk: { plugins: { async callRpc({ method, input, outputSchema }) {
+    if (method === 'inventoryRevision') return 'b588cf30-6bbe-4da1-b20e-3785b7191a67:1';
+    if (method === 'browseInventory') return outputSchema.parse({
+      projects: { projects, source, complete: true }, areas: { areas: [], source, complete: true } });
+    if (failed && input.id === projects.at(-1).id) throw new Error('private filing sentinel');
+    const links = [{ url: original.url }];
+    if (input.id === projects.at(-1).id) return { ...urls, snoozed: { links } };
+    if (input.id === projects.at(-2).id) return { ...urls, archived: { links } };
+    return urls;
+  } } } }, new AbortController().signal, (...args) => diagnostics.push(args));
+  const request = { titles: [], indexLinks: true, review: 'prepare' };
+  const [, inventory] = await Promise.all([read({ titles: [], indexLinks: false }), read(request)]);
+  const topic = newTopic('Loans');
+  resolveTopic(topic, [original], inventory);
+  assert.deepEqual(topic.shortlist.map(row => row.target.id), projects.slice(-2).map(row => row.id));
+  failed = true;
+  resolveTopic(topic, [original], await read({ ...request, review: 'verify' }));
+  assert.equal(topic.associationState, 'unavailable');
+  assert.equal(topic.shortlist, undefined);
+  assert.deepEqual(diagnostics, [['topic_gtd_lookup', 'incomplete']]);
+});
+
+test('unissued, stale and uncited reviews cannot break a tie, and unrelated mail offers no guesses', () => {
+  const launch = { kind: 'project', id: 'launch', source: 'synthetic', title: 'Arts centre launch' };
+  const financing = { ...launch, id: 'loan', title: 'Arts centre financing' };
+  const entries = [launch, financing];
+  const inventory = { revision: 'v1', complete: true, linksComplete: true, entries,
+    correspondence: entries.map(project => ({ project, urls: [original.url] })) };
+  const review = { id: 'issued', originals: [original], saved: entries.map(target => ({ target, evidenceIds: [original.id] })) };
+  const match = { state: 'matched', inventoryRevision: 'v1', target: financing, evidenceIds: [original.id],
+    correspondenceReview: review.id, reason: 'The question concerns repayment.' };
+  for (const [change, issued] of [[{}, undefined], [{ reason: undefined }, review], [{ correspondenceReview: 'old' }, review],
+    [{ inventoryRevision: 'old' }, review], [{ evidenceIds: ['unread'] }, review], [{}, { ...review, saved: review.saved.slice(0, 1) }]]) {
+    const topic = newTopic('Loan terms');
+    assessTopic(topic, { ...match, ...change }, 'v1', [original], inventory, issued);
+    resolveTopic(topic, [original], inventory);
+    assert.equal(topic.associationState, 'ambiguous');
+    assert.equal(topic.association, undefined);
+  }
+  const unrelated = { ...original, url: original.url.replace('T1.', 'T2.') };
+  const topic = newTopic('Newspaper delivery');
+  assessTopic(topic, { state: 'no_clear_match', inventoryRevision: 'v1', evidenceIds: [unrelated.id] }, 'v1', [unrelated], inventory);
+  resolveTopic(topic, [unrelated], inventory);
+  assert.equal(topic.associationState, 'no_clear_match');
+  assert.equal(topic.shortlist, undefined);
+});
+
+test('a reviewed choice over a single different filing survives unrelated revisions until that filing changes', () => {
+  const project = { kind: 'project', id: 'launch', source: source.id, title: 'Launch the arts centre' };
+  const choice = { ...project, id: 'loan', title: 'Finance the arts centre' };
+  const inventory = { revision: 'v1', complete: true, linksComplete: true, entries: [project, choice],
+    correspondence: [{ project, urls: [original.url] }] };
+  const evidenceIds = [original.id];
+  const review = { id: 'issued', originals: [original], saved: [{ target: project, evidenceIds }] };
+  const topic = newTopic('Repayment dates');
+  assessTopic(topic, { state: 'matched', inventoryRevision: 'v1', evidenceIds, target: choice,
+    correspondenceReview: review.id, reason: 'Repayment dates belong to financing.' }, 'v1', [original], inventory, review);
+  resolveTopic(topic, [original], inventory);
+  assert.deepEqual(topic.association, choice);
+  const revision = topic.revision;
+  resolveTopic(topic, [original], { ...inventory, revision: 'people-changed' });
+  assert.deepEqual(topic.association, choice);
+  assert.equal(topic.revision, revision);
+  resolveTopic(topic, [original], { ...inventory, revision: 'filing-removed', correspondence: [] });
+  assert.equal(topic.association, undefined);
+  assert.equal(topic.associationState, 'ambiguous');
+  assert.notEqual(topic.revision, revision);
+});
+
+test('semantic alternatives use current verified names, Area scope and distinct exact identities even on shared mail', () => {
+  const project = { kind: 'project', id: 'launch', source: 'synthetic', title: 'Launch' };
+  const area = { ...project, kind: 'area', id: 'arts', title: 'Launch' };
+  const other = { ...project, id: 'other', title: 'Sports' };
+  const inventory = { revision: 'v1', complete: true, linksComplete: true, entries: [project, area, other],
+    projectDetails: { launch: { areaIds: ['arts'] }, other: { areaIds: ['sport'] } },
+    correspondence: [{ project: other, urls: [original.url] }] };
+  const topic = newTopic('Arts');
+  topic.independent = true;
+  const alternatives = [project, area, project, other, { ...area, source: 'wrong' }]
+    .map(({ kind, source, id }, i) => ({ target: { kind, source, id }, reason: 'Reason ' + i }));
+  assessTopic(topic, { state: 'ambiguous', inventoryRevision: 'v1', evidenceIds: [original.id],
+    applicableAreaIds: ['arts'], alternatives }, 'v1', [original], inventory);
+  resolveTopic(topic, [original], inventory);
+  assert.deepEqual(topic.shortlist, [{ target: project, reason: 'Reason 0' }, { target: area, reason: 'Reason 1' }]);
+  const before = topic.revision;
+  resolveTopic(topic, [original], { ...inventory, entries: [{ ...project, title: 'Opening' }, area] });
+  assert.notEqual(topic.revision, before);
+  assert.equal(topic.shortlist[0].target.title, 'Opening');
+  resolveTopic(topic, [original], { ...inventory, complete: false });
+  assert.equal(topic.shortlist, undefined);
 });

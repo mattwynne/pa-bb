@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { z } from 'zod';
 import type { association, reviewMessage, topicClaim, topicMatch } from './deck-contract.ts';
@@ -24,6 +24,7 @@ export type Topic = {
   association?: Association;
   associationState: 'automatic' | 'owner' | 'removed' | 'unresolved' | 'uncaptured' | 'ambiguous' | 'unavailable' | 'no_clear_match';
   finding?: Finding;
+  shortlist?: Alternative[];
   areaContext?: string;
   lookupEvidence?: Original[];
   independent?: true;
@@ -33,7 +34,10 @@ export type Topics = {
   memberships: Record<string, { revision: string; topicIds: string[]; corrected?: true; evidence: Original[] }>;
   related: { from: string; to: string; reason: string }[];
 };
-type Finding = ({ state: 'ambiguous' | 'no_clear_match' | 'uncaptured' } | { state: 'matched'; target: Association; applicableAreaIds?: string[] }) &
+type Alternative = { target: Association; reason: string };
+type Finding = ({ state: 'no_clear_match' | 'uncaptured' } |
+  { state: 'ambiguous'; alternatives?: Alternative[]; applicableAreaIds?: string[] } |
+  { state: 'matched'; target: Association; applicableAreaIds?: string[]; reviewed?: string; reason?: string }) &
   { evidenceIds: string[] };
 
 export type Inventory = {
@@ -42,6 +46,7 @@ export type Inventory = {
   correspondence: { project: Association; urls: string[] }[];
   complete: boolean;
   linksComplete?: boolean;
+  linksUnavailable?: boolean;
   projectDetails?: Record<string, { status?: string; areaIds: string[] }>;
 };
 
@@ -57,8 +62,16 @@ const ownerDecided = (topic: Topic) => topic.associationState === 'owner' || top
 
 // Earlier findings have no Area scope. Keep the original checks for those
 // and for verified correspondence, which is independent of semantic matching.
-function validateFinding(inventory: Inventory, { target, applicableAreaIds }: { target: Target; applicableAreaIds?: string[] }) {
-  if (target.kind === 'area' || !applicableAreaIds) return validateTarget(inventory.entries, target);
+function validateFinding(inventory: Inventory, { target, applicableAreaIds }: { target: Target; applicableAreaIds?: string[] },
+  mode: 'automatic' | 'choice' = 'automatic') {
+  // Equal titles block automatic selection. The owner can distinguish exact
+  // records in the picker, which also shows their IDs in that case.
+  const validate = (entries: Association[]) => {
+    if (mode === 'automatic') return validateTarget(entries, target);
+    const entry = entries.find(item => sameTarget(item, target));
+    return entry ? { state: 'matched' as const, target: entry } : { state: 'missing' as const };
+  };
+  if (target.kind === 'area' || !applicableAreaIds) return validate(inventory.entries);
   const areas = new Set(inventory.entries.filter(entry => entry.kind === 'area').map(entry => entry.id));
   const applicable = new Set(applicableAreaIds);
   const eligible = (id: string) => {
@@ -67,12 +80,48 @@ function validateFinding(inventory: Inventory, { target, applicableAreaIds }: { 
   };
   if (!inventory.entries.some(entry => sameTarget(entry, target))) return { state: 'missing' as const };
   if (applicableAreaIds.some(id => !areas.has(id)) || !eligible(target.id)) return { state: 'ambiguous' as const };
-  return validateTarget(inventory.entries.filter(entry => entry.kind === 'project' && eligible(entry.id)), target);
+  return validate(inventory.entries.filter(entry => entry.kind === 'project' && eligible(entry.id)));
 }
+
+// Different message links can identify the same Conversation in the same account.
+const conversation = (url: string) => url.replace(/\.[A-Za-z0-9_-]+(?=$|[?#])/u, '');
+
+export function savedMatches(originals: Original[], inventory: Inventory) {
+  if (!inventory.complete || !inventory.linksComplete) return [];
+  return inventory.correspondence.flatMap(({ project, urls }) => {
+    const links = new Set(urls.map(conversation));
+    const evidenceIds = originals.filter(row => links.has(conversation(row.url))).map(row => row.id);
+    const target = evidenceIds.length && inventory.entries.find(entry => sameTarget(entry, project));
+    return target ? [{ target, evidenceIds }] : [];
+  });
+}
+
+export type CorrespondenceReview = { id: string; saved: ReturnType<typeof savedMatches>; originals: Original[] };
+
+// Check the global revision at submission only. People and unrelated GTD
+// changes also advance it. Recheck the actual filings and decision instead.
+function signature(choice: Association, saved: CorrespondenceReview['saved'], originals: Original[]) {
+  const links = new Map(originals.map(row => [row.id, conversation(row.url)]));
+  const pairs = saved.flatMap(({ target, evidenceIds }) => evidenceIds.filter(id => links.has(id))
+    .map(id => JSON.stringify([target.source, target.id, target.title, links.get(id)])));
+  return createHash('sha256').update(JSON.stringify([choice.kind, choice.source, choice.id, choice.title, [...new Set(pairs)].sort()])).digest('hex');
+}
+
+function reviewedMatch(match: Extract<Match, { state: 'matched' }>, target: Association, review?: CorrespondenceReview) {
+  if (!review || !match.reason || match.correspondenceReview !== review.id) return;
+  const cited = review.originals.filter(row => match.evidenceIds.includes(row.id));
+  if (cited.length !== new Set(match.evidenceIds).size) return;
+  const relevant = review.saved.filter(row => row.evidenceIds.some(id => match.evidenceIds.includes(id)));
+  if (!relevant.length || (relevant.length === 1 && sameTarget(target, relevant[0].target))) return;
+  return signature(target, relevant, cited);
+}
+
+const semanticReason = 'The reviewer linked this work to the Topic.';
+const savedReason = 'A supporting conversation is filed on this Project.';
 
 /** Accept a finding only against the inventory and original reads issued to this preparation. */
 export function assessTopic(topic: Topic, match: Match | undefined, issuedRevision: string | undefined,
-  originals: Original[], inventory: Inventory | undefined) {
+  originals: Original[], inventory: Inventory | undefined, review?: CorrespondenceReview) {
   if (ownerDecided(topic) || !match || !inventory?.complete || issuedRevision !== inventory.revision ||
       match.inventoryRevision !== issuedRevision || match.evidenceIds.some(id => !originals.some(original => original.id === id))) return;
   if (match.state === 'matched') {
@@ -80,45 +129,75 @@ export function assessTopic(topic: Topic, match: Match | undefined, issuedRevisi
     const applicableAreaIds = match.target.kind === 'project' ? match.applicableAreaIds ?? [] : undefined;
     const verified = validateFinding(inventory, { target: match.target, applicableAreaIds });
     if (verified.state === 'missing') return;
+    const reviewed = verified.state === 'matched' && !topic.independent ? reviewedMatch(match, verified.target, review) : undefined;
     const previous = topic.finding?.state === 'matched' && topic.finding.target;
     if (previous && verified.state === 'matched' && !sameTarget(previous, verified.target) &&
         inventory.entries.some(entry => sameTarget(entry, previous))) {
       if (previous.kind === 'project' && verified.target.kind === 'area') return;
-      if (previous.kind === verified.target.kind) {
-        topic.finding = { state: 'ambiguous', evidenceIds: [...new Set([...topic.finding!.evidenceIds, ...match.evidenceIds])].slice(-25) };
+      if (previous.kind === verified.target.kind && !reviewed) {
+        topic.finding = { state: 'ambiguous', alternatives: [
+          { target: previous, reason: 'An earlier review identified this work.' },
+          { target: verified.target, reason: match.reason ?? semanticReason },
+        ], evidenceIds: [...new Set([...topic.finding!.evidenceIds, ...match.evidenceIds])].slice(-25) };
         return;
       }
     }
     topic.finding = { ...verified, evidenceIds: match.evidenceIds,
-      ...(verified.state === 'matched' && applicableAreaIds && { applicableAreaIds }) };
-  } else if (match.state === 'ambiguous' || topic.finding?.state !== 'matched') {
+      ...(verified.state === 'matched' && { applicableAreaIds, reviewed, reason: match.reason }) };
+  } else if (match.state === 'ambiguous') {
+    const applicableAreaIds = match.applicableAreaIds ?? [];
+    const alternatives = match.alternatives?.flatMap(({ target, reason }) => {
+      const verified = validateFinding(inventory, { target, applicableAreaIds }, 'choice');
+      return verified.state === 'matched' ? [{ target: verified.target, reason }] : [];
+    });
+    topic.finding = { state: 'ambiguous', evidenceIds: match.evidenceIds, alternatives, applicableAreaIds };
+  } else if (topic.finding?.state !== 'matched') {
     topic.finding = { state: match.state, evidenceIds: match.evidenceIds };
   }
 }
 
 export function resolveTopic(topic: Topic, originals: Original[], inventory: Inventory | undefined) {
   if (ownerDecided(topic)) return;
-  const before = { state: topic.associationState, association: topic.association };
-  const remembered = topic.finding?.state === 'matched' ? topic.finding : undefined;
+  const snapshot = () => ({ state: topic.associationState, association: topic.association, shortlist: topic.shortlist });
+  const before = snapshot();
+  const finding = topic.finding;
+  const remembered = finding?.state === 'matched' ? finding : undefined;
   const verified = remembered && inventory?.complete ? validateFinding(inventory, remembered) : undefined;
-  // Provider-verified URLs can point at different messages in the same Conversation.
-  const conversation = (url: string) => url.replace(/\.[A-Za-z0-9_-]+(?=$|[?#])/u, '');
   const evidence = [...new Map([...(topic.lookupEvidence ?? []), ...originals].map(row => [row.id, row])).values()].slice(-100);
   if (evidence.length) topic.lookupEvidence = evidence;
-  const links = new Set(evidence.map(row => conversation(row.url)));
-  const saved = !topic.independent && inventory?.complete && inventory.linksComplete ?
-    inventory.correspondence.filter(row => row.urls.some(url => links.has(conversation(url)))).map(row => row.project) : [];
-  const savedProject = saved.length === 1 && inventory ? validateTarget(inventory.entries, saved[0]!) : undefined;
+  const saved = !topic.independent && inventory ? savedMatches(evidence, inventory) : [];
+  const savedProject = saved.length === 1 && inventory ? validateTarget(inventory.entries, saved[0]!.target) : undefined;
   const matched = verified?.state === 'matched' ? verified.target : undefined;
   const stale = verified?.state === 'missing';
-  const ambiguous = topic.finding?.state === 'ambiguous' || verified?.state === 'ambiguous' ||
-    saved.length > 1 || savedProject?.state === 'ambiguous' ||
+  const reviewed = remembered?.reviewed && !topic.independent;
+  const informed = reviewed && matched && remembered.reviewed === signature(matched, saved, evidence);
+  const ambiguous = finding?.state === 'ambiguous' || verified?.state === 'ambiguous' ||
+    saved.length > 1 || savedProject?.state === 'ambiguous' || (reviewed && !informed) ||
     (matched?.kind === 'project' && savedProject?.state === 'matched' && !sameTarget(matched, savedProject.target));
-  const selected = !ambiguous && !stale && inventory?.complete ?
-    (savedProject?.state === 'matched' ? savedProject.target : matched) : undefined;
+  const unavailable = !inventory?.complete || (!topic.independent && !inventory.linksComplete &&
+    (inventory.linksUnavailable || reviewed || topic.associationState === 'ambiguous' || topic.associationState === 'unavailable'));
+  const selected = unavailable || stale ? undefined : informed && matched ? matched :
+    ambiguous ? undefined : savedProject?.state === 'matched' ? savedProject.target : matched;
   if (selected) topic.association = selected;
   else delete topic.association;
-  topic.associationState = selected ? 'automatic' : !inventory?.complete ? 'unavailable' :
-    ambiguous ? 'ambiguous' : !stale && topic.finding?.state === 'uncaptured' && inventory.linksComplete ? 'uncaptured' : 'no_clear_match';
-  if (!isDeepStrictEqual(before, { state: topic.associationState, association: topic.association })) topic.revision = randomUUID();
+  topic.associationState = selected ? 'automatic' : unavailable ? 'unavailable' :
+    ambiguous ? 'ambiguous' : !stale && finding?.state === 'uncaptured' && inventory.linksComplete ? 'uncaptured' : 'no_clear_match';
+
+  delete topic.shortlist;
+  if (topic.associationState === 'ambiguous' && inventory) {
+    const choices: Alternative[] = [];
+    function add(target: Association, reason: string) {
+      if (choices.length < 5 && !choices.some(row => sameTarget(row.target, target))) choices.push({ target, reason });
+    }
+    if (finding?.state === 'ambiguous') {
+      for (const { target, reason } of finding.alternatives ?? []) {
+        const valid = validateFinding(inventory, { target, applicableAreaIds: finding.applicableAreaIds }, 'choice');
+        if (valid.state === 'matched') add(valid.target, reason);
+      }
+    }
+    if (matched) add(matched, remembered?.reason ?? semanticReason);
+    if (choices.length < 2) for (const { target } of saved) add(target, savedReason);
+    if (choices.length) topic.shortlist = choices;
+  }
+  if (!isDeepStrictEqual(before, snapshot())) topic.revision = randomUUID();
 }

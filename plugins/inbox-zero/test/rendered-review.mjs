@@ -24,7 +24,8 @@ const relatedSubject = 'Venue confirmation from the workshop coordinator';
 const otherSubject = 'March venue newsletter';
 const layoutHeading = 'Lantern Hall now closes at 8 pm';
 const pair = process.argv.includes('--pair');
-const associationProof = process.argv.includes('--association');
+const shortlistProof = process.argv.includes('--shortlist');
+const associationProof = shortlistProof || process.argv.includes('--association');
 const induction = 'Studio induction';
 const lanternProject = '🚀 Onboard with Lantern Arts';
 const inductionText = 'Dana at Lantern Arts confirmed the studio induction. Your remaining onboarding steps are orientation and collecting the studio key.';
@@ -142,6 +143,14 @@ async function agent() {
         if (display) {
           await tool(bridge, 'todo_write', { todos: JSON.parse(display[1]) });
           text = 'Checklist updated.';
+        } else if (shortlistProof && prompt.includes('Select the onboarding project')) {
+          const { session } = await json(bridge, 'inbox_review_read', { conversationId: 'Tvenue' });
+          const [topic] = session.conversations.find(row => row.conversationId === 'Tvenue').topics;
+          const target = (await json(bridge, 'inbox_review_associations', { sessionId: session.id })).find(row => row.title === lanternProject);
+          const { kind, source, id } = target;
+          await json(bridge, 'inbox_review_change_association', { sessionId: session.id, topicId: topic.id,
+            revision: topic.revision, target: { kind, source, id } });
+          text = 'Selected onboarding.';
         } else if (prompt.includes('already set the reminder')) {
           const { session } = await json(bridge, 'inbox_review_read', { conversationId: 'Tvenue' });
           const plan = session.conversations.find(row => row.conversationId === 'Tvenue').card.plan;
@@ -207,7 +216,15 @@ async function agent() {
               const { kind, source, id, status } = inventory.candidates.find(row =>
                 row.areaIds?.includes(area.id) && row.title === lanternProject);
               assert.equal(status, 'done');
-              topic.topicMatch = { state: 'matched', inventoryRevision: inventory.inventoryRevision,
+              if (shortlistProof) {
+                assert.deepEqual(inventory.savedCorrespondence.map(row => row.target.id), ['project-fixture', 'launch']);
+                const ref = ({ kind, source, id }) => ({ kind, source, id });
+                topic.topicMatch = { state: 'ambiguous', inventoryRevision: inventory.inventoryRevision,
+                  applicableAreaIds: [area.id], evidenceIds: ['Mvenue'], alternatives: [
+                    { target: { kind, source, id }, reason: 'The studio key is part of onboarding.' },
+                    { target: ref(inventory.savedCorrespondence[1].target), reason: 'The workshop launch also depends on room access.' },
+                  ] };
+              } else topic.topicMatch = { state: 'matched', inventoryRevision: inventory.inventoryRevision,
                 target: { kind, source, id }, applicableAreaIds: [area.id], evidenceIds: ['Mvenue'] };
             }
             const group = await json(bridge, 'inbox_review_select_group', {
@@ -215,6 +232,13 @@ async function agent() {
               ...(!independent && { independent: [{ ...topic, topicMatch: undefined, title: renewalTitle, heading: renewalHeading,
                 conversationIds: ['Tvenue'], screening: { ...topic.screening, remaining: renewalStep } }] }),
             });
+            if (shortlistProof) {
+              const { session } = await json(bridge, 'inbox_review_read', {});
+              const [saved] = group.discovery.topics;
+              const { shortlist } = await json(bridge, 'inbox_review_shortlist',
+                { sessionId: session.id, topicId: saved.id, revision: saved.revision });
+              assert.deepEqual(shortlist.map(row => row.reason), independent ? [] : topic.topicMatch.alternatives.map(row => row.reason));
+            }
             for (const member of group.covered) for (const emailId of member.emailIds)
               await json(bridge, 'inbox_review_original', { emailId });
             await tool(bridge, 'todo_write', { todos: list(independent ? [renewalStep] : layoutSteps) });
@@ -628,9 +652,10 @@ import { z } from 'zod';
 const methods = ['browseInventory', 'inventoryRevision', 'readCorrespondence'];
 export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [method, { input: z.unknown(), output: z.unknown() }])), {
   inventoryRevision: () => 'b588cf30-6bbe-4da1-b20e-3785b7191a67:1',
-  browseInventory: () => ({ projects: { source: { id: 'synthetic' }, projects: [{ id: 'project-fixture', title: ${JSON.stringify(associationProof ? lanternProject : subject)}, status: 'done', areaIds: ['area-fixture'] }], complete: true },
+  browseInventory: () => ({ projects: { source: { id: 'synthetic' }, projects: [{ id: 'project-fixture', title: ${JSON.stringify(associationProof ? lanternProject : subject)}, status: 'done', areaIds: ['area-fixture'] },
+    ...${JSON.stringify(shortlistProof ? [{ id: 'launch', title: 'Launch the workshop', areaIds: ['area-fixture'] }] : [])}], complete: true },
     areas: { source: { id: 'synthetic' }, areas: [{ id: 'area-fixture', title: 'Workshops' }], complete: true } }),
-  readCorrespondence: () => ({ active: { links: [] }, archived: { links: [] }, snoozed: { links: [] } }),
+  readCorrespondence: () => ({ active: { links: ${JSON.stringify(shortlistProof ? [{ url: 'https://app.fastmail.com/mail/Archive/Tvenue.Molder?u=12345678' }] : [])} }, archived: { links: [] }, snoozed: { links: [] } }),
 });`);
     await cli('plugin', 'install', directory, '--yes', '--json');
   }
@@ -675,7 +700,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
     await cli('plugin', 'config', 'provider-acp', 'set', 'customAgents', JSON.stringify([{
       id: 'inbox-review', displayName: 'Synthetic review', command: process.execPath,
       args: [script, '--agent', '--prepare', prepare, '--drift', drift, '--needs-owner', needsOwner, '--requeued', requeued,
-        ...(previous ? ['--legacy'] : []), ...(updatesOnly ? ['--updates'] : []), ...(currentOnly ? ['--current'] : []), ...(topicsOnly ? ['--topics'] : []), ...(pair ? ['--pair'] : []), ...(associationProof ? ['--association'] : []),
+        ...(previous ? ['--legacy'] : []), ...(updatesOnly ? ['--updates'] : []), ...(currentOnly ? ['--current'] : []), ...(topicsOnly ? ['--topics'] : []), ...(pair ? ['--pair'] : []), ...(associationProof ? ['--association'] : []), ...(shortlistProof ? ['--shortlist'] : []),
         ...(learning ? ['--learn', '--learn-trace', learnTrace] : [])],
     }]));
     await cli('settings', 'general', 'defaultProviderId', 'acp-inbox-review');
@@ -952,7 +977,7 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         assert.deepEqual(restored.held, row.held);
         assert.equal(restored.card.plan.todos[0].content, savedStep);
       }
-      if (associationProof) assert.equal(row.topics[0].association.title, lanternProject);
+      if (associationProof && !shortlistProof) assert.equal(row.topics[0].association.title, lanternProject);
       const header = page.locator('.deck-thread-return');
       const banner = page.locator('.deck-decision');
       const back = header.getByRole('button', { name: 'Back to Topics in Screener' });
@@ -980,6 +1005,38 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await banner.getByText(/Held for another Plan/).waitFor();
       await snapshot('native');
       await header.getByRole('button', { name: 'Read 2 emails' }).press('Enter');
+      if (shortlistProof) {
+        const picker = deck.getByRole('dialog', { name: 'Change Project or Area' });
+        const trigger = deck.getByRole('button', { name: /Change Project or Area/ });
+        const buttons = picker.locator('.topic-suggestions button');
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 844 });
+          await trigger.press('Enter');
+          await buttons.nth(1).waitFor();
+          assert.match(await buttons.first().innerText(), /studio key/);
+          assert.match(await buttons.nth(1).innerText(), /depends on room access/);
+          assert.equal(await picker.locator('option').count(), 4);
+          await buttons.first().and(page.locator(':focus-visible')).waitFor();
+          await page.keyboard.press('Tab');
+          await buttons.nth(1).and(page.locator(':focus-visible')).waitFor();
+          assert.ok(await picker.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+          await page.screenshot({ path: join(artifacts, 'choices-' + width + '.png') });
+          await page.keyboard.press('Escape');
+          await trigger.and(page.locator(':focus')).waitFor();
+        }
+        await page.route('**/rpc/deckAssociationOptions', route => route.fulfill({
+          json: { ok: true, result: { unavailable: true, choices: [], shortlist: [] } },
+        }), { times: 1 });
+        await trigger.press('Enter');
+        await picker.getByText(/Couldn’t verify all GTD matches/).waitFor();
+        assert.equal(await buttons.count(), 0);
+        await page.screenshot({ path: join(artifacts, 'choices-unavailable.png') });
+        await page.keyboard.press('Escape');
+        await trigger.press('Enter');
+        await buttons.nth(1).press('Enter');
+        await trigger.filter({ hasText: 'Launch the workshop' }).waitFor();
+        assert.deepEqual((await board()).conversations.find(item => item.threadId === row.threadId).card, row.card);
+      }
       await deck.locator('button[data-email=Mvenue]').press('Enter');
       await deck.locator('.deck-email-body').waitFor();
       await deck.getByRole('button', { name: /Back to thread/ }).press('Enter');
@@ -990,6 +1047,13 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await panel.waitFor();
       await page.locator('a[href$="/' + row.threadId + '"]').first().press('Enter');
       await approve.and(page.locator(':enabled')).waitFor();
+      if (shortlistProof) {
+        await cli('thread', 'tell', row.threadId, 'Select the onboarding project.', '--json');
+        await page.getByText('Selected onboarding.', { exact: true }).first().waitFor();
+        const saved = (await board()).conversations.find(item => item.threadId === row.threadId);
+        assert.equal(saved.topics[0].association.title, lanternProject);
+        assert.deepEqual(saved.card, row.card);
+      }
       const revised = page.waitForResponse(async res => {
         if (!res.url().endsWith('/deckThreadReview')) return false;
         const result = (await res.json()).result;

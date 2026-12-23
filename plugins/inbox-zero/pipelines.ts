@@ -184,6 +184,8 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
         topic.associationState = next.associationState;
         if (next.association) topic.association = next.association;
         else delete topic.association;
+        if (next.shortlist) topic.shortlist = next.shortlist;
+        else delete topic.shortlist;
         topic.lookupEvidence = next.lookupEvidence;
         if (next.finding) topic.finding = next.finding;
         else delete topic.finding;
