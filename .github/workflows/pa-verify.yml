@@ -25,6 +25,12 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/verification
           python3 scripts/verification/affected.py >> "$GITHUB_OUTPUT"
+      - name: Verify shared copies
+        run: |
+          node scripts/sync-gtd-matching.mjs --check
+          node scripts/sync-connection-ui.mjs --check
+          node scripts/sync-mail-dispatch.mjs --check
+          node scripts/sync-owned-helper.mjs --check
 
   verify:
     needs: affected
@@ -56,13 +62,6 @@ jobs:
           npm install --global npm@11.19.0
           npm install --global "bb-app@$BB_VERSION"
           bb --version
-      - name: Verify shared copies
-        if: matrix.target == 'gtd' || matrix.target == 'inbox-zero'
-        run: |
-          node scripts/sync-gtd-matching.mjs --check
-          node scripts/sync-connection-ui.mjs --check
-          node scripts/sync-mail-dispatch.mjs --check
-          node scripts/sync-owned-helper.mjs --check
       - name: Install Codex for the loopback-only GTD isolation test
         if: matrix.target == 'gtd'
         run: |
