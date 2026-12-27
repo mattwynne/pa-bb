@@ -4,7 +4,9 @@
 // Obsidian tab for seven days with how to undo it. Run in the stand-in BB, with GTD's own clock.
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { source, ThreadHost, type Thread } from './doors.ts';
+import { setImmediate } from 'node:timers/promises';
+import { bbLimits } from '../adapters/time-limit.ts';
+import { limitClock, source, ThreadHost, type Thread } from './doors.ts';
 import { Installation } from '../features/support/installation.ts';
 
 type Given = Omit<Thread, 'project'> & { linked?: boolean };
@@ -190,38 +192,64 @@ test('the archive is unconfirmed: the words say GTD could not confirm', async t 
   assert.deepEqual(JSON.parse(w.recorded().threads!), { unconfirmed: true });
 });
 
-test('read while the archive is still running: the route alone, no thread sentence; then the outcome once it ends', async t => {
+function stall(t: TestContext, host: ThreadHost, matches: (method: string, args: Record<string, unknown>) => boolean) {
+  let reached!: () => void;
+  const arrived = new Promise<void>(resolve => { reached = resolve; });
+  const release = host.stall((method, args) => {
+    if (!matches(method, args)) return false;
+    reached();
+    return true;
+  });
+  t.signal.addEventListener('abort', release, { once: true });
+  return { arrived, release };
+}
+
+test('read while the archive is still running: the route alone, no thread sentence; then the outcome once it ends', { timeout: 10_000 }, async t => {
   const w = await setup(t, [{ id: 'thr_one', linked: true }]);
-  const release = w.host.stall('threads.archive');
+  const { arrived, release } = stall(t, w.host, method => method === 'threads.archive');
   const done = w.page();
-  while (!w.host.waiting.includes('threads.archive')) await new Promise(resolve => setTimeout(resolve, 5));
-  const { done: during } = await w.listed();
-  assert.deepEqual(during, { at: new Date(start).toISOString(), route: 'gtd', words: `Marked Done in GTD on ${at}.` });
-  release();
+  try {
+    await arrived;
+    const { done: during } = await w.listed();
+    assert.deepEqual(during, { at: new Date(start).toISOString(), route: 'gtd', words: `Marked Done in GTD on ${at}.` });
+  } finally { release(); }
   await done;
   assert.equal((await w.listed()).done.words, `Marked Done in GTD on ${at}. 1 linked thread was archived. ${reopenWords}`);
 });
 
-test('replaying Done after shutdown archives remaining threads without filling the original journal row', async t => {
+test('replaying Done after shutdown archives remaining threads without filling the original journal row', { timeout: 10_000 }, async t => {
   const w = await setup(t, [{ id: 'thr_one', linked: true }]);
   const requestId = '77777777-7777-4777-8777-777777777777';
+  const readLimit = bbLimits.read;
+  const limits = limitClock(t, [readLimit]);
   // Stop before BB receives the archive, so the replay still has a thread to archive.
-  const release = w.host.stall((method, args) => method === 'threads.list' && args.archived === false);
-  t.after(release);
+  const { arrived, release } = stall(t, w.host, (method, args) => method === 'threads.list' && args.archived === false);
   const original = w.tool('done', requestId);
-  while (!w.host.waiting.includes('threads.list')) await new Promise(resolve => setTimeout(resolve, 5));
-  await w.installation.restart();
-  await w.installation.ready;
-  await original;
-  release();
   const record = { route: 'agent', thread_id: 'operator', threads: null };
+  try {
+    await arrived;
+    const stalledRead = limits.set().filter(ms => ms === readLimit).length - 1;
+    assert.deepEqual(w.recorded(), record);
+
+    const restarting = w.installation.restart();
+    // Let the fake host load the replacement and enter the old installation's shutdown drain.
+    await setImmediate();
+    assert.ok(w.host.waiting.includes('threads.list'));
+    limits.run(readLimit, stalledRead);
+    await restarting;
+    await w.installation.ready;
+    assert.equal((await original).threadArchive, 'unconfirmed');
+  } finally { release(); }
   assert.deepEqual(w.recorded(), record);
   assert.deepEqual(w.host.archived(), []);
+  assert.deepEqual(w.host.archiveCalls, []);
   w.clock.now += 60_000;
   const replay = await w.tool('done', requestId) as { threadsArchived: number };
   assert.equal(replay.threadsArchived, 1);
   assert.deepEqual(w.host.archived(), ['thr_one']);
+  assert.deepEqual(w.host.archiveCalls, ['thr_one']);
   assert.deepEqual(w.recorded(), record);
+  assert.equal(w.db().prepare("SELECT count(*) FROM gtd_project_journal WHERE project_id = ? AND command = 'done'").pluck().get(w.id), 1);
   assert.equal((await w.listed()).done.words, `Marked Done on ${at} by an agent in a thread.`);
 });
 
