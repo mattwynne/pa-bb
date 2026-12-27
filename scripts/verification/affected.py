@@ -11,18 +11,19 @@ def affected(paths):
             return all_jobs
         if path.startswith('plugins/toolsmith/'):
             jobs.add('toolsmith')
-        if path.startswith(('plugins/inbox-zero/', 'plugins/fastmail/',
-                            'shared/mail-dispatch/', 'scripts/sync-mail-dispatch.mjs')):
+        # The workshop installs a synthetic Fastmail.
+        if path.startswith('plugins/fastmail/'):
             jobs.add('inbox-zero')
+        if path.startswith(('plugins/inbox-zero/',
+                            'shared/mail-dispatch/', 'scripts/sync-mail-dispatch.mjs')):
+            jobs.update(('inbox-zero', 'workshop'))
         if path.startswith(('plugins/gtd/', 'plugins/obsidian/', 'fixtures/gtd-',
                             'shared/owned-helper/', 'scripts/sync-owned-helper.mjs')):
             jobs.add('gtd')
         if path.startswith(('shared/gtd-matching/', 'scripts/sync-gtd-matching.mjs',
                             'shared/connection-ui/', 'scripts/sync-connection-ui.mjs',
                             'plugins/gtd/gtd-matching.ts', 'plugins/inbox-zero/gtd-matching.ts')):
-            jobs.update(('inbox-zero', 'gtd'))
-    if 'inbox-zero' in jobs:
-        jobs.add('workshop')
+            jobs.update(('gtd', 'inbox-zero', 'workshop'))
     return sorted(jobs)
 
 

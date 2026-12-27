@@ -70,7 +70,8 @@ jobs:
       - name: Install Obsidian for GTD agreement tests
         if: matrix.target == 'gtd'
         run: npm ci --include=dev --prefix plugins/obsidian
-      - name: Build Fastmail for Inbox Zero contract tests
+      - name: Build Fastmail
+        id: fastmail-build
         if: matrix.target == 'inbox-zero'
         working-directory: plugins/fastmail
         run: |
@@ -94,6 +95,14 @@ jobs:
       - name: Fastmail account change during review
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.target == 'inbox-zero' }}
         run: node --test plugins/inbox-zero/test/review-fastmail.mjs
+      - name: Fastmail typecheck, scenarios and unit tests
+        if: ${{ !cancelled() && steps.fastmail-build.outcome == 'success' }}
+        working-directory: plugins/fastmail
+        # Reuse the stock BB build above. Fastmail's npm test invokes its package-local builder.
+        run: |
+          ./node_modules/.bin/tsc --noEmit
+          ./node_modules/.bin/cucumber-js --format progress
+          node --import tsx --test test/*.test.mjs
       - name: GTD and Obsidian integration fixtures
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.target == 'gtd' }}
         working-directory: plugins/gtd
