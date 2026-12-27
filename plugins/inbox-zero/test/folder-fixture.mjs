@@ -15,10 +15,11 @@ export const rows = Array.from({ length: 116 }, (_, i) => ({
 }));
 
 export function harness(cleanup, { plain = false, inventoryRows = rows, contextIds = [], history } = {}) {
-  let saved = { revision: 0, session: null };
-  const store = { read: () => structuredClone(saved), save: next => {
-    history?.record(saved.session, next.session);
-    saved = structuredClone(next);
+  // Use the same JSON persistence boundary as the SQLite pipeline store.
+  let saved = JSON.stringify({ revision: 0, session: null });
+  const store = { read: () => JSON.parse(saved), save: next => {
+    history?.record(store.read().session, next.session);
+    saved = JSON.stringify(next);
   } };
   // Plain fixtures have no related supplier mail, so only the tested change affects freshness.
   const inventory = new Map(inventoryRows.map(row => [row.emailId, plain && /Supplier/.test(row.subject) && row.emailId !== 'M1'
