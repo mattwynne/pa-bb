@@ -42,6 +42,7 @@
     "react": "19.2.0",
     "react-dom": "^19.2.0",
     "tailwind-merge": "^3.7.0",
+    "tsx": "^4.20.0",
     "typescript": "5.9.3"
   },
   "overrides": {
@@ -50,6 +51,6 @@
   "scripts": {
     "build": "bb plugin build",
     "typecheck": "tsc --noEmit && bb plugin types --check",
-    "test": "node ../../scripts/sync-connection-ui.mjs --check && npm run build && cucumber-js --format progress && node --test test/*.test.mjs"
+    "test": "node ../../scripts/sync-connection-ui.mjs --check && npm run build && cucumber-js --format progress && node --import tsx --test test/*.test.mjs"
   }
 }
