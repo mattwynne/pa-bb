@@ -173,6 +173,17 @@ export const ownsTopic = (item: Conversation) => outstanding(item) && !item.topi
 const mergeOriginals = (a: Original[] = [], b: Original[] = []) =>
   [...new Map([...a, ...b].map(message => [message.id, message])).values()];
 
+function mergeOwnerEdits(owner: Conversation, incoming: Conversation['ownerPlan']) {
+  const conflict = owner.ownerPlan && incoming &&
+    !isDeepStrictEqual({ ...owner.ownerPlan, revision: null }, { ...incoming, revision: null });
+  owner.ownerPlan ??= incoming;
+  if (conflict) {
+    owner.topicDispute = true;
+    owner.editConflict = incoming;
+  }
+  return conflict;
+}
+
 export function absorbTopic(ownerSession: Session, owner: Conversation, sourceSession: Session, source: Conversation) {
   const topicId = owner.topicId!;
   const topic = ownerSession.topics.topics.find(row => row.id === topicId);
@@ -201,14 +212,7 @@ export function absorbTopic(ownerSession: Session, owner: Conversation, sourceSe
     owner.completedWork = [...new Set([...(owner.completedWork ?? []), ...source.completedWork])];
   owner.evidence = mergeOriginals(owner.evidence, source.evidence);
   owner.originalsRead = mergeOriginals(owner.originalsRead, source.originalsRead);
-  const conflict = owner.ownerPlan && source.ownerPlan &&
-    !isDeepStrictEqual({ ...owner.ownerPlan, revision: null }, { ...source.ownerPlan, revision: null });
-  owner.ownerPlan ??= source.ownerPlan;
-  if (conflict) {
-    // Preserve both edit versions in their original rows for an explicit resolution.
-    owner.topicDispute = true;
-    owner.editConflict = source.ownerPlan;
-  }
+  const conflict = mergeOwnerEdits(owner, source.ownerPlan);
   if (accepted) {
     owner.pendingTopicMembers = [...(owner.pendingTopicMembers ?? []), ...additions];
     owner.notice = 'New evidence is waiting for the approved work to settle.';
@@ -2845,9 +2849,20 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     row.prompts = 0;
     return 'requeued' as const;
   }
-  function requeue(session: Session, item: Conversation, additions: Map<string, string[]>, update: ConversationUpdate, changed = false) {
-    edit(session.id, item.conversationId, (row, current) => requeueRow(row, current, additions, update, changed));
-    ports.diagnose('plan_requeue', 'new_mail');
+  function requeueBeforeDispatch(row: Conversation & { approved: Approved }, current: Session, found: Freshness) {
+    if (row.pendingTopicMembers?.length) {
+      mergeTopicMembers(current, row, row.pendingTopicMembers);
+      delete row.pendingTopicMembers;
+    }
+    // These steps were approved but never dispatched. Restore them as a proposal.
+    const approved = row.approved;
+    if (approved.revised) {
+      const incoming = row.ownerPlan;
+      row.ownerPlan = { revision: randomUUID(), todos: approved.steps.map(content => ({ content, status: 'pending' })) };
+      mergeOwnerEdits(row, incoming);
+    }
+    const outcome = requeueRow(row, current, found.additions, found.update, Boolean(found.changed || found.departed));
+    return outcome === 'keeps_changing' ? 'limit' : found.additions.size ? 'new_mail' : 'changed';
   }
 
   /** Compare a Topic's emails with Fastmail: what can still be archived, new mail, changes in place and departures. */
@@ -2904,6 +2919,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     return found;
   }
 
+  function confirmArchive(row: Conversation, emailId: string) {
+    (row.archivedIds ??= []).push(emailId);
+    row.archivedCount = row.archivedIds.length;
+    delete row.archivePending;
+  }
+
   async function applyScopedPlan(session: Session, item: Conversation, signal: AbortSignal) {
     const approved = item.approved!;
     const relevant = (row: Conversation) => !row.coveredBy && !row.topicDispute && row.status === 'applying' && row.approved?.requestId === approved.requestId;
@@ -2918,11 +2939,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       const outcome = requestId === approved.requestId && await ports.review.reconcileArchive?.(source, item.archivePending.removeMailboxIds ?? item.archivePending.mailboxId ?? session.mailbox.mailboxId, signal);
       if (signal.aborted) return;
       if (outcome !== 'confirmed') return archiveStopped(session, item, 'dispatch_unconfirmed', item.archivedIds?.length ?? 0);
-      item = checkpoint(row => {
-        (row.archivedIds ??= []).push(source.emailId);
-        row.archivedCount = row.archivedIds.length;
-        delete row.archivePending;
-      });
+      item = checkpoint(row => confirmArchive(row, source.emailId));
     }
     const found = await freshness(session, item, signal);
     if (found.additions.size || found.changed || lookup(live(session.id), item.conversationId)?.pendingTopicMembers?.length) {
@@ -2967,11 +2984,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
           item = checkpoint(row => { delete row.archivePending; });
         return archiveStopped(session, item, outcome, item.archivedIds?.length ?? 0);
       }
-      item = checkpoint(row => {
-        (row.archivedIds ??= []).push(source.emailId);
-        row.archivedCount = row.archivedIds.length;
-        delete row.archivePending;
-      });
+      item = checkpoint(row => confirmArchive(row, source.emailId));
     }
     checkpoint((row, current) => {
       if (row.pendingTopicMembers?.length) {
@@ -3050,9 +3063,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     edit(sessionId, conversationId, row => {
       if (row.status !== 'needs_you' || row.archivePending?.requestId !== pending.requestId ||
           row.archivePending.source.emailId !== pending.source.emailId) throw new DeckChanged('The archive receipt changed.');
-      (row.archivedIds ??= []).push(pending.source.emailId);
-      row.archivedCount = row.archivedIds.length;
-      delete row.archivePending;
+      confirmArchive(row, pending.source.emailId);
       delete row.attention;
       delete row.result;
       if (!row.topicDispute) row.status = 'applying';
@@ -3062,44 +3073,50 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   }
 
   async function dispatch(session: Session, item: Conversation) {
-    const send = edit(session.id, item.conversationId, (row, current) => {
-      if (row.coveredBy || row.topicDispute || row.status !== 'applying' || row.approved?.requestId !== item.approved!.requestId || row.approved.dispatch !== 'queued')
+    const approved = item.approved!;
+    const dispatching = (row: Conversation | undefined, state: Approved['dispatch']): row is Conversation & { approved: Approved } =>
+      Boolean(row && !row.coveredBy && !row.topicDispute && row.status === 'applying' &&
+        row.approved?.requestId === approved.requestId && row.approved.dispatch === state);
+    const needsRequeue = (row: Conversation, found: Freshness) =>
+      row.pendingTopicMembers?.length || found.additions.size || found.changed || found.departed;
+
+    // A failure here can be retried without reopening the thread or recording a send attempt.
+    const found = await freshness(session, item, AbortSignal.timeout(refreshTimeout));
+    const requeued = edit(session.id, item.conversationId, (row, current) => {
+      if (!dispatching(row, 'queued'))
         throw new DeckChanged('The Approval dispatch changed.');
-      if (row.pendingTopicMembers?.length) {
-        mergeTopicMembers(current, row, row.pendingTopicMembers);
-        delete row.pendingTopicMembers;
-        requeueRow(row, current, new Map(), {});
-        return false;
-      }
+      if (needsRequeue(row, found)) return requeueBeforeDispatch(row, current, found);
       row.approved.dispatch = 'sending';
-      return true;
     });
-    if (!send) return;
+    if (requeued) {
+      ports.diagnose('plan_requeue', requeued);
+      return;
+    }
+
     let outcome: Approved['dispatch'] = 'uncertain';
     try {
       if (await matches(item.threadId!, session.id, item.conversationId) && await ports.reopen(item.threadId!)) {
+        // Reopening takes time. Check the mail again after the sending checkpoint.
         const evidence = await freshness(session, item, AbortSignal.timeout(refreshTimeout));
         const row = lookup(live(session.id), item.conversationId);
-        if (row?.pendingTopicMembers?.length || evidence.additions.size || evidence.changed || evidence.departed) {
-          edit(session.id, item.conversationId, (current, board) => {
-            mergeTopicMembers(board, current, current.pendingTopicMembers ?? []);
-            delete current.pendingTopicMembers;
-            if (current.approved?.revised)
-              current.ownerPlan = { revision: randomUUID(), todos: current.approved.steps.map(content => ({ content, status: 'pending' })) };
-            requeueRow(current, board, evidence.additions, evidence.update, Boolean(evidence.changed || evidence.departed));
+        if (!dispatching(row, 'sending')) return;
+        if (needsRequeue(row, evidence)) {
+          const requeued = edit(session.id, item.conversationId, (current, board) => {
+            if (dispatching(current, 'sending')) return requeueBeforeDispatch(current, board, evidence);
           });
+          if (requeued) ports.diagnose('plan_requeue', requeued);
           return;
         }
-        if (row?.topicDispute || row?.status !== 'applying' || row.approved?.requestId !== item.approved!.requestId)
-          return;
-        await ports.send(item.threadId!, approvedPrompt(item.approved!));
+        await ports.send(item.threadId!, approvedPrompt(approved));
         outcome = 'sent';
       }
     } catch {
       // A lost send reply can already have delivered approval. Never replay the turn.
     }
     if (outcome === 'uncertain') ports.diagnose('plan_approval_delivery', 'unconfirmed');
-    edit(session.id, item.conversationId, row => { row.approved!.dispatch = outcome; });
+    edit(session.id, item.conversationId, row => {
+      if (row.approved?.requestId === approved.requestId && row.approved.dispatch === 'sending') row.approved.dispatch = outcome;
+    });
   }
 
   function startScopedExecution(session: Session, item: Conversation) {
@@ -3118,13 +3135,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       if (disposed) return;
       try {
         if (item.approved!.dispatch === 'queued') {
-          {
-            const found = await freshness(session, item, AbortSignal.timeout(refreshTimeout));
-            if (found.additions.size || found.changed || found.departed) {
-              requeue(session, item, found.additions, found.update, Boolean(found.changed || found.departed));
-              continue;
-            }
-          }
           await dispatch(session, item);
           continue;
         }

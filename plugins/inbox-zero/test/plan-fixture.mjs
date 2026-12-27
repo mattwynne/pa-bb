@@ -145,7 +145,7 @@ export function planFixture({ history, initial, title = subject, rows = [{ ...ro
   });
   return {
     get deck() { return deck; }, prepare, ready, email, view, tick, until, steps, decision, threadId, conversationId,
-    host, control, logs, reads, sends, writes, store, threadArchives, reopens,
+    host, control, logs, reads, sends, writes, store, ports, threadArchives, reopens,
     async restart() { await deck.dispose(); deck = decisionDeck(store, ports, { accountPeers }); },
   };
 }

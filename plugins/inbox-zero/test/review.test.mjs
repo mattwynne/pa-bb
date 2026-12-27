@@ -157,6 +157,140 @@ test('a saved owner edit survives refresh and only the final ordered list can co
   assert.doesNotMatch(f.logs.join('\n'), /deadline|deposit|Spring workshop/);
 });
 
+for (const [change, dispatch] of [
+  ['new mail', 'queued'], ['new mail', 'sending'],
+  ['pending Topic membership', 'queued'], ['pending Topic membership', 'sending'],
+  ['a competing owner edit', 'queued'], ['a competing owner edit', 'sending'],
+]) test(`revised approval preserves edits when ${change} changes the Plan while ${dispatch}`, async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready();
+  const replacement = 'Confirm the updated venue deposit deadline.';
+  await f.deck.revise({ ...f.decision(), change: { action: 'edit', index: 1, text: replacement } });
+  const input = f.decision();
+  const steps = [venue[0], replacement, venue[2]];
+  const incoming = 'Ask the venue about accessibility.';
+  const added = { ...venueRow, emailId: 'Mreply' };
+  const isPendingMember = change !== 'new mail';
+  const membership = f.ports.membership;
+  let arrived = false;
+  f.ports.membership = (...args) => {
+    const saved = f.store.read();
+    const row = saved.session.conversations[0];
+    if (!arrived && row.approved?.dispatch === dispatch) {
+      arrived = true;
+      f.control.stray.push(added);
+      if (isPendingMember) {
+        row.pendingTopicMembers = [{ conversationId: f.conversationId, emailIds: [added.emailId] }];
+        if (change === 'a competing owner edit')
+          row.ownerPlan = { revision: randomUUID(), todos: [{ content: incoming, status: 'pending' }] };
+        f.store.save(saved);
+      } else f.control.newMail = { incomingSender: 'Synthetic sender' };
+    }
+    return membership(...args);
+  };
+
+  await f.deck.approve(input);
+  await f.until(() => f.sends.some(text => text.includes('This conversation changed. Read the earlier Approval')));
+  assert.equal(arrived, true);
+  const row = f.store.read().session.conversations[0];
+  assert.equal(row.approved, undefined);
+  assert.equal(row.pendingTopicMembers, undefined);
+  assert.deepEqual(row.emailIds, ['Mvenue', 'Mreply']);
+  assert.deepEqual(row.ownerPlan?.todos.map(todo => todo.content), steps);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.sends.filter(text => text.includes('Approved plan (data)')).length, 0);
+  assert.equal((await f.deck.approve(input, f.threadId)).inThread, false, 'an approval receipt cannot authorize another turn');
+
+  f.control.newMail = null;
+  await f.ready(['A new proposed step.']);
+  await assert.rejects(f.deck.approve({ ...input, requestId: randomUUID() }), /The plan changed/);
+  if (change === 'a competing owner edit') {
+    assert.deepEqual(f.email().editConflict, { kept: steps, incoming: [incoming] });
+    f.deck.resolveEdits({ sessionId: input.sessionId, conversationId: input.conversationId, revision: f.email().revision, choice: 'keep' });
+    await f.until(() => f.sends.filter(text => text.includes('This conversation changed. Read the earlier Approval')).length === 2);
+    await f.ready(['A new proposed step.']);
+  }
+  assert.deepEqual(f.email().card.plan.todos.map(todo => todo.content), steps);
+  assert.match(f.email().notice, /Your edited steps were kept/);
+  const fresh = await f.deck.approve(f.decision());
+  assert.deepEqual(fresh.approved.steps, steps);
+  assert.deepEqual(fresh.approved.covered, [{ conversationId: f.conversationId, emailIds: ['Mvenue', 'Mreply'] }]);
+  await f.until(() => f.sends.filter(text => text.includes('Approved plan (data)')).length === 1);
+  assert.deepEqual(f.writes, []);
+});
+
+test('a transient read before the sending checkpoint retries before reopening', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready();
+  const reopens = f.reopens.length;
+  const readMail = f.ports.review.readMail;
+  const stages = [];
+  f.ports.review.readMail = (...args) => {
+    const dispatch = f.store.read().session.conversations[0].approved?.dispatch;
+    if (dispatch) {
+      stages.push([dispatch, f.reopens.length - reopens]);
+      if (stages.length === 1) throw new Error('SYNTHETIC_SECRET', { cause: 'PRIVATE_BODY' });
+    }
+    return readMail(...args);
+  };
+  await f.deck.approve(f.decision());
+  await f.until(() => f.logs.some(line => line.includes('stage=plan_thread_state reason=unavailable')));
+  assert.equal(f.store.read().session.conversations[0].approved.dispatch, 'queued');
+  assert.equal(f.reopens.length, reopens);
+  assert.equal(f.sends.filter(text => text.includes('Approved plan (data)')).length, 0);
+  await f.until(() => f.sends.filter(text => text.includes('Approved plan (data)')).length === 1);
+  assert.deepEqual(stages, [['queued', 0], ['queued', 0], ['sending', 1]]);
+  assert.doesNotMatch(f.logs.join('\n'), /SYNTHETIC_SECRET|PRIVATE_BODY/);
+  assert.deepEqual(f.writes, []);
+});
+
+for (const failure of ['binding', 'reopen', 'second mail read', 'lost send reply', 'interrupted send checkpoint']) {
+  test(`approval stops after ${failure} and never replays on restart`, async t => {
+    const f = fixture(t);
+    await f.prepare();
+    await f.ready();
+    const reopens = f.reopens.length;
+    const dispatch = () => f.store.read().session.conversations[0].approved?.dispatch;
+    const matches = f.ports.matches;
+    f.ports.matches = (...args) => failure === 'binding' && dispatch() === 'sending' ? false : matches(...args);
+    f.control.reopen = failure !== 'reopen';
+    const readMail = f.ports.review.readMail;
+    f.ports.review.readMail = (...args) => {
+      if (failure === 'second mail read' && dispatch() === 'sending') throw new Error('PRIVATE_BODY');
+      return readMail(...args);
+    };
+    const losesReply = failure === 'lost send reply' || failure === 'interrupted send checkpoint';
+    const send = f.ports.send;
+    f.ports.send = async (...args) => {
+      await send(...args);
+      if (losesReply) throw new Error('SYNTHETIC_SECRET');
+    };
+    if (failure === 'interrupted send checkpoint') {
+      const save = f.store.save;
+      f.store.save = next => {
+        if (next.session.conversations[0].approved?.dispatch === 'uncertain') throw new Error('Synthetic save failure');
+        save(next);
+      };
+    }
+    const approvals = () => f.sends.filter(text => text.includes('Approved plan (data)')).length;
+    await f.deck.approve(f.decision());
+    await f.until(() => f.logs.some(line => line.includes('stage=plan_approval_delivery reason=unconfirmed')));
+    assert.equal(dispatch(), failure === 'interrupted send checkpoint' ? 'sending' : 'uncertain');
+    assert.equal(f.reopens.length, reopens + Number(failure !== 'binding'));
+    assert.equal(approvals(), Number(losesReply));
+    f.host.busy = false;
+    f.steps(venue, 'completed');
+    await f.restart();
+    await f.until(() => f.email().attention?.reason.includes('could not confirm delivery'));
+    assert.equal(approvals(), Number(losesReply));
+    assert.equal(f.reopens.length, reopens + Number(failure !== 'binding'));
+    assert.deepEqual(f.writes, []);
+    assert.doesNotMatch(f.logs.join('\n'), /SYNTHETIC_SECRET|PRIVATE_BODY/);
+  });
+}
+
 test('removing every ordinary step still requires a new approval and checks already moved mail', async t => {
   const f = fixture(t);
   await f.prepare();
