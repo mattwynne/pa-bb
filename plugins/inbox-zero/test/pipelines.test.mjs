@@ -106,17 +106,17 @@ function mailboxReview(f, sessionId) {
   };
 }
 
-async function fullWindow(t, rows = queueRows(9)) {
+async function fullWindow(t, rows = queueRows(9), initialPipelines = mailboxPipelines) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const f = fixture(t, { screenerRows: rows, discoveryInterval: 60_000 });
+  const f = fixture(t, { screenerRows: rows, discoveryInterval: 60_000, initialPipelines });
   f.h.controls.readChecklist = () => [{ content: 'Draft a reply.', status: 'pending' }];
   const id = (await f.manager.add(scope)).session.id;
   const review = mailboxReview(f, id);
   for (let i = 1; i <= 6; i++) await review.prepare(i);
   await f.tick();
   const summary = () => f.manager.list().mailboxes.find(mailbox => mailbox.id === id);
-  assert.equal(summary().reviewCounts.now, 6);
-  assert.equal(summary().reviewCounts.up_next, 3);
+  assert.equal(f.board(id).conversations.filter(row => row.status === 'ready').length, 6);
+  assert.equal(f.board(id).conversations.filter(row => row.status === 'found').length, 3);
   const move = (...ids) => {
     for (const emailId of ids) f.h.inFolder.delete(emailId);
     f.inventories.set('screener', rows.filter(row => f.h.inFolder.has(row.emailId)));
@@ -125,7 +125,8 @@ async function fullWindow(t, rows = queueRows(9)) {
 }
 
 test('a complete empty scan settles the full window and the queue without opening or approving a Plan', async t => {
-  const { f, id, review, summary, move } = await fullWindow(t);
+  const { f, id, review, summary, move } = await fullWindow(t, queueRows(9), initialPipelines);
+  if (oldPlugin) await f.restart();
   const deck = f.manager.get(id);
   const { conversationId, card } = review.row(1);
   deck.reviewNext(id);
@@ -554,7 +555,10 @@ test('Screener refresh after restart uses the current prompt and preserves both 
   const original = f.row(sessionId, layout);
   const originalPrompt = f.h.threads.get(original.threadId).prompt;
   const guidance = /For each Screener Topic you prepare or refresh/;
-  if (oldPlugin) assert.equal(f.board(sessionId).stageEmails, undefined);
+  if (oldPlugin) {
+    const hadStageCounts = oldRpc.deckRead.output.shape.session.unwrap().shape.stageEmails;
+    assert.equal(f.board(sessionId).stageEmails?.now, hadStageCounts ? 2 : undefined);
+  }
   const key = { sessionId, conversationId: original.conversationId };
   const deck = f.manager.get(sessionId);
   const { id: topicId, revision: topicRevision } = original.topics[0];
