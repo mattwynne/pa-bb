@@ -23,7 +23,7 @@
   "scripts": {
     "spec": "node --import tsx node_modules/@cucumber/cucumber/bin/cucumber.js --import 'features/step_definitions/*.ts' --format progress",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/*.test.ts",
+    "test": "npm run spec && node --import tsx --test test/*.test.ts",
     "build": "bb plugin build"
   },
   "bb": {
