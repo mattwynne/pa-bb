@@ -81,7 +81,7 @@ function fixture(t, { screenerRows = emails.slice(0, 3), cleanup, discoveryInter
     await deck.ready(row.threadId, id, subject, { brief: 'An update.\n\nReview the project.', recheckKey });
     h.threads.get(row.threadId).busy = false;
   }
-  return { get manager() { return manager; }, board, tick, until, prepare, seen, recorded, inventories, h, db,
+  return { get manager() { return manager; }, board, tick, until, prepare, seen, recorded, inventories, h, db, ports,
     async restart() { await manager.dispose(); manager = make(); } };
 }
 
@@ -105,6 +105,166 @@ function mailboxReview(f, sessionId) {
     },
   };
 }
+
+async function fullWindow(t, rows = queueRows(9)) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = fixture(t, { screenerRows: rows, discoveryInterval: 60_000 });
+  f.h.controls.readChecklist = () => [{ content: 'Draft a reply.', status: 'pending' }];
+  const id = (await f.manager.add(scope)).session.id;
+  const review = mailboxReview(f, id);
+  for (let i = 1; i <= 6; i++) await review.prepare(i);
+  await f.tick();
+  const summary = () => f.manager.list().mailboxes.find(mailbox => mailbox.id === id);
+  assert.equal(summary().reviewCounts.now, 6);
+  assert.equal(summary().reviewCounts.up_next, 3);
+  const move = (...ids) => {
+    for (const emailId of ids) f.h.inFolder.delete(emailId);
+    f.inventories.set('screener', rows.filter(row => f.h.inFolder.has(row.emailId)));
+  };
+  return { f, id, review, summary, move };
+}
+
+test('a complete empty scan settles the full window and the queue without opening or approving a Plan', async t => {
+  const { f, id, review, summary, move } = await fullWindow(t);
+  const deck = f.manager.get(id);
+  const { conversationId, card } = review.row(1);
+  deck.reviewNext(id);
+  move(...f.h.inFolder);
+  t.mock.timers.tick(60_000);
+  await f.tick();
+  assert.equal(summary().folderCount.total, 0);
+  assert.equal(summary().total, 0);
+  assert.equal(f.board(id).current, null);
+  assert.equal(f.board(id).counts.moved, 3);
+  assert.equal(f.board(id).reviewProgress.approved, 0);
+  assert.equal(f.board(id).reviewProgress.completed, 6);
+  assert.equal(deck.reviewNext(id).session.reviewProgress.total, 0);
+  for (let i = 1; i <= 6; i++) {
+    assert.equal(review.row(i).result.archiveState, 'already_moved');
+    assert.equal(review.row(i).lane, null);
+  }
+  assert.equal(f.h.threads.size, 6);
+  assert.ok([...f.h.threads.values()].every(thread => !thread.prompt.includes('Approved plan (data)')));
+  await assert.rejects(deck.approve({ sessionId: id, conversationId, requestId: randomUUID(),
+    archive: true, fingerprint: card.plan.fingerprints.archive }), /plan changed/);
+  await f.restart();
+  t.mock.timers.tick(60_000);
+  await f.tick();
+  assert.equal(f.board(id).doneCount, 6);
+  assert.equal(summary().total, 0);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('a nonempty scan releases only departed work and prepares the remaining messages', async t => {
+  const rows = queueRows(9);
+  rows.push({ ...rows[1], emailId: 'Mreply' }, { ...rows[7], emailId: 'Mwaiting' });
+  const { f, id, review, summary, move } = await fullWindow(t, rows);
+  const unchanged = review.row(3).revision;
+  move('Mqueue1', 'Mqueue2', 'Mqueue7', 'Mqueue8');
+  t.mock.timers.tick(60_000);
+  await f.tick();
+  assert.equal(summary().folderCount.total, 7);
+  assert.equal(review.row(1).result.archiveState, 'already_moved');
+  assert.equal(review.row(7).status, 'moved');
+  assert.equal(review.row(8).emailCount, 1);
+  assert.equal(review.row(3).revision, unchanged);
+  await f.until(() => review.row(8).threadId && review.row(2).emailCount === 1);
+  assert.equal(review.row(2).status, 'preparing');
+  assert.equal(review.row(9).status, 'found');
+  assert.equal(summary().total, 7);
+  assert.equal(f.board(id).doneCount, 1);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('partial, changed and failed scans never retire work, and uncertain membership retries independently', async t => {
+  const { f, id, review, summary, move } = await fullWindow(t);
+  const logs = [];
+  f.ports.diagnose = (...args) => logs.push(args);
+  const page = f.ports.page;
+  const membership = f.ports.membership;
+  move('Mqueue1', 'Mqueue2', 'Mqueue3', 'Mqueue8', 'Mqueue9');
+  f.ports.page = async () => ({ status: 'page', state: 'one', total: 4, rows: [queueRows(4)[3]] });
+  t.mock.timers.tick(60_000);
+  await f.tick();
+  assert.equal(summary().discovery, 'loading');
+  f.ports.page = async () => ({ status: 'changed' });
+  await f.tick();
+  f.ports.page = async () => { throw new Error('PRIVATE_BODY'); };
+  await f.tick();
+  assert.equal(summary().discovery, 'retrying');
+  assert.equal(summary().total, 9);
+  assert.equal(f.board(id).doneCount, 0);
+  f.ports.page = page;
+  f.h.inFolder.add('Mqueue3'); // Back by the time Fastmail answers the exact check.
+  f.ports.membership = async (mailbox, ids) => {
+    if (ids.includes('Mqueue1') || ids.includes('Mqueue8')) throw new Error('SYNTHETIC_SECRET');
+    return membership(mailbox, ids);
+  };
+  t.mock.timers.tick(3100);
+  await f.tick();
+  assert.equal(summary().discovery, 'verified');
+  assert.equal(review.row(1).freshness, 'unverified');
+  assert.equal(review.row(2).result.archiveState, 'already_moved');
+  assert.equal(review.row(3).status, 'ready');
+  assert.equal(review.row(8).status, 'found');
+  assert.ok(logs.some(([stage, reason]) => stage === 'review_queue_membership' && reason === 'unavailable'));
+  assert.ok(logs.some(([stage, reason]) => stage === 'prepare_open_check' && reason === 'unavailable'));
+  assert.doesNotMatch(JSON.stringify(logs), /PRIVATE_BODY|SYNTHETIC_SECRET/);
+  f.ports.membership = membership;
+  t.mock.timers.tick(60_000);
+  await f.tick();
+  await f.until(() => f.board(id).doneCount === 2 && review.row(8).status === 'moved');
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('a reply after the scan cutoff prevents Done and invalidates the old Plan', async t => {
+  const { f, id, review, move } = await fullWindow(t);
+  const prior = review.row(1);
+  const reply = { ...queueRows(1)[0], emailId: 'Mlate' };
+  move('Mqueue1');
+  f.h.inventory.set(reply.emailId, reply);
+  f.h.inFolder.add(reply.emailId);
+  const page = f.ports.page;
+  f.ports.page = async (...args) => {
+    const result = await page(...args);
+    f.inventories.get('screener').push(reply);
+    return result;
+  };
+  t.mock.timers.tick(60_000);
+  await f.tick();
+  await f.until(() => review.row(1).mail?.message.id === reply.emailId);
+  assert.equal(review.row(1).planId, prior.planId);
+  assert.equal(review.row(1).status, 'preparing');
+  assert.equal(review.row(1).card, undefined);
+  assert.equal(f.board(id).doneCount, 0);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('a scan leaves Applying, Needs you, blocked and refreshing work to their own checks', async t => {
+  const { f, id, review, move } = await fullWindow(t);
+  f.h.threads.get(review.row(1).threadId).busy = true;
+  await review.approve(1);
+  await f.tick();
+  const saved = JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(id).body);
+  const [, failed, blocked, refreshing] = saved.session.conversations;
+  failed.status = 'needs_you';
+  failed.result = { status: 'needs_you', archiveState: 'unconfirmed', sentence: 'Check the original.' };
+  blocked.status = 'blocked';
+  blocked.detail = 'The original could not be verified.';
+  refreshing.refresh = { status: 'failed', message: 'Check the connection.' };
+  saved.revision++;
+  f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(saved), id);
+  move('Mqueue1', 'Mqueue2', 'Mqueue3', 'Mqueue4', 'Mqueue5');
+  t.mock.timers.tick(60_000);
+  await f.tick();
+  assert.equal(review.row(1).status, 'applying');
+  assert.equal(review.row(2).result.archiveState, 'unconfirmed');
+  assert.equal(review.row(3).status, 'blocked');
+  assert.equal(review.row(4).refresh.status, 'failed');
+  assert.equal(review.row(5).result.archiveState, 'already_moved');
+  assert.equal(f.board(id).doneCount, 1);
+  assert.deepEqual(f.h.writes, []);
+});
 
 test('ready cards hold mailbox slots and standing screening resumes when a slot opens', async t => {
   const discoveryInterval = 60_000;
@@ -338,6 +498,53 @@ function alignedVenue(t, options = {}) {
   return { ...f, get manager() { return f.manager; }, row, prepare, ready, approve,
     changeInventory(value) { inventory = value; } };
 }
+
+test('a shared departure finishes the deferred Plan and refreshes the Plan with surviving mail', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = alignedVenue(t, { discoveryInterval: 60_000 });
+  const id = (await f.manager.add(scope)).session.id;
+  await f.prepare(id);
+  const deferred = f.row(id, renewal);
+  f.manager.get(id).later({ sessionId: id, conversationId: deferred.conversationId, revision: deferred.revision });
+  await f.tick();
+  f.h.inFolder.delete(sharedId);
+  f.inventories.get('screener').shift();
+  t.mock.timers.tick(60_000);
+  await f.tick();
+  assert.equal(f.row(id, renewal).result.archiveState, 'already_moved');
+  assert.equal(f.row(id, renewal).later, undefined);
+  assert.equal(f.board(id).doneCount, 1);
+  await f.until(() => f.row(id, layout).emailCount === 1);
+  assert.equal(f.row(id, layout).status, 'preparing');
+  assert.deepEqual(f.row(id, layout).covered.flatMap(member => member.emailIds), [annexEmail]);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('a peer Mailbox scan checks the owning Plan when only the related email left', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const primary = { emailId: 'Mbooking', conversationId: 'Tbooking', subject: 'Venue booking' };
+  const secondary = { emailId: 'Mlayout', conversationId: 'Tlayout', subject: 'Layout' };
+  const f = alignedVenue(t, { screenerRows: [primary], inboxRows: [secondary], independentThreads: true,
+    discoveryInterval: 60_000 });
+  const first = (await f.manager.add(scope)).session.id;
+  const second = (await f.manager.add(inbox)).session.id;
+  const claimed = await f.ready(first, primary.conversationId, idea(layout, [primary.emailId]));
+  const topicId = claimed.discovery.topics[0].id;
+  await f.ready(second, secondary.conversationId,
+    { ...idea(layout, [primary.emailId, secondary.emailId]), topicId });
+  await f.ready(first, primary.conversationId,
+    { ...idea(layout, [primary.emailId, secondary.emailId]), topicId });
+  await f.tick();
+  assert.equal(f.row(first, layout).emailCount, 2);
+  f.h.inFolder.delete(secondary.emailId);
+  f.inventories.set('inbox', []);
+  t.mock.timers.tick(60_000);
+  await f.until(() => f.row(first, layout).emailCount === 1);
+  assert.equal(f.row(first, layout).status, 'preparing');
+  assert.equal(f.board(second).doneCount, 0);
+  assert.equal(f.board(first).doneCount, 0);
+  assert.deepEqual(f.h.writes, []);
+});
 
 test('Screener refresh after restart uses the current prompt and preserves both Plans and the owner edit', async t => {
   const f = alignedVenue(t, { initialPipelines, inboxRows: [] });

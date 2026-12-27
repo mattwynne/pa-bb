@@ -371,12 +371,14 @@ export function pipelineSummary(session: Session, checkingRules = false) {
 export function decisionDeck(store: { read(): DeckState; save(state: DeckState, topicsOnly?: true): void }, ports: DeckPorts,
   options: { discoveryInterval?: number;
     accountPeers?(session: Session): Session[];
+    checkPeerPlans?(sessionId: string, mailbox: Mailbox, present: ReadonlySet<string>): Promise<void>;
     /** When an Outcome recorded before Done finished, if history knows. */
     finishedAt?(sessionId: string, conversationId: string): number | undefined } = {}) {
   let disposed = false;
   let working: Promise<void> | undefined;
   let scan: Task | undefined;
   let cleanupRun: Task | undefined;
+  const screening = new Set<string>();
   let execution: Task | undefined;
   let retryScanAt = 0;
   let rules: { sessionId: string; loaded: Awaited<ReturnType<NonNullable<DeckPorts['cleanup']>['load']>> } | undefined;
@@ -746,7 +748,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   }
   const folderName = (session: Session) => session.folder.split('/').at(-1) || session.folder;
   function applyMembership(item: Conversation, emailIds: string[], countMoved = true) {
-    item.startingIds ??= item.emailIds;
+    // A partially reduced queue entry still needs the normal conversation read before screening.
+    if (item.status !== 'found' || !emailIds.length) item.startingIds ??= item.emailIds;
     if (countMoved) item.moved = (item.moved ?? 0) + item.emailIds.length - emailIds.length;
     if (!isDeepStrictEqual(item.emailIds, emailIds)) delete item.originalLink;
     item.emailIds = emailIds;
@@ -1030,22 +1033,25 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       membersOf(item).some(member => member.source) && (!item.refresh || item.refresh.status === 'failed') &&
       !launches.has(item.conversationId) && !resultTasks.has(item.conversationId));
 
-  function checkTopic(sessionId: string, conversationId: string) {
+  function checkTopic(sessionId: string, conversationId: string, background = false) {
     const key = sessionId + '/' + conversationId;
     let task = checks.get(key);
     if (!task) {
-      task = runCheck(sessionId, conversationId).finally(() => { checks.delete(key); });
+      task = runCheck(sessionId, conversationId, background).finally(() => { checks.delete(key); });
       checks.set(key, task);
     }
     return task;
   }
 
-  async function runCheck(sessionId: string, conversationId: string): Promise<CheckOutcome> {
+  async function runCheck(sessionId: string, conversationId: string, background: boolean): Promise<CheckOutcome> {
     const session = live(sessionId);
     const item = lookup(session, conversationId);
-    if (!checkable(session, item)) return 'skipped';
+    const available = (session: Session, row: Conversation | undefined): row is Conversation & { revision: string } =>
+      checkable(session, row) && (!background || (!row.approved && !row.archivePending && !row.archiveStarted &&
+        !row.topicDispute && !row.attention && !row.refresh && !row.pendingTopicMembers?.length));
+    if (!available(session, item)) return 'skipped';
     const { revision } = item;
-    const still = (row: Conversation, current: Session) => checkable(current, row) && row.revision === revision;
+    const still = (row: Conversation, current: Session) => available(current, row) && row.revision === revision;
     let found: Freshness;
     try { found = await freshness(session, item, AbortSignal.timeout(refreshTimeout)); }
     catch (error) {
@@ -1061,6 +1067,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       if (!still(row, current)) return 'skipped';
       delete row.checked;
       const { additions, update, changed, departed, sources } = found;
+      // A deferred Plan with surviving or new mail keeps its revision until Resume.
+      if (background && row.later && (sources.length || changed || additions.size || row.topicUpdate)) return 'skipped';
       if (additions.size || row.topicUpdate) {
         delete row.topicUpdate;
         return requeueRow(row, current, additions, update);
@@ -1069,6 +1077,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       if (!sources.length && !changed) {
         finished(row, 'already_moved', `Already moved out of ${folderName(current)}.`);
         delete row.notice;
+        delete row.later;
         return 'moved';
       }
       if (changed || departed) return requeueRow(row, current, new Map(), {}, true);
@@ -1528,6 +1537,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   function reviewNext(sessionId: string) {
     const session = live(sessionId);
     if (!session.reviewBatch || session.reviewBatch.every(id =>
+      session.done?.some(entry => entry.planId === id) ||
       Object.values(session.receipts ?? {}).some(({ approval }) => approval.planId === id))) {
       update(state => { state.session!.reviewBatch = session.conversations.filter(item => eligible(session, item)).map(item => item.planId); });
     }
@@ -1548,7 +1558,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   async function resume(input: z.output<typeof refresh>) {
     const current = lookup(live(input.sessionId), input.conversationId);
     if (!current?.later || current.revision !== input.revision) throw new DeckChanged('The Plan changed. Read the current Plan.');
-    const outcome = await checkTopic(input.sessionId, input.conversationId);
+    const checking = checks.get(input.sessionId + '/' + input.conversationId);
+    const outcome = checking && await checking === 'moved' ? 'moved' : await checkTopic(input.sessionId, input.conversationId);
     if (outcome !== 'unverified' && outcome !== 'skipped') edit(input.sessionId, input.conversationId, item => {
       if (item.status !== 'ready' || item.revision === input.revision) delete item.later;
     });
@@ -2124,6 +2135,58 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     }
   }
 
+  // A complete inventory is a hint. Mail can return or a reply can arrive after the query cutoff.
+  // Check each owning Plan once, including Plans that hold messages from a peer Mailbox.
+  async function checkDepartures(mailbox: Mailbox, present: ReadonlySet<string>) {
+    const session = read().session;
+    if (disposed || !session || session.mailbox.accountId !== mailbox.accountId) return;
+    for (const row of session.conversations) {
+      if (!checkable(session, row) || !membersOf(row).some(member =>
+        (member.mailboxId ?? session.mailbox.mailboxId) === mailbox.mailboxId &&
+        member.emailIds.some(id => !present.has(id) && !row.archivedIds?.includes(id)))) continue;
+      if (disposed) return;
+      try { await checkTopic(session.id, row.conversationId, true); }
+      catch { ports.diagnose('review_departures', 'unavailable'); }
+    }
+  }
+
+  // Verify waiting mail in bounded batches before freeing slots for screening. These rows have
+  // no Plan yet, so a departure is a move, with no Done entry or standing-rule action.
+  async function checkQueue(session: Session, present: ReadonlySet<string>, signal: AbortSignal) {
+    const waiting = (row: Conversation) => row.status === 'found' && isOpen(row) && !screening.has(row.conversationId) &&
+      !row.approved && !row.attention && !row.topicOwner &&
+      !row.archivePending && !row.archiveStarted && !row.topicDispute && !row.related?.length;
+    const missing = new Map<string, string>();
+    for (const row of session.conversations.filter(waiting))
+      for (const id of row.emailIds) if (!present.has(id)) missing.set(id, providerId(row));
+    const ids = [...missing.keys()];
+    const departed = new Set<string>();
+    for (let offset = 0; offset < ids.length; offset += pageSize) {
+      if (signal.aborted) return;
+      const batch = ids.slice(offset, offset + pageSize);
+      try {
+        const rows = await ports.membership(session.mailbox, batch);
+        // Fastmail verifies every requested id, omitting only confirmed notFound messages.
+        const absent = new Set(batch);
+        if (rows.some(row => !batch.includes(row.emailId) || row.conversationId !== missing.get(row.emailId)) ||
+            new Set(rows.map(row => row.emailId)).size !== rows.length) {
+          ports.diagnose('review_queue_membership', 'inconsistent');
+          continue;
+        }
+        for (const row of rows) if (row.inFolder) absent.delete(row.emailId);
+        for (const id of absent) departed.add(id);
+      } catch { if (!signal.aborted) ports.diagnose('review_queue_membership', 'unavailable'); }
+    }
+    if (!departed.size || signal.aborted) return;
+    update(state => {
+      if (state.session?.id !== session.id) return;
+      for (const row of state.session.conversations.filter(waiting)) {
+        const remaining = row.emailIds.filter(id => !departed.has(id) || missing.get(id) !== providerId(row));
+        if (remaining.length !== row.emailIds.length) applyMembership(row, remaining);
+      }
+    });
+  }
+
   async function scanPage(session: Session, signal: AbortSignal) {
     const discovery = session.discovery;
     const save = (change: (current: Session) => void) => {
@@ -2153,7 +2216,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       }
       // A new message can replace an older result. Let an in-flight thread archive settle first.
       while (resultTasks.size && !signal.aborted) await Promise.allSettled([...resultTasks.values()].map(task => task.done));
-      return save(current => {
+      save(current => {
         delete current.discovery.loadingError;
         addPage(current, next.rows);
         for (const { emailId, conversationId, inFolder, skim } of skims) {
@@ -2174,6 +2237,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
             current.observations = [...observations.slice(-2879), { at, total: next.total }];
         } else current.discovery.inventory = { state: next.state, total: next.total, rows };
       });
+      if (signal.aborted || rows.length !== next.total) return;
+      const present = new Set(rows.map(row => row.emailId));
+      try {
+        await checkQueue(live(session.id), present, signal);
+        if (signal.aborted) return;
+        await Promise.all([checkDepartures(session.mailbox, present),
+          options.checkPeerPlans?.(session.id, session.mailbox, present)]);
+      } catch { if (!signal.aborted) ports.diagnose('review_departures', 'unavailable'); }
     } catch {
       if (signal.aborted) return;
       retryScanAt = Date.now() + 3000;
@@ -2275,10 +2346,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
 
   function startScreening(session: Session, wave: Conversation[], loaded: NonNullable<typeof rules>['loaded']) {
     const controller = new AbortController();
+    // A conversation can still be found while its first membership read is in flight.
+    for (const item of wave) screening.add(item.conversationId);
     const done = Promise.all(wave.map(item =>
       screenConversation(session, item, loaded, controller.signal).catch(() => {
         if (!controller.signal.aborted) ports.diagnose('review_cleanup_checkpoint', 'unavailable');
-      }))).then(() => {}).finally(() => { cleanupRun = undefined; });
+      }))).then(() => {}).finally(() => { screening.clear(); cleanupRun = undefined; });
     cleanupRun = { controller, done };
   }
 
@@ -3228,7 +3301,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       ports.diagnose('done_upgrade', 'recorded');
     }
   }
-  return { view, summary, threadReview, syncChecklist, start, email, open, approve, revise, changeLesson, resolveEdits, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone,
+  return { view, summary, checkDepartures, threadReview, syncChecklist, start, email, open, approve, revise, changeLesson, resolveEdits, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone,
     done: doneList, reopen: reopenDone,
     reviewNext, later, resume, associations, associationOptions, changeAssociation, correctTopics, recheckAssociation, topicContext, matchCandidates, reconcileArchive,
     ready, waitForOwner, owns, wake, searchMail, selectGroup, regroupReview, reviewOriginal,

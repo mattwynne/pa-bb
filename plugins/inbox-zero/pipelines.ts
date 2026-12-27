@@ -230,7 +230,12 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
         id = session.id;
         if (attached) for (const [peerId, peer] of decks) if (peerId !== id) void peer.wake();
       },
-    }, ports, { discoveryInterval, accountPeers, finishedAt: events.finishedAt });
+    }, ports, { discoveryInterval, accountPeers, finishedAt: events.finishedAt,
+      async checkPeerPlans(sessionId, mailbox, present) {
+        for (const [peerId, peer] of decks)
+          if (peerId !== sessionId) await peer.checkDepartures(mailbox, present);
+      },
+    });
   }
   function get(id: string) {
     const deck = decks.get(id);
