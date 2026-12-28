@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
+import { mcpJsonValues, mcpValuesAgree } from './mcp-result.ts';
+import { CORE, jmapApiUrl, MAIL, readBoundedBody, SESSION_URL, singleMethodResponse } from './jmap-response.ts';
 
-const CORE = 'urn:ietf:params:jmap:core';
-const MAIL = 'urn:ietf:params:jmap:mail';
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 export const emailUrlSchema = z.object({ emailId: id }).strict();
 type Json = Record<string, any>;
@@ -45,14 +45,8 @@ export class EmailUrlSources {
   constructor(now = Date.now) { this.now = now; }
   observe(name: string, args: Json, result: unknown, revision: number) {
     if (!['search_email', 'read_email', 'read_thread'].includes(name) || !object(result) || result.isError) return;
-    const values: unknown[] = [];
-    if (result.structuredContent !== undefined) values.push(result.structuredContent);
-    if (Array.isArray(result.content)) for (const p of result.content) {
-      if (p?.type === 'text' && typeof p.text === 'string' && p.text.length <= 1024 * 1024) {
-        try { values.push(JSON.parse(p.text)); } catch { /* Not evidence. */ }
-      }
-    }
-    if (!values.length || values.some(v => !isDeepStrictEqual(v, values[0]))) return;
+    const values = mcpJsonValues(result, 1024 * 1024);
+    if (!mcpValuesAgree(values)) return;
     const v = values[0];
     const list = name === 'search_email' && object(v) ? v.results : name === 'read_thread' ? v : [v];
     if (!Array.isArray(list) || list.length > 256) return;
@@ -72,13 +66,8 @@ export class EmailUrlSources {
   clear() { this.entries.clear(); }
 }
 function endpoint(value: unknown): string {
-  try {
-    if (typeof value !== 'string' || /[\x00-\x20\x7f]/.test(value)) throw new Error();
-    const u = new URL(value);
-    if (u.protocol !== 'https:' || !/^(?:[a-z0-9-]+\.)?api\.fastmail\.com$/.test(u.hostname) ||
-      u.username || u.password || u.port || u.hash || u.search || !u.pathname.startsWith('/jmap/')) throw new Error();
-    return u.href;
-  } catch { return fail('email_url_session', 'invalid_endpoint'); }
+  const url = typeof value === 'string' && !value.includes('\x7f') && jmapApiUrl(value);
+  return url || fail('email_url_session', 'invalid_endpoint');
 }
 // Fastmail web-client routing, NOT a standard JMAP property or API guarantee.
 // Use the owner-selected archive context rather than synthesizing folder paths.
@@ -117,21 +106,9 @@ export async function openPrimaryMail(token: string | undefined, options: ReadOp
         if (response.status === 429 || response.status === 503) options.onBackoff?.(response.headers.get('retry-after'));
         return fail(stage, [401, 403, 404, 429, 503].includes(response.status) ? `http_status=${response.status}` : 'http_rejected');
       }
-      const reader = response.body?.getReader();
-      if (!reader) return fail(stage, 'invalid_response');
-      const chunks: Uint8Array[] = []; let size = 0;
-      const cancel = () => { void reader.cancel().catch(() => {}); };
-      signal.addEventListener('abort', cancel, { once: true });
-      try {
-        while (true) {
-          const { value, done } = await reader.read(); signal.throwIfAborted();
-          if (done) break;
-          size += value.byteLength;
-          if (size > 512 * 1024) return fail(stage, 'response_limit');
-          chunks.push(value);
-        }
-      } finally { signal.removeEventListener('abort', cancel); void reader.cancel().catch(() => {}); reader.releaseLock(); }
-      const v = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+      const reader = response.body?.getReader() ?? fail(stage, 'invalid_response');
+      const bytes = await readBoundedBody(reader, 512 * 1024, signal) ?? fail(stage, 'response_limit');
+      const v = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
       if (!object(v)) return fail(stage, 'invalid_response');
       signal.throwIfAborted(); options.ensureCurrent(); return v;
     } catch (error) {
@@ -139,7 +116,7 @@ export async function openPrimaryMail(token: string | undefined, options: ReadOp
       return fail(stage, signal.aborted ? 'cancelled' : 'transport_or_invalid_response');
     }
   }
-  const session = await json('https://api.fastmail.com/jmap/session', 'email_url_session');
+  const session = await json(SESSION_URL, 'email_url_session');
   const accountId = session.primaryAccounts?.[MAIL];
   if (!validId(accountId) || !object(session.accounts?.[accountId]) || session.accounts[accountId].isPersonal !== true ||
     !object(session.accounts[accountId].accountCapabilities?.[MAIL])) return fail('email_url_session', 'primary_mail_account_missing');
@@ -158,9 +135,7 @@ export async function openPrimaryMail(token: string | undefined, options: ReadOp
       const result = await json(api, stage, {
         using: [CORE, MAIL], methodCalls: [[method, { ...args, accountId }, 'url']],
       });
-      const responses = result.methodResponses;
-      if (!Array.isArray(responses) || responses.length !== 1 || !Array.isArray(responses[0]) || responses[0].length !== 3) return fail(stage, 'invalid_response');
-      const [name, data, tag] = responses[0];
+      const [name, data, tag] = singleMethodResponse(result.methodResponses) ?? fail(stage, 'invalid_response');
       if (name === 'error' && tag === 'url') {
         if (object(data) && data.type === 'rateLimit') options.onBackoff?.(null);
         return fail(stage, 'provider_rejected');

@@ -3,10 +3,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { saveOriginal, safeAttachmentName } from './attachment-file.ts';
 import { fastmailWebUserId, matchesEmailReadEvidence, messageWebUrl, type EmailReadEvidence } from './email-url.ts';
+import { mcpJsonValues, mcpValuesAgree } from './mcp-result.ts';
+import { API_HOST, CORE, MAIL, readBoundedBody, SESSION_URL, singleMethodResponse, SUBMISSION } from './jmap-response.ts';
 
-const CORE = 'urn:ietf:params:jmap:core';
-const MAIL = 'urn:ietf:params:jmap:mail';
-const SUBMISSION = 'urn:ietf:params:jmap:submission';
 export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const account = z.string().min(1).max(320).regex(/^[^\s\x00-\x1f\x7f]+$/);
@@ -48,7 +47,7 @@ function endpoint(value: unknown, download = false): string {
     // domain. Only the authenticated session's download template may select a
     // fastmailusercontent.com host; agent/sender URLs never reach this function.
     // Metadata stays on the API family used by our JMAP label adapter.
-    const allowedHost = /^(?:[a-z0-9-]+\.)?api\.fastmail\.com$/.test(u.hostname) || download &&
+    const allowedHost = API_HOST.test(u.hostname) || download &&
       /^(?:[a-z0-9-]+\.)*fastmailusercontent\.com$/.test(u.hostname);
     if (u.protocol !== 'https:' || u.username || u.password || u.port || u.hash)
       return attachmentFail('attachment_session', download ? 'download_endpoint_origin' : 'api_endpoint_origin');
@@ -73,37 +72,21 @@ async function abortable<T>(work: Promise<T>, signal: AbortSignal, stage: string
   } finally { signal.removeEventListener('abort', abort); }
 }
 async function bounded(response: Response, limit: number, signal: AbortSignal, stage: string): Promise<Buffer> {
-  const reader = response.body?.getReader();
-  if (!reader) return attachmentFail(stage, 'invalid_response');
-  const bytes = Buffer.alloc(limit); let size = 0;
-  // Explicitly cancel pending reads too; this also bounds synthetic/stalled streams.
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', abort, { once: true });
+  const reader = response.body?.getReader() ?? attachmentFail(stage, 'invalid_response');
+  const buffer = Buffer.alloc(limit);
   try {
-    signal.throwIfAborted();
-    while (true) {
-      const { done, value } = await reader.read(); signal.throwIfAborted();
-      if (done) break;
-      if (value.byteLength > limit - size) return attachmentFail(stage, 'size_limit');
-      bytes.set(value, size); size += value.byteLength;
-    }
-    return bytes.subarray(0, size);
+    return await readBoundedBody(reader, buffer, signal) ?? attachmentFail(stage, 'size_limit');
   } catch (error) {
     if (error instanceof AttachmentError) throw error;
     return attachmentFail(stage, signal.aborted ? 'cancelled' : 'transport');
-  } finally { signal.removeEventListener('abort', abort); void reader.cancel().catch(() => {}); reader.releaseLock(); }
+  }
 }
 function mcpJson(result: unknown): unknown {
   if (!object(result) || result.isError) return attachmentFail('attachment_mcp', 'provider_error_result');
-  const values: unknown[] = [];
-  if (result.structuredContent !== undefined) values.push(result.structuredContent);
-  if (Array.isArray(result.content)) for (const p of result.content) {
-    if (p?.type === 'text' && typeof p.text === 'string' && p.text.length <= 512 * 1024) {
-      try { values.push(JSON.parse(p.text)); } catch { /* Non-JSON is not metadata proof. */ }
-    }
-  }
-  if (!values.length || values.some(v => JSON.stringify(v).length > 512 * 1024)) return attachmentFail('attachment_mcp', 'invalid_response');
-  if (values.some(v => !isDeepStrictEqual(v, values[0]))) return attachmentFail('attachment_mcp', 'invalid_response');
+  const limit = 512 * 1024;
+  const values = mcpJsonValues(result, limit);
+  if (values.some(v => JSON.stringify(v).length > limit) || !mcpValuesAgree(values))
+    return attachmentFail('attachment_mcp', 'invalid_response');
   return values[0];
 }
 function messageIds(value: unknown): string[] | null {
@@ -156,9 +139,7 @@ class DownloadClient {
   }
   async method(method: string, properties: Json, using: string[], verifyExport = false) {
     const data = await this.json(this.api, 'attachment_metadata', { using: [CORE, ...using], methodCalls: [[method, { accountId: this.accountId, ...properties }, 'attachment']] });
-    const responses = data.methodResponses;
-    if (!Array.isArray(responses) || responses.length !== 1 || !Array.isArray(responses[0]) || responses[0].length !== 3) return attachmentFail('attachment_metadata', 'invalid_response');
-    const [name, result, callId] = responses[0];
+    const [name, result, callId] = singleMethodResponse(data.methodResponses) ?? attachmentFail('attachment_metadata', 'invalid_response');
     if (name === 'error') {
       if (method === 'Identity/get' && callId === 'attachment' &&
           ['forbidden', 'unknownMethod', 'accountNotSupportedByMethod'].includes(result?.type))
@@ -183,7 +164,7 @@ class DownloadClient {
   }
   explicitWebUser: unknown;
   async open() {
-    const session = await this.json('https://api.fastmail.com/jmap/session', 'attachment_session');
+    const session = await this.json(SESSION_URL, 'attachment_session');
     const aid = session.primaryAccounts?.[MAIL];
     if (!validId(aid) || !object(session.accounts?.[aid])) return attachmentFail('attachment_session', 'primary_account_missing');
     if (!account.safeParse(session.username).success) return attachmentFail('attachment_session', 'session_username_missing');

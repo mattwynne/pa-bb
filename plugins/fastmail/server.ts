@@ -1,6 +1,6 @@
 import { blockedSend, mailSendBlock } from './mail-dispatch.ts';
 import { projectCorrespondence, projectProjectionAccount, projectProjectionContract } from './project-projection.ts';
-import { isDeepStrictEqual } from 'node:util';
+import { mcpJsonValues, mcpValuesAgree } from './mcp-result.ts';
 import { completionHistoryJobs } from './inbox-zero-completion.ts';
 import { trashBalanceJobs } from './inbox-zero-trash.ts';
 import { archiveContract, inboxZeroMail, inboxZeroMailContract, mailReadContract } from './inbox-zero.js';
@@ -25,16 +25,10 @@ function readMcpList(result: unknown) {
   const response = z.object({ isError: z.boolean().optional(), structuredContent: z.unknown().optional(),
     content: z.array(z.object({ type: z.string(), text: z.string().optional() })).max(8) }).parse(result);
   if (response.isError) throw new Error('Fastmail provider refused the read.');
-  const candidates = [];
-  if (response.structuredContent !== undefined) candidates.push(response.structuredContent);
-  for (const part of response.content) {
-    if (part.type !== 'text' || !part.text || part.text.length > 1024 * 1024) continue;
-    try { candidates.push(JSON.parse(part.text)); } catch { /* Provider notices do not establish a result. */ }
-  }
   // The provider advertises a structured items wrapper alongside text arrays.
-  const values = candidates.map(item => item && typeof item === 'object' && 'items' in item ? item.items : item);
-  if (!values.length || values.some(value => !isDeepStrictEqual(value, values[0])))
-    throw new Error('Fastmail returned inconsistent list results.');
+  const values = mcpJsonValues(response, 1024 * 1024)
+    .map(item => item && typeof item === 'object' && 'items' in item ? item.items : item);
+  if (!mcpValuesAgree(values)) throw new Error('Fastmail returned inconsistent list results.');
   return values[0];
 }
 

@@ -1,12 +1,10 @@
 import { fastmailWebUserId } from './email-url.ts';
+import { CORE, jmapApiUrl, MAIL, readBoundedBody, SESSION_URL, singleMethodResponse, SUBMISSION } from './jmap-response.ts';
 import { z } from 'zod';
 
 // Adapted from mattwynne/pa integrations/fastmail-email/email-labels.py and
 // jmap_common.py. Only membership updates are exposed here; MCP retains its
 // archive/trash tools. No message bodies are requested.
-const CORE = 'urn:ietf:params:jmap:core';
-const MAIL = 'urn:ietf:params:jmap:mail';
-const SUBMISSION = 'urn:ietf:params:jmap:submission';
 const MAX_RESPONSE = 4 * 1024 * 1024;
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const label = z.string().min(1).max(512).refine(value => !/[\x00-\x1f]/.test(value));
@@ -40,13 +38,9 @@ function sorted(values: Iterable<string>) { return [...values].sort(); }
 function same(a: string[], b: string[]) { return JSON.stringify(sorted(a)) === JSON.stringify(sorted(b)); }
 function validId(value: unknown): value is string { return typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value); }
 function safeEndpoint(value: unknown): string {
-  try {
-    if (typeof value !== 'string' || /[\x00-\x20]/.test(value)) throw new Error();
-    const url = new URL(value);
-    if (url.protocol !== 'https:' || !/^(?:[a-z0-9-]+\.)?api\.fastmail\.com$/.test(url.hostname) ||
-      url.username || url.password || url.port || url.hash || url.search || !url.pathname.startsWith('/jmap/')) throw new Error();
-    return url.href;
-  } catch { throw new JmapLabelError('jmap_session', 'invalid_endpoint', 'Fastmail returned an unsupported JMAP endpoint. No changes made.', true); }
+  const url = jmapApiUrl(value);
+  if (!url) throw new JmapLabelError('jmap_session', 'invalid_endpoint', 'Fastmail returned an unsupported JMAP endpoint. No changes made.', true);
+  return url;
 }
 
 export class Jmap {
@@ -73,18 +67,8 @@ export class Jmap {
       }
       const reader = response.body?.getReader();
       if (!reader) throw new JmapLabelError(stage, 'invalid_response', 'Fastmail returned an incomplete JMAP response.');
-      const chunks: Uint8Array[] = []; let size = 0;
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          size += value.byteLength;
-          if (size > MAX_RESPONSE) { await reader.cancel(); throw new JmapLabelError(stage, 'response_limit', 'Fastmail JMAP response exceeds the safe size limit.'); }
-          chunks.push(value);
-        }
-      } finally { reader.releaseLock(); }
-      const bytes = new Uint8Array(size); let offset = 0;
-      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      const bytes = await readBoundedBody(reader, MAX_RESPONSE);
+      if (!bytes) throw new JmapLabelError(stage, 'response_limit', 'Fastmail JMAP response exceeds the safe size limit.');
       let result: unknown;
       try { result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
       catch { throw new JmapLabelError(stage, 'invalid_response', 'Fastmail returned an invalid JMAP response.'); }
@@ -96,7 +80,7 @@ export class Jmap {
     }
   }
   async open(requirePersonal = false) {
-    const session = await this.json('https://api.fastmail.com/jmap/session', 'jmap_session');
+    const session = await this.json(SESSION_URL, 'jmap_session');
     const accountId = object(session.primaryAccounts) ? session.primaryAccounts[MAIL] : undefined;
     const account = typeof accountId === 'string' && object(session.accounts) ? session.accounts[accountId] : undefined;
     if (typeof accountId !== 'string' || !accountId || !object(account) || !object(account.accountCapabilities) || !object(account.accountCapabilities[MAIL]))
@@ -113,10 +97,10 @@ export class Jmap {
   }
   async call(method: string, args: Json, stage: string, submission = false): Promise<Json> {
     const response = await this.json(this.apiUrl, stage, { using: [CORE, MAIL, ...(submission ? [SUBMISSION] : [])], methodCalls: [[method, { accountId: this.accountId, ...args }, 'call']] });
-    const results = response.methodResponses;
-    if (!Array.isArray(results) || results.length !== 1 || !Array.isArray(results[0]) || results[0].length !== 3)
+    const result = singleMethodResponse(response.methodResponses);
+    if (!result)
       throw new JmapLabelError(stage, 'invalid_response', 'Fastmail returned an incomplete JMAP method response.');
-    const [name, data, callId] = results[0];
+    const [name, data, callId] = result;
     if (callId !== 'call' || !object(data)) throw new JmapLabelError(stage, 'invalid_response', 'Fastmail returned a mismatched JMAP response.');
     if (name === 'error') {
       const rejected = new Set(['stateMismatch', 'invalidArguments', 'accountNotFound', 'accountNotSupportedByMethod', 'accountReadOnly', 'forbidden', 'unknownMethod', 'requestTooLarge', 'unsupportedFilter', 'cannotCalculateChanges', 'tooManyChanges']);

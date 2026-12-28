@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { updateEmailLabels } from '../jmap-labels.ts';
+import { Jmap, JmapLabelError, updateEmailLabels } from '../jmap-labels.ts';
 
 const TOKEN = 'synthetic-private-jmap-token';
 const MAIL = 'urn:ietf:params:jmap:mail';
@@ -155,6 +155,44 @@ test('HTTP errors, malformed bodies, and oversized responses expose no provider 
 test('already-cancelled request never contacts Fastmail', async () => {
   const controller = new AbortController(); controller.abort('private cancellation');
   await assert.rejects(updateEmailLabels(TOKEN, request, { signal: controller.signal, fetch: async () => { throw new Error('must not fetch'); } }), error => error.category === 'cancelled');
+});
+test('JMAP accepts 201 and reads JSON split across UTF-8 bytes', async () => {
+  const body = Buffer.from('{"value":"é"}');
+  const response = new Response(new ReadableStream({
+    start(stream) {
+      const split = body.indexOf(0xc3) + 1;
+      stream.enqueue(body.subarray(0, split));
+      stream.enqueue(body.subarray(split));
+      stream.close();
+    },
+  }), { status: 201 });
+  const jmap = new Jmap(TOKEN, async () => response, new AbortController().signal);
+  assert.deepEqual(await jmap.json('https://api.fastmail.com/jmap/test', 'jmap_test'), { value: 'é' });
+  assert.equal(response.body.locked, false);
+});
+
+test('JMAP awaits over-limit cancellation and retains ambiguous-write diagnostics if it rejects', async () => {
+  let rejectCancel;
+  const response = new Response(new ReadableStream({
+    start(stream) { stream.enqueue(new Uint8Array(4 * 1024 * 1024 + 1)); },
+    cancel() { return new Promise((_resolve, reject) => { rejectCancel = reject; }); },
+  }));
+  const jmap = new Jmap(TOKEN, async () => response, new AbortController().signal);
+  const pending = jmap.json('https://api.fastmail.com/jmap/test', 'jmap_update', {});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(response.body.locked, true);
+  const failure = assert.rejects(pending, error => {
+    assert.ok(error instanceof JmapLabelError);
+    assert.equal(error.stage, 'jmap_update');
+    assert.equal(error.category, 'transport');
+    assert.equal(error.definitive, false);
+    assert.match(error.message, /A write may have completed; inspect before retrying/);
+    assert.doesNotMatch(error.message, /private/);
+    return true;
+  });
+  rejectCancel(new Error('private cancellation failure'));
+  await failure;
+  assert.equal(response.body.locked, false);
 });
 test('session endpoints must be Fastmail HTTPS JMAP paths', async () => {
   for (const apiUrl of ['https://evil.example/jmap/api/', 'http://api.fastmail.com/jmap/api/', 'https://api.fastmail.com/not-jmap', 'https://user@api.fastmail.com/jmap/api/']) {

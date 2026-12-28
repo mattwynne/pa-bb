@@ -76,6 +76,7 @@ for (const [name, changes, category] of [
   ['MCP receivedAt invalid', { mcpEmail: { receivedAt: 'private-content-sentinel' } }, 'invalid_message_identity'],
   ['MCP Message-ID malformed', { mcpEmail: { messageId: 'private-content-sentinel' } }, 'invalid_message_identity'],
   ['text/structured metadata conflict', { mcpStructured: { id: 'M2' } }, 'invalid_response'],
+  ['oversized serialized metadata', { mcpEmail: { bodyText: '\0'.repeat(100_000) } }, 'invalid_response'],
   ['expected JMAP login differs', { request: { account: 'other@example.test' } }, 'account_mismatch'],
   ['missing mail capability', { session: { accounts: { A1: { isPersonal: true, accountCapabilities: {} } } } }, 'mail_access_missing'],
   ['missing primary account', { session: { primaryAccounts: {} } }, 'primary_account_missing'],
@@ -116,6 +117,7 @@ for (const [name, changes, category] of [
   ['stream too large', { download: () => new Response(Buffer.alloc(9), { headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' } }) }, 'size_limit'],
   ['partial stream then failure', { download: () => new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1])); }, pull(c) { c.error(new Error('private-content-sentinel')); } }), { headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' } }) }, 'transport'],
   ['malformed session', { sessionResponse: () => new Response('private-content-sentinel') }, 'invalid_response'],
+  ['successful HTTP status other than 200', { sessionResponse: () => Response.json({}, { status: 201 }) }, 'http_rejected'],
   ['oversized session', { sessionResponse: () => new Response('x'.repeat(512 * 1024 + 1)) }, 'size_limit'],
 ]) test(`denies ${name} without a local artifact`, () => temp(async root => {
   const f = fixture(root, changes);

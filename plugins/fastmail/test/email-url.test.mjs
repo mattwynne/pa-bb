@@ -115,3 +115,32 @@ test('lifecycle revocation while reading prevents returning a URL', async () => 
   const f = fixture({ options: { ensureCurrent() { if (++checks >= 4) throw new EmailUrlError('email_url_source', 'connection_changed'); } } });
   await assert.rejects(f.run(), error => error.category === 'connection_changed');
 });
+test('aborting a stalled session body cancels it and releases the reader', async () => {
+  const controller = new AbortController();
+  let cancelled = false;
+  const response = new Response(new ReadableStream({
+    start(stream) { stream.enqueue(Buffer.from('{')); },
+    cancel() { cancelled = true; },
+  }));
+  const f = fixture({ response: () => response, options: { signal: controller.signal } });
+  const pending = f.run();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(response.body.locked, true);
+  controller.abort(new Error('private abort reason'));
+  await assert.rejects(pending, { stage: 'email_url_session', category: 'cancelled' });
+  assert.equal(cancelled, true);
+  assert.equal(response.body.locked, false);
+});
+
+test('Retry-After is reported after starting cancellation even when cancellation stalls', async () => {
+  const events = [];
+  const response = new Response(new ReadableStream({
+    cancel() {
+      events.push('cancel');
+      return new Promise(() => {});
+    },
+  }), { status: 503, headers: { 'Retry-After': '37' } });
+  const f = fixture({ response: () => response, options: { onBackoff: value => events.push(value) } });
+  await assert.rejects(f.run(), { stage: 'email_url_session', category: 'http_status=503' });
+  assert.deepEqual(events, ['cancel', '37']);
+});

@@ -166,6 +166,7 @@ test('contextual alias proof uses existing MCP reads only after independent acco
     ['read_only', alias, '', []],
     ['different_email', 'identity_unavailable', 'unsubscribe_mcp_identity source_message_mismatch', ['read_email']],
     ['different_inbox', 'identity_unavailable', 'unsubscribe_mcp_identity inbox_mismatch', ['read_email', 'list_labels']],
+    ['conflicting_lists', 'identity_unavailable', 'unsubscribe_mcp_identity unavailable', ['read_email', 'list_labels']],
     ['ambiguous_identity', undefined, '', ['read_email', 'list_labels', 'list_identities']],
   ]) await t.test(mode, async () => {
     const h = createFakePluginHost({ pluginId: 'fastmail', settings: { jmapApiToken: 'SECRET_JMAP' } });
@@ -181,9 +182,11 @@ test('contextual alias proof uses existing MCP reads only after independent acco
           assert.deepEqual(args, { id: exact.id });
           return { structuredContent: mode === 'different_email' ? { ...exact, threadId: 'other' } : exact, content: [] };
         }
-        if (name === 'list_labels') return { structuredContent: { items: [
-          { id: mode === 'different_inbox' ? 'other' : 'INBOX', role: 'inbox', parentId: null },
-        ] }, content: [] };
+        if (name === 'list_labels') {
+          const items = [{ id: mode === 'different_inbox' ? 'other' : 'INBOX', role: 'inbox', parentId: null }];
+          const textItems = mode === 'conflicting_lists' ? [{ ...items[0], id: 'PRIVATE_CONFLICT' }] : items;
+          return { structuredContent: { items }, content: [{ type: 'text', text: JSON.stringify(textItems) }] };
+        }
         assert.equal(name, 'list_identities');
         return { structuredContent: mode === 'ambiguous_identity' ? [{ email: alias }, { email: alias }] : [{ email: alias }], content: [] };
       },
