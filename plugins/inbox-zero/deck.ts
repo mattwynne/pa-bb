@@ -14,12 +14,18 @@ import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnosti
 import { exampleMatch, type ReadPlanExamples, type StoredPlanExample } from './coaching-evidence.ts';
 import type { ThreadArchiveOutcome } from './thread-archive.ts';
 import { planMailEvidence, type PlanMailChanges } from './plan-mail-evidence.ts';
-import { coverageOf, lookup, memberKey, membersOf, providerId, outstanding, type Member, type Preparation } from './plan-rows.ts';
+import { coverageOf, lookup, membersOf, providerId, outstanding, type Member, type Preparation } from './plan-rows.ts';
 
-export { coverageOf, outstanding } from './plan-rows.ts';
-
+import { DeckChanged, DeckError } from './deck-errors.ts';
+import { applyMembership, approvalNeedsRevision, changedNotice, deferDiscoveredMail, finishPlan, folderName,
+  includeDiscoveredMail, keepsChanging, newMailNotice, offerRemainingArchive, reprepare, reviseBeforeDispatch,
+  reviseCompletedWork, reviseReadyPlan, type ApprovedPlan, type CheckOutcome } from './plan-revision.ts';
 import { matchingCandidateLimit, sameTarget } from './gtd-matching.ts';
 import { savedMatches, type CorrespondenceReview, assessTopic, newTopic, normalizedTitle, resolveTopic, withHeading, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
+
+export { DeckChanged, DeckError } from './deck-errors.ts';
+export { absorbTopic, changedNotice, keepsChanging, requeueLimit, type CheckOutcome } from './plan-revision.ts';
+export { coverageOf, outstanding } from './plan-rows.ts';
 
 type Mailbox = z.infer<typeof mailbox>;
 type Status = NonNullable<View['session']>['conversations'][number]['status'];
@@ -145,108 +151,15 @@ export type DeckPorts = {
   inventory?(hints: { titles: string[]; indexLinks: boolean; review?: 'prepare' | 'verify' }): Promise<Inventory | undefined>;
   review: ReturnType<typeof reviewMail>;
 };
-export class DeckError extends Error {}
-/** The Topic's email changed in Fastmail. Reading it again cannot succeed until Review settles the change. */
-export class DeckChanged extends DeckError {}
 /** BB RPC refusal code. The card offers no retry for a conflict. */
 export const refusalCode = (error: unknown) => error instanceof DeckChanged ? 'conflict' as const : 'invalid' as const;
-/** What opening a Ready Topic found in Fastmail. */
-export type CheckOutcome = 'current' | 'unverified' | 'moved' | 'requeued' | 'keeps_changing' | 'skipped';
 const lookAhead = 5;
-/** Review prepares a Topic again automatically at most this many times. */
-export const requeueLimit = 3;
 const recentCheck = 60_000;
-export const changedNotice = 'This email changed. BB is updating the plan.';
-export const keepsChanging = 'This email keeps changing in Fastmail.';
 const refreshTimeout = 5 * 60_000;
 const findThreadStep = 'Open this email’s conversation and check its status, then recheck preparation.';
 const openStatuses: Status[] = ['found', 'screening', 'preparing', 'ready'];
 const isOpen = (item: Conversation) => !item.later && !item.coveredBy && openStatuses.includes(item.status);
 export const ownsTopic = (item: Conversation) => outstanding(item) && !item.topicOwner && Boolean(item.topicId && item.planId);
-const mergeOriginals = (a: Original[] = [], b: Original[] = []) =>
-  [...new Map([...a, ...b].map(message => [message.id, message])).values()];
-
-function mergeOwnerEdits(owner: Conversation, incoming: Conversation['ownerPlan']) {
-  const conflict = owner.ownerPlan && incoming &&
-    !isDeepStrictEqual({ ...owner.ownerPlan, revision: null }, { ...incoming, revision: null });
-  owner.ownerPlan ??= incoming;
-  if (conflict) {
-    owner.topicDispute = true;
-    owner.editConflict = incoming;
-  }
-  return conflict;
-}
-
-export function absorbTopic(ownerSession: Session, owner: Conversation, sourceSession: Session, source: Conversation) {
-  const topicId = owner.topicId!;
-  const topic = ownerSession.topics.topics.find(row => row.id === topicId);
-  if (!topic) throw new DeckChanged('The owning Topic changed.');
-  const accepted = Boolean(owner.approved || owner.archivePending || owner.archiveStarted || ['applying', 'needs_you'].includes(owner.status));
-  const claimed = [...membersOf(owner), ...(owner.pendingTopicMembers ?? [])];
-  const additions = membersOf(source).flatMap(member => {
-    const mailboxId = member.mailboxId ?? sourceSession.mailbox.mailboxId;
-    const known = new Set(claimed.filter(row => (row.mailboxId ?? ownerSession.mailbox.mailboxId) === mailboxId)
-      .flatMap(row => row.emailIds));
-    const ids = member.emailIds.filter(id => !known.has(id));
-    return ids.length ? [{ ...member, emailIds: ids, mailboxId, folder: member.folder ?? sourceSession.folder }] : [];
-  });
-  for (const member of membersOf(source)) {
-    const id = providerId(member);
-    const local = sourceSession.topics.memberships[id];
-    const prior = ownerSession.topics.memberships[id];
-    if (!local?.topicIds.includes(topicId)) continue;
-    ownerSession.topics.memberships[id] = {
-      revision: randomUUID(), topicIds: [...new Set([...(prior?.topicIds ?? []).filter(id =>
-        ownerSession.topics.topics.some(topic => topic.id === id)), topicId])],
-      evidence: mergeOriginals(prior?.evidence, local.evidence), ...(prior?.corrected && { corrected: true }),
-    };
-  }
-  if (source.completedWork)
-    owner.completedWork = [...new Set([...(owner.completedWork ?? []), ...source.completedWork])];
-  owner.evidence = mergeOriginals(owner.evidence, source.evidence);
-  owner.originalsRead = mergeOriginals(owner.originalsRead, source.originalsRead);
-  const conflict = mergeOwnerEdits(owner, source.ownerPlan);
-  if (accepted) {
-    owner.pendingTopicMembers = [...(owner.pendingTopicMembers ?? []), ...additions];
-    owner.notice = 'New evidence is waiting for the approved work to settle.';
-  } else if (additions.length || conflict || source.ownerPlan) {
-    mergeTopicMembers(ownerSession, owner, additions);
-    owner.revision = randomUUID();
-    if (owner.lesson) owner.lesson = { ...owner.lesson, revision: randomUUID(), pending: false };
-    owner.notice = conflict ? 'This Topic has conflicting owner edits. Resolve them before approving.' :
-      'New evidence arrived for this Topic. Review the updated Plan.';
-    if (owner.later) owner.topicUpdate = true;
-    if (!owner.later && !conflict) {
-      owner.status = 'preparing';
-      owner.prep = 'pending';
-      owner.prompts = 0;
-      owner.newMail = {};
-      delete owner.preparationId;
-      delete owner.groupChecked;
-      delete owner.refresh;
-    }
-  }
-  source.coveredBy = owner.conversationId;
-  source.topicOwner = { sessionId: ownerSession.id, conversationId: owner.conversationId };
-  if (source.threadId && source.threadId !== owner.threadId) source.archiveThread = true;
-  delete source.later;
-}
-
-function mergeTopicMembers(session: Session, owner: Conversation, additions: Member[]) {
-  const bySource = new Map(membersOf(owner).map(member => [memberKey(session, member), member]));
-  for (const member of additions) {
-    const existing = bySource.get(memberKey(session, member));
-    if (existing) {
-      existing.emailIds = [...new Set([...existing.emailIds, ...member.emailIds])];
-      if (!member.source || !existing.emailIds.every(id => existing.source?.sources.some(source => source.emailId === id)))
-        delete existing.source;
-    } else {
-      (owner.related ??= []).push(member);
-      bySource.set(memberKey(session, member), member);
-    }
-  }
-}
-
 const emailCount = (item: Conversation) => new Set(membersOf(item).flatMap(member => member.emailIds)).size;
 const pendingRecheck = (item: Conversation) =>
   item.recheck?.status === 'queued' || item.recheck?.status === 'working' ? item.recheck : undefined;
@@ -275,12 +188,6 @@ function preparationRecheckKey(item: Conversation) {
 function resultControls(item: Conversation) {
   const markDone = item.status !== 'done' && !item.resultArchived ? markDoneKey(item) : undefined;
   return markDone ? { markDoneKey: markDone } : {};
-}
-
-function newMailNotice({ incomingSender, ownerReply }: ConversationUpdate, preparing: boolean) {
-  const update = incomingSender ? `New email from ${incomingSender}.` :
-    ownerReply ? 'You replied.' : 'This conversation changed.';
-  return preparing ? update : `${update} Review the updated plan.`;
 }
 
 function attentionFor(item: Conversation, recheckKey: string | undefined): OwnerAction | undefined {
@@ -718,41 +625,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     } };
   }
 
-  function reprepare(item: Conversation, notice: string) {
-    item.status = 'preparing';
-    item.prep = 'pending';
-    item.notice = notice;
-    if (item.lesson) item.lesson = { ...item.lesson, revision: randomUUID(), pending: false };
-    for (const key of ['source', 'brief', 'revision', 'todos', 'ownerPlan', 'progress', 'checklistIssue', 'refresh', 'preparationId', 'checked'] as const) delete item[key];
-  }
-  function reprepareWithEdits(row: Conversation, notice: string, update: ConversationUpdate) {
-    const ownerPlan = row.ownerPlan;
-    reprepare(row, notice);
-    if (ownerPlan) row.ownerPlan = ownerPlan;
-    row.newMail = update;
-    row.requeues = (row.requeues ?? 0) + 1;
-    row.prompts = 0;
-  }
-  /** Automatic re-preparation stopped. The owner checks the email and rechecks preparation. */
-  function stopRequeue(item: Conversation) {
-    item.status = 'blocked';
-    item.detail = keepsChanging;
-    item.preparationNextStep = 'Check the email in Fastmail, then recheck preparation.';
-    for (const key of ['notice', 'refresh', 'checked', 'approved', 'ownerAction', 'attention', 'awaitingInteraction'] as const) delete item[key];
-  }
-  const folderName = (session: Session) => session.folder.split('/').at(-1) || session.folder;
-  function applyMembership(item: Conversation, emailIds: string[], countMoved = true) {
-    // A partially reduced queue entry still needs the normal conversation read before screening.
-    if (item.status !== 'found' || !emailIds.length) item.startingIds ??= item.emailIds;
-    if (countMoved) item.moved = (item.moved ?? 0) + item.emailIds.length - emailIds.length;
-    if (!isDeepStrictEqual(item.emailIds, emailIds)) delete item.originalLink;
-    item.emailIds = emailIds;
-    if (!emailIds.length && !item.related?.some(member => member.emailIds.length)) {
-      item.status = 'moved';
-      if (item.threadId) item.archiveThread = true;
-      for (const key of ['notice', 'refresh'] as const) delete item[key];
-    }
-  }
   function diagnose(session: Session, item: Conversation, stage: string, reason: string, outcome: 'blocked' | 'uncertain', emailId = item.emailIds[0]) {
     const key = session.id + ':' + item.conversationId;
     if (!emailId || warnings.get(key) === stage + '/' + reason) return;
@@ -1055,23 +927,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     }
     const outcome = edit(sessionId, conversationId, (row, current): CheckOutcome => {
       if (!still(row, current)) return 'skipped';
-      delete row.checked;
-      const { additions, update, changed, departed, sources } = found;
-      // A deferred Plan with surviving or new mail keeps its revision until Resume.
-      if (background && row.later && (sources.length || changed || additions.size || row.topicUpdate)) return 'skipped';
-      if (additions.size || row.topicUpdate) {
-        delete row.topicUpdate;
-        return requeueRow(row, current, additions, update);
-      }
-      // Every email has left the Mailbox. The Plan's steps are not run and nothing is archived.
-      if (!sources.length && !changed) {
-        finished(row, 'already_moved', `Already moved out of ${folderName(current)}.`);
-        delete row.notice;
-        delete row.later;
-        return 'moved';
-      }
-      if (changed || departed) return requeueRow(row, current, new Map(), {}, true);
-      return 'current';
+      return reviseReadyPlan(row, current, found, background);
     });
     lastChecked.set(sessionId + '/' + conversationId, { revision, at: Date.now() });
     if (outcome === 'requeued' || outcome === 'keeps_changing')
@@ -2066,20 +1922,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
           lead.notice = 'New email arrived. Inbox Zero will check it on Resume.';
           continue;
         } else if (lead.status === 'applying' || lead.status === 'needs_you') {
-          const member = membersOf(lead).find(member => member.conversationId === item!.conversationId);
-          if (member && !lead.pendingTopicMembers?.some(pending => pending.emailIds.includes(row.emailId))) {
-            (lead.pendingTopicMembers ??= []).push({ ...member, emailIds: [row.emailId], source: undefined });
-            lead.notice = 'New evidence is waiting for the approved work to settle.';
-          }
+          deferDiscoveredMail(lead, item, row.emailId);
           continue;
         } else if (lead.status === 'ready' && !lead.refresh ||
             lead.status === 'preparing' && lead.prep === 'pending' && lead.newMail && !launches.has(lead.conversationId)) {
-          const member = membersOf(lead).find(member => member.conversationId === item!.conversationId)!;
-          member.emailIds = [...member.emailIds, row.emailId];
-          item.emailIds = member.emailIds;
-          item.startingIds = [...new Set([...(item.startingIds ?? []), ...item.emailIds])];
-          if (lead.status === 'ready')
-            reprepareWithEdits(lead, 'New email arrived. Inbox Zero is updating the plan.', {});
+          includeDiscoveredMail(lead, item, row.emailId);
         } else if (lead.status !== 'found') continue;
       }
       // Membership is frozen when screening starts.
@@ -2714,12 +2561,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   const complete = (approved: Approved, todos: Todo[] | undefined) =>
     Boolean(todos && (todos.length || !approved.steps.length) && todos.every(todo => todo.status === 'completed') &&
       (!(approved.revised || approved.archiveTodo) || isDeepStrictEqual(approved.steps, planSteps(todos))));
-  const finished = (item: Conversation, archiveState: Result['archiveState'], sentence: string) => {
-    item.status = 'done';
-    item.result = { status: 'done', archiveState, sentence };
-    delete item.attention;
-    delete item.ownerAction;
-  };
   function archiveStopped(session: Session, item: Conversation, reason: string, count: number) {
     ports.diagnose('plan_archive', reason);
     const dispatched = item.archiveStarted && !['changed', 'skipped', 'permanent', 'retryable'].includes(reason);
@@ -2735,52 +2576,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     });
   }
 
-  /**
-   * Prepare the updated conversation again in the same review thread.
-   * New mail always does. A changed email does at most requeueLimit times automatically; the next change stops for the owner.
-   */
-  function requeueRow(row: Conversation, current: Session, additions: Map<string, string[]>, update: ConversationUpdate,
-    changed = false) {
-    const receipt = row.approved && current.receipts?.[row.approved.requestId];
-    if (receipt?.approval.learn) receipt.learningSettled = true;
-    for (const key of ['approved', 'ownerAction', 'attention', 'awaitingInteraction', 'originalLink'] as const) delete row[key];
-    delete row.archiveOnly;
-    // New mail in the folder joins the review, so the next plan's archive covers it.
-    for (const member of membersOf(row)) {
-      member.emailIds = [...new Set([...member.emailIds, ...(additions.get(memberKey(current, member)) ?? additions.get(providerId(member)) ?? [])])];
-      const claimed = lookup(current, member.conversationId);
-      if (claimed?.coveredBy === row.conversationId) {
-        claimed.emailIds = member.emailIds;
-        claimed.startingIds = [...new Set([...(claimed.startingIds ?? []), ...member.emailIds])];
-      }
-    }
-    if (row.startingIds) row.startingIds = [...new Set([...row.startingIds, ...row.emailIds])];
-    if (changed && (row.changes ?? 0) >= requeueLimit) {
-      stopRequeue(row);
-      return 'keeps_changing' as const;
-    }
-    // Keep the owner's unapproved edits. The updated card asks the owner to check them.
-    reprepareWithEdits(row, changed ? changedNotice : newMailNotice(update, true), update);
-    if (changed) row.changes = (row.changes ?? 0) + 1;
-    return 'requeued' as const;
-  }
-  function mergePendingTopicMembers(current: Session, row: Conversation) {
-    mergeTopicMembers(current, row, row.pendingTopicMembers ?? []);
-    delete row.pendingTopicMembers;
-  }
-  function requeueBeforeDispatch(row: Conversation & { approved: Approved }, current: Session, found: PlanMailChanges) {
-    if (row.pendingTopicMembers?.length) mergePendingTopicMembers(current, row);
-    // These steps were approved but never dispatched. Restore them as a proposal.
-    const approved = row.approved;
-    if (approved.revised) {
-      const incoming = row.ownerPlan;
-      row.ownerPlan = { revision: randomUUID(), todos: approved.steps.map(content => ({ content, status: 'pending' })) };
-      mergeOwnerEdits(row, incoming);
-    }
-    const outcome = requeueRow(row, current, found.additions, found.update, Boolean(found.changed || found.departed));
-    return outcome === 'keeps_changing' ? 'limit' : found.additions.size ? 'new_mail' : 'changed';
-  }
-
   function confirmArchive(row: Conversation, emailId: string) {
     (row.archivedIds ??= []).push(emailId);
     row.archivedCount = row.archivedIds.length;
@@ -2789,18 +2584,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
 
   async function applyScopedPlan(session: Session, item: Conversation, signal: AbortSignal) {
     const approved = item.approved!;
-    const relevant = (row: Conversation) => !row.coveredBy && !row.topicDispute && row.status === 'applying' && row.approved?.requestId === approved.requestId;
-    const checkpoint = (change: (row: Conversation, current: Session) => void) =>
+    const relevant = (row: Conversation): row is ApprovedPlan => !row.coveredBy && !row.topicDispute && row.status === 'applying' && row.approved?.requestId === approved.requestId;
+    const checkpoint = (change: (row: ApprovedPlan, current: Session) => void) =>
       edit(session.id, item.conversationId, (row, current) => {
         if (!relevant(row)) throw new DeckChanged('The approved Plan changed.');
         change(row, current);
         return row;
       });
-    const requeueCompleted = (row: Conversation, current: Session, found?: PlanMailChanges) => {
-      row.completedWork = [...new Set([...(row.completedWork ?? []), ...approved.steps])];
-      mergePendingTopicMembers(current, row);
-      requeueRow(row, current, found?.additions ?? new Map(), found?.update ?? {}, Boolean(found?.changed));
-    };
     if (item.archivePending) {
       const { source, requestId } = item.archivePending;
       const outcome = requestId === approved.requestId && await ports.review.reconcileArchive?.(source, item.archivePending.removeMailboxIds ?? item.archivePending.mailboxId ?? session.mailbox.mailboxId, signal);
@@ -2810,7 +2600,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     }
     const found = await mailEvidence.changes(session, item, signal);
     if (found.additions.size || found.changed || lookup(live(session.id), item.conversationId)?.pendingTopicMembers?.length) {
-      const outcome = checkpoint((row, current) => requeueCompleted(row, current, found));
+      const outcome = checkpoint((row, current) => reviseCompletedWork(row, current, found));
       ports.diagnose('plan_requeue', outcome.status === 'blocked' ? 'limit' : found.additions.size ? 'new_mail' : 'changed');
       return;
     }
@@ -2850,7 +2640,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     }
     checkpoint((row, current) => {
       if (row.pendingTopicMembers?.length) {
-        requeueCompleted(row, current);
+        reviseCompletedWork(row, current);
         return;
       }
       const receipt = current.receipts?.[approved.requestId];
@@ -2861,20 +2651,12 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       if (needsApproval) {
         // Other Plans may have finished since this Approval. Offer the newly
         // available scope, without running completed work again.
-        row.completedWork = [...new Set([...(row.completedWork ?? []), ...approved.steps])];
-        row.status = 'ready';
-        row.archiveOnly = true;
-        row.revision = randomUUID();
-        row.notice = 'The other work is complete. Review the remaining archive.';
-        if (row.lesson) row.lesson = { ...row.lesson, revision: randomUUID(), pending: false };
-        delete row.approved;
-        delete row.archiveStarted;
-        row.ownerPlan = { revision: randomUUID(), todos: [] };
+        offerRemainingArchive(row, row.approved.steps);
         return;
       }
       const count = row.archivedIds?.length ?? 0;
       const held = [...present].some(id => !row.archivedIds?.includes(id));
-      finished(row, count ? 'confirmed' : held ? 'not_run' : 'already_moved', count ?
+      finishPlan(row, count ? 'confirmed' : held ? 'not_run' : 'already_moved', count ?
         (count === 1 ? 'Archived the email.' : `Archived ${count} emails.`) + (held ? ' Shared email was held for the other Plan.' : '') :
         held ? 'Plan completed. Shared email was held for the other Plan.' : `Already moved out of ${folderName(current)} before Inbox Zero archived it.`);
       if (approved.archiveTodo && approved.archiveIds.every(id => row.archivedIds?.includes(id)))
@@ -2933,18 +2715,15 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
 
   async function dispatch(session: Session, item: Conversation) {
     const approved = item.approved!;
-    const dispatching = (row: Conversation | undefined, state: Approved['dispatch']): row is Conversation & { approved: Approved } =>
+    const dispatching = (row: Conversation | undefined, state: Approved['dispatch']): row is ApprovedPlan =>
       Boolean(row && !row.coveredBy && !row.topicDispute && row.status === 'applying' &&
         row.approved?.requestId === approved.requestId && row.approved.dispatch === state);
-    const needsRequeue = (row: Conversation, found: PlanMailChanges) =>
-      row.pendingTopicMembers?.length || found.additions.size || found.changed || found.departed;
-
     // A failure here can be retried without reopening the thread or recording a send attempt.
     const found = await mailEvidence.changes(session, item, AbortSignal.timeout(refreshTimeout));
     const requeued = edit(session.id, item.conversationId, (row, current) => {
       if (!dispatching(row, 'queued'))
         throw new DeckChanged('The Approval dispatch changed.');
-      if (needsRequeue(row, found)) return requeueBeforeDispatch(row, current, found);
+      if (approvalNeedsRevision(row, found)) return reviseBeforeDispatch(row, current, found);
       row.approved.dispatch = 'sending';
     });
     if (requeued) {
@@ -2959,9 +2738,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         const evidence = await mailEvidence.changes(session, item, AbortSignal.timeout(refreshTimeout));
         const row = lookup(live(session.id), item.conversationId);
         if (!dispatching(row, 'sending')) return;
-        if (needsRequeue(row, evidence)) {
+        if (approvalNeedsRevision(row, evidence)) {
           const requeued = edit(session.id, item.conversationId, (current, board) => {
-            if (dispatching(current, 'sending')) return requeueBeforeDispatch(current, board, evidence);
+            if (dispatching(current, 'sending')) return reviseBeforeDispatch(current, board, evidence);
           });
           if (requeued) ports.diagnose('plan_requeue', requeued);
           return;
