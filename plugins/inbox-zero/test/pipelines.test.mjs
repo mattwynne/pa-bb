@@ -695,14 +695,26 @@ test('concurrent venue Approvals require fresh authority for the last archive an
   const last = f.row(id, renewal);
   assert.deepEqual(last.archiveScope.map(row => row.id), [sharedId]);
   assert.deepEqual(last.card.plan.todos, []);
+  const fingerprint = last.card.plan.fingerprints.archive;
+  assert.notEqual(fingerprint, b.approved.fingerprint);
+  await f.restart();
+  assert.deepEqual(f.row(id, renewal).card, last.card);
   f.h.controls.lost = sharedId;
-  await f.approve(id, renewal);
+  const final = await f.approve(id, renewal);
   await f.until(() => f.row(id, renewal).status === 'needs_you');
   await f.restart();
   assert.equal(f.row(id, renewal).archiveUncertain, true);
   await f.manager.get(id).reconcileArchive({ sessionId: id, conversationId: last.conversationId });
   await f.until(() => f.row(id, renewal).status === 'done');
   assert.deepEqual(f.h.writes, [annexEmail, sharedId]);
+  const [entry] = f.manager.get(id).done({ sessionId: id }).entries;
+  assert.equal(entry.conversationId, last.conversationId);
+  assert.deepEqual(entry.plan, { brief: last.card.brief, steps: [], archiveIds: [sharedId],
+    removals: [{ emailId: sharedId, mailboxIds: [scope.mailboxId] }] });
+  const { session } = JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(id).body);
+  assert.equal(session.planVersions, undefined);
+  assert.equal(session.receipts[b.approved.requestId].approval.version, b.approved.fingerprint);
+  assert.equal(session.receipts[final.approved.requestId].approval.version, fingerprint);
 });
 
 test('unfinished or failed effects in the last venue Plan keep its shared email', async t => {

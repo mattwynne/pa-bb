@@ -105,7 +105,8 @@ export type Session = {
   separateConversations?: string[];
   topics: Topics;
   retiredPlans?: Earlier[];
-  planVersions?: Record<string, PlanVersion>;
+  /** Legacy snapshots can supply the original brief when recording Done. */
+  planVersions?: Record<string, { brief: string }>;
   reviewBatch?: string[];
   observations?: { at: number; total: number }[];
   folderCount?: { at: number; total: number };
@@ -114,7 +115,6 @@ export type Session = {
   done?: DoneEntry[];
 };
 type Earlier = { planId: string; topicId: string; brief: string; steps: string[]; outcome?: string };
-type PlanVersion = { planId: string; brief: string; steps: string[]; covered: ReturnType<typeof coverageOf>; archiveIds: string[] };
 export type DeckState = { revision: number; session: Session | null };
 /** idle is true only when BB reports the Thread's status as exactly idle. */
 type ThreadState = { busy: boolean; pending: string[]; failed?: boolean; archived?: true; interaction?: boolean; idle?: boolean };
@@ -543,17 +543,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       const session = state.session;
       recordDone(session);
       session.current = currentOf(session);
-      let claims: ReturnType<typeof planClaims> | undefined;
-      for (const item of session.conversations) {
-        const todos = item.ownerPlan?.todos ?? item.todos;
-        if (!item.planId || item.status !== 'ready' || !item.revision || !item.brief || !todos) continue;
-        claims ??= planClaims(session);
-        const archiveIds = claims.archiveScope(item);
-        const key = proposalFingerprint(session, item, todos, archiveIds);
-        const versions = session.planVersions ??= {};
-        versions[key] ??= { planId: item.planId, brief: item.brief.brief, steps: planSteps(todos),
-          covered: coverageOf(item), archiveIds };
-      }
     }
     state.revision++;
     store.save(state);
@@ -979,10 +968,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       }
       savePlan(live, approved.revised ? approved.steps.map(content => ({ content, status: 'pending' })) : observed.todos);
       (review.receipts ??= {})[requestId] = { conversationId, approval: { ...approved } };
-      (review.planVersions ??= {})[approved.fingerprint] ??= {
-        planId: approved.planId, brief: live.brief!.brief, steps: approved.steps,
-        covered: approved.covered, archiveIds,
-      };
       live.approved = approved;
       delete live.ownerPlan;
       live.status = 'applying';

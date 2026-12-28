@@ -586,7 +586,14 @@ test('upgrade moves Outcomes into Done once, keeps owner removals out and archiv
   const legacy = seed.store.read();
   const { session } = legacy;
   session.version = 8;
-  const claim = session.conversations[0].claim;
+  const [original] = session.conversations;
+  // Older saved approvals may have a different brief from the current row.
+  const planVersions = { [original.approved.fingerprint]: {
+    planId: original.planId, brief: 'Original approved brief.', steps: original.approved.steps,
+    covered: original.approved.covered, archiveIds: original.approved.archiveIds,
+  } };
+  session.planVersions = structuredClone(planVersions);
+  const claim = original.claim;
   claim.question = 'Which studio should we inspect first?';
   delete claim.heading;
   delete session.done;
@@ -617,6 +624,7 @@ test('upgrade moves Outcomes into Done once, keeps owner removals out and archiv
   assert.ok(entries.every(entry => entry.upgraded));
   assert.deepEqual(entries[3].emails, [{ id: 'Mnews', subject: 'Paper Kite Arts newsletter' }]);
   assert.equal(entries[4].thread, 'waiting');
+  assert.equal(entries[4].plan.brief, 'Original approved brief.');
   assert.equal(f.done({ query: 'inspect first' }).entries[0].heading, claim.question);
   assert.deepEqual(f.store.read().session.receipts, receipts);
   assert.equal(f.store.read().session.version, 9);
@@ -636,6 +644,7 @@ test('upgrade moves Outcomes into Done once, keeps owner removals out and archiv
   for (let i = 0; i < 2; i++) {
     await f.restart();
     assert.deepEqual(f.done(), snapshot);
+    assert.deepEqual(f.store.read().session.planVersions, planVersions);
   }
 });
 

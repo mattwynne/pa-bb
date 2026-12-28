@@ -77,18 +77,19 @@ async function fixture(t) {
   return { h, deck, rows, peer, counts, saved, concurrentSave, sessionId: session.id };
 }
 
-test('25 ready Plans share one peer scan per view or version pass and one fresh read per unchanged Checklist batch', async t => {
+test('25 ready Plans share one peer scan per view and one fresh read per unchanged Checklist batch', async t => {
   const { deck, rows, counts, saved, sessionId } = await fixture(t);
   const before = rows();
   assert.equal(counts.scans, 1);
   assert.ok(before.every(row => row.card.archive && row.card.plan.state === 'available'));
   counts.scans = 0;
-  deck.reviewNext(sessionId);
-  // Version pass, transactional ownership, transactional archive guard and returned view.
-  assert.ok(counts.scans <= 4, JSON.stringify(counts));
-  const state = saved();
+  const after = deck.reviewNext(sessionId).session.conversations;
+  // Transactional ownership, transactional archive guard and returned view.
+  assert.equal(counts.scans, 3);
+  assert.equal(saved().session.planVersions, undefined);
   for (const [i, row] of before.entries()) {
-    assert.deepEqual(state.session.planVersions[row.card.plan.fingerprints.archive].archiveIds, [mail[i].emailId]);
+    assert.deepEqual(after[i].archiveScope.map(source => source.id), [mail[i].emailId]);
+    assert.equal(after[i].card.plan.fingerprints.archive, row.card.plan.fingerprints.archive);
   }
   counts.scans = counts.reads = counts.saves = 0;
   await deck.wake();
@@ -123,8 +124,8 @@ test('same progress still detects reordered and changed steps and skips stale in
     assert.notEqual(after[i].revision, before[i].revision);
     const key = after[i].card.plan.fingerprints.archive;
     assert.notEqual(key, before[i].card.plan.fingerprints.archive);
-    assert.deepEqual(saved().session.planVersions[key].steps, expected.map(step => step.content));
   }
+  assert.equal(saved().session.planVersions, undefined);
   assert.equal(after[2].revision, revision);
   assert.deepEqual(after[2].card.plan.todos, steps);
   assert.deepEqual(h.writes, []);
