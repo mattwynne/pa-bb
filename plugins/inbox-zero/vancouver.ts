@@ -80,20 +80,6 @@ export function wallTime(value: string, timeZone: string) {
   return [...instants][0];
 }
 
-export function calendarZone(zone: string) {
-  return zone === 'America/Vancouver' ? 'Vancouver time' : zone;
-}
-
-export function vancouverProposalInZone(value: string | undefined, zone: string | undefined) {
-  if (!value || !zone) return '';
-  try {
-    const timestamp = wallTime(value, 'America/Vancouver');
-    if (zone === 'America/Vancouver') return value;
-    return new Intl.DateTimeFormat('sv-SE', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(timestamp).replace(' ', 'T');
-  } catch { return ''; }
-}
-
 export const historyRanges = ['24h', '1W', '1M', '3M', '1Y', '2Y', 'All'] as const;
 export type HistoryRange = typeof historyRanges[number];
 
