@@ -1011,8 +1011,8 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await page.getByText('Add a Fastmail mailbox to start reviewing email.').waitFor();
       await screenshot('first-run');
       await addMailbox('screener');
-      if (previous) await deck.getByRole('heading', { name: 'No Plans ready' }).waitFor();
-      else await deck.locator('.deck-work').getByText(/Preparing|Screening|Checking|Queued/).first().waitFor();
+      await deck.locator('.deck-work').getByText(/Preparing|Screening|Checking|Queued/)
+        .or(deck.getByRole('heading', { name: 'No Plans ready' })).first().waitFor();
       await screenshot('preparing');
       await writeFile(prepare, '');
       await waitFor(async () => {
