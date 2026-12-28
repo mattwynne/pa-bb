@@ -487,6 +487,7 @@ async function renderedReview() {
   const updateKind = process.env.BB_REVIEW_UPDATE ?? 'incoming';
   assert.ok(['incoming', 'owner', 'uncertain'].includes(updateKind));
   const topicsOnly = process.argv.includes('--thread-return') || associationProof || pair || process.argv.includes('--topics') || process.argv.includes('--chat-proof') || process.argv.length === 2;
+  const previous = topicsOnly && process.env.BB_REVIEW_OLD_INBOX_ZERO;
   const historyOnly = process.argv.includes('--history');
   const mailboxesOnly = process.argv.includes('--mailboxes');
   const updatesOnly = process.argv.includes('--updates');
@@ -506,6 +507,7 @@ async function renderedReview() {
   const effects = join(learning ? artifacts : root, 'effects.jsonl');
   const learnTrace = join(learning ? artifacts : root, 'learn-trace.jsonl');
   const journal = join(root, 'journal.md');
+  const scanCounts = join(root, 'screener-scans.jsonl');
   const prepare = join(root, 'prepare');
   const drift = join(root, 'drift');
   const needsOwner = join(root, 'needs-owner');
@@ -596,12 +598,15 @@ const standingMetadata = ({ emailId }) => ({ sender: (emailId === 'M-trash' ? 't
 const handlers = {
   inboxZeroFolders: () => ({ accountId, folders: [{ id: 'screener', path: 'Screener', inbox: false },
     { id: 'empty', path: 'Empty folder', inbox: false }, { id: 'model-check', path: 'Model check', inbox: false }] }),
-  inboxZeroReviewPage: ({ mailboxId }) => {
+  inboxZeroReviewPage: async ({ mailboxId, before }) => {
     const eligible = mailboxId === 'empty' ? [] : rows.filter(row => !gone(row.emailId) &&
       (!${learning} || row.emailId === 'Mlearn' || existsSync(${JSON.stringify(requeued)})) &&
       (!${updatesOnly} || row.emailId === 'Mupdate') &&
       (!${topicsOnly} || ['Mvenue', 'Mrelay', 'M-archive', 'M-trash'].includes(row.emailId)) &&
       (row.emailId === 'Mmodel') === (mailboxId === 'model-check'));
+    // Record the exact single-page inventory used to verify the saved count after reload.
+    if (${Boolean(previous)} && mailboxId === 'screener')
+      await appendFile(${JSON.stringify(scanCounts)}, JSON.stringify({ at: Date.parse(before), total: eligible.length }) + '\\n');
     return { status: 'page', state: 'fixed', total: eligible.length, rows: eligible };
   },
   inboxZeroReviewConversation: ({ conversationId }) => ({ rows: rows.filter(row => row.conversationId === conversationId && !gone(row.emailId)) }),
@@ -744,7 +749,6 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
       await cli('plugin', 'install', target, '--yes', '--json');
     }
     const inboxZero = join(root, 'inbox-zero');
-    const previous = topicsOnly && process.env.BB_REVIEW_OLD_INBOX_ZERO;
     async function copySource(source) {
       const sources = (await readdir(source)).filter(path => /\.(?:tsx?|css)$/.test(path));
       for (const path of [...sources, 'package.json', 'package-lock.json', 'skills', 'components', 'lib'])
@@ -1039,11 +1043,10 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         const beforeCount = session.folderCount ?? session.observations.at(-1);
         assert.deepEqual(upgraded.observations.slice(0, session.observations.length), session.observations);
         assert.ok(upgraded.folderCount.at >= beforeCount.at);
-        if (upgraded.folderCount.at === beforeCount.at) assert.deepEqual(upgraded.folderCount, beforeCount);
-        else {
-          // A rescan can see either standing-rule removal before the next trend sample.
-          assert.ok(upgraded.folderCount.total >= 2 && upgraded.folderCount.total <= beforeCount.total);
-        }
+        const scans = (await readFile(scanCounts, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+        const scan = scans.findLast(({ at }) => at === upgraded.folderCount.at);
+        assert.ok(scan, 'The verified Folder count must identify a completed synthetic scan');
+        assert.equal(upgraded.folderCount.total, scan.total, 'The verified Folder count must match that scan');
         assert.equal(upgraded.reviewCounts.now, 2);
         assert.equal(upgraded.stageEmails.now, 2);
         const restored = upgraded.conversations.find(item => item.threadId === row.threadId);
