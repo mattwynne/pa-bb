@@ -11,3 +11,8 @@ export const memberKey = (session: Session, member: Member) => JSON.stringify([m
 export const outstanding = (item: Conversation) => !item.coveredBy && !['done', 'moved'].includes(item.status);
 export const coverageOf = (item: Member & { related?: Member[] }) =>
   membersOf(item).map(member => ({ conversationId: providerId(member), emailIds: member.emailIds }));
+
+export function reviewThreadBinding(session: Session, threadId: string, conversationId: string) {
+  const row = lookup(session, conversationId);
+  return (row?.threadId === threadId ? row.threadBinding : undefined) ?? conversationId;
+}

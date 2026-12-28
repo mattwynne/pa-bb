@@ -471,14 +471,17 @@ for (const covered of [false, true]) test(`Reopen waits for an in-flight ${cover
   await Promise.race([dispatched.promise, archive.then(() => assert.fail('Expected an archive dispatch'))]);
   const reopens = f.reopens.length;
   const reopening = f.deck.reopen({ sessionId: f.sessionId(), doneId });
-  let overlapped;
+  let overlapped, savedIntent;
   try {
     await new Promise(setImmediate);
     overlapped = f.reopens.length - reopens;
+    const { conversations, done } = f.store.read().session;
+    savedIntent = [conversations[1].chatArchive, done.find(entry => entry.id === doneId).thread];
   } finally { release.resolve(); }
   await archive;
   assert.equal((await reopening).outcome, 'opened');
   assert.equal(overlapped, 0);
+  assert.deepEqual(savedIntent, ['checking', 'reopening']);
   assert.equal(f.host.archived, undefined);
   await f.restart();
   f.advance(10 * 60_000);
@@ -510,11 +513,13 @@ test('a moved row archive that was busy does not dispatch again after Reopen and
 for (const outcome of ['dependent', 'unconfirmed']) test(`a moved row archive marked ${outcome} only reads back after restart`, async t => {
   const f = fixture(t);
   await reuseFinishedThread(f);
-  f.control.threadArchive = outcome;
+  const secret = 'synthetic-thread-archive-credential';
+  f.control.threadArchive = outcome === 'dependent' ? outcome : () => { throw new Error(secret); };
   await f.tick();
   const archive = () => f.store.read().session.conversations[1].chatArchive;
   assert.equal(archive(), outcome);
   assert.ok(f.logs.some(line => line.includes(`stage=review_thread_archive reason=${outcome}`)));
+  assert.ok(f.logs.every(line => !line.includes(secret)));
   f.control.threadArchive = 'archived';
   await f.restart();
   f.advance(10 * 60_000);
@@ -524,6 +529,19 @@ for (const outcome of ['dependent', 'unconfirmed']) test(`a moved row archive ma
   f.advance(30_000);
   await f.until(() => archive() === 'archived');
   assert.deepEqual(f.threadArchives, [f.threadId, f.threadId]);
+});
+
+test('a moved row interrupted after the archive checkpoint is read back on restart', async t => {
+  const f = fixture(t);
+  await reuseFinishedThread(f);
+  const state = f.store.read();
+  const moved = state.session.conversations[1];
+  moved.chatArchive = 'checking';
+  delete moved.archiveThread;
+  f.store.save(state);
+  await f.restart();
+  await f.until(() => f.store.read().session.conversations[1].chatArchive === 'unconfirmed');
+  assert.deepEqual(f.threadArchives, [f.threadId]);
 });
 
 test('Done entries sharing a Thread never archive it after a Reopen, and archive and Reopen never overlap', async t => {
