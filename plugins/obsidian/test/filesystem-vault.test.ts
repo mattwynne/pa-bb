@@ -1104,10 +1104,9 @@ test('GTD avatar publication preserves existing notes and binaries, supports exa
     const target = { id: 'fixture', directory: root, identity: 'fixture' };
     const run = (code: string) => runner.run(target, { kind: 'eval', code }, async () => {});
     await runner.run(target, { kind: 'start' }, async () => {});
+    // Navigate to the photo so the small headless Reading view renders that section.
     await run(`(async () => {
-      const leaf = app.workspace.getLeaf(true);
-      const file = app.vault.getAbstractFileByPath("People/Avery Chen.md");
-      await leaf.openFile(file, { state: { mode: "preview" } });
+      await app.workspace.openLinkText("People/Avery Chen.md#Photo", "", true, { state: { mode: "preview" } });
       return true;
     })()`);
     let nativeRendered = false;
