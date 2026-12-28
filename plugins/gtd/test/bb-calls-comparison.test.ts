@@ -20,6 +20,7 @@ function masked(calls: string[]) {
 }
 
 test('when BB answers promptly, GTD makes the same calls to BB as the build before its time limits', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 11, 18) });
   const runs: Record<string, string[]> = {};
   let fence = '', home = '';
   const d = await doors(i => {
@@ -32,6 +33,8 @@ test('when BB answers promptly, GTD makes the same calls to BB as the build befo
   home = (await d.tool('gtd_list_areas', {})).areas[0].id;
   const P = { source, id: fence }, A = { source, id: home };
   const run = async (name: string, action: () => Promise<unknown>) => {
+    // Keep successive link timestamps distinct so a refresh doesn't order a tie by random thread ID.
+    t.mock.timers.tick(1);
     d.threads.every = [];
     await action();
     runs[name] = masked(d.threads.every);
