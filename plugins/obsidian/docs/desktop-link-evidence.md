@@ -1,8 +1,11 @@
 # Obsidian desktop link evidence
 
-The BB Obsidian plugin operates on vault files. Desktop is optional for the
-runtime, and the build and regular tests run without it. The opt-in setup and
-current tool behavior are in the [plugin README](../README.md#optional-obsidian-desktop-backend).
+The filesystem vault tests use the managed Desktop installer and share its
+verified bundle under `${XDG_CACHE_HOME:-$HOME/.cache}/pa-bb/obsidian-desktop`.
+The first install fetches the pinned archive. Subsequent runs can use the
+installed bundle offline with a fresh vault and profile for each fixture.
+The opt-in setup and current tool behavior are in the
+[plugin README](../README.md#optional-obsidian-desktop-backend).
 
 ## Reproduce the desktop check
 

@@ -2,8 +2,8 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
@@ -16,15 +16,19 @@ import { VaultError } from '../core/ports.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 import { hash } from './fakes.ts';
 
-async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: string) => Promise<void>, indexLookup?: (signal: AbortSignal) => Promise<void>, grantVersion: 1 | null = 1, reactivationClock?: () => number, desktop = false) {
+const mockedDesktop = { desktopBinary: '/fixture/desktop', desktopCli: '/fixture/cli', desktopVaultId: 'one' };
+// These fixtures run their own native probe. Leave the fake host's Desktop selection disconnected.
+const standaloneDesktop = { desktopVaultId: 'standalone' };
+
+async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: string) => Promise<void>, indexLookup?: (signal: AbortSignal) => Promise<void>, grantVersion: 1 | null = 1, reactivationClock?: () => number, desktop?: typeof standaloneDesktop) {
   const owner = await mkdtemp(join(tmpdir(), 'sentinel-private-mirror-'));
   const directory = join(owner, 'vault');
   await mkdir(directory);
   await prepare?.(directory);
-  const host = createFakePluginHost({ pluginId: 'obsidian', settings: desktop ? {
-    desktopBinary: '/fixture/desktop', desktopCli: '/fixture/cli', desktopVaultId: 'one',
-  } : {} });
+  const host = createFakePluginHost({ pluginId: 'obsidian', settings: desktop });
   const { bb, harness } = host;
+  let active = harness;
+  t.after(async () => { await active.lifecycle.dispose(); await rm(owner, { recursive: true, force: true }); });
   const state = {
     mirrorFileAccessVersion: 1, mirrorAccessVersion: 3, available: true, connected: false, challenge: null,
     mirrors: [{ id: 'one', folder: { name: 'Selected vault' }, initialized: true, enabled: false, phase: 'paused',
@@ -89,13 +93,18 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
   } } as unknown as BbPluginApi['sdk'];
   const storage = bb.storage;
   const db = storage.database();
+  if (!desktop) {
+    // Share only the managed installer cache. The fake host still owns its database and Desktop profile.
+    const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'pa-bb', 'obsidian-desktop');
+    await mkdir(cache, { recursive: true, mode: 0o700 });
+    await symlink(cache, join(dirname(db.name), 'desktop'), 'dir');
+  }
   db.function('synthetic_receipt_failure', () => {
     if (controls.failFinish) throw new Error(`sentinel-private-receipt ${directory}`);
     return null;
   });
   await storage.kv.set('connected-vaults', { revision: 7, vaultIds: ['one'], pending: [] });
   const start = (hostApi: BbPluginApi) => plugin({ ...hostApi, sdk });
-  let active = harness;
   const restart = async () => {
     active = (await active.lifecycle.reload(start)).harness;
     return active;
@@ -103,7 +112,6 @@ async function fixture(t: TestContext, initialMode = 'ready', prepare?: (root: s
   await start(bb);
   db.exec(`CREATE TEMP TRIGGER synthetic_fail_terminal BEFORE INSERT ON obsidian_receipt_events
     WHEN NEW.event = 'terminal' BEGIN SELECT synthetic_receipt_failure(); END`);
-  t.after(async () => { await active.lifecycle.dispose(); await rm(owner, { recursive: true, force: true }); });
   const tool = async (name: string, input: unknown, expectedError?: string) => {
     const r = await harness.behavior.callAgentTool(`obsidian_${name}`, input, { threadId: 'reader' });
     assert.ok(typeof r !== 'string');
@@ -238,7 +246,7 @@ test('a verified read-only vault keeps its ID, supports guarded search and refus
 });
 
 test('warm inventory checks one fresh catalog per request and grants on both sides of Desktop', async t => {
-  const f = await fixture(t, 'ready', async root => { await mkdir(join(root, '.obsidian')); }, undefined, 1, undefined, true);
+  const f = await fixture(t, 'ready', async root => { await mkdir(join(root, '.obsidian')); }, undefined, 1, undefined, mockedDesktop);
   const events: string[] = [];
   t.mock.method(DesktopLinks.prototype, 'run', async (...[_target, operation, check, signal, assertSelected]: Parameters<DesktopLinks['run']>) => {
     if (operation.kind === 'start') return { kind: 'start' };
@@ -279,7 +287,7 @@ for (const form of ['NFC', 'NFD'] as const) {
       await mkdir(join(root, '.obsidian'));
       await mkdir(join(root, folder));
       await writeFile(join(root, physical), original);
-    }, undefined, 1, undefined, true);
+    }, undefined, 1, undefined, mockedDesktop);
     const file = join(f.directory, physical);
     const note = { vaultId: 'one', path };
     const app = { vault: {
@@ -761,7 +769,7 @@ test('ordinary reads and saves distinguish temporary refusals from changed bindi
     await mkdir(join(root, '.obsidian'));
     await writeFile(join(root, 'Exact.md'), 'Original text\n');
     await writeFile(join(root, 'Long.md'), 'Generated lines\n'.repeat(4200));
-  }, undefined, 1, undefined, true);
+  }, undefined, 1, undefined, mockedDesktop);
   t.mock.method(DesktopLinks.prototype, 'run', async (...[_target, operation, check, signal, assertSelected]: Parameters<DesktopLinks['run']>) => {
     await check('before_command', signal!);
     assertSelected?.();
@@ -1021,7 +1029,7 @@ test('a paired date save and replay reject a byte-identical replacement at direc
 });
 
 test('GTD avatar publication preserves existing notes and binaries, supports exact retries and detects partial writes', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, 'ready', undefined, undefined, 1, undefined, standaloneDesktop);
   const person = { vaultId: 'one', root: 'Synthetic', path: 'Synthetic/People/Avery Chen.md' };
   const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
   const call = (method: string, input: unknown) => f.harness.behavior.callRpc(method, input, gtd) as Promise<any>;
@@ -1166,7 +1174,7 @@ test('invalid avatar roots preserve an unrelated note edit proof', async t => {
 });
 
 test('checked avatar evidence recovers exact operations across reload and resumes only the unfinished note', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, 'ready', undefined, undefined, 1, undefined, standaloneDesktop);
   const person = { vaultId: 'one', root: 'Synthetic', path: 'Synthetic/People/Avery.md' };
   const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
   let host = f.harness;
