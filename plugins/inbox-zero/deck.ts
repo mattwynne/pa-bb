@@ -1859,43 +1859,30 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     senders: row.sender ? [row.sender] : [], emails: [{ id: row.emailId, subject: row.subject, ...(row.url && { url: row.url }) }], ...(row.ruleTitle !== undefined && { ruleTitle: row.ruleTitle }),
     ...(row.action && { action: row.action }), ...(upgraded && { upgraded: true as const }),
   });
-  /** Record each newly finished Plan and standing-rule result in Done, in the same save as the change. */
-  function recordDone(session: Session) {
-    for (const item of session.conversations) {
-      if (item.coveredBy || item.doneId || item.resultArchived || item.status !== 'done' || !item.result || item.result.automatic) continue;
-      const entry = planEntry(session, item, Date.now());
-      (session.done ??= []).push(entry);
-      item.doneId = entry.id;
-    }
-    for (const row of cleanupResults(session.cleanup)) {
-      if (row.doneId || row.resultArchived) continue;
-      const entry = ruleEntry(row, Date.now());
-      (session.done ??= []).push(entry);
-      row.doneId = entry.id;
-    }
-  }
-  /**
-   * Move existing Outcomes into Done once. Results the owner already removed from Outcomes stay out of Done.
-   * Receipts, results and history are kept as they were.
-   */
-  function upgradeOutcomes(session: Session) {
+  /** Record newly finished work in its current save, or bring forward Outcomes from version 8. */
+  function recordDone(session: Session, upgraded = false) {
     const entries: DoneEntry[] = [];
     for (const item of session.conversations) {
       if (item.coveredBy || item.doneId || item.resultArchived || item.status !== 'done' || !item.result || item.result.automatic) continue;
-      const entry = planEntry(session, item, options.finishedAt?.(session.id, item.conversationId) ?? null, true);
+      const finishedAt = upgraded ? options.finishedAt?.(session.id, item.conversationId) ?? null : Date.now();
+      const entry = planEntry(session, item, finishedAt, upgraded);
       entries.push(entry);
       item.doneId = entry.id;
     }
     for (const row of cleanupResults(session.cleanup)) {
       if (row.doneId || row.resultArchived) continue;
-      const entry = ruleEntry(row, null, true);
+      const entry = ruleEntry(row, upgraded ? null : Date.now(), upgraded);
       entries.push(entry);
       row.doneId = entry.id;
     }
-    // Oldest first, so the newest upgraded result leads Done. Unknown finish times sort first.
-    entries.sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
-    session.done = [...(session.done ?? []), ...entries];
-    session.version = deckVersion;
+    if (upgraded) {
+      // Oldest first, so the newest upgraded result leads Done. Unknown finish times sort first.
+      entries.sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
+    }
+    if (upgraded || entries.length) {
+      const done = session.done ??= [];
+      for (const entry of entries) done.push(entry);
+    }
   }
 
   function doneList({ sessionId, query, before }: z.output<typeof doneQuery>) {
@@ -3321,7 +3308,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const saved = store.read();
     // Saved sessions are typed as the current version; version 8 is read from storage before Done existed.
     if (saved.session && (saved.session.version as number) === 8) {
-      upgradeOutcomes(saved.session);
+      recordDone(saved.session, true);
+      saved.session.version = deckVersion;
       saved.revision++;
       store.save(saved);
       ports.diagnose('done_upgrade', 'recorded');

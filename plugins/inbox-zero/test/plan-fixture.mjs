@@ -21,7 +21,7 @@ export const venueRow = row;
 const mail = { message: { id: emailId, subject, receivedAt: '2026-03-01T17:00:00Z',
   url: 'https://app.fastmail.com/mail/Archive/Tvenue.Mvenue?u=12345678' } };
 
-export function planFixture({ history, initial, title = subject, rows = [{ ...row, subject: title }], learningScope, learningEpoch, otherPlans } = {}) {
+export function planFixture({ history, initial, title = subject, rows = [{ ...row, subject: title }], learningScope, learningEpoch, otherPlans, finishedAt } = {}) {
   let state = initial ?? { revision: 0, session: null };
   const logs = [];
   const sends = [];
@@ -104,7 +104,7 @@ export function planFixture({ history, initial, title = subject, rows = [{ ...ro
     topics: { topics: [], memberships: {} },
     conversations: otherPlans().map(conversationId => ({ conversationId, status: 'ready', emailIds: [emailId] })),
   }]);
-  let deck = decisionDeck(store, ports, { accountPeers });
+  let deck = decisionDeck(store, ports, { accountPeers, finishedAt });
   const view = () => {
     const value = deck.view();
     assert.deepEqual(value, JSON.parse(JSON.stringify(value)), 'BB RPC returns JSON');
@@ -146,6 +146,6 @@ export function planFixture({ history, initial, title = subject, rows = [{ ...ro
   return {
     get deck() { return deck; }, prepare, ready, email, view, tick, until, steps, decision, threadId, conversationId,
     host, control, logs, reads, sends, writes, store, ports, threadArchives, reopens,
-    async restart() { await deck.dispose(); deck = decisionDeck(store, ports, { accountPeers }); },
+    async restart() { await deck.dispose(); deck = decisionDeck(store, ports, { accountPeers, finishedAt }); },
   };
 }

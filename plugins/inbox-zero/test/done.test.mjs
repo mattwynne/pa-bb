@@ -200,7 +200,11 @@ test('a newly released archive needs a fresh choice and teaches with the earlier
 });
 
 test('P1 finishes itself into Done, its idle Thread is archived, and Reopen repeats nothing', async t => {
-  const f = fixture(t);
+  let savedWithResult;
+  const f = fixture(t, { history: { record(before, after) {
+    if (before?.conversations[0]?.status !== 'done' && after?.conversations[0]?.status === 'done')
+      savedWithResult = after.done?.find(entry => entry.id === after.conversations[0].doneId);
+  } } });
   await f.finish();
   await f.until(() => f.email().status === 'done');
   const row = f.email();
@@ -215,6 +219,7 @@ test('P1 finishes itself into Done, its idle Thread is archived, and Reopen repe
   assert.deepEqual(f.writes, ['Mvenue']);
 
   const first = f.entry();
+  assert.equal(first.id, savedWithResult?.id, 'the result and its Done snapshot have the same save');
   assert.equal(first.kind, 'plan');
   assert.equal(first.topic, title);
   assert.equal(first.heading, `What should we do about ${title}?`);
@@ -586,20 +591,32 @@ test('upgrade moves Outcomes into Done once, keeps owner removals out and archiv
   delete claim.heading;
   delete session.done;
   for (const row of session.conversations) delete row.doneId;
+  const withoutThread = { ...session.conversations[0], threadId: undefined, finishChecklist: undefined };
+  session.conversations.push(
+    { ...withoutThread, conversationId: 'Tnewer', subject: 'Newer known finish' },
+    { ...withoutThread, conversationId: 'Tolder', subject: 'Older known finish' },
+    { ...withoutThread, conversationId: 'Tcovered', coveredBy: seed.conversationId },
+    { ...withoutThread, conversationId: 'Tremoved', resultArchived: true },
+    { ...withoutThread, conversationId: 'Talready', doneId: crypto.randomUUID() },
+    { ...withoutThread, conversationId: 'Tauto', result: { ...withoutThread.result, automatic: 'Rule' } },
+  );
   session.cleanup.archives = [
     { emailId: 'Mnews', subject: 'Paper Kite Arts newsletter', ruleTitle: 'Newsletters', action: 'archive' },
     { emailId: 'Mremoved', subject: 'Removed earlier', ruleTitle: 'Newsletters', action: 'archive', resultArchived: true },
   ];
+  session.cleanup.trashes = [{ emailId: 'Mtrash', subject: 'Synthetic promotion', ruleTitle: 'Promotions', action: 'trash' }];
   session.cleanup.archived = 2;
   const receipts = structuredClone(session.receipts);
 
-  const f = fixture(t, { initial: legacy });
+  const f = fixture(t, { initial: legacy, finishedAt: (_, id) => ({ Tolder: 1_000, Tnewer: 2_000 })[id] });
   f.host.busy = true;
   const { entries } = f.done();
-  assert.deepEqual(entries.map(entry => [entry.kind, entry.upgraded, entry.finishedAt]),
-    [['rule', true, null], ['plan', true, null]]);
-  assert.deepEqual(entries[0].emails, [{ id: 'Mnews', subject: 'Paper Kite Arts newsletter' }]);
-  assert.equal(entries[1].thread, 'waiting');
+  assert.deepEqual(entries.map(entry => [entry.kind, entry.finishedAt, entry.conversationId ?? entry.action]),
+    [['plan', 2_000, 'Tnewer'], ['plan', 1_000, 'Tolder'], ['rule', null, 'trash'],
+      ['rule', null, 'archive'], ['plan', null, seed.conversationId]]);
+  assert.ok(entries.every(entry => entry.upgraded));
+  assert.deepEqual(entries[3].emails, [{ id: 'Mnews', subject: 'Paper Kite Arts newsletter' }]);
+  assert.equal(entries[4].thread, 'waiting');
   assert.equal(f.done({ query: 'inspect first' }).entries[0].heading, claim.question);
   assert.deepEqual(f.store.read().session.receipts, receipts);
   assert.equal(f.store.read().session.version, 9);
@@ -609,11 +626,17 @@ test('upgrade moves Outcomes into Done once, keeps owner removals out and archiv
   assert.equal(f.threadArchives.length, 0);
   f.host.busy = false;
   f.advance(31_000);
-  await f.until(() => f.done().entries[1].thread === 'archived');
+  await f.until(() => f.done().entries[4].thread === 'archived');
   assert.equal(f.threadArchives.length, 1);
-  // A restart does not upgrade again.
-  await f.restart();
-  assert.equal(f.done().total, 2);
+  const snapshot = f.done();
+  const changed = f.store.read();
+  changed.session.conversations[0].claim.question = 'A later change to the source row';
+  changed.session.cleanup.archives[0].subject = 'A later change to the source rule';
+  f.store.save(changed);
+  for (let i = 0; i < 2; i++) {
+    await f.restart();
+    assert.deepEqual(f.done(), snapshot);
+  }
 });
 
 test('Done pages newest first and searches senders and subjects without dropping later emails', async t => {
