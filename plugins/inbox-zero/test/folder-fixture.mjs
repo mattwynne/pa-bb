@@ -128,8 +128,7 @@ export function harness(cleanup, { plain = false, inventoryRows = rows, contextI
     }
     return selection;
   };
-  const prepare = async () => {
-    const session = view();
+  const prepare = async (session = view()) => {
     for (const row of session.conversations.filter(row => row.status === 'preparing' && row.threadId)) {
       const thread = threads.get(row.threadId);
       if (!thread.busy || archived.has(row.threadId)) continue;
@@ -141,9 +140,15 @@ export function harness(cleanup, { plain = false, inventoryRows = rows, contextI
     }
     await tick();
   };
-  const ready = async () => { for (let i = 0; i < 10 && !view().current; i++) await prepare(); };
-  const decision = () => {
-    const session = view();
+  const ready = async () => {
+    let session = view();
+    for (let i = 0; i < 10 && !session.current; i++) {
+      await prepare(session);
+      session = view();
+    }
+    return session;
+  };
+  const decision = (session = view()) => {
     const row = session.conversations.find(row => row.conversationId === session.current);
     return { sessionId: session.id, conversationId: row.conversationId, fingerprint: row.card.plan.fingerprints.archive, archive: row.card.archive, requestId: randomUUID() };
   };

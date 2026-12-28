@@ -607,6 +607,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const reviewable = visible.filter(item => !item.result?.automatic);
     const { counts: emailCounts, activity, reviewCounts, stageEmails, folderCount, discovery } = summary(session);
     const current = currentOf(session);
+    const earlierByTopic = new Map<string | undefined, Earlier[]>();
+    for (const decision of [...(session.retiredPlans ?? []), ...visible.flatMap(row => earlier(row) ?? [])]) {
+      const history = earlierByTopic.get(decision.topicId);
+      if (history) history.push(decision);
+      else earlierByTopic.set(decision.topicId, [decision]);
+    }
+    const approvals = new Map<string | undefined, Approved>(
+      Object.values(session.receipts ?? {}).map(({ approval }) => [approval.planId, approval]));
     const conversations: Row[] = visible.map(item => {
       const { lane, recheckKey, attention } = flag(item);
       const enrich = (message: Original) => {
@@ -626,10 +634,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       const topics = graph?.topics.filter(topic => topic.id === item.topicId ||
         memberships.some(membership => membership.topics.some(other => other.id === topic.id)))
         .sort((a, b) => Number(b.id === item.topicId) - Number(a.id === item.topicId));
-      const decisions = [...(session.retiredPlans ?? []), ...visible.flatMap(row => earlier(row) ?? [])]
-        .filter(row => row.topicId === item.topicId && row.planId !== item.planId).slice(-10);
-      const previous = Object.values(session.receipts ?? {}).reverse().find(receipt =>
-        receipt.approval.planId === item.planId);
+      const decisions = (earlierByTopic.get(item.topicId) ?? []).filter(row => row.planId !== item.planId).slice(-10)
+        .map(row => ({ ...row, steps: [...row.steps] }));
+      const previous = item.status === 'ready' ? approvals.get(item.planId) : undefined;
       const work = item.status === 'applying' && !attention ? item.archiveStarted ? 'archive' :
         item.approved?.dispatch === 'queued' ? 'queued' : 'running' : undefined;
       const steps = item.todos && planSteps(item.todos);
@@ -641,7 +648,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         conversationId: item.conversationId, subject: item.subject, status: lane === 'applying' && !attention ? 'applying' : item.status,
         emailCount: emailCount(item), ...(item.related?.length || item.providerConversationId ? { covered: coverageOf(item) } : {}),
         lane, ...(item.completedWork && { completedWork: item.completedWork }),
-        ...(previous && item.status === 'ready' && { previousApproval: { steps: previous.approval.steps, covered: previous.approval.covered } }),
+        ...(previous && { previousApproval: { steps: previous.steps, covered: previous.covered } }),
         ...(item.planId && { planId: item.planId }),
         ...(item.revision && { lesson: currentLesson(session, item) }),
         // Keep the alias for clients still displaying the previous row format.

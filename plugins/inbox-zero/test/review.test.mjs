@@ -49,6 +49,57 @@ test('ready empty plan has its own approval, then archives only after the thread
   assert.deepEqual(f.writes, ['Mvenue']);
 });
 
+test('the board shows each Plan’s earlier decisions and latest matching approval from its current snapshot', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready([]);
+  const state = f.store.read();
+  const { session } = state;
+  const [ready] = session.conversations;
+  const retired = Array.from({ length: 10 }, (_, i) => ({
+    planId: randomUUID(), topicId: ready.topicId, brief: `Retired ${i}`, steps: [],
+  }));
+  session.retiredPlans = [...retired, { ...retired[0], planId: ready.planId, brief: 'Current Plan’s earlier version' },
+    { ...retired[0], topicId: randomUUID(), brief: 'Unrelated Topic' }];
+  const finished = { ...ready, conversationId: 'Tprevious', planId: randomUUID(), status: 'done',
+    brief: { ...ready.brief, brief: 'Finished Plan' },
+    result: { status: 'done', archiveState: 'confirmed', sentence: 'Archived.' } };
+  session.conversations.push(finished, {
+    ...finished, conversationId: 'Tcovered', planId: randomUUID(), coveredBy: ready.conversationId,
+    brief: { ...ready.brief, brief: 'Covered Plan' },
+  });
+  const receipt = (planId, step, emailId) => ({
+    conversationId: ready.conversationId,
+    approval: { planId, steps: [step], covered: [{ conversationId: ready.conversationId, emailIds: [emailId] }] },
+  });
+  // Storage order determines the latest matching receipt, regardless of the request ID.
+  session.receipts = {
+    'old-request': receipt(ready.planId, 'Earlier approval', 'Mold'),
+    'second-request': receipt(ready.planId, 'Latest approval', 'Mlatest'),
+    'third-request': receipt(finished.planId, 'Unrelated approval', 'Mother'),
+  };
+  f.store.save(state);
+
+  const earlier = row => row.earlier.map(item => item.brief);
+  const expected = [...retired.slice(1).map(item => item.brief), 'Finished Plan'];
+  const snapshot = f.deck.view();
+  const [current, past] = snapshot.session.conversations;
+  deckRpc.deckRead.output.parse(snapshot);
+  assert.deepEqual(earlier(current), expected);
+  assert.deepEqual(earlier(past), [...expected.slice(0, -1), 'Current Plan’s earlier version']);
+  assert.deepEqual(current.previousApproval,
+    { steps: ['Latest approval'], covered: [{ conversationId: ready.conversationId, emailIds: ['Mlatest'] }] });
+  assert.equal(past.previousApproval, undefined);
+  current.earlier.pop();
+  assert.equal(past.earlier.length, 10);
+  assert.deepEqual(earlier(f.email()), expected);
+
+  session.receipts['new-request'] = receipt(ready.planId, 'Newly saved approval', 'Mnew');
+  f.store.save(state);
+  assert.deepEqual(f.email().previousApproval.steps, ['Newly saved approval']);
+  assert.deepEqual(current.previousApproval.steps, ['Latest approval']);
+});
+
 for (const [scenario, steps] of [
   ['Done project reference', [
     'Link this review thread to the Done project “Book the spring workshop venue”.',

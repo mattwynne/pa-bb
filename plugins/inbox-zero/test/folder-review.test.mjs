@@ -57,8 +57,7 @@ test('oldest-first discovery accounts for every starting conversation and later 
   assert.equal(h.deck.owns(scope.accountId, 'T110', 'M110'), true, 'Review owns waiting conversations');
   const expected = [...new Set(rows.map(row => row.conversationId))].filter(id => !['T110', 'T116'].includes(id));
   for (const id of expected) {
-    await h.ready();
-    const session = h.view();
+    const session = await h.ready();
     assert.equal(session.current, id);
     if (id === 'T1') {
       const reviewed = session.conversations.find(row => row.conversationId === id);
@@ -71,7 +70,7 @@ test('oldest-first discovery accounts for every starting conversation and later 
         .find(row => row.conversationId === id).originals[0].messages.filter(message => message.id !== 'M51'), reviewed.originals[0].messages.filter(message => message.id !== 'M51'));
     }
     assert.ok(session.conversations.filter(row => ['screening', 'preparing', 'ready'].includes(row.status)).length <= 6);
-    const request = h.decision();
+    const request = h.decision(session);
     const accepted = await h.deck.approve(request);
     assert.notEqual(accepted.view.session.current, id, 'the next card appears as soon as the decision is accepted');
     assert.equal((await h.deck.approve(request)).view.revision, h.deck.view().revision, 'a repeated request is accepted once');
