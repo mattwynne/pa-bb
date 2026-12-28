@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { exampleMatch, storedPlanExamples } from '../coaching-evidence.ts';
 import { pipelineMigration } from '../pipelines.ts';
 import { planFixture } from './plan-fixture.mjs';
+import { people, registeredPlugin, topicFixture } from './topic-fixture.mjs';
 
 // Fictional mail only. The Topic, sender and steps are synthetic.
 const title = 'Paper Kite Arts access standards';
@@ -390,6 +391,127 @@ test('a Reopen BB cannot confirm is reported honestly and still stops archiving'
   f.control.reopen = true;
   assert.equal((await f.deck.reopen({ sessionId: f.sessionId(), doneId: f.entry().id })).outcome, 'opened');
   assert.equal(f.entry().thread, 'reopened');
+});
+
+test('the BB Thread metadata resolves new work before the earlier moved notice, including after restart', async t => {
+  const f = topicFixture();
+  t.after(() => f.deck.dispose());
+  const conversationId = 'Tvenue';
+  const first = { id: 'Mfirst', thread: conversationId, subject: 'Spring workshop venue', from: people.dana };
+  f.world.add(first);
+  await f.start();
+  await f.prepare(conversationId);
+  const threadId = f.row(conversationId).threadId;
+  const sessionId = f.view().id;
+  f.world.move(first.id, 'screener', 'archive');
+  await f.deck.open({ sessionId, conversationId, revision: f.row(conversationId).revision });
+  assert.equal(f.row(conversationId).result.archiveState, 'already_moved');
+  const moved = await registeredPlugin(f);
+  try {
+    const notice = deckRpc.deckThreadReview.output.parse(await moved.rpc('deckThreadReview', { threadId }));
+    assert.equal(notice.conversationId, conversationId);
+    assert.equal(notice.row.result.archiveState, 'already_moved');
+  } finally { await moved.dispose(); }
+
+  f.world.add({ ...first, id: 'Mfollowup' });
+  await f.until(() => f.view().conversations.some(row => row.conversationId !== conversationId && row.threadId === threadId));
+  const followup = f.view().conversations.find(row => row.conversationId !== conversationId);
+  await f.prepare(followup.conversationId);
+  assert.equal(f.saved(followup.conversationId).threadBinding, conversationId);
+  assert.equal(f.threads.size, 1);
+  await f.deck.dispose();
+
+  const plugin = await registeredPlugin(f);
+  t.after(() => plugin.dispose());
+  for (let i = 0; i < 2; i++) {
+    const result = deckRpc.deckThreadReview.output.parse(await plugin.rpc('deckThreadReview', { threadId }));
+    assert.equal(result.conversationId, followup.conversationId);
+    assert.equal(result.row.status, 'ready');
+    assert.equal(result.row.mail.message.id, 'Mfollowup');
+    if (i === 0) await plugin.restart();
+  }
+  assert.deepEqual(f.world.writes, []);
+});
+
+async function reuseFinishedThread(f, covered = false) {
+  await f.finish();
+  await f.until(() => f.entry()?.thread === 'archived');
+  const entry = f.entry();
+  delete f.host.archived; // New work reused the original BB Thread.
+  const state = f.store.read();
+  state.session.conversations.push({
+    conversationId: 'Tfollowup', subject: 'Later workshop mail', emailIds: covered ? ['Mfollowup'] : [],
+    threadId: f.threadId, threadBinding: f.conversationId, archiveThread: true,
+    ...(covered ? { status: 'preparing', coveredBy: f.conversationId } : { status: 'moved', startingIds: ['Mfollowup'] }),
+  });
+  state.revision++;
+  f.store.save(state);
+  return entry.id;
+}
+
+for (const covered of [false, true]) test(`Reopen waits for an in-flight ${covered ? 'covered' : 'moved'} row archive on the same BB Thread`, async t => {
+  const f = fixture(t);
+  const doneId = await reuseFinishedThread(f, covered);
+  const dispatched = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.control.threadArchive = async () => { dispatched.resolve(); await release.promise; return 'archived'; };
+  const archive = f.tick();
+  await Promise.race([dispatched.promise, archive.then(() => assert.fail('Expected an archive dispatch'))]);
+  const reopens = f.reopens.length;
+  const reopening = f.deck.reopen({ sessionId: f.sessionId(), doneId });
+  let overlapped;
+  try {
+    await new Promise(setImmediate);
+    overlapped = f.reopens.length - reopens;
+  } finally { release.resolve(); }
+  await archive;
+  assert.equal((await reopening).outcome, 'opened');
+  assert.equal(overlapped, 0);
+  assert.equal(f.host.archived, undefined);
+  await f.restart();
+  f.advance(10 * 60_000);
+  await f.settle();
+  assert.deepEqual(f.threadArchives, [f.threadId, f.threadId]);
+  assert.deepEqual(f.reopens.slice(reopens), [f.threadId]);
+  assert.equal(f.entry().thread, 'reopened');
+  assert.equal(f.host.archived, undefined);
+  assert.deepEqual(f.writes, ['Mvenue']);
+});
+
+test('a moved row archive that was busy does not dispatch again after Reopen and restart', async t => {
+  const f = fixture(t);
+  const doneId = await reuseFinishedThread(f);
+  f.control.threadArchive = 'busy';
+  await f.tick();
+  assert.equal(f.store.read().session.conversations[1].chatArchive, 'busy');
+  const reopens = f.reopens.length;
+  assert.equal((await f.deck.reopen({ sessionId: f.sessionId(), doneId })).outcome, 'opened');
+  f.control.threadArchive = 'archived';
+  await f.restart();
+  await f.settle();
+  assert.deepEqual(f.threadArchives, [f.threadId, f.threadId]);
+  assert.deepEqual(f.reopens.slice(reopens), [f.threadId]);
+  assert.equal(f.entry().thread, 'reopened');
+  assert.equal(f.host.archived, undefined);
+});
+
+for (const outcome of ['dependent', 'unconfirmed']) test(`a moved row archive marked ${outcome} only reads back after restart`, async t => {
+  const f = fixture(t);
+  await reuseFinishedThread(f);
+  f.control.threadArchive = outcome;
+  await f.tick();
+  const archive = () => f.store.read().session.conversations[1].chatArchive;
+  assert.equal(archive(), outcome);
+  assert.ok(f.logs.some(line => line.includes(`stage=review_thread_archive reason=${outcome}`)));
+  f.control.threadArchive = 'archived';
+  await f.restart();
+  f.advance(10 * 60_000);
+  await f.settle();
+  assert.equal(archive(), outcome);
+  f.host.archived = true; // BB later confirms the thread is archived.
+  f.advance(30_000);
+  await f.until(() => archive() === 'archived');
+  assert.deepEqual(f.threadArchives, [f.threadId, f.threadId]);
 });
 
 test('Done entries sharing a Thread never archive it after a Reopen, and archive and Reopen never overlap', async t => {

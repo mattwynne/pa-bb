@@ -180,13 +180,13 @@ export function topicFixture(world = mailWorld()) {
   /** Wait for Review to ask the conversation's agent for a plan. */
   const asked = conversationId => {
     const item = saved_(conversationId);
-    return item?.status === 'preparing' && item.prep === 'sent' && threads.get(threadOf(conversationId))?.busy;
+    return item?.status === 'preparing' && item.prep === 'sent' && threads.get(item.threadId)?.busy;
   };
   /** The conversation's agent searches, chooses the group, reads every covered message and marks its plan ready. */
   async function prepare(conversationId, { steps = defaultSteps, join = [], topic } = {}) {
     await until(() => asked(conversationId), `a preparation request for ${conversationId}`);
     const sessionId = view().id;
-    const threadId = threadOf(conversationId);
+    const threadId = saved_(conversationId).threadId;
     await deck.searchMail(threadId, sessionId, conversationId, { filter: { text: 'workshop' } });
     for (const other of join) {
       const first = [...world.emails.values()].find(email => email.threadId === other);
@@ -225,7 +225,7 @@ export async function registeredPlugin(fixture) {
     return known;
   };
   const metadata = threadId => ({ inboxReviewSession: sessionId, inboxReviewConversation: threadId.replace(/^thread-/, '') });
-  registerDeck({
+  const bb = {
     pluginId: 'inbox-zero',
     storage: { database: () => db, migrate: (database, migrations) => migrations.forEach(sql => database.exec(sql)) },
     sdk: {
@@ -262,10 +262,13 @@ export async function registeredPlugin(fixture) {
     agents: { configure() {}, registerTool(tool) { tools.set(tool.name, tool); } },
     log: { warn(message) { warnings.push(message); } },
     onDispose(fn) { dispose = fn; },
-  }, async () => null, async () => ({}));
+  };
+  const start = () => registerDeck(bb, async () => null, async () => ({}));
+  start();
   return {
     sessionId, warnings,
     rpc: (name, input) => rpc[name](input, { experimental_caller: { kind: 'client' } }),
+    async restart() { await dispose(); start(); },
     /** Call an agent tool as an authorized agent outside the email's own thread. */
     async tool(name, input) {
       const tool = tools.get(name);

@@ -389,9 +389,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   const launches = new Map<string, Promise<void>>();
   let parenting: { sessionId: string; done: Promise<string | undefined> } | undefined;
   const warnings = new Map<string, string>();
-  const resultTasks = new Map<string, { done: Promise<ArchiveOutcome> }>();
-  /** Done Thread archives and read-backs in flight, by Done entry. */
-  const doneTasks = new Map<string, Promise<unknown>>();
+  const resultTasks = new Map<string, { done: Promise<void> }>();
+  const threadTasks = new Map<string, Promise<unknown>>();
   const doneRetryAt = new Map<string, number>();
   let doneRun: Promise<void> | undefined;
   const opening = new Map<string, Promise<Opened>>();
@@ -457,7 +456,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     return run;
   }
 
-  function runResultTask(conversationId: string, work: () => Promise<ArchiveOutcome>) {
+  function runResultTask(conversationId: string, work: () => Promise<void>) {
     const done = Promise.resolve().then(work).finally(() => { resultTasks.delete(conversationId); });
     resultTasks.set(conversationId, { done });
     return done;
@@ -1921,16 +1920,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   /** Another outstanding Plan uses this Thread or Conversation, so its Thread stays open. */
   const dependsOn = (session: Session, entry: DoneEntry) => session.conversations.some(row => outstanding(row) &&
     (row.threadId === entry.threadId || membersOf(row).some(member => member.conversationId === entry.conversationId)));
-  /**
-   * Run Done work for one BB Thread after any earlier work for that Thread. Several Done entries can share a Thread
-   * when new mail reuses it, so archive and Reopen never overlap for the same Thread.
-   */
-  const doneTask = <T>(threadId: string, work: () => Promise<T>) => {
-    const prior = doneTasks.get(threadId);
+  /** Serialize archives and Reopen for the BB Thread, including when different rows share it. */
+  const threadTask = <T>(threadId: string, work: () => Promise<T>) => {
+    const prior = threadTasks.get(threadId);
     const task: Promise<T> = (prior ? prior.catch(() => {}).then(work) : work()).finally(() => {
-      if (doneTasks.get(threadId) === task) doneTasks.delete(threadId);
+      if (threadTasks.get(threadId) === task) threadTasks.delete(threadId);
     });
-    doneTasks.set(threadId, task);
+    threadTasks.set(threadId, task);
     return task;
   };
   const sharing = (session: Session, entry: DoneEntry) => (session.done ?? []).filter(row => row.threadId === entry.threadId);
@@ -1938,7 +1934,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
 
   /** Archive a Done entry's BB Thread once it is verifiably idle. An unconfirmed archive is read back, never repeated. */
   function archiveDone(sessionId: string, entry: DoneEntry & { threadId: string; conversationId: string }) {
-    return doneTask(entry.threadId, async () => {
+    return threadTask(entry.threadId, async () => {
       const host = await ports.state(entry.threadId);
       if (host.archived) {
         if (!await matches(entry.threadId, sessionId, entry.conversationId)) return retryDone(entry, 300_000);
@@ -1986,7 +1982,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   }
   /** Settle an archive interrupted by a restart: read BB once, and never dispatch again. */
   function readBackDone(sessionId: string, entry: DoneEntry & { threadId: string; conversationId: string }) {
-    return doneTask(entry.threadId, async () => {
+    return threadTask(entry.threadId, async () => {
       const bound = await matches(entry.threadId, sessionId, entry.conversationId);
       const archived = bound && (await ports.state(entry.threadId)).archived;
       editDone(sessionId, entry.id, live => { if (live.thread === 'checking') live.thread = archived ? 'archived' : 'unconfirmed'; });
@@ -2000,7 +1996,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       let attempts = 0;
       for (const entry of live(sessionId).done ?? []) {
         if (disposed || attempts >= 3) return;
-        if (!entry.threadId || !entry.conversationId || doneTasks.has(entry.threadId)) continue;
+        if (!entry.threadId || !entry.conversationId || threadTasks.has(entry.threadId)) continue;
         const bound = entry as DoneEntry & { threadId: string; conversationId: string };
         if (entry.thread === 'reopening') {
           // A Reopen was interrupted before BB confirmed it. Report it honestly; the owner can reopen again.
@@ -2042,7 +2038,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       for (const row of sharing(session, live)) if (row.thread === 'waiting') row.thread = 'reopening';
     });
     // Runs after any archive already in flight for this Thread.
-    const opened = await doneTask(threadId, async () => {
+    const opened = await threadTask(threadId, async () => {
       let confirmed = false;
       try { confirmed = await matches(threadId, sessionId, conversationId) && await ports.reopen(threadId); }
       catch { confirmed = false; }
@@ -3170,26 +3166,38 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     }
   }
 
+  const keepThreadOpen = (session: Session, item: Conversation) => session.conversations.some(row =>
+    row !== item && row.threadId === item.threadId && outstanding(row)) || session.done?.some(entry =>
+    entry.threadId === item.threadId && ['reopening', 'reopened', 'reopen_unconfirmed'].includes(entry.thread ?? ''));
+  const requestedThreadArchive = (row: Conversation) => row.archiveThread || row.status === 'moved' && row.threadId && !row.chatArchive;
+
   async function archiveThread(session: Session, item: Conversation) {
-    if (resultTasks.has(item.conversationId) || item.threadId && session.conversations.some(row =>
-      row !== item && row.threadId === item.threadId && outstanding(row))) return;
-    if (item.status !== 'moved' && !item.coveredBy || !item.threadId || item.resultArchived) {
-      if (item.archiveThread) edit(session.id, item.conversationId, live => { delete live.archiveThread; });
+    const { threadId, conversationId } = item;
+    if (resultTasks.has(conversationId) || threadId && keepThreadOpen(session, item)) return;
+    if (!threadId) {
+      if (item.archiveThread) edit(session.id, conversationId, live => { delete live.archiveThread; });
       return;
     }
-    await runResultTask(item.conversationId, async () => {
+    await runResultTask(conversationId, () => threadTask(threadId, async () => {
+      const current = live(session.id);
+      const row = lookup(current, conversationId);
+      if (disposed || !row || row.threadId !== threadId || keepThreadOpen(current, row)) return;
+      if (row.status !== 'moved' && !row.coveredBy || row.resultArchived) {
+        if (row.archiveThread) edit(session.id, conversationId, live => { delete live.archiveThread; });
+        return;
+      }
+      if (!requestedThreadArchive(row) && row.chatArchive !== 'busy') return;
       // Checkpoint before dispatch. A lost reply or restart is reconciled by reading BB.
-      edit(session.id, item.conversationId, live => {
+      edit(session.id, conversationId, live => {
         live.chatArchive = 'checking';
         delete live.archiveThread;
       });
-      const result = await ports.archive(item.threadId!, session.id, item.threadBinding ?? item.conversationId).catch(() => 'unconfirmed' as const);
+      const result = await ports.archive(threadId, session.id, row.threadBinding ?? conversationId).catch(() => 'unconfirmed' as const);
       // Nothing was dispatched when a read failed first. Look again like a busy Thread.
       const outcome = result === 'unavailable' ? 'busy' as const : result;
-      edit(session.id, item.conversationId, live => { live.chatArchive = outcome; });
+      edit(session.id, conversationId, live => { live.chatArchive = outcome; });
       if (outcome === 'dependent' || outcome === 'unconfirmed') ports.diagnose('review_thread_archive', outcome);
-      return outcome;
-    });
+    }));
   }
 
   let nextArchiveCheck = 0;
@@ -3198,10 +3206,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const checkReadBack = now >= nextArchiveCheck;
     if (checkReadBack) nextArchiveCheck = now + 30_000;
     await Promise.all(session.conversations.map(async item => {
-      if (item.archiveThread || item.status === 'moved' && item.threadId && !item.chatArchive)
-        return archiveThread(session, item);
+      if (requestedThreadArchive(item)) return archiveThread(session, item);
       if (item.status !== 'moved' && !item.coveredBy || !item.threadId || item.resultArchived || item.chatArchive === 'archived') return;
       if (item.chatArchive === 'busy') {
+        if (keepThreadOpen(session, item)) return;
         const host = await ports.state(item.threadId);
         if (!host.archived && (!host.idle || host.pending.length || host.interaction)) return;
         return archiveThread(session, item);
@@ -3294,10 +3302,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
 
   function threadReview(conversationId: string, threadId: string) {
     const { session } = read();
-    const item = session?.conversations.find(row => row.threadId === threadId &&
-      (outstanding(row) || row.result?.archiveState === 'already_moved') &&
-      (row.threadBinding ?? row.conversationId) === conversationId);
-    if (!session || !item) return null;
+    if (!session) return null;
+    const bound = (row: Conversation) => row.threadId === threadId && (row.threadBinding ?? row.conversationId) === conversationId;
+    const item = session.conversations.find(row => bound(row) && outstanding(row)) ??
+      session.conversations.find(row => bound(row) && row.result?.archiveState === 'already_moved');
+    if (!item) return null;
     return { sessionId: session.id, conversationId: item.conversationId, folder: session.folder };
   }
   {
@@ -3321,7 +3330,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       execution?.controller.abort();
       await Promise.all([working, scan?.done, execution?.done, cleanupRun?.done, inventoryTask, ...launches.values()]);
       await Promise.allSettled([...resultTasks.values()].map(task => task.done));
-      await Promise.allSettled([doneRun, ...doneTasks.values()]);
+      await Promise.allSettled([doneRun, ...threadTasks.values()]);
       await Promise.allSettled(opening.values());
       await Promise.allSettled(checks.values());
     } };
