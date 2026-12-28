@@ -47,10 +47,11 @@ const handler = (run: (path: string, body: any, init: RequestInit) => Response |
     assert.equal(searchParams.get('getCurrentSyncToken'), 'true');
     return run(pathname.replace('/database/1/com.apple.photos.cloud/production/', ''), JSON.parse(String(init?.body)), init!);
   };
-const fixture = (db: Database.Database, wire: typeof fetch, now: () => number = Date.now, media: typeof fetch = fetch) => {
+const fixture = (db: Database.Database, wire: typeof fetch, now: () => number = Date.now, media: typeof fetch = fetch,
+  cloudDelay?: (ms: number, signal: AbortSignal) => Promise<undefined>) => {
   const logs: string[] = [];
   const diagnose = (stage: string, reason: string) => logs.push(`${stage} ${reason}`);
-  const cloud = new CloudKitPhotos(async () => session, wire, 0);
+  const cloud = new CloudKitPhotos(async () => session, wire, 0, cloudDelay ? now : Date.now, cloudDelay);
   const versions = new PhotoVersions(cloud, diagnose, media, now);
   const primitives = new PhotoPrimitives(cloud, new PhotoIndex(db), versions, diagnose, () => true, now);
   return { primitives, logs, cloud, versions };
@@ -769,31 +770,43 @@ test('selected preview refresh uses fresh metadata, caches confirmed absence, an
 
 test('selected refresh propagates failures and cancellation without caching absence', async () => {
   const db = new Database(':memory:');
-  let mode: 'fail' | 'abort' | 'ok' = 'fail', lookups = 0;
+  let mode: 'fail' | 'abort' | 'ok' = 'fail', now = 100_000;
+  const lookups: number[] = [];
+  const controller = new AbortController();
+  let abortingTransport: AbortSignal | undefined;
   const f = fixture(db, handler(async (path, body, init) => {
     if (path.endsWith('changes/database')) return zones();
     if (path.endsWith('/batch')) return count(1);
     if (path.endsWith('changes/zone')) return emptyChanges();
     if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0)], syncToken: 'seed' });
-    lookups++;
+    lookups.push(now);
     if (mode === 'fail') return new Response('PRIVATE_PROVIDER_BODY', { status: 503 });
-    if (mode === 'abort') { await delay(10_000, undefined, { signal: init.signal! }); }
+    if (mode === 'abort') {
+      abortingTransport = init.signal!;
+      await delay(2_000, undefined, { signal: abortingTransport });
+      assert.fail('The lookup transport should have been aborted');
+    }
     return Response.json({ records: body.records.map(({ recordName }: { recordName: string }) => recordName === 'asset-0' ? asset(0, { resJPEGLargeRes: null, resJPEGFullRes: null }) : master(0, { resJPEGLargeRes: null, resJPEGFullRes: null })) });
-  }));
+  }), () => now, undefined, async ms => { now += ms; });
   try {
     await eventually(() => f.primitives.status(library), value => value.state === 'ready');
-    await assert.rejects(f.primitives.tickets(library, ['asset-0'], 'large', undefined, true));
+    await assert.rejects(f.primitives.tickets(library, ['asset-0'], 'large', undefined, true), { category: 'unavailable' });
+    assert.deepEqual(lookups, [100_000, 101_000, 103_000]);
     mode = 'abort';
-    const controller = new AbortController();
     const pending = f.primitives.tickets(library, ['asset-0'], 'large', controller.signal, true);
-    await eventually(async () => lookups, value => value >= 2);
-    controller.abort();
-    await assert.rejects(pending);
+    await Promise.all([
+      assert.rejects(pending, error => error === controller.signal.reason),
+      eventually(async () => abortingTransport, value => value !== undefined).then(transport => {
+        assert.ok(transport?.aborted === false);
+        controller.abort();
+        assert.equal(transport.reason, controller.signal.reason);
+      }),
+    ]);
     mode = 'ok';
     assert.equal((await f.primitives.tickets(library, ['asset-0'], 'large', undefined, true)).tickets['asset-0'], null);
-    assert.ok(lookups >= 4);
+    assert.deepEqual(lookups.slice(3), [107_000, 107_000, 107_000]);
     assert.doesNotMatch(JSON.stringify(f.logs), /PRIVATE_/);
-  } finally { await f.primitives.cancel(); db.close(); }
+  } finally { controller.abort(); await f.primitives.cancel(); db.close(); }
 });
 
 test('refresh fences index deletion and account changes during lookup', async () => {
@@ -914,20 +927,24 @@ test('invalid master orientation falls back to a valid asset orientation', async
 test('opted-in RPC failure has bounded attributable diagnostics', async () => {
   const host = createFakePluginHost({ pluginId: 'icloud' });
   const repository = new MemoryState(); repository.value.connected = true;
+  let now = 100_000;
+  const lookups: number[] = [];
   const api = new CloudKitPhotos(async () => session, handler(path => {
     if (path.endsWith('changes/database')) return zones();
     if (path.endsWith('/batch')) return count(1);
     if (path.endsWith('changes/zone')) return emptyChanges();
     if (path.endsWith('records/query')) return Response.json({ records: [asset(0), master(0)], syncToken: 'seed' });
+    lookups.push(now);
     return new Response('PRIVATE_PROVIDER_BODY PRIVATE_SIGNED_URL', { status: 503 });
-  }), 0);
+  }), 0, () => now, async ms => { now += ms; });
   await plugin(host.bb, { provider: new FakeCloudProvider(), repository, photoCloud: api });
   const caller = { experimental_caller: { kind: 'plugin' as const, pluginId: 'photos' } };
   try {
     await eventually(async () => photosContract.photoIndexStatus.output.parse(await host.harness.behavior.callRpc('photoIndexStatus', { library }, caller)), value => value.ok && value.state === 'ready');
     const result = await host.harness.behavior.callRpc('photoVersionTickets', { library, ids: ['asset-0'], version: 'large', refreshMissingPreviews: true }, caller);
+    assert.deepEqual(lookups, [100_000, 101_000, 103_000]);
     const output = JSON.stringify([result, host.harness.inspection.logEntries]);
-    assert.match(output, /iCloud photo_version_tickets (unavailable|rate_limited)/);
+    assert.match(output, /iCloud photo_version_tickets rate_limited/);
     assert.doesNotMatch(output, /PRIVATE_|asset-0|SIGNED/);
   } finally { await host.harness.lifecycle.dispose(); }
 });
