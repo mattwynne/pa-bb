@@ -200,10 +200,13 @@ test('a newly released archive needs a fresh choice and teaches with the earlier
 });
 
 test('P1 finishes itself into Done, its idle Thread is archived, and Reopen repeats nothing', async t => {
-  let savedWithResult;
+  let savedWithResult, approvalAtFinish;
   const f = fixture(t, { history: { record(before, after) {
-    if (before?.conversations[0]?.status !== 'done' && after?.conversations[0]?.status === 'done')
-      savedWithResult = after.done?.find(entry => entry.id === after.conversations[0].doneId);
+    const row = after?.conversations[0];
+    if (before?.conversations[0]?.status !== 'done' && row?.status === 'done') {
+      savedWithResult = after.done?.find(entry => entry.id === row.doneId);
+      approvalAtFinish = row.approved;
+    }
   } } });
   await f.finish();
   await f.until(() => f.email().status === 'done');
@@ -220,6 +223,10 @@ test('P1 finishes itself into Done, its idle Thread is archived, and Reopen repe
 
   const first = f.entry();
   assert.equal(first.id, savedWithResult?.id, 'the result and its Done snapshot have the same save');
+  assert.notStrictEqual(savedWithResult.plan.steps, approvalAtFinish.steps);
+  assert.notStrictEqual(savedWithResult.plan.archiveIds, approvalAtFinish.archiveIds);
+  assert.notStrictEqual(savedWithResult.plan.removals[0].mailboxIds, approvalAtFinish.removals[0].mailboxIds);
+  assert.deepEqual(first.plan.removals, approvalAtFinish.removals);
   assert.equal(first.kind, 'plan');
   assert.equal(first.topic, title);
   assert.equal(first.heading, `What should we do about ${title}?`);

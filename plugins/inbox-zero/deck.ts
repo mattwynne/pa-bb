@@ -17,6 +17,7 @@ import { planMailEvidence, type PlanMailChanges } from './plan-mail-evidence.ts'
 import { coverageOf, lookup, membersOf, providerId, outstanding, type Member, type Preparation } from './plan-rows.ts';
 
 import { DeckChanged, DeckError } from './deck-errors.ts';
+import { listDone, recordDone } from './done-records.ts';
 import { applyMembership, approvalNeedsRevision, changedNotice, deferDiscoveredMail, finishPlan, folderName,
   includeDiscoveredMail, keepsChanging, newMailNotice, offerRemainingArchive, reprepare, reviseBeforeDispatch,
   reviseCompletedWork, reviseReadyPlan, type ApprovedPlan, type CheckOutcome } from './plan-revision.ts';
@@ -24,6 +25,7 @@ import { matchingCandidateLimit, sameTarget } from './gtd-matching.ts';
 import { savedMatches, type CorrespondenceReview, assessTopic, newTopic, normalizedTitle, resolveTopic, withHeading, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
 export { DeckChanged, DeckError } from './deck-errors.ts';
+export { cleanupResults } from './done-records.ts';
 export { absorbTopic, changedNotice, keepsChanging, requeueLimit, type CheckOutcome } from './plan-revision.ts';
 export { coverageOf, outstanding } from './plan-rows.ts';
 
@@ -98,7 +100,6 @@ export type Conversation = {
 type CleanupResult = z.infer<typeof automaticResult> & { resultArchived?: true; doneId?: string };
 type Cleanup = { archived: number; archives: CleanupResult[]; trashes?: CleanupResult[];
   ambiguous: number; blocked: number; uncertain: number; issue?: string };
-export const cleanupResults = ({ archives, trashes }: Cleanup) => [...archives, ...(trashes ?? [])];
 type Next = { mailbox: Mailbox; folder: string; projectId: string; inbox: boolean };
 export const deckVersion = 9;
 export type Session = {
@@ -1660,85 +1661,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     });
   }
 
-  // Done ------------------------------------------------------------------
-  // A Plan is Done once its effects, including any final archive, are verified. Done entries are snapshots, so
-  // they keep their exact BB Thread when discovery later retires the row or reuses its Conversation ID.
-  function planEntry(session: Session, item: Conversation, finishedAt: number | null, upgraded = false): DoneEntry {
-    const messages = membersOf(item).flatMap(member => member.source ? member.source.messages?.length ?
-      member.source.messages : [member.source.mail.message] : []);
-    const unique = [...new Map(messages.map(message => [message.id, message])).values()];
-    const mails = membersOf(item).flatMap(member => member.source ? [member.source.mail] : []);
-    const senders = [...new Set([...unique.map(message => message.sender), ...mails.map(mail => mail.sender),
-      ...(item.originalsRead ?? []).filter(row => unique.some(message => message.id === row.id)).map(row => row.sender),
-      item.skim?.sender ?? undefined].filter((sender): sender is string => Boolean(sender)))];
-    const emails = unique.length ? unique.map(({ id, subject, url }) => ({ id, subject, url })) :
-      item.originalLink ? [{ id: item.originalLink.emailId, subject: item.subject, url: item.originalLink.url }] : [];
-    const topic = session.topics?.topics.find(row => row.id === item.topicId)?.title;
-    const approved = item.approved;
-    const plan = approved && session.planVersions?.[approved.fingerprint];
-    return {
-      ...(approved && { plan: { brief: plan?.brief ?? item.brief?.brief ?? '', steps: approved.steps,
-        archiveIds: approved.archiveIds, ...(approved.removals && { removals: approved.removals }) } }),
-      ...(item.approved && session.receipts?.[item.approved.requestId]?.example?.preference &&
-        { preference: session.receipts[item.approved.requestId].example!.preference }),
-      id: randomUUID(), kind: 'plan', finishedAt: item.result?.markedDoneAt ?? finishedAt,
-      outcome: item.result?.sentence ?? 'Done.', ...(item.result?.markedDoneAt && { markedDone: true as const }),
-      ...(topic && { topic }), ...(item.claim && { heading: withHeading(item.claim).heading }),
-      subject: item.subject, senders, emails, conversationId: item.conversationId, ...(item.planId && { planId: item.planId }),
-      ...(item.threadId && { threadId: item.threadId,
-        thread: item.chatArchive === 'archived' ? 'archived' as const : 'waiting' as const }),
-      ...(upgraded && { upgraded: true as const }),
-    };
-  }
-  const ruleEntry = (row: CleanupResult, finishedAt: number | null, upgraded = false): DoneEntry => ({
-    id: randomUUID(), kind: 'rule', finishedAt, outcome: standingResultSentence(row), subject: row.subject,
-    senders: row.sender ? [row.sender] : [], emails: [{ id: row.emailId, subject: row.subject, ...(row.url && { url: row.url }) }], ...(row.ruleTitle !== undefined && { ruleTitle: row.ruleTitle }),
-    ...(row.action && { action: row.action }), ...(upgraded && { upgraded: true as const }),
-  });
-  /** Record newly finished work in its current save, or bring forward Outcomes from version 8. */
-  function recordDone(session: Session, upgraded = false) {
-    const entries: DoneEntry[] = [];
-    for (const item of session.conversations) {
-      if (item.coveredBy || item.doneId || item.resultArchived || item.status !== 'done' || !item.result || item.result.automatic) continue;
-      const finishedAt = upgraded ? options.finishedAt?.(session.id, item.conversationId) ?? null : Date.now();
-      const entry = planEntry(session, item, finishedAt, upgraded);
-      entries.push(entry);
-      item.doneId = entry.id;
-    }
-    for (const row of cleanupResults(session.cleanup)) {
-      if (row.doneId || row.resultArchived) continue;
-      const entry = ruleEntry(row, upgraded ? null : Date.now(), upgraded);
-      entries.push(entry);
-      row.doneId = entry.id;
-    }
-    if (upgraded) {
-      // Oldest first, so the newest upgraded result leads Done. Unknown finish times sort first.
-      entries.sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
-    }
-    if (upgraded || entries.length) {
-      const done = session.done ??= [];
-      for (const entry of entries) done.push(entry);
-    }
-  }
-
-  function doneList({ sessionId, query, before }: z.output<typeof doneQuery>) {
-    const all = live(sessionId).done ?? [];
-    const needle = query?.toLocaleLowerCase();
-    const matches = (entry: DoneEntry) => !needle || [entry.topic, entry.heading, entry.subject, entry.ruleTitle,
-      ...entry.senders, ...entry.emails.map(email => email.subject)].some(value => value?.toLocaleLowerCase().includes(needle));
-    const entries: DoneEntry[] = [];
-    let nextBefore: number | null = null;
-    let total = 0;
-    for (let index = all.length - 1; index >= 0; index--) {
-      if (!matches(all[index])) continue;
-      total++;
-      if (index >= (before ?? all.length)) continue;
-      if (entries.length < 25) entries.push(all[index]);
-      else nextBefore ??= index + 1;
-    }
-    return { entries, total, nextBefore };
-  }
-
+  // Done Threads ----------------------------------------------------------
   function editDone<T>(sessionId: string, doneId: string, change: (entry: DoneEntry, session: Session) => T) {
     return update(state => {
       const session = state.session;
@@ -2956,7 +2879,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const saved = store.read();
     // Saved sessions are typed as the current version; version 8 is read from storage before Done existed.
     if (saved.session && (saved.session.version as number) === 8) {
-      recordDone(saved.session, true);
+      recordDone(saved.session, { finishedAt: options.finishedAt });
       saved.session.version = deckVersion;
       saved.revision++;
       store.save(saved);
@@ -2964,7 +2887,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     }
   }
   return { view, summary, checkDepartures, threadReview, syncChecklist, start, email, open, approve, revise, changeLesson, resolveEdits, skip: skipCard, refresh: refreshCard, recheck: recheckPreparation, openThread, markDone,
-    done: doneList, reopen: reopenDone,
+    done: (input: z.output<typeof doneQuery>) => listDone(live(input.sessionId), input), reopen: reopenDone,
     reviewNext, later, resume, associations, associationOptions, changeAssociation, correctTopics, recheckAssociation, topicContext, matchCandidates, reconcileArchive,
     ready, waitForOwner, owns, wake, searchMail, selectGroup, regroupReview, reviewOriginal,
     async dispose() {
