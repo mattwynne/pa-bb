@@ -341,6 +341,82 @@ test('an archive interrupted by a restart is read back once, never dispatched ag
   }
 });
 
+async function waitingDone(t) {
+  const f = fixture(t);
+  f.control.threadArchive = 'busy';
+  await f.finish();
+  await f.until(() => f.threadArchives.length === 1);
+  await f.restart();
+  return f;
+}
+
+for (const checklist of [false, true]) test(`shutdown during a Done Thread state read preserves the pending ${checklist ? 'Checklist' : 'archive'}`, async t => {
+  const f = await waitingDone(t);
+  const state = f.store.read();
+  if (checklist) {
+    const row = state.session.conversations[0];
+    row.approved.archiveTodo = { content: 'Archive the email.', status: 'pending' };
+    row.finishChecklist = true;
+    f.store.save(state);
+  }
+  const sends = f.sends.length;
+  const readState = f.ports.state;
+  const pending = Promise.withResolvers();
+  let reads = 0;
+  f.ports.state = async id => {
+    reads++;
+    await pending.promise;
+    return readState(id);
+  };
+  await f.tick();
+  const stopping = f.deck.dispose();
+  pending.resolve();
+  await stopping;
+  assert.equal(reads, 1);
+  assert.equal(f.entry().thread, 'waiting');
+  assert.equal(f.sends.length, sends);
+  assert.deepEqual(f.threadArchives, [f.threadId]);
+  if (checklist) assert.equal(f.store.read().session.conversations[0].finishChecklist, true);
+
+  f.ports.state = readState;
+  f.control.threadArchive = 'archived';
+  await f.restart();
+  if (checklist) {
+    await f.until(() => f.sends.length === sends + 1);
+    assert.equal(f.store.read().session.conversations[0].finishChecklist, undefined);
+    f.host.busy = false;
+    f.advance(11_000);
+  }
+  await f.until(() => f.entry().thread === 'archived');
+  assert.equal(f.sends.length, sends + Number(checklist));
+  assert.deepEqual(f.threadArchives, [f.threadId, f.threadId]);
+  assert.deepEqual(f.writes, ['Mvenue']);
+});
+
+test('a failed Done archive readback logs a bounded diagnostic and only retries the read', async t => {
+  const f = await waitingDone(t);
+  const state = f.store.read();
+  state.session.done[0].thread = 'checking';
+  f.store.save(state);
+  const readState = f.ports.state;
+  let reads = 0;
+  f.ports.state = async () => {
+    reads++;
+    throw new Error('SYNTHETIC_ARCHIVE_SECRET', { cause: { private: 'SYNTHETIC_PRIVATE_THREAD' } });
+  };
+  await f.settle();
+  assert.equal(reads, 1);
+  assert.equal(f.entry().thread, 'checking');
+  assert.equal(f.logs.filter(line => line.includes('stage=done_thread_archive reason=unavailable')).length, 1);
+  assert.ok(f.logs.every(line => !line.includes('SYNTHETIC_')));
+
+  f.ports.state = readState;
+  f.host.archived = true;
+  f.advance(61_000);
+  await f.until(() => f.entry().thread === 'archived');
+  assert.deepEqual(f.threadArchives, [f.threadId]);
+});
+
 test('a Done Thread stays open while another outstanding Plan uses it, and Done keeps its exact Thread', async t => {
   const f = fixture(t);
   f.control.threadArchive = 'busy';

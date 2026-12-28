@@ -43,6 +43,11 @@ export function finishedReviewThreads({ live, edit, editDone }: FinishedReviewSt
   const sharing = (session: Session, entry: DoneEntry) => (session.done ?? []).filter(row => row.threadId === entry.threadId);
   const retryDone = (entry: DoneEntry, wait: number) => { doneRetryAt.set(entry.id, Date.now() + wait); };
 
+  function retryDoneRead(entry: DoneEntry) {
+    retryDone(entry, 60_000);
+    if (!disposal.aborted) ports.diagnose('done_thread_archive', 'unavailable');
+  }
+
   /** Archive a Done entry's BB Thread once it is verifiably idle. An unconfirmed archive is read back, never repeated. */
   function archiveDone(sessionId: string, entry: DoneEntry & { threadId: string; conversationId: string }) {
     return threadTask(entry.threadId, async () => {
@@ -58,7 +63,7 @@ export function finishedReviewThreads({ live, edit, editDone }: FinishedReviewSt
       if (item?.finishChecklist && item.doneId === entry.id && item.approved?.archiveTodo) {
         if (!await matches(entry.threadId, sessionId, entry.conversationId)) return retryDone(entry, 300_000);
         const claimed = edit(sessionId, entry.conversationId, (row, session) => {
-          if (!row.finishChecklist || row.doneId !== entry.id || dependsOn(session, entry) ||
+          if (disposal.aborted || !row.finishChecklist || row.doneId !== entry.id || dependsOn(session, entry) ||
               !session.done?.some(other => other.id === entry.id && other.thread === 'waiting')) return false;
           delete row.finishChecklist;
           return true;
@@ -74,7 +79,7 @@ export function finishedReviewThreads({ live, edit, editDone }: FinishedReviewSt
       // Checkpoint before dispatch. A lost reply or restart is settled by reading BB.
       const claimed = editDone(sessionId, entry.id, (live, session) => {
         // A Reopen of any entry for this Thread keeps it open.
-        if (live.thread !== 'waiting' || dependsOn(session, live) ||
+        if (disposal.aborted || live.thread !== 'waiting' || dependsOn(session, live) ||
             sharing(session, live).some(row => row.thread === 'reopening')) return false;
         live.thread = 'checking';
         return true;
@@ -116,7 +121,7 @@ export function finishedReviewThreads({ live, edit, editDone }: FinishedReviewSt
         }
         if (entry.thread === 'checking' && (doneRetryAt.get(entry.id) ?? 0) <= now) {
           attempts++;
-          await readBackDone(sessionId, bound).catch(() => { retryDone(entry, 60_000); });
+          await readBackDone(sessionId, bound).catch(() => retryDoneRead(entry));
           continue;
         }
         if (entry.thread !== 'waiting' || (doneRetryAt.get(entry.id) ?? 0) > now) continue;
@@ -126,10 +131,7 @@ export function finishedReviewThreads({ live, edit, editDone }: FinishedReviewSt
         }
         attempts++;
         // A failed read leaves the entry waiting. Look again later rather than on every tick.
-        await archiveDone(sessionId, bound).catch(() => {
-          retryDone(entry, 60_000);
-          if (!disposal.aborted) ports.diagnose('done_thread_archive', 'unavailable');
-        });
+        await archiveDone(sessionId, bound).catch(() => retryDoneRead(entry));
       }
     })().catch(() => { if (!disposal.aborted) ports.diagnose('done_thread_archive', 'unavailable'); })
       .finally(() => { doneRun = undefined; });
