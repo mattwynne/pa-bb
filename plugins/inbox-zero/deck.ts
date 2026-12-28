@@ -9,10 +9,14 @@ import { archiveAction, checklistPrompt, matchesChecklist, ordinarySteps, propos
 import { approvedPrompt, preparePrompt } from './deck-prompts.ts';
 import { pageSize, type conversation, type Discovery, type Membership, type page, type reviewMetadata } from './folder-review.ts';
 import { isStandingAction, type CleanupTarget, type startupCleanup } from './startup-cleanup.ts';
-import type { ConversationUpdate, MailSnapshot, MailTarget, reviewMail } from './review-mail.ts';
+import type { ConversationUpdate, MailSnapshot, reviewMail } from './review-mail.ts';
 import { type Diagnose, ReviewCheckError, reviewCheck } from './review-diagnostics.ts';
 import { exampleMatch, type ReadPlanExamples, type StoredPlanExample } from './coaching-evidence.ts';
 import type { ThreadArchiveOutcome } from './thread-archive.ts';
+import { planMailEvidence, type PlanMailChanges } from './plan-mail-evidence.ts';
+import { coverageOf, lookup, memberKey, membersOf, providerId, outstanding, type Member, type Preparation } from './plan-rows.ts';
+
+export { coverageOf, outstanding } from './plan-rows.ts';
 
 import { matchingCandidateLimit, sameTarget } from './gtd-matching.ts';
 import { savedMatches, type CorrespondenceReview, assessTopic, newTopic, normalizedTitle, resolveTopic, withHeading, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
@@ -24,8 +28,6 @@ type Result = NonNullable<NonNullable<View['session']>['conversations'][number][
 type ArchiveOutcome = ThreadArchiveOutcome;
 type AttentionThread = NonNullable<Row['attention']>['thread'];
 type Opened = Omit<z.output<typeof deckRpc.deckOpenThread.output>, 'view'>;
-type Member = { conversationId: string; mailboxId?: string; folder?: string; providerConversationId?: string; emailIds: string[]; source?: MailSnapshot };
-type Preparation = { source?: MailSnapshot; related?: Member[] };
 type RefreshRequest = { id: string; requestedAt: number };
 type ContextRefresh = (RefreshRequest & ({ status: 'queued' } |
   { status: 'sent'; preparation: Preparation; emailIds: string[] })) | { status: 'failed'; message: string };
@@ -44,7 +46,7 @@ type Approved = {
   learning?: { scope: string; epoch?: string; held: string[]; lesson?: { id: string; text: string } };
   dispatch: 'queued' | 'sending' | 'sent' | 'uncertain';
 };
-type Conversation = {
+export type Conversation = {
   conversationId: string; providerConversationId?: string; subject: string; emailIds: string[]; status: Status;
   planId?: string; later?: true;
   topicId?: string;
@@ -150,11 +152,6 @@ export class DeckChanged extends DeckError {}
 export const refusalCode = (error: unknown) => error instanceof DeckChanged ? 'conflict' as const : 'invalid' as const;
 /** What opening a Ready Topic found in Fastmail. */
 export type CheckOutcome = 'current' | 'unverified' | 'moved' | 'requeued' | 'keeps_changing' | 'skipped';
-type Freshness = {
-  sources: MailSnapshot['sources']; additions: Map<string, string[]>; update: ConversationUpdate;
-  changed?: 'membership_changed' | 'source_changed'; departed: boolean;
-};
-
 const lookAhead = 5;
 /** Review prepares a Topic again automatically at most this many times. */
 export const requeueLimit = 3;
@@ -165,10 +162,6 @@ const refreshTimeout = 5 * 60_000;
 const findThreadStep = 'Open this email’s conversation and check its status, then recheck preparation.';
 const openStatuses: Status[] = ['found', 'screening', 'preparing', 'ready'];
 const isOpen = (item: Conversation) => !item.later && !item.coveredBy && openStatuses.includes(item.status);
-const providerId = (member: Member) => member.providerConversationId ?? member.conversationId;
-const membersOf = (item: Member & { related?: Member[] }) => [item, ...(item.related ?? [])];
-const memberKey = (session: Session, member: Member) => JSON.stringify([member.mailboxId ?? session.mailbox.mailboxId, providerId(member)]);
-export const outstanding = (item: Conversation) => !item.coveredBy && !['done', 'moved'].includes(item.status);
 export const ownsTopic = (item: Conversation) => outstanding(item) && !item.topicOwner && Boolean(item.topicId && item.planId);
 const mergeOriginals = (a: Original[] = [], b: Original[] = []) =>
   [...new Map([...a, ...b].map(message => [message.id, message])).values()];
@@ -254,8 +247,6 @@ function mergeTopicMembers(session: Session, owner: Conversation, additions: Mem
   }
 }
 
-export const coverageOf = (item: Member & { related?: Member[] }) =>
-  membersOf(item).map(member => ({ conversationId: providerId(member), emailIds: member.emailIds }));
 const emailCount = (item: Conversation) => new Set(membersOf(item).flatMap(member => member.emailIds)).size;
 const pendingRecheck = (item: Conversation) =>
   item.recheck?.status === 'queued' || item.recheck?.status === 'working' ? item.recheck : undefined;
@@ -378,6 +369,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     checkPeerPlans?(sessionId: string, mailbox: Mailbox, present: ReadonlySet<string>): Promise<void>;
     /** When an Outcome recorded before Done finished, if history knows. */
     finishedAt?(sessionId: string, conversationId: string): number | undefined } = {}) {
+  const mailEvidence = planMailEvidence(ports);
   let disposed = false;
   let working: Promise<void> | undefined;
   let scan: Task | undefined;
@@ -468,7 +460,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       throw new DeckError('Inbox Zero could not verify this Mailbox’s saved version.');
     return state;
   }
-  const lookup = (session: Session, id: string) => session.conversations.find(item => item.conversationId === id);
   const matches = (threadId: string, sessionId: string, conversationId: string, newBinding?: boolean) => {
     const session = live(sessionId);
     const row = lookup(session, conversationId);
@@ -727,10 +718,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     } };
   }
 
-  const target = (session: Session, item: Member, emailIds = item.emailIds): MailTarget => ({
-    accountId: session.mailbox.accountId, mailboxId: item.mailboxId ?? session.mailbox.mailboxId, conversationId: providerId(item),
-    emailIds, anchorId: emailIds.at(-1)!,
-  });
   function reprepare(item: Conversation, notice: string) {
     item.status = 'preparing';
     item.prep = 'pending';
@@ -1055,8 +1042,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     if (!available(session, item)) return 'skipped';
     const { revision } = item;
     const still = (row: Conversation, current: Session) => available(current, row) && row.revision === revision;
-    let found: Freshness;
-    try { found = await freshness(session, item, AbortSignal.timeout(refreshTimeout)); }
+    let found: PlanMailChanges;
+    try { found = await mailEvidence.changes(session, item, AbortSignal.timeout(refreshTimeout)); }
     catch (error) {
       if (disposed) return 'skipped';
       diagnose(session, item, 'open_check', error instanceof ReviewCheckError ? error.reason : 'unavailable', 'uncertain');
@@ -1224,8 +1211,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       timeout.throwIfAborted();
     }
     if (!row.emailIds.length || row.coveredBy || !isOpen(row)) return;
-    const emailIds = await members(current, row);
-    if (emailIds.length) return { row, member: { conversationId, emailIds, source: await ports.review.readMail(target(current, row, emailIds)) } };
+    const emailIds = await mailEvidence.presentIds(current, row);
+    if (emailIds.length) return { row, member: { conversationId, emailIds, source: await mailEvidence.readMember(current, row, emailIds) } };
   }
 
   function attach(lead: Conversation, other: Conversation, member: Member) {
@@ -1735,7 +1722,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       { emailId, conversationId: member ? providerId(member) : candidate!.conversationId }, member?.source?.sources.find(row => row.emailId === emailId));
     let ownerReply = item.newMail?.ownerReply?.id === emailId ? item.newMail.ownerReply : undefined;
     if (!ownerReply && candidate?.roles.includes('sent')) {
-      ({ ownerReply } = await describeConversationUpdate({ accountId: session.mailbox.accountId, anchorId: emailId }, [emailId]));
+      ({ ownerReply } = await mailEvidence.describeConversationUpdate({ accountId: session.mailbox.accountId, anchorId: emailId }, [emailId]));
     }
     run?.read.add(emailId);
     run?.evidence.set(emailId, { id: result.id, subject: result.subject, url: result.url, receivedAt: result.receivedAt,
@@ -2241,30 +2228,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     }
   }
 
-  async function members(session: Session, item: Member) {
-    const eligible = new Set<string>();
-    for (let offset = 0; offset < item.emailIds.length; offset += pageSize) {
-      const batch = item.emailIds.slice(offset, offset + pageSize);
-      const rows = await reviewCheck('membership', () => ports.membership({ ...session.mailbox, mailboxId: item.mailboxId ?? session.mailbox.mailboxId }, batch), batch[0]);
-      for (const row of rows) {
-        if (!row.inFolder) continue;
-        if (row.conversationId !== providerId(item)) throw new ReviewCheckError('membership', 'conversation_mismatch', row.emailId);
-        eligible.add(row.emailId);
-      }
-    }
-    return item.emailIds.filter(id => eligible.has(id));
-  }
-
-  async function conversationMembers(session: Session, item: Conversation, signal: AbortSignal) {
-    const { rows } = await reviewCheck('conversation_membership', () =>
-      ports.conversation(session.mailbox, session.discovery.before, providerId(item), signal), item.emailIds[0]);
-    const observed = new Set(rows.map(row => row.emailId));
-    if (rows.some(row => row.conversationId !== providerId(item)) || observed.size !== rows.length)
-      throw new ReviewCheckError('conversation_membership', 'source_mismatch');
-    return { rows, observed };
-  }
-
-  function freezeMembership(session: Session, item: Conversation, evidence: Awaited<ReturnType<typeof conversationMembers>>) {
+  function freezeMembership(session: Session, item: Conversation, evidence: Awaited<ReturnType<typeof mailEvidence.conversationMembers>>) {
     const { rows, observed } = evidence;
     if (session.conversations.some(other => other !== item && outstanding(other) &&
       (other.startingIds ?? other.emailIds).some(id => observed.has(id))))
@@ -2344,7 +2308,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     let inspected = item;
     if (!item.startingIds) {
       try {
-        const evidence = await conversationMembers(session, item, signal);
+        const evidence = await mailEvidence.conversationMembers(session, item, signal);
         inspected = save((current, live) => {
           freezeMembership(current, live, evidence);
           live.status = 'screening';
@@ -2459,11 +2423,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     try {
       if (request && !item.startingIds) {
         stage = 'conversation_membership';
-        const evidence = await conversationMembers(session, item, AbortSignal.timeout(refreshTimeout));
+        const evidence = await mailEvidence.conversationMembers(session, item, AbortSignal.timeout(refreshTimeout));
         item = save((live, current) => { freezeMembership(current, live, evidence); return live; });
       }
       stage = 'membership';
-      const emailIds = await members(session, item);
+      const emailIds = await mailEvidence.presentIds(session, item);
       if (request && !emailIds.length && !item.related?.length)
         return fail('mailbox_membership_missing', 'Inbox Zero could not find any of the original messages in this mailbox.',
           'Check the original conversation in Fastmail and confirm which mailbox contains it.');
@@ -2474,20 +2438,20 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       stage = 'source';
       let source: MailSnapshot | undefined;
       try {
-        source = emailIds.length ? await ports.review.readMail(target(session, item), originalLink => save(live => {
+        source = emailIds.length ? await mailEvidence.readMember(session, item, item.emailIds, originalLink => save(live => {
           if (live.emailIds.at(-1) === originalLink.emailId) live.originalLink = originalLink;
         })) : undefined;
       }
       catch (error) {
         // A message can leave after the membership read.
         if (request) throw error;
-        const remaining = await members(session, item).catch(() => item.emailIds);
+        const remaining = await mailEvidence.presentIds(session, item).catch(() => item.emailIds);
         if (remaining.length === item.emailIds.length) throw error;
         save(live => applyMembership(live, remaining));
         return;
       }
       stage = 'card_context';
-      const related = await refreshMembers(session, item);
+      const related = await mailEvidence.refreshMembers(session, item);
       if (!source && !related?.some(member => member.source)) {
         save(live => { live.related = related; applyMembership(live, emailIds); });
         return;
@@ -2607,7 +2571,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         return;
       }
       if (host.busy || host.pending.length) return;
-      const remaining = await members(session, item).catch(() => item.emailIds);
+      const remaining = await mailEvidence.presentIds(session, item).catch(() => item.emailIds);
       if (!remaining.length && !item.related?.some(member => member.emailIds.length)) {
         edit(session.id, item.conversationId, live => {
           if (live.status === 'preparing') applyMembership(live, remaining);
@@ -2631,17 +2595,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     edit(session.id, item.conversationId, live => { live.refresh = { status: 'failed', message }; });
   }
 
-  async function refreshMembers(session: Session, item: Conversation) {
-    if (!item.related?.length) return;
-    const related: Member[] = [];
-    for (const member of item.related) {
-      const emailIds = await members(session, member);
-      const source = emailIds.length ? await ports.review.readMail(target(session, member, emailIds)) : undefined;
-      related.push({ ...member, emailIds, source });
-    }
-    return related;
-  }
-
   async function refreshContext(session: Session, item: Conversation) {
     const request = item.refresh;
     if (!request || request.status === 'failed') return;
@@ -2659,10 +2612,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         return;
       }
       if (!host.archived && (host.busy || host.pending.length)) return;
-      const emailIds = await members(session, item);
-      const mail = target(session, item, emailIds);
-      const related = await refreshMembers(session, item);
-      const context: Preparation = { related, source: emailIds.length ? await ports.review.readMail(mail) : undefined };
+      const { emailIds, preparation: context } = await mailEvidence.refresh(session, item);
+      const { related } = context;
       if (!await matches(threadId, session.id, item.conversationId) || !await ports.reopen(threadId))
         throw new ReviewCheckError('context_refresh', 'thread_unverified');
       const prompt = edit(session.id, item.conversationId, (live, current) => {
@@ -2784,14 +2735,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     });
   }
 
-  async function describeConversationUpdate(mail: Pick<MailTarget, 'accountId' | 'anchorId'>, ids: string[]): Promise<ConversationUpdate> {
-    try { return await ports.review.conversationUpdate(mail, ids); }
-    catch (error) {
-      ports.diagnose('conversation_update', error instanceof ReviewCheckError ? error.reason : 'unavailable');
-      return {};
-    }
-  }
-
   /**
    * Prepare the updated conversation again in the same review thread.
    * New mail always does. A changed email does at most requeueLimit times automatically; the next change stops for the owner.
@@ -2825,7 +2768,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     mergeTopicMembers(current, row, row.pendingTopicMembers ?? []);
     delete row.pendingTopicMembers;
   }
-  function requeueBeforeDispatch(row: Conversation & { approved: Approved }, current: Session, found: Freshness) {
+  function requeueBeforeDispatch(row: Conversation & { approved: Approved }, current: Session, found: PlanMailChanges) {
     if (row.pendingTopicMembers?.length) mergePendingTopicMembers(current, row);
     // These steps were approved but never dispatched. Restore them as a proposal.
     const approved = row.approved;
@@ -2836,60 +2779,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     }
     const outcome = requeueRow(row, current, found.additions, found.update, Boolean(found.changed || found.departed));
     return outcome === 'keeps_changing' ? 'limit' : found.additions.size ? 'new_mail' : 'changed';
-  }
-
-  /** Compare a Topic's emails with Fastmail: what can still be archived, new mail, changes in place and departures. */
-  async function freshness(session: Session, item: Conversation, signal: AbortSignal): Promise<Freshness> {
-    const found: Freshness = { sources: [], additions: new Map(), update: {}, departed: false };
-    const rememberUpdate = ({ incomingSender, ownerReply }: ConversationUpdate) => {
-      if (incomingSender) found.update.incomingSender ??= incomingSender;
-      if (ownerReply) found.update.ownerReply ??= ownerReply;
-    };
-    for (const original of membersOf(item)) {
-      const ids = original.emailIds.filter(id => !item.archivedIds?.includes(id));
-      if (!ids.length) continue;
-      const member = ids.length === original.emailIds.length ? original : {
-        ...original, emailIds: ids, source: original.source && { ...original.source,
-          sources: original.source.sources.filter(source => ids.includes(source.emailId)) },
-      };
-      const mail = target(session, member);
-      const mailbox = { ...session.mailbox, mailboxId: mail.mailboxId };
-      const present = await members(session, member);
-      const inFolder = async () => {
-        const { rows } = await reviewCheck('conversation_membership', () =>
-          ports.conversation(mailbox, new Date().toISOString(), providerId(member), signal), member.emailIds[0]);
-        if (rows.some(row => row.conversationId !== providerId(member)))
-          throw new ReviewCheckError('archive', 'conversation_mismatch');
-        return rows.map(row => row.emailId);
-      };
-      if (!present.length) {
-        if (member.emailIds.length) found.departed = true;
-        const ids = await inFolder();
-        if (ids.length) {
-          found.additions.set(memberKey(session, member), ids);
-          rememberUpdate(await describeConversationUpdate(mail, ids));
-        }
-        else if (item.related?.length && member.source) {
-          // Another member can still be waiting even though these messages moved elsewhere.
-          const check = await ports.review.movedSource(mail, member.source);
-          if (check.status === 'new_mail') {
-            found.additions.set(memberKey(session, member), []);
-            rememberUpdate(check);
-          }
-        }
-      } else if (present.length !== member.emailIds.length || !member.source) {
-        found.changed = 'membership_changed';
-      } else {
-        const snapshot = await ports.review.readMail(mail);
-        const check = await ports.review.archiveSource(mail, member.source, snapshot);
-        if (check.status === 'changed') found.changed ??= 'source_changed';
-        else if (check.status === 'new_mail') {
-          found.additions.set(memberKey(session, member), await inFolder());
-          rememberUpdate(check);
-        } else found.sources.push(...snapshot.sources);
-      }
-    }
-    return found;
   }
 
   function confirmArchive(row: Conversation, emailId: string) {
@@ -2907,7 +2796,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         change(row, current);
         return row;
       });
-    const requeueCompleted = (row: Conversation, current: Session, found?: Freshness) => {
+    const requeueCompleted = (row: Conversation, current: Session, found?: PlanMailChanges) => {
       row.completedWork = [...new Set([...(row.completedWork ?? []), ...approved.steps])];
       mergePendingTopicMembers(current, row);
       requeueRow(row, current, found?.additions ?? new Map(), found?.update ?? {}, Boolean(found?.changed));
@@ -2919,7 +2808,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       if (outcome !== 'confirmed') return archiveStopped(session, item, 'dispatch_unconfirmed', item.archivedIds?.length ?? 0);
       item = checkpoint(row => confirmArchive(row, source.emailId));
     }
-    const found = await freshness(session, item, signal);
+    const found = await mailEvidence.changes(session, item, signal);
     if (found.additions.size || found.changed || lookup(live(session.id), item.conversationId)?.pendingTopicMembers?.length) {
       const outcome = checkpoint((row, current) => requeueCompleted(row, current, found));
       ports.diagnose('plan_requeue', outcome.status === 'blocked' ? 'limit' : found.additions.size ? 'new_mail' : 'changed');
@@ -3047,11 +2936,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const dispatching = (row: Conversation | undefined, state: Approved['dispatch']): row is Conversation & { approved: Approved } =>
       Boolean(row && !row.coveredBy && !row.topicDispute && row.status === 'applying' &&
         row.approved?.requestId === approved.requestId && row.approved.dispatch === state);
-    const needsRequeue = (row: Conversation, found: Freshness) =>
+    const needsRequeue = (row: Conversation, found: PlanMailChanges) =>
       row.pendingTopicMembers?.length || found.additions.size || found.changed || found.departed;
 
     // A failure here can be retried without reopening the thread or recording a send attempt.
-    const found = await freshness(session, item, AbortSignal.timeout(refreshTimeout));
+    const found = await mailEvidence.changes(session, item, AbortSignal.timeout(refreshTimeout));
     const requeued = edit(session.id, item.conversationId, (row, current) => {
       if (!dispatching(row, 'queued'))
         throw new DeckChanged('The Approval dispatch changed.');
@@ -3067,7 +2956,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     try {
       if (await matches(item.threadId!, session.id, item.conversationId) && await ports.reopen(item.threadId!)) {
         // Reopening takes time. Check the mail again after the sending checkpoint.
-        const evidence = await freshness(session, item, AbortSignal.timeout(refreshTimeout));
+        const evidence = await mailEvidence.changes(session, item, AbortSignal.timeout(refreshTimeout));
         const row = lookup(live(session.id), item.conversationId);
         if (!dispatching(row, 'sending')) return;
         if (needsRequeue(row, evidence)) {
