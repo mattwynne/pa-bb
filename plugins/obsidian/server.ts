@@ -84,9 +84,10 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       throw new Error('The vault operation did not complete. Check source access and any recorded operation receipt.');
     }
   };
-  const gtdOnly = ({ experimental_caller: caller }: { experimental_caller: { kind: string; pluginId?: string } }) => {
+  const gtdOnly = ({ experimental_caller: caller }: { experimental_caller: { kind: string; pluginId?: string } },
+    message = 'Only GTD can request this vault operation.') => {
     if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
-      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request this vault operation.' });
+      throw new experimental_PluginRpcRefusal({ code: 'forbidden', message });
   };
   const vaultDirectoryEvidence: ExperimentalPluginRpcHandlersWithContext<typeof rpcContract>['vaultDirectoryEvidence'] =
     ({ vaultId, root }, context) => {
@@ -178,9 +179,7 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       return admission.run(() => Promise.resolve(icloud.cloudWriteReady(mirrorId)));
     },
     inventoryRevision(input, context) {
-      const caller = context.experimental_caller;
-      if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
-        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request its vault change revision.' });
+      gtdOnly(context, 'Only GTD can request its vault change revision.');
       return evidence(() => service.inventoryRevision(input, context.experimental_signal), context);
     },
     vaultInventory({ correlationId, ...input }, context) {
@@ -285,15 +284,11 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
     },
     readNoteSection(input, context) { return evidence(() => service.readNoteSection(input, context.experimental_signal), context); },
     readSectionTask(input, context) {
-      const caller = context.experimental_caller;
-      if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
-        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request the first task in a section.' });
+      gtdOnly(context, 'Only GTD can request the first task in a section.');
       return evidence(() => service.readSectionTask(input, context.experimental_signal), context);
     },
     readSectionLinks(input, context) {
-      const caller = context.experimental_caller;
-      if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
-        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can request correspondence links.' });
+      gtdOnly(context, 'Only GTD can request correspondence links.');
       return evidence(async () => {
         const { hash, text } = await service.readNoteSection(input, context.experimental_signal);
         return { hash, ...sectionLinks(text, input.dated) };
@@ -311,21 +306,15 @@ export async function plugin(bb: BbPluginApi, dependencies?: { catalog?: MirrorC
       }, context);
     },
     addSectionLink(input, context) {
-      const caller = context.experimental_caller;
-      if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
-        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can add a correspondence link.' });
+      gtdOnly(context, 'Only GTD can add a correspondence link.');
       return writeEvidence(input, () => oneDelivery(input.operationId, () => service.addSectionLink(input, context.experimental_signal)), context);
     },
     moveSectionLink(input, context) {
-      const caller = context.experimental_caller;
-      if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
-        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can move a correspondence link.' });
+      gtdOnly(context, 'Only GTD can move a correspondence link.');
       return writeEvidence(input, () => oneDelivery(input.operationId, () => service.moveSectionLink(input, context.experimental_signal)), context);
     },
     editDatedSectionLinks(input, context) {
-      const caller = context.experimental_caller;
-      if (caller.kind !== 'plugin' || caller.pluginId !== 'gtd')
-        throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only GTD can update dated correspondence links.' });
+      gtdOnly(context, 'Only GTD can update dated correspondence links.');
       return writeEvidence(input, () => oneDelivery(input.operationId, () => service.editDatedSectionLinks(input, context.experimental_signal)), context);
     },
     createNote(input, context) {

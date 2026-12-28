@@ -317,6 +317,36 @@ test('Desktop setup failure before a property write reports not saved and clears
   } finally { await harness.lifecycle.dispose(); }
 });
 
+test('GTD-only section operations and inventory revision refuse other callers before accessing the vault', async t => {
+  const { harness, catalog, files } = await setup();
+  t.after(() => harness.lifecycle.dispose());
+  await harness.behavior.callRpc('connect', { vaultId: 'one' });
+  const snapshot = t.mock.method(catalog, 'snapshot');
+  const read = t.mock.method(files, 'read');
+  const commit = t.mock.method(files, 'commit');
+  const target = { vaultId: 'one', path: 'Projects/Launch.md' };
+  const write = { ...target, expectedHash: hash('# Launch\n'), operationId: requestId() };
+  const url = 'https://example.com/conversation';
+  const move = { ...write, from: ['Active'], to: 'Archived' };
+  const logs = [...harness.inspection.logEntries];
+  for (const [method, input, message] of [
+    ['inventoryRevision', { vaultId: 'one', folders: ['Projects'] }, 'Only GTD can request its vault change revision.'],
+    ['readSectionTask', { ...target, heading: 'TODO' }, 'Only GTD can request the first task in a section.'],
+    ['readSectionLinks', { ...target, heading: 'Active' }, 'Only GTD can request correspondence links.'],
+    ['addSectionLink', { ...write, heading: 'Active', title: 'Proposal', url }, 'Only GTD can add a correspondence link.'],
+    ['moveSectionLink', { ...move, url }, 'Only GTD can move a correspondence link.'],
+    ['editDatedSectionLinks', { ...move, urls: [url], fromDated: true }, 'Only GTD can update dated correspondence links.'],
+  ] as const) {
+    for (const experimental_caller of [{ kind: 'client' } as const, { kind: 'plugin', pluginId: 'other' } as const]) {
+      await assert.rejects(harness.behavior.callRpc(method, input, { experimental_caller }), { code: 'forbidden', message });
+    }
+  }
+  assert.equal(snapshot.mock.callCount(), 0);
+  assert.equal(read.mock.callCount(), 0);
+  assert.equal(commit.mock.callCount(), 0);
+  assert.deepEqual(harness.inspection.logEntries, logs);
+});
+
 test('only GTD can atomically move a saved link, using one compare-and-swap receipt', async () => {
   const { harness, files } = await setup();
   const gtd = { experimental_caller: { kind: 'plugin' as const, pluginId: 'gtd' } };
