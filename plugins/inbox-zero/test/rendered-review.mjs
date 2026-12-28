@@ -1036,7 +1036,14 @@ export default bb => bb.rpc.register(Object.fromEntries(methods.map(method => [m
         await cli('plugin', 'reload', 'inbox-zero', '--json');
         await page.goto(reviewPage + '/' + session.id);
         const upgraded = await board();
-        assert.equal(upgraded.folderCount.total, session.observations.at(-1).total);
+        const beforeCount = session.folderCount ?? session.observations.at(-1);
+        assert.deepEqual(upgraded.observations.slice(0, session.observations.length), session.observations);
+        assert.ok(upgraded.folderCount.at >= beforeCount.at);
+        if (upgraded.folderCount.at === beforeCount.at) assert.deepEqual(upgraded.folderCount, beforeCount);
+        else {
+          // A rescan can see either standing-rule removal before the next trend sample.
+          assert.ok(upgraded.folderCount.total >= 2 && upgraded.folderCount.total <= beforeCount.total);
+        }
         assert.equal(upgraded.reviewCounts.now, 2);
         assert.equal(upgraded.stageEmails.now, 2);
         const restored = upgraded.conversations.find(item => item.threadId === row.threadId);
