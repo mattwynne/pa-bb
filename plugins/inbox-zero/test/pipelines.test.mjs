@@ -241,6 +241,28 @@ test('a reply after the scan cutoff prevents Done and invalidates the old Plan',
   assert.deepEqual(f.h.writes, []);
 });
 
+test('discovery keeps owner edits and its notice when a reply reaches a ready Plan', async t => {
+  const { f, id, review } = await fullWindow(t);
+  const deck = f.manager.get(id);
+  const before = review.row(1);
+  const edit = 'Draft a reply about the new dates.';
+  await deck.revise({ sessionId: id, conversationId: before.conversationId,
+    fingerprint: before.card.plan.fingerprints.archive, change: { action: 'edit', index: 0, text: edit } });
+  const reply = { ...queueRows(1)[0], emailId: 'Mreply' };
+  f.inventories.get('screener').push(reply);
+  f.h.inventory.set(reply.emailId, reply);
+  f.h.inFolder.add(reply.emailId);
+  t.mock.timers.tick(60_000);
+  await f.until(() => review.row(1).status === 'preparing');
+  assert.equal(review.row(1).notice, 'New email arrived. Inbox Zero is updating the plan.');
+  await review.prepare(1);
+  const after = review.row(1);
+  assert.deepEqual(after.archiveScope.map(source => source.id), ['Mqueue1', reply.emailId]);
+  assert.equal(after.card.plan.todos[0].content, edit);
+  assert.notEqual(after.card.plan.fingerprints.archive, before.card.plan.fingerprints.archive);
+  assert.deepEqual(f.h.writes, []);
+});
+
 test('a scan leaves Applying, Needs you, blocked and refreshing work to their own checks', async t => {
   const { f, id, review, move } = await fullWindow(t);
   f.h.threads.get(review.row(1).threadId).busy = true;

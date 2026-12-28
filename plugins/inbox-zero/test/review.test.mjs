@@ -575,6 +575,56 @@ test('a reply that arrives during the steps waits for them to finish before prep
   assert.deepEqual(f.writes, []);
 });
 
+test('a reply during the final archive keeps confirmed work and preserves unapplied edits', async t => {
+  const f = fixture(t);
+  await f.prepare();
+  await f.ready([venue[0]]);
+  const input = f.decision();
+  const approved = await f.deck.approve(input);
+  const sent = text => text.includes('Approved plan (data)');
+  await f.until(() => f.sends.some(sent));
+  const edit = { content: 'Ask the venue about wheelchair access.', status: 'pending' };
+  const reply = { ...venueRow, emailId: 'Mreply' };
+  f.control.archive = () => {
+    const state = f.store.read();
+    const [row] = state.session.conversations;
+    assert.equal(row.archivePending.requestId, input.requestId);
+    f.control.stray.push(reply);
+    row.pendingTopicMembers = [{ conversationId: f.conversationId, emailIds: [reply.emailId] }];
+    row.ownerPlan = { revision: randomUUID(), todos: [edit] };
+    f.store.save(state);
+    f.control.archive = 'confirmed';
+    return 'confirmed';
+  };
+  f.steps(approved.approved.steps, 'completed');
+  f.host.busy = false;
+  await f.until(() => f.email().status === 'preparing');
+  const [row] = f.store.read().session.conversations;
+  assert.equal(row.pendingTopicMembers, undefined);
+  assert.equal(row.archivePending, undefined);
+  assert.deepEqual(row.archivedIds, ['Mvenue']);
+  assert.deepEqual(row.emailIds, ['Mvenue', reply.emailId]);
+  assert.deepEqual(row.completedWork, approved.approved.steps);
+  assert.deepEqual(row.ownerPlan?.todos, [edit]);
+  assert.deepEqual(f.writes, ['Mvenue']);
+  assert.deepEqual(f.deck.done({ sessionId: input.sessionId }).entries, []);
+  assert.deepEqual((await f.deck.approve(input)).approved, approved.approved);
+  assert.equal(f.sends.filter(sent).length, 1);
+
+  await f.until(() => f.sends.some(text => text.includes('This conversation changed. Read the earlier Approval')));
+  await f.ready([]);
+  assert.deepEqual(f.email().card.plan.todos, [edit]);
+  assert.match(f.email().notice, /Your edited steps were kept/);
+  const followUp = await f.deck.approve(f.decision());
+  assert.deepEqual(followUp.approved.steps, [edit.content]);
+  assert.deepEqual(followUp.approved.archiveIds, [reply.emailId]);
+  await f.until(() => f.sends.filter(sent).length === 2);
+  f.steps([edit.content], 'completed');
+  f.host.busy = false;
+  await f.until(() => f.email().status === 'done');
+  assert.deepEqual(f.writes, ['Mvenue', reply.emailId]);
+});
+
 test('new mail in the folder after the reviewed email left prepares the conversation again', async t => {
   const f = fixture(t);
   await f.prepare();
