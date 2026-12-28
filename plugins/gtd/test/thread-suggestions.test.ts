@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { Installation } from '../features/support/installation.ts';
 import { chooseSuggestion, earlyPrompts, firstReplyLimit, type ProposeThreadLink } from '../core/thread-suggestions.ts';
-import { askGtdHelper, chooseProjectEmoji, GtdHelperTimeout } from '../core/project-emoji.ts';
 import { noteOperationId } from '../core/operation-id.ts';
 
 type Event = Parameters<typeof earlyPrompts>[0][number];
@@ -1184,21 +1186,10 @@ test('stopping the plugin ends a stuck helper at once', { timeout: 10_000 }, asy
   diagnostics(f, []);
 });
 
-test('the Claude helper other features use keeps its 12-second limit and tells it from an unrelated SIGKILL', { timeout: 20_000 }, async t => {
-  const bin = await mkdtemp(join(tmpdir(), 'gtd-test-helper-'));
-  t.after(() => rm(bin, { recursive: true, force: true }));
-  const path = process.env.PATH;
-  process.env.PATH = bin;
-  t.after(() => { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; });
-  const { signal } = new AbortController();
-  await writeFile(join(bin, 'claude'), '#!/bin/sh\n/bin/cat >/dev/null\nkill -KILL $$\n', { mode: 0o700 });
-  await assert.rejects(askGtdHelper('Choose.', {}, signal, { distinguishTimeout: true }), { signal: 'SIGKILL' });
-  await writeFile(join(bin, 'claude'), '#!/bin/sh\nexec /bin/sleep 60\n', { mode: 0o700 });
-  const start = performance.now();
-  await Promise.all([assert.rejects(chooseProjectEmoji('Garden', signal)),
-    assert.rejects(askGtdHelper('Choose.', {}, signal, { distinguishTimeout: true }), GtdHelperTimeout)]);
-  const seconds = (performance.now() - start) / 1000;
-  assert.ok(seconds >= 11.9 && seconds < 15, String(seconds));
+test('the Claude helper other features use keeps its 12-second limit and tells it from an unrelated SIGKILL', async () => {
+  const fixture = fileURLToPath(new URL('fixtures/helper-deadlines.mjs', import.meta.url));
+  const { NODE_TEST_CONTEXT: _parent, ...env } = process.env;
+  await promisify(execFile)(process.execPath, [fixture], { env, timeout: 10_000, killSignal: 'SIGKILL' });
 });
 
 test('reload retains a reserved attempt and a changed or vanished candidate cannot be accepted', async () => {
