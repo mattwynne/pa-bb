@@ -97,7 +97,8 @@ Claude Code, uv/uvx, rclone, ripgrep, MsgVault, Chrome, bubblewrap for Codex's
 Linux sandbox, and the native build toolchain. The build checks `bwrap --version`
 as the unprivileged BB user; actual sandbox use also depends on the Docker host's
 user-namespace and security policy.
-BB is pinned to 0.50.1 and MsgVault to 0.28.0, satisfying the plugin's host requirements.
+Fresh homes seed BB 0.52.0 and MsgVault 0.28.0. BB 0.52.0 provides the thread API
+used by Inbox Zero.
 MsgVault 0.28 upgrades existing archives one way: older versions cannot open them afterwards.
 MsgVault's upstream archive, executable and license are checksum-verified.
 Hermes is not bundled. The base image's npm is pinned to a patched release, and
@@ -175,10 +176,10 @@ of `~/.local/bin` on `PATH`, so `bb` follows updates while `bb-app` (the server
 launcher) remains the seed. Startup plugin registration uses the same launcher
 when BB's marker is present. If that launcher reports that bb has moved, start
 BB once to rewrite it.
-An existing home can still run an older BB even after the image is updated. The MsgVault plugin
-requires BB 0.50.1 or later; use BB's native update controls for that installation,
-with backups and the pause/drain precautions below. Do not discard its data volume
-to force an upgrade.
+An existing home can still run an older BB after the image is updated. Use BB's
+native update controls to bring it to 0.52.0 or later before recreating a container
+with the current plugins. Follow the backup and pause/drain precautions below
+and retain the existing data volume.
 In particular, older volumes can still contain a previously bundled Hermes
 installation; a new image does not remove its tools, credentials or data. Back up
 and inspect an existing home before changing it—do not discard the volume merely

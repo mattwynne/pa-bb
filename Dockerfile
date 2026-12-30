@@ -3,7 +3,7 @@ FROM node:24-bookworm-slim
 
 # Keep shared runtime prerequisites and pins aligned with Ansible
 # (checked by docker/test_dockerfile.py).
-ARG BB_VERSION=0.50.1
+ARG BB_VERSION=0.52.0
 ARG PI_VERSION=1.8.0
 ARG CODEX_VERSION=0.179.0
 ARG CLAUDE_VERSION=2.1.319
