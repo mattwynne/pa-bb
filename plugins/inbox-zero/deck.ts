@@ -1412,10 +1412,18 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
           !item.approved && (item.status === 'preparing' || refreshId)) {
         const graph = session.topics;
         const topic = graph.topics.find(topic => topic.id === item.topicId)!;
-        const originals = [...new Set([...coverageOf(assigned).flatMap(member => member.emailIds), ...item.claim.evidenceIds])]
-          .flatMap(id => run.evidence.get(id) ?? []);
-        assessTopic(topic, topicMatch, run.inventoryRevision, originals, checkedInventory, run.review);
-        resolveTopic(topic, [...originals, ...topicMetadata(session).originalsFor(topic)], checkedInventory);
+        const covered = coverageOf(assigned);
+        const withdrawn = new Set((item.claim.conversationIds ?? covered.map(member => member.conversationId))
+          .flatMap(id => {
+            const membership = graph.memberships[id];
+            return membership?.corrected && !membership.topicIds.includes(topic.id) ? membership.evidence.map(row => row.id) : [];
+          }));
+        const originals = [...new Set([...covered.flatMap(member => member.emailIds), ...item.claim.evidenceIds])]
+          .flatMap(id => withdrawn.has(id) ? [] : run.evidence.get(id) ?? []);
+        if (!withdrawn.size || originals.length) {
+          assessTopic(topic, topicMatch, run.inventoryRevision, originals, checkedInventory, run.review);
+          resolveTopic(topic, [...originals, ...topicMetadata(session).originalsFor(topic)], checkedInventory);
+        }
       }
       if (refresh?.status === 'sent') {
         Object.assign(item, refresh.preparation);

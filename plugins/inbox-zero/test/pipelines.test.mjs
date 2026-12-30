@@ -451,7 +451,7 @@ function alignedVenue(t, options = {}) {
   const f = fixture(t, {
     screenerRows: [shared, annex],
     ...options,
-    inventory: async () => inventory,
+    inventory: options.inventory ?? (async () => inventory),
     configureReview(h) {
       const review = h.ports.review;
       return {
@@ -1330,6 +1330,43 @@ test('a readiness result arriving after the owner removes an Association preserv
   assert.equal(plan.status, 'ready');
   assert.equal(plan.topics[0].associationState, 'removed');
   assert.equal(plan.topics[0].association, undefined);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('readiness cannot restore Topic evidence withdrawn while checking GTD', async t => {
+  const mail = { emailId: 'Mstudio', conversationId: 'Tstudio', subject: 'Studio induction' };
+  const project = { kind: 'project', id: 'project-lantern', source: 'synthetic', title: 'Onboard with Lantern Arts' };
+  const catalog = { revision: 'verified', complete: true, linksComplete: true, entries: [project], correspondence: [] };
+  const checking = Promise.withResolvers();
+  const checked = Promise.withResolvers();
+  const f = alignedVenue(t, { screenerRows: [mail], async inventory(hints) {
+    if (!hints.indexLinks) {
+      checking.resolve();
+      await checked.promise;
+    }
+    return catalog;
+  } });
+  const sessionId = (await f.manager.add(scope)).session.id;
+  const deck = f.manager.get(sessionId);
+  const pending = f.ready(sessionId, mail.conversationId, idea('Studio induction', [mail.emailId]), {
+    atReady: true, finding: { state: 'matched', target: project },
+  });
+  await Promise.race([checking.promise, pending]);
+  let oldTopic;
+  try {
+    const [membership] = f.board(sessionId).conversations[0].topicMemberships;
+    oldTopic = membership.topics[0].id;
+    deck.correctTopics({ sessionId, conversationId: membership.conversationId, revision: membership.revision,
+      topicIds: [], newTitle: 'Induction schedule' });
+  } finally { checked.resolve(); }
+  await pending;
+  const stored = JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(sessionId).body).session.topics;
+  const previous = stored.topics.find(topic => topic.id === oldTopic);
+  const retained = stored.topics.find(topic => topic.title === 'Induction schedule');
+  assert.deepEqual(stored.memberships[mail.conversationId].topicIds, [retained.id]);
+  assert.equal(previous.finding, undefined);
+  assert.equal(previous.association, undefined);
+  assert.ok(!previous.lookupEvidence?.some(original => original.id === mail.emailId));
   assert.deepEqual(f.h.writes, []);
 });
 
