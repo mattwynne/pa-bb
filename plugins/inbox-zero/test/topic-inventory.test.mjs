@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { topicInventory } from '../topic-inventory.ts';
+import { topicAssociations } from '../topic-associations.ts';
 import { assessTopic, newTopic, resolveTopic, savedMatches } from '../topics.ts';
 
 const source = { id: 'fictional' };
@@ -187,6 +188,49 @@ test('inventory changed during inspection returns no verifiable candidate snapsh
   } } } }, new AbortController().signal, (...args) => output.push(args));
   assert.equal(await read({ titles: [], indexLinks: false }), undefined);
   assert.deepEqual(output, [['topic_gtd_lookup', 'incomplete']]);
+});
+
+test('a recheck after revision confirmation starts reads a fresh filing', async () => {
+  const listed = projects.slice(0, 9);
+  const held = Promise.withResolvers();
+  const sampled = Promise.withResolvers();
+  let revision = 1;
+  let revisionReads = 0;
+  const correspondenceReads = [];
+  const lifetime = new AbortController().signal;
+  const inventory = topicInventory({ sdk: { plugins: { async callRpc({ method, input, outputSchema }) {
+    if (method === 'inventoryRevision') {
+      const captured = 'b588cf30-6bbe-4da1-b20e-3785b7191a67:' + revision;
+      if (++revisionReads === 2) {
+        sampled.resolve();
+        await held.promise;
+      }
+      return captured;
+    }
+    if (method === 'browseInventory') return outputSchema.parse({
+      projects: { projects: listed, source, complete: true }, areas: { areas: [], source, complete: true } });
+    correspondenceReads.push([revision, input.id]);
+    const filed = revision === 1 ? listed.at(-1) : listed[0];
+    return input.id === filed.id ? { ...urls, active: { links: [{ url: original.url }] } } : urls;
+  } } } }, lifetime, assert.fail);
+  const topic = newTopic('Venue');
+  const metadata = { topics: [topic], originalsFor: () => [original] };
+  const associations = topicAssociations({ read: () => metadata, edit: (_id, change) => change(metadata) },
+    { inventory, diagnose: assert.fail }, lifetime);
+  const input = { sessionId: 'synthetic', topicId: topic.id, revision: topic.revision };
+  const early = associations.associationOptions(input);
+  const joined = associations.associationOptions(input);
+  await Promise.race([sampled.promise, early]);
+  revision = 2;
+  const late = associations.recheckAssociation(input);
+  const queued = inventory({ titles: [], indexLinks: true, review: 'verify' });
+  held.resolve();
+  const [first, second, , next] = await Promise.all([early, joined, late, queued]);
+  assert.deepEqual(first, second);
+  assert.equal(topic.association.id, listed[0].id);
+  assert.equal(savedMatches([original], next)[0].target.id, listed[0].id);
+  assert.equal(revisionReads, 4);
+  assert.deepEqual(correspondenceReads, [1, 2].flatMap(version => listed.map(project => [version, project.id])));
 });
 
 test('a catalog-only read retains indexed correspondence and its conflicts', async () => {

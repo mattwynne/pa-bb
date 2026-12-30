@@ -27,7 +27,7 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
   const indexed = new Map<string, { urls: string[]; readAt: number }>();
   let cursor = 0;
   let pending: Promise<Inventory | undefined> | undefined;
-  let scanning: 'prepare' | 'verify' | undefined;
+  let scanning: 'prepare' | 'verify' | 'confirming' | undefined;
   let warned = false;
   const key = (project: Association) => JSON.stringify([project.source, project.id]);
   async function read({ titles, indexLinks, review }: { titles: string[]; indexLinks: boolean; review?: 'prepare' | 'verify' }) {
@@ -92,6 +92,9 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
       signal.throwIfAborted();
       await Promise.all(targets.slice(i, i + 4).map(inspect));
     }
+    // A caller arriving after this request begins needs a revision sampled
+    // during its own lookup, even if the pending scan also verified links.
+    scanning = 'confirming';
     const confirmed = await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method: 'inventoryRevision',
       input: null, outputSchema: inventoryRevision, signal });
     if (confirmed !== revision) {
@@ -108,9 +111,10 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
       }) };
   }
   return async (hints: Parameters<typeof read>[0]): Promise<Inventory | undefined> => {
-    // Never let a catalogue-only read swallow a foreground correspondence check.
+    // Share compatible reads until confirmation begins, without letting a
+    // catalogue-only read swallow a foreground correspondence check.
     while (pending) {
-      if (!hints.review || scanning === 'verify' || scanning === hints.review) return pending;
+      if (scanning !== 'confirming' && (!hints.review || scanning === 'verify' || scanning === hints.review)) return pending;
       await pending;
     }
     scanning = hints.review;
