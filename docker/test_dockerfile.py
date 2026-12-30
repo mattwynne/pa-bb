@@ -89,8 +89,11 @@ class DockerfileTests(unittest.TestCase):
         user_build = DOCKERFILE.split('USER bb\n', 1)[1]
         self.assertIn('bwrap --version;', user_build)
 
-    def test_host_pin_meets_every_included_plugins_declared_minimum(self):
+    def test_host_pin_meets_included_plugins_runtime_requirements(self):
         host = tuple(map(int, re.search(r'^ARG BB_VERSION=(\S+)$', DOCKERFILE, re.MULTILINE)[1].split('.')))
+        # The former 0.50.1 seed met the manifests' declared minima but lacked
+        # experimental_useThread. Inbox Zero's stock verification uses 0.52.0.
+        self.assertGreaterEqual(host, (0, 52, 0), 'Use the verified BB seed for Inbox Zero registration')
         for manifest in (ROOT / 'plugins').glob('*/package.json'):
             package = json.loads(manifest.read_text())
             if not isinstance(package.get('bb'), dict):
