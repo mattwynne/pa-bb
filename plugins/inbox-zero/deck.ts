@@ -297,7 +297,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   type SearchRow = Extract<z.output<typeof reviewSearchPage>, { status: 'page' }>['rows'][number];
   const searches = new Map<string, { id: string; results: Map<string, SearchRow>; read: Set<string>;
     evidence: Map<string, Original>; searched: boolean; inventoryRevision?: string; review?: CorrespondenceReview; topicId?: string }>();
-  const topicUpkeep = topicAssociations({ read: sessionId => topicMetadata(live(sessionId)), edit: saveTopicMetadata }, ports);
+  const topicUpkeep = topicAssociations({ read: sessionId => topicMetadata(live(sessionId)), edit: saveTopicMetadata }, ports, stopped);
 
   function topicMetadata(session: Session, topics: readonly Topic[] = session.topics?.topics ?? []): TopicMetadata {
     let peers: Topics['memberships'][] | undefined;
@@ -310,7 +310,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   function saveTopicMetadata(sessionId: string, change: (metadata: TopicMetadata) => void) {
     const state = read();
     const session = state.session;
-    if (stopped.aborted || session?.id !== sessionId || !session.topics) return;
+    if (session?.id !== sessionId || !session.topics)
+      throw new DeckError('The Mailbox changed. Read it again.');
     const topics = structuredClone(session.topics.topics);
     change(topicMetadata(session, topics));
     if (isDeepStrictEqual(session.topics.topics, topics)) return;

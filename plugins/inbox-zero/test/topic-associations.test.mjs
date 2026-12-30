@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { decisionDeck, deckVersion } from '../deck.ts';
+import { DeckChanged } from '../deck-errors.ts';
+import { reviewDiagnostics } from '../review-diagnostics.ts';
 import { newTopic } from '../topics.ts';
 import { harness, scope } from './folder-fixture.mjs';
 
@@ -77,4 +79,38 @@ test('a poll keeps saved choices while an index fills and respects revisions and
   assert.notEqual(actualUntouched.revision, untouched.revision);
   assert.equal(actualUntouched.associationState, 'unavailable');
   assert.equal(f.peerReads(), 1);
+});
+
+for (const operation of ['changeAssociation', 'recheckAssociation']) {
+  test(operation + ' refuses to report a save when shutdown interrupts its lookup', async t => {
+    const topic = newTopic('Venue');
+    const f = mailbox(t, [topic]);
+    const lookup = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    f.ports.inventory = () => { started.resolve(); return lookup.promise; };
+    const input = { sessionId: 'mailbox', topicId: topic.id, revision: topic.revision };
+    const pending = f.deck[operation](operation === 'changeAssociation' ? { ...input, target: project } : input);
+    const refused = assert.rejects(pending, /Inbox Zero is reloading/);
+    await Promise.race([started.promise, pending]);
+    await f.deck.dispose();
+    lookup.resolve(verified);
+    await refused;
+    assert.deepEqual(f.topics(), [topic]);
+  });
+}
+
+test('background Topic save conflicts have a local diagnostic without account content', async t => {
+  const topic = newTopic('Venue');
+  const f = mailbox(t, [topic]);
+  const diagnostics = [];
+  f.ports.diagnose = reviewDiagnostics(message => diagnostics.push(message));
+  f.ports.inventory = async () => verified;
+  const save = f.store.save;
+  f.store.save = (state, topicsOnly) => {
+    if (topicsOnly) throw new DeckChanged('synthetic private email', { cause: 'synthetic credential' });
+    save(state);
+  };
+  await f.poll();
+  assert.deepEqual(diagnostics, ['Inbox Zero stage=topic_metadata_save reason=conflict']);
+  assert.deepEqual(f.topics(), [topic]);
 });

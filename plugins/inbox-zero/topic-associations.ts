@@ -18,11 +18,15 @@ export type TopicMetadata = {
 export function topicAssociations(store: {
   read(sessionId: string): TopicMetadata;
   edit(sessionId: string, change: (metadata: TopicMetadata) => void): void;
-}, ports: { inventory?: InventoryReader; diagnose: Diagnose }) {
+}, ports: { inventory?: InventoryReader; diagnose: Diagnose }, stopped: AbortSignal) {
   let inventory: Inventory | undefined;
   let nextInventoryAt = 0;
   let inventoryTask: Promise<void> | undefined;
   let topicCursor = 0;
+
+  function requireRunning() {
+    if (stopped.aborted) throw new DeckError('Inbox Zero is reloading. Read the Mailbox again.');
+  }
 
   function currentTopic(metadata: TopicMetadata, id: string, revision: string) {
     const topic = metadata.topics.find(topic => topic.id === id && topic.revision === revision);
@@ -32,12 +36,15 @@ export function topicAssociations(store: {
 
   async function readInventory(titles: string[], indexLinks: boolean, review?: 'prepare' | 'verify') {
     try { inventory = await ports.inventory?.({ titles, indexLinks, review }); }
-    catch { inventory = undefined; ports.diagnose('topic_gtd_lookup', 'unavailable'); }
+    catch {
+      inventory = undefined;
+      if (!stopped.aborted) ports.diagnose('topic_gtd_lookup', 'unavailable');
+    }
     return inventory;
   }
 
   function checkInventory(sessionId: string) {
-    if (!ports.inventory || Date.now() < nextInventoryAt) return;
+    if (stopped.aborted || !ports.inventory || Date.now() < nextInventoryAt) return;
     if (inventoryTask) return inventoryTask;
     const topics = store.read(sessionId).topics.filter(topic => !ownerDecided(topic));
     if (!topics.length) return;
@@ -45,14 +52,16 @@ export function topicAssociations(store: {
     const batch = Array.from({ length: Math.min(32, topics.length) }, () => topics[topicCursor++ % topics.length]!);
     inventoryTask = readInventory(batch.map(topic => topic.title), true).then(next => {
       // A cold index still filling in the background cannot overturn a saved decision.
-      if (next?.complete && !next.linksComplete && !next.linksUnavailable) return;
+      if (stopped.aborted || next?.complete && !next.linksComplete && !next.linksUnavailable) return;
       store.edit(sessionId, metadata => {
         for (const prior of batch) {
           const topic = metadata.topics.find(topic => topic.id === prior.id && topic.revision === prior.revision);
           if (topic && isDeepStrictEqual(topic.finding, prior.finding)) resolveTopic(topic, metadata.originalsFor(topic), next);
         }
       });
-    }).catch(() => { inventory = undefined; ports.diagnose('topic_gtd_lookup', 'unavailable'); })
+    }).catch(error => {
+      if (!stopped.aborted) ports.diagnose('topic_metadata_save', error instanceof DeckChanged ? 'conflict' : 'unavailable');
+    })
       .finally(() => { inventoryTask = undefined; });
     return inventoryTask;
   }
@@ -71,8 +80,10 @@ export function topicAssociations(store: {
   }
 
   async function associations(sessionId: string) {
+    requireRunning();
     store.read(sessionId);
     const current = await readInventory([], false);
+    requireRunning();
     if (!current?.complete) throw new DeckError('GTD’s Projects and Areas could not be verified. Try again when GTD is available.');
     return current.entries;
   }
@@ -80,15 +91,18 @@ export function topicAssociations(store: {
   async function changeAssociation({ sessionId, topicId, revision, target }: z.output<typeof deckRpc.deckChangeAssociation.input>) {
     const selected = target ? (await associations(sessionId)).find(row =>
       sameTarget(row, target)) : undefined;
+    requireRunning();
     if (target && !selected) throw new DeckChanged('That GTD Project or Area is no longer in the verified list.');
     store.edit(sessionId, metadata => chooseAssociation(currentTopic(metadata, topicId, revision), selected));
   }
 
   async function recheckAssociation({ sessionId, topicId, revision }: z.output<typeof deckRpc.deckRecheckAssociation.input>) {
+    requireRunning();
     const previous = currentTopic(store.read(sessionId), topicId, revision);
     if (ownerDecided(previous))
       throw new DeckChanged('The Topic changed. Open it again.');
     const current = await readInventory([previous.title], true, 'verify');
+    requireRunning();
     store.edit(sessionId, metadata => {
       const topic = currentTopic(metadata, topicId, revision);
       resolveTopic(topic, metadata.originalsFor(topic), current);
