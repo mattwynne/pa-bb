@@ -123,7 +123,7 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
         return found ? [{ project, urls: found.urls }] : [];
       }) };
   }
-  async function legacy(hints: Hints, signal: AbortSignal): Promise<Inventory | undefined> {
+  async function legacy(hints: Hints): Promise<Inventory | undefined> {
     // Share compatible reads until confirmation begins, without letting a
     // catalogue-only read swallow a foreground correspondence check.
     while (pending) {
@@ -131,6 +131,7 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
       await pending;
     }
     scanning = hints.review;
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(8000)]);
     return pending = readLegacy(hints, signal).catch(() => {
       if (!warned && !lifetime.aborted) diagnose('topic_gtd_lookup', 'unavailable');
       warned = true;
@@ -139,8 +140,8 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
   }
 
   return async (hints: Hints): Promise<Inventory | undefined> => {
+    if (!hints.keys) return legacy(hints);
     const signal = AbortSignal.any([lifetime, AbortSignal.timeout(8000)]);
-    if (!hints.keys) return legacy(hints, signal);
     // Every scoped request samples its own evidence. A later verification
     // must see filings made after an earlier request reached GTD.
     const keys = [...new Set(hints.keys)].filter(key => topicKey.safeParse(key).success).slice(0, filingLimit);
@@ -180,7 +181,7 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
       // The host SDK reports an absent method as HTTP 404 with this exact
       // error body. The plugin harness uses the typed RPC error instead.
       if (!signal.aborted && (unknownMethod.safeParse(error).success ||
-          error instanceof experimental_PluginRpcCallError && error.code === 'unknown_method')) return legacy(hints, signal);
+          error instanceof experimental_PluginRpcCallError && error.code === 'unknown_method')) return legacy(hints);
       if (!warned && !lifetime.aborted) diagnose('topic_gtd_lookup', 'unavailable');
       warned = true;
       return undefined;

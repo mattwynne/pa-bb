@@ -23,8 +23,8 @@ import { applyMembership, approvalNeedsRevision, changedNotice, deferDiscoveredM
   includeDiscoveredMail, keepsChanging, newMailNotice, offerRemainingArchive, reprepare, reviseBeforeDispatch,
   reviseCompletedWork, reviseReadyPlan, type ApprovedPlan, type CheckOutcome } from './plan-revision.ts';
 import { matchingCandidateLimit } from './gtd-matching.ts';
-import { originalsForLookup, topicAssociations, type InventoryReader, type TopicMetadata } from './topic-associations.ts';
-import { savedMatches, type CorrespondenceReview, assessTopic, coversCorrespondence, matchingOriginals, newTopic, normalizedTitle, ownerDecided, resolveTopic,
+import { originalsForLookup, topicAssociations, type trackTopicLookups, type InventoryReader, type TopicMetadata } from './topic-associations.ts';
+import { savedMatches, type CorrespondenceReview, assessTopic, coversCorrespondence, coversTopicCorrespondence, topicConversations, newTopic, normalizedTitle, ownerDecided, resolveTopic,
   topicEvidence, topicEvidenceAllowed, withdrawExcludedTopicEvidence, withHeading,
   type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
@@ -278,6 +278,7 @@ export function pipelineSummary(session: Session, checkingRules = false) {
 export function decisionDeck(store: { read(): DeckState; save(state: DeckState, topicsOnly?: true): void }, ports: DeckPorts,
   options: { discoveryInterval?: number;
     accountPeers?(session: Session): Session[];
+    topicLookups?: ReturnType<typeof trackTopicLookups>;
     checkPeerPlans?(sessionId: string, mailbox: Mailbox, present: ReadonlySet<string>): Promise<void>;
     /** When an Outcome recorded before Done finished, if history knows. */
     finishedAt?(sessionId: string, conversationId: string): number | undefined } = {}) {
@@ -299,13 +300,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   type SearchRow = Extract<z.output<typeof reviewSearchPage>, { status: 'page' }>['rows'][number];
   const searches = new Map<string, { id: string; results: Map<string, SearchRow>; read: Set<string>;
     evidence: Map<string, Original>; searched: boolean; inventoryRevision?: string; review?: CorrespondenceReview; topicId?: string }>();
-  const topicUpkeep = topicAssociations({ read: sessionId => topicMetadata(live(sessionId)), edit: saveTopicMetadata }, ports, stopped);
+  const topicUpkeep = topicAssociations({ read: sessionId => topicMetadata(live(sessionId)), edit: saveTopicMetadata },
+    ports, stopped, options.topicLookups);
 
   function topicMetadata(session: Session, topics: readonly Topic[] = session.topics?.topics ?? []) {
     let peers: Topics['memberships'][] | undefined;
     const peerMemberships = () => peers ??= options.accountPeers?.(session).map(peer => peer.topics.memberships) ?? [];
     const evidenceAllowed = (topicId: string) => topicEvidenceAllowed(topicId, [session.topics.memberships, ...peerMemberships()]);
-    return { topics, evidenceAllowed, originalsFor(topic: Topic, allowed = evidenceAllowed(topic.id)) {
+    return { accountId: session.mailbox.accountId, topics, evidenceAllowed, originalsFor(topic: Topic, allowed = evidenceAllowed(topic.id)) {
       withdrawExcludedTopicEvidence(topic, allowed);
       return topicEvidence(topic, session.topics.memberships, peerMemberships()).filter(allowed);
     } };
@@ -1167,6 +1169,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const groups = coverageOf(lead);
     const selected: Topic[] = [];
     let evidenceComplete = Boolean(inventory?.complete);
+    const freshFindingTopicIds: string[] = [];
     for (const [index, claim] of claims.entries()) {
       const conversations = claim.conversationIds ?? groups.map(member => member.conversationId);
       if (conversations.some(id => !groups.some(member => member.conversationId === id)) ||
@@ -1210,8 +1213,11 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         membership.evidence = [...merged.values()];
       }
       const allEvidence = [...evidence, ...metadata.originalsFor(chosen, allowed)];
-      evidenceComplete &&= coversCorrespondence(inventory, matchingOriginals(chosen, allEvidence));
-      assessTopic(chosen, claim.topicMatch, run.inventoryRevision, evidence, inventory, run.review, allEvidence);
+      const coveredEvidence = chosen.independent ? coversCorrespondence(inventory, evidence) :
+        coversTopicCorrespondence(inventory, chosen, topicConversations(chosen, allEvidence));
+      if (!ownerDecided(chosen) && !chosen.independent) evidenceComplete &&= coveredEvidence;
+      const accepted = assessTopic(chosen, claim.topicMatch, run.inventoryRevision, evidence, inventory, run.review, allEvidence);
+      if (coveredEvidence && accepted) freshFindingTopicIds.push(chosen.id);
       resolveTopic(chosen, allEvidence, inventory);
       if (index === 0) {
         lead.planId ??= randomUUID();
@@ -1245,7 +1251,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     return { topics: selected, earlier: [...(session.retiredPlans ?? []),
       ...session.conversations.flatMap(item => earlier(item) ?? [])]
       .filter(decision => selected.some(topic => topic.id === decision.topicId)).slice(-10),
-      inventoryComplete: Boolean(inventory?.complete && inventory.linksComplete),
+      inventoryComplete: Boolean(inventory?.complete && inventory.linksComplete), freshFindingTopicIds,
       ...(inventory?.correspondenceKeys && { evidenceComplete }) };
   }
 

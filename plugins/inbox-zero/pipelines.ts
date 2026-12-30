@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import { DeckChanged, DeckError, absorbTopic, decisionDeck, coverageOf, outstanding, ownsTopic, pipelineSummary, type DeckPorts, type DeckState } from './deck.ts';
 import { archiveReviews } from './archive-review.ts';
 import { adoptTopicAssociation, topicAssociationChanged } from './topics.ts';
+import { trackTopicLookups } from './topic-associations.ts';
 import type { mailbox } from './deck-contract.ts';
 import { triageTransaction } from './triage-decisions.ts';
 
@@ -30,6 +31,7 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
   const selection = db.prepare('SELECT id FROM iz_pipeline_selection WHERE key=1');
   const saveSelection = db.prepare('INSERT INTO iz_pipeline_selection VALUES (1, ?) ON CONFLICT(key) DO UPDATE SET id=excluded.id');
   const decks = new Map<string, Deck>();
+  const topicLookups = trackTopicLookups();
   const adding = new Map<string, Promise<ReturnType<Deck['view']>>>();
   let disposed = false;
 
@@ -214,7 +216,7 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
         id = session.id;
         if (attached) for (const [peerId, peer] of decks) if (peerId !== id) void peer.wake();
       },
-    }, ports, { discoveryInterval, accountPeers, finishedAt: events.finishedAt,
+    }, ports, { discoveryInterval, accountPeers, topicLookups, finishedAt: events.finishedAt,
       async checkPeerPlans(sessionId, mailbox, present) {
         for (const [peerId, peer] of decks)
           if (peerId !== sessionId) await peer.checkDepartures(mailbox, present);

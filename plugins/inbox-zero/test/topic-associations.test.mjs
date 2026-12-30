@@ -5,12 +5,73 @@ import { decisionDeck, deckVersion } from '../deck.ts';
 import { DeckChanged } from '../deck-errors.ts';
 import { reviewDiagnostics } from '../review-diagnostics.ts';
 import { topicInventory } from '../topic-inventory.ts';
+import { topicAssociations, trackTopicLookups } from '../topic-associations.ts';
 import { newTopic } from '../topics.ts';
 import { harness, scope } from './folder-fixture.mjs';
 
 const project = { kind: 'project', source: 'synthetic', id: 'venue', title: 'Venue renovation' };
 const verified = { revision: 'synthetic', complete: true, linksComplete: true,
   entries: [project], correspondence: [] };
+
+for (const recheckPeer of [false, true]) {
+  test('a no-op recheck supersedes an older poll ' + (recheckPeer ? 'across Mailboxes' : 'in the same Mailbox'), async () => {
+    const first = { ...project, id: 'first' };
+    const second = { ...project, id: 'second', title: 'Venue follow-up' };
+    const other = { ...project, id: 'other', title: 'Different Topic' };
+    const original = { id: 'Mvenue', url: 'https://app.fastmail.com/mail/Archive/Tvenue.Mvenue?u=1234abcd' };
+    const another = { id: 'Mother', url: 'https://app.fastmail.com/mail/Archive/Tother.Mother?u=1234abcd' };
+    const keys = new Set([original.url.replace('.Mvenue', ''), another.url.replace('.Mother', '')]);
+    const snapshot = { revision: 'catalogue', complete: true, linksComplete: false, entries: [first, second, other], correspondenceKeys: keys,
+      correspondence: [
+        { project: first, urls: [original.url.replace('.Mvenue', '')] },
+        { project: second, urls: [original.url.replace('.Mvenue', '')] },
+        { project: other, urls: [another.url.replace('.Mother', '')] },
+      ] };
+    const shared = newTopic('Venue');
+    const unrelated = newTopic('Other');
+    const metadata = { accountId: 'synthetic', topics: [shared], originalsFor: topic => [topic.id === shared.id ? original : another] };
+    const tracking = trackTopicLookups();
+    const pending = Promise.withResolvers();
+    const lifetime = new AbortController().signal;
+    const box = () => topicAssociations({ read: () => metadata, edit: (_sessionId, change) => change(metadata) }, {
+      inventory: ({ review }) => review ? Promise.resolve(snapshot) : pending.promise, diagnose: assert.fail,
+    }, lifetime, tracking);
+    const a = box();
+    const b = box();
+    const input = () => ({ sessionId: recheckPeer ? 'peer' : 'first', topicId: shared.id, revision: shared.revision });
+    await a.recheckAssociation(input());
+    assert.equal(shared.associationState, 'ambiguous');
+    const revision = shared.revision;
+    metadata.topics.push(unrelated);
+    const poll = a.checkInventory('first');
+    await (recheckPeer ? b : a).recheckAssociation(input());
+    assert.equal(shared.revision, revision, 'the newer verification was a visible no-op');
+    pending.resolve({ ...snapshot, correspondence: snapshot.correspondence.slice(1) });
+    await poll;
+    assert.equal(shared.revision, revision);
+    assert.equal(shared.associationState, 'ambiguous');
+    assert.equal(unrelated.association?.id, other.id);
+  });
+}
+
+test('owner choices and independent Topics can use a catalogue-only scoped snapshot during GTD churn', async () => {
+  const topic = { ...newTopic('Shared work'), independent: true };
+  const metadata = { accountId: 'synthetic', topics: [topic], originalsFor: () => [] };
+  const lifetime = new AbortController().signal;
+  const inventory = topicInventory({ sdk: { plugins: { async callRpc({ method, input, outputSchema }) {
+    assert.equal(method, 'readTopicEvidence');
+    assert.deepEqual(input.keys, []);
+    return outputSchema.parse({ source: project.source,
+      projects: [{ id: project.id, title: project.title, status: 'active', areaIds: [] }], areas: [], filings: [] });
+  } } } }, lifetime, assert.fail);
+  const association = topicAssociations({ read: () => metadata, edit: (_id, change) => change(metadata) },
+    { inventory, diagnose: assert.fail }, lifetime);
+  const input = { sessionId: 'synthetic', topicId: topic.id, revision: topic.revision };
+  assert.deepEqual(await association.associationOptions(input), { choices: [project], shortlist: [], unavailable: false });
+  await association.changeAssociation({ ...input, target: project });
+  assert.deepEqual(topic.association, project);
+  assert.equal(topic.associationState, 'owner');
+});
 
 function mailbox(t, topics) {
   const h = harness(undefined, { inventoryRows: [] });

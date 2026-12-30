@@ -30,7 +30,7 @@ test('Screener skill grounds the advice in contrasting synthetic cases and limit
   const skill = readFileSync(new URL('../skills/inbox-review/SKILL.md', import.meta.url), 'utf8');
   const section = skill.split('### Assess relevance in Screener\n')[1]?.split('\n### ')[0];
   assert.ok(section);
-  assert.match(section, /associationState.*no_clear_match.*discovery\.inventoryComplete/);
+  assert.match(section, /discovery\.freshFindingTopicIds.*associationState.*no_clear_match/);
   assert.match(section, /unavailable or incomplete lookup.*owner's removal as neutral/);
   assert.match(section, /repeated promotions from a verified list the owner has said they no longer want can justify advising unsubscribe/);
   assert.match(section, /personal referral from a known contact or a verified renewal with a deadline can be useful with no GTD match/);

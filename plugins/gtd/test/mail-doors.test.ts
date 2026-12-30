@@ -87,7 +87,7 @@ test('Topic evidence uses an indexed local snapshot across every filing state', 
   const db = d.installation.host.bb.storage.database();
   const prepare = db.prepare.bind(db);
   const add = prepare(`INSERT INTO gtd_project_conversations (project_id, url, title, state, position) VALUES (?, ?, ?, ?, 0)`);
-  const keys = [quote, older, booking, fm('shared')];
+  const keys = [quote, older, booking, fm('shared'), fm('shared') + '.alt#part.one', fm('shared') + '#part'];
   const messageUrl = keys[3]!.replace('?', '.M_later?');
   const alternateAccount = messageUrl.replace('1234abcd', '5678abcd');
   // Old-format writes use the existing columns, including after an upgrade
@@ -97,6 +97,7 @@ test('Topic evidence uses an indexed local snapshot across every filing state', 
   add.run(gate, messageUrl, 'Fictional original', 'archived');
   sqliteConversationStore(db);
   add.run(gate, messageUrl.replace('M_later', 'M_other'), 'Another copy of the Conversation', 'active');
+  add.run(fullId, messageUrl + '.alt#part.one', 'Another account and exact fragment', 'active');
   add.run('unlisted-project', messageUrl, 'Orphaned filing', 'active');
   let plan: string[] = [];
   let fail = false;
@@ -112,7 +113,7 @@ test('Topic evidence uses an indexed local snapshot across every filing state', 
   const response = await d.plugin('readTopicEvidence', { keys });
   assert.equal(response.source, source);
   assert.deepEqual(response.filings.map(([key, project]: number[]) => [key, response.projects[project!].id]).sort(),
-    [[0, fence], [1, fence], [2, fence], [3, gate]]);
+    [[0, fence], [1, fence], [2, fence], [3, gate], [4, fullId]]);
   assert.ok(plan.some(line => /SEARCH.*USING INDEX gtd_fastmail_conversation_key/.test(line)), plan.join('\n'));
   assert.ok(!JSON.stringify(response).includes('sentinel'));
   assert.deepEqual(mail.made(), []);

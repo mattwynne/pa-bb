@@ -1575,7 +1575,7 @@ test('a stored Studio induction finding survives polling, Recheck match and rest
   }
 
   const verifiedLookup = { titles: [topic.title], indexLinks: true, review: 'verify',
-    keys: ['https://app.fastmail.com/mail/Archive/Tstudio', 'https://app.fastmail.com/mail/Archive/Tstudio'] };
+    keys: ['https://app.fastmail.com/mail/Archive/Tstudio'] };
   async function poll() {
     const from = lookups.length;
     t.mock.timers.tick(discoveryInterval + 1);
@@ -1656,15 +1656,37 @@ const loanInventory = {
 const loanFinding = { state: 'matched', target: exactRef(financing), applicableAreaIds: [arts.id],
   reason: 'The loan repayment terms belong to financing.' };
 
+test('complete filing coverage cannot report a stale Screener finding as freshly accepted', async t => {
+  const project = { id: launch.id, title: launch.title, status: 'active', areaIds: [] };
+  const inventory = topicInventory({ sdk: { plugins: { async callRpc({ method, outputSchema }) {
+    assert.equal(method, 'readTopicEvidence');
+    return outputSchema.parse({ source: launch.source, projects: [project], areas: [], filings: [] });
+  } } } }, new AbortController().signal, assert.fail);
+  const f = alignedVenue(t, { screenerRows: [loan], inventory });
+  const sessionId = (await f.manager.add(scope)).session.id;
+  const state = JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(sessionId).body);
+  const finding = { state: 'no_clear_match', evidenceIds: [loan.emailId] };
+  const topic = { ...newTopic(loan.subject), associationState: 'no_clear_match', finding };
+  state.session.topics.topics.push(topic);
+  state.session.topics.memberships[loan.conversationId] = { revision: randomUUID(), topicIds: [topic.id], evidence: [] };
+  f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(state), sessionId);
+  const result = await f.ready(sessionId, loan.conversationId, { ...idea(loan.subject, [loan.emailId]), topicId: topic.id }, {
+    finding(candidates) {
+      assert.equal(candidates.state, 'available');
+      project.title = 'Renamed arts centre Project';
+      return { state: 'no_clear_match' };
+    },
+  });
+  assert.deepEqual(result.discovery.topics[0].finding, finding);
+  assert.equal(result.discovery.topics[0].associationState, 'no_clear_match');
+  assert.equal(result.discovery.evidenceComplete, true);
+  assert.deepEqual(result.discovery.freshFindingTopicIds, []);
+});
+
 for (const atReady of [false, true]) test('loan terms resolve competing scoped filings ' + (atReady ? 'at readiness' : 'at selection'), async t => {
   let unrelatedRevision = 0;
   let saved = loanInventory.correspondence;
   const inventory = topicInventory({ sdk: { plugins: { async callRpc({ method, input, outputSchema }) {
-    if (method === 'inventoryRevision') return 'b588cf30-6bbe-4da1-b20e-3785b7191a67:' + unrelatedRevision;
-    if (method === 'browseInventory') return outputSchema.parse({
-      projects: { projects: [launch, financing], source: { id: launch.source }, complete: true },
-      areas: { areas: [arts], source: { id: arts.source }, complete: true },
-    });
     assert.equal(method, 'readTopicEvidence');
     return outputSchema.parse({ source: launch.source, areas: [{ id: arts.id, title: arts.title }],
       projects: [launch, financing].map(({ id, title }) => ({ id, title, status: 'active', areaIds: [arts.id] })),

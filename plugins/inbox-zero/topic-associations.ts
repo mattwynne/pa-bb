@@ -4,7 +4,8 @@ import type { deckRpc } from './deck-contract.ts';
 import { DeckChanged, DeckError } from './deck-errors.ts';
 import { sameTarget } from './gtd-matching.ts';
 import type { Diagnose } from './review-diagnostics.ts';
-import { automaticTargetChanged, chooseAssociation, conversationKey, coversCorrespondence, matchingOriginals, ownerDecided, resolveTopic,
+import { automaticTargetChanged, chooseAssociation, conversationKey, coversTopicCorrespondence, topicConversations,
+  topicEvidenceLimit, ownerDecided, resolveTopic,
   type Inventory, type Original, type Topic } from './topics.ts';
 
 export type InventoryReader = (hints: {
@@ -12,6 +13,7 @@ export type InventoryReader = (hints: {
 }) => Promise<Inventory | undefined>;
 
 export type TopicMetadata = {
+  accountId: string;
   topics: readonly Topic[];
   originalsFor(topic: Topic): Original[];
 };
@@ -20,13 +22,29 @@ export function originalsForLookup(metadata: TopicMetadata, topic: Topic) {
   if (ownerDecided(topic) || topic.independent) return [];
   const preview = structuredClone(topic);
   const originals = metadata.originalsFor(preview);
-  return preview.independent ? [] : matchingOriginals(preview, originals);
+  return preview.independent ? [] : topicConversations(preview, originals).slice(-topicEvidenceLimit);
+}
+
+/** Coordinate only overlapping writes to the same Topic in the same account. */
+export function trackTopicLookups() {
+  const latest = new Map<string, symbol>();
+  return (accountId: string, ids: string[]) => {
+    const token = Symbol();
+    const keys = new Map(ids.map(id => [id, JSON.stringify([accountId, id])]));
+    for (const key of keys.values()) latest.set(key, token);
+    return {
+      current: (id: string) => latest.get(keys.get(id)!) === token,
+      finish() {
+        for (const key of keys.values()) if (latest.get(key) === token) latest.delete(key);
+      },
+    };
+  };
 }
 
 export function topicAssociations(store: {
   read(sessionId: string): TopicMetadata;
   edit(sessionId: string, change: (metadata: TopicMetadata) => void): void;
-}, ports: { inventory?: InventoryReader; diagnose: Diagnose }, stopped: AbortSignal) {
+}, ports: { inventory?: InventoryReader; diagnose: Diagnose }, stopped: AbortSignal, track = trackTopicLookups()) {
   let inventory: Inventory | undefined;
   let nextInventoryAt = 0;
   let inventoryTask: Promise<void> | undefined;
@@ -60,8 +78,9 @@ export function topicAssociations(store: {
     if (!topics.length) return;
     nextInventoryAt = Date.now() + 60_000;
     const batch = Array.from({ length: Math.min(32, topics.length) }, () => topics[topicCursor++ % topics.length]!);
-    inventoryTask = readInventory(batch.map(topic => topic.title), true, undefined,
-      batch.flatMap(topic => originalsForLookup(metadata, topic))).then(next => {
+    const originals = batch.flatMap(topic => originalsForLookup(metadata, topic));
+    const lookup = track(metadata.accountId, batch.map(topic => topic.id));
+    inventoryTask = readInventory(batch.map(topic => topic.title), true, undefined, originals).then(next => {
       if (stopped.aborted) return;
       // An incomplete refill cannot establish a filing change. The verified
       // catalogue can still show that a saved target was deleted or renamed.
@@ -70,6 +89,7 @@ export function topicAssociations(store: {
       if (!checking.length) return;
       store.edit(sessionId, metadata => {
         for (const prior of checking) {
+          if (!lookup.current(prior.id)) continue;
           const topic = metadata.topics.find(topic => topic.id === prior.id && topic.revision === prior.revision);
           if (topic && isDeepStrictEqual(topic.finding, prior.finding)) resolveTopic(topic, metadata.originalsFor(topic), next);
         }
@@ -77,7 +97,7 @@ export function topicAssociations(store: {
     }).catch(error => {
       if (!stopped.aborted) ports.diagnose('topic_metadata_save', error instanceof DeckChanged ? 'conflict' : 'unavailable');
     })
-      .finally(() => { inventoryTask = undefined; });
+      .finally(() => { lookup.finish(); inventoryTask = undefined; });
     return inventoryTask;
   }
 
@@ -87,11 +107,11 @@ export function topicAssociations(store: {
     const before = store.read(sessionId);
     const original = currentTopic(before, topicId, revision);
     const check = !ownerDecided(original) && !original.independent;
-    const current = await readInventory([], check, check ? 'verify' : undefined, check ? originalsForLookup(before, original) : undefined);
+    const current = await readInventory([], check, check ? 'verify' : undefined, check ? originalsForLookup(before, original) : []);
     const metadata = store.read(sessionId);
     const preview = structuredClone(currentTopic(metadata, topicId, revision));
     const originals = metadata.originalsFor(preview);
-    const covered = coversCorrespondence(current, matchingOriginals(preview, originals));
+    const covered = coversTopicCorrespondence(current, preview, topicConversations(preview, originals));
     resolveTopic(preview, originals, current);
     return { choices: current?.complete ? current.entries : [], shortlist: preview.shortlist ?? [],
       unavailable: !current?.complete || (check && !preview.independent && !covered) };
@@ -100,7 +120,7 @@ export function topicAssociations(store: {
   async function associations(sessionId: string) {
     requireRunning();
     store.read(sessionId);
-    const current = await readInventory([], false);
+    const current = await readInventory([], false, undefined, []);
     requireRunning();
     if (!current?.complete) throw new DeckError('GTD’s Projects and Areas could not be verified. Try again when GTD is available.');
     return current.entries;
@@ -120,12 +140,17 @@ export function topicAssociations(store: {
     const previous = currentTopic(before, topicId, revision);
     if (ownerDecided(previous))
       throw new DeckChanged('The Topic changed. Open it again.');
-    const current = await readInventory([previous.title], true, 'verify', originalsForLookup(before, previous));
-    requireRunning();
-    store.edit(sessionId, metadata => {
-      const topic = currentTopic(metadata, topicId, revision);
-      resolveTopic(topic, metadata.originalsFor(topic), current);
-    });
+    const originals = originalsForLookup(before, previous);
+    const lookup = track(before.accountId, [topicId]);
+    try {
+      const current = await readInventory([previous.title], true, 'verify', originals);
+      requireRunning();
+      if (!lookup.current(topicId)) throw new DeckChanged('The Topic was checked again. Open it again.');
+      store.edit(sessionId, metadata => {
+        const topic = currentTopic(metadata, topicId, revision);
+        resolveTopic(topic, metadata.originalsFor(topic), current);
+      });
+    } finally { lookup.finish(); }
   }
 
   return { associations, associationOptions, changeAssociation, recheckAssociation, checkInventory, readInventory,

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { topicInventory } from '../topic-inventory.ts';
 import { topicAssociations } from '../topic-associations.ts';
-import { assessTopic, conversationKey, coversCorrespondence, newTopic, resolveTopic, savedMatches } from '../topics.ts';
+import { assessTopic, conversationKey, coversCorrespondence, newTopic, resolveTopic, savedMatches, topicConversations } from '../topics.ts';
 
 const source = { id: 'fictional' };
 const projects = Array.from({ length: 176 }, (_, i) => ({ id: `project-${i}`, title: `Fictional project ${i}` }));
@@ -13,6 +13,15 @@ const original = { id: 'M1', subject: 'Venue conference and renewal', receivedAt
 function scopedCatalogue(listed = projects) {
   return { source: source.id, areas: [], projects: listed.map(row => ({ ...row, status: 'done', areaIds: [] })) };
 }
+
+test('Conversation keys preserve the entire account selector and fragment', () => {
+  const path = 'https://app.fastmail.com/mail/Archive/T1';
+  const suffix = '?u=fictional.owner#part.one';
+  assert.equal(conversationKey(path + '.M1' + suffix), path + suffix);
+  assert.equal(conversationKey(path + suffix), path + suffix);
+  assert.notEqual(conversationKey(path + '.M1' + suffix), conversationKey(path + '.M1?u=fictional#part.one'));
+  assert.equal(conversationKey(path + '.M1#part.one?u=fictional'), path + '#part.one?u=fictional');
+});
 
 test('176 Projects keep matching the last filing through edits and filing churn before and during every poll', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -46,7 +55,7 @@ test('176 Projects keep matching the last filing through edits and filing churn 
   } } } };
   const lifetime = new AbortController().signal;
   const topic = newTopic('Venue');
-  const metadata = { topics: [topic], originalsFor: () => [evidence] };
+  const metadata = { accountId: 'synthetic', topics: [topic], originalsFor: () => [evidence] };
   const store = { read: () => metadata, edit: (_id, change) => change(metadata) };
   const connect = () => topicAssociations(store, { inventory: topicInventory(bb, lifetime, () => {}), diagnose: assert.fail }, lifetime);
   let associations = connect();
@@ -132,6 +141,40 @@ test('scoped submission revisions follow the matching catalogue and reviewed fil
   assert.notEqual(changedCandidates.revision, issued.revision);
   assessTopic(freshTopic, match, issued.revision, [original], changedCandidates, review);
   assert.equal(freshTopic.finding, undefined);
+});
+
+test('the Topic limit counts distinct Conversations and a clipped evidence set cannot establish a match after restart', () => {
+  const first = { id: 'first', title: 'Venue renovation', kind: 'project', source: source.id };
+  const second = { ...first, id: 'second', title: 'Venue operations' };
+  const copies = (thread, count) => Array.from({ length: count }, (_, i) => ({
+    ...original, id: `M${thread}-${i}`, url: `https://app.fastmail.com/mail/Archive/T${thread}.M${thread}-${i}`,
+  }));
+  const originals = [...copies(1, 1), ...copies(2, 50), ...copies(3, 50)];
+  const topic = newTopic('Venue');
+  const inventory = { revision: 'catalogue', complete: true, linksComplete: false, entries: [first, second],
+    correspondenceKeys: new Set(topicConversations(topic, originals).map(row => conversationKey(row.url))),
+    correspondence: [{ project: first, urls: ['https://app.fastmail.com/mail/Archive/T1'] },
+      { project: second, urls: ['https://app.fastmail.com/mail/Archive/T2'] }] };
+  resolveTopic(topic, originals, inventory);
+  assert.equal(topic.associationState, 'ambiguous');
+  const revision = topic.revision;
+  resolveTopic(topic, originals, inventory);
+  assert.equal(topic.revision, revision);
+  assert.equal(topic.lookupEvidence.length, 3);
+
+  const distinct = Array.from({ length: 101 }, (_, i) => copies(i + 1, 1)[0]);
+  const clipped = newTopic('Broad Topic');
+  const boundedSnapshot = { ...inventory, correspondenceKeys: new Set(distinct.slice(1).map(row => conversationKey(row.url))) };
+  const match = { state: 'matched', target: second, inventoryRevision: inventory.revision, evidenceIds: [distinct[0].id] };
+  const review = { id: 'review', saved: [], originals: distinct };
+  assessTopic(clipped, match, inventory.revision, distinct.slice(0, 1), boundedSnapshot, review, distinct);
+  assert.equal(clipped.finding, undefined);
+  resolveTopic(clipped, distinct, boundedSnapshot);
+  assert.equal(clipped.associationState, 'unavailable');
+  assert.equal(clipped.lookupEvidence.length, 100);
+  const restarted = JSON.parse(JSON.stringify(clipped));
+  resolveTopic(restarted, [], boundedSnapshot);
+  assert.equal(restarted.associationState, 'unavailable');
 });
 
 test('only the old BB method refusal permits fallback, and scoped failures keep private details out of diagnostics', async () => {
@@ -373,7 +416,7 @@ test('a recheck after revision confirmation starts reads a fresh filing', async 
     return input.id === filed.id ? { ...urls, active: { links: [{ url: original.url }] } } : urls;
   } } } }, lifetime, assert.fail);
   const topic = newTopic('Venue');
-  const metadata = { topics: [topic], originalsFor: () => [original] };
+  const metadata = { accountId: 'synthetic', topics: [topic], originalsFor: () => [original] };
   const associations = topicAssociations({ read: () => metadata, edit: (_id, change) => change(metadata) },
     { inventory, diagnose: assert.fail }, lifetime);
   const input = { sessionId: 'synthetic', topicId: topic.id, revision: topic.revision };

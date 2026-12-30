@@ -27,6 +27,7 @@ export type Topic = {
   shortlist?: Alternative[];
   areaContext?: string;
   lookupEvidence?: Original[];
+  lookupEvidenceIncomplete?: true;
   independent?: true;
 };
 export type Topics = {
@@ -127,7 +128,7 @@ export function withdrawExcludedTopicEvidence(topic: Topic, allowed: (row: Evide
 
 export function topicAssociationChanged(before: Topic | undefined, after: Topic) {
   return !before || before.revision !== after.revision || !isDeepStrictEqual(before.finding, after.finding) ||
-    before.independent !== after.independent;
+    before.independent !== after.independent || before.lookupEvidenceIncomplete !== after.lookupEvidenceIncomplete;
 }
 
 export function adoptTopicAssociation(topic: Topic, next: Topic) {
@@ -140,6 +141,7 @@ export function adoptTopicAssociation(topic: Topic, next: Topic) {
   if (next.shortlist) topic.shortlist = next.shortlist;
   else delete topic.shortlist;
   topic.lookupEvidence = next.lookupEvidence;
+  if (next.lookupEvidenceIncomplete) topic.lookupEvidenceIncomplete = true;
   if (next.finding) topic.finding = next.finding;
   else delete topic.finding;
   return true;
@@ -168,11 +170,19 @@ function validateFinding(inventory: Inventory, { target, applicableAreaIds }: { 
   return validate(inventory.entries.filter(entry => entry.kind === 'project' && eligible(entry.id)));
 }
 
-// Different message links can identify the same Conversation in the same account.
-export const conversationKey = (url: string) => url.replace(/\.[A-Za-z0-9_-]+(?=$|[?#])/u, '');
+// Different message links can identify the same Conversation in the same
+// account. Normalize the path only, as GTD's SQLite index does.
+export function conversationKey(url: string) {
+  const suffix = url.search(/[?#]/u);
+  const end = suffix < 0 ? url.length : suffix;
+  return url.slice(0, end).replace(/\.[A-Za-z0-9_-]+$/u, '') + url.slice(end);
+}
 
-export function matchingOriginals(topic: Topic, originals: Original[]) {
-  return [...new Map([...(topic.lookupEvidence ?? []), ...originals].map(row => [row.id, row])).values()].slice(-100);
+export const topicEvidenceLimit = 100;
+
+export function topicConversations(topic: Topic, originals: Original[]) {
+  const byId = new Map([...(topic.lookupEvidence ?? []), ...originals].map(row => [row.id, row]));
+  return [...new Map([...byId.values()].map(row => [conversationKey(row.url), row])).values()];
 }
 
 export function coversCorrespondence(inventory: Inventory | undefined, originals: Original[]) {
@@ -180,6 +190,10 @@ export function coversCorrespondence(inventory: Inventory | undefined, originals
   if (inventory.linksComplete) return true;
   const keys = inventory.correspondenceKeys;
   return Boolean(keys && !inventory.linksUnavailable && originals.every(row => keys.has(conversationKey(row.url))));
+}
+
+export function coversTopicCorrespondence(inventory: Inventory | undefined, topic: Topic, conversations: Original[]) {
+  return !topic.lookupEvidenceIncomplete && conversations.length <= topicEvidenceLimit && coversCorrespondence(inventory, conversations);
 }
 
 export function savedMatches(originals: Original[], inventory: Inventory) {
@@ -231,7 +245,9 @@ export function assessTopic(topic: Topic, match: Match | undefined, issuedRevisi
       return !current || !issued || current.url !== issued.url || current.subject !== issued.subject ||
         current.receivedAt !== issued.receivedAt;
     })) return;
-    if (!topic.independent && !coversCorrespondence(inventory, matchingOriginals(topic, resolutionOriginals))) return;
+    const cited = originals.filter(row => match.evidenceIds.includes(row.id));
+    if (!coversCorrespondence(inventory, cited) || !topic.independent &&
+        !coversTopicCorrespondence(inventory, topic, topicConversations(topic, resolutionOriginals))) return;
   }
   function remember(finding: Finding) {
     const evidenceConversations = Object.fromEntries(finding.evidenceIds.flatMap(id => {
@@ -240,6 +256,7 @@ export function assessTopic(topic: Topic, match: Match | undefined, issuedRevisi
       return conversationId ? [[id, conversationId]] : [];
     }));
     topic.finding = { ...finding, ...(Object.keys(evidenceConversations).length && { evidenceConversations }) };
+    return true;
   }
   if (match.state === 'matched') {
     // A new assigned Project needs a verified overlap. Never infer responsibility from its title.
@@ -252,14 +269,13 @@ export function assessTopic(topic: Topic, match: Match | undefined, issuedRevisi
         inventory.entries.some(entry => sameTarget(entry, previous))) {
       if (previous.kind === 'project' && verified.target.kind === 'area') return;
       if (previous.kind === verified.target.kind && !reviewed) {
-        remember({ state: 'ambiguous', alternatives: [
+        return remember({ state: 'ambiguous', alternatives: [
           { target: previous, reason: 'An earlier review identified this work.' },
           { target: verified.target, reason: match.reason ?? semanticReason },
         ], evidenceIds: [...new Set([...topic.finding!.evidenceIds, ...match.evidenceIds])].slice(-25) });
-        return;
       }
     }
-    remember({ ...verified, evidenceIds: match.evidenceIds,
+    return remember({ ...verified, evidenceIds: match.evidenceIds,
       ...(verified.state === 'matched' && { applicableAreaIds, reviewed, reason: match.reason }) });
   } else if (match.state === 'ambiguous') {
     const applicableAreaIds = match.applicableAreaIds ?? [];
@@ -267,9 +283,9 @@ export function assessTopic(topic: Topic, match: Match | undefined, issuedRevisi
       const verified = validateFinding(inventory, { target, applicableAreaIds }, 'choice');
       return verified.state === 'matched' ? [{ target: verified.target, reason }] : [];
     });
-    remember({ state: 'ambiguous', evidenceIds: match.evidenceIds, alternatives, applicableAreaIds });
+    return remember({ state: 'ambiguous', evidenceIds: match.evidenceIds, alternatives, applicableAreaIds });
   } else if (topic.finding?.state !== 'matched') {
-    remember({ state: match.state, evidenceIds: match.evidenceIds });
+    return remember({ state: match.state, evidenceIds: match.evidenceIds });
   }
 }
 
@@ -280,11 +296,14 @@ export function resolveTopic(topic: Topic, originals: Original[], inventory: Inv
   const finding = topic.finding;
   const remembered = finding?.state === 'matched' ? finding : undefined;
   const verified = remembered && inventory?.complete ? validateFinding(inventory, remembered) : undefined;
-  const evidence = matchingOriginals(topic, originals);
-  if (evidence.length) topic.lookupEvidence = evidence;
+  const evidence = topicConversations(topic, originals);
+  // Remember clipping across reloads. Rechecking a retained subset cannot
+  // show whether a discarded Conversation has a competing filing.
+  if (evidence.length > topicEvidenceLimit) topic.lookupEvidenceIncomplete = true;
+  if (evidence.length) topic.lookupEvidence = evidence.slice(-topicEvidenceLimit);
   const reviewed = remembered?.reviewed && !topic.independent;
-  const covered = coversCorrespondence(inventory, evidence);
-  const cold = !topic.independent && inventory?.complete && !inventory.correspondenceKeys &&
+  const covered = coversTopicCorrespondence(inventory, topic, evidence);
+  const cold = !topic.independent && !topic.lookupEvidenceIncomplete && inventory?.complete && !inventory.correspondenceKeys &&
     inventory.linksComplete === false && !inventory.linksUnavailable;
   const previous = cold && topic.associationState === 'automatic' ? topic.association : undefined;
   const retained = previous && inventory ? remembered && sameTarget(previous, remembered.target) ? verified :
@@ -301,7 +320,7 @@ export function resolveTopic(topic: Topic, originals: Original[], inventory: Inv
     saved.length > 1 || savedProject?.state === 'ambiguous' || (reviewed && !cold && !informed) ||
     (matched?.kind === 'project' && savedProject?.state === 'matched' && !sameTarget(matched, savedProject.target));
   const unavailable = !inventory?.complete || (!topic.independent && !covered &&
-    (inventory.correspondenceKeys || inventory.linksUnavailable || (reviewed && !retained) ||
+    (topic.lookupEvidenceIncomplete || inventory.correspondenceKeys || inventory.linksUnavailable || (reviewed && !retained) ||
       topic.associationState === 'ambiguous' || topic.associationState === 'unavailable'));
   const previousChoice = retained?.state === 'matched' ? retained.target : undefined;
   const verifiedFiling = covered && savedProject?.state === 'matched' ? savedProject.target : undefined;
