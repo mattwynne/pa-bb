@@ -86,6 +86,20 @@ export function withdrawTopicEvidence(topic: Topic, removed: ReadonlySet<string>
   topic.revision = randomUUID();
 }
 
+export function topicEvidenceAllowed(memberships: Topics['memberships'], topicId: string) {
+  const withdrawn = Object.entries(memberships).filter(([, member]) => member.corrected && !member.topicIds.includes(topicId));
+  const conversations = new Set(withdrawn.map(([id]) => id));
+  const originals = new Set(withdrawn.flatMap(([, member]) => member.evidence.map(row => row.id)));
+  return (id: string, conversationId: string | undefined) =>
+    !originals.has(id) && (conversationId === undefined || !conversations.has(conversationId));
+}
+
+export function withdrawExcludedTopicEvidence(topic: Topic, allowed: (id: string) => boolean) {
+  const withdrawn = new Set([...(topic.finding?.evidenceIds ?? []), ...(topic.lookupEvidence?.map(row => row.id) ?? [])]
+    .filter(id => !allowed(id)));
+  if (withdrawn.size) withdrawTopicEvidence(topic, withdrawn);
+}
+
 export function topicAssociationChanged(before: Topic | undefined, after: Topic) {
   return !before || before.revision !== after.revision || !isDeepStrictEqual(before.finding, after.finding) ||
     before.independent !== after.independent;

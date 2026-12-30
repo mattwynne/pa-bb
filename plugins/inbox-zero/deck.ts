@@ -24,7 +24,9 @@ import { applyMembership, approvalNeedsRevision, changedNotice, deferDiscoveredM
   reviseCompletedWork, reviseReadyPlan, type ApprovedPlan, type CheckOutcome } from './plan-revision.ts';
 import { matchingCandidateLimit } from './gtd-matching.ts';
 import { topicAssociations, type InventoryReader, type TopicMetadata } from './topic-associations.ts';
-import { savedMatches, type CorrespondenceReview, assessTopic, newTopic, normalizedTitle, ownerDecided, resolveTopic, topicEvidence, withdrawTopicEvidence, withHeading, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
+import { savedMatches, type CorrespondenceReview, assessTopic, newTopic, normalizedTitle, ownerDecided, resolveTopic,
+  topicEvidence, topicEvidenceAllowed, withdrawExcludedTopicEvidence, withdrawTopicEvidence, withHeading,
+  type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
 export { DeckChanged, DeckError } from './deck-errors.ts';
 export { cleanupResults } from './done-records.ts';
@@ -1091,7 +1093,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       }
       lead.selected = true;
       lead.groupChecked = run.id;
-      const discovery = saveTopics(current, lead, claims, related ?? [], run.evidence, run.inventoryRevision, checkedInventory, run.review);
+      const discovery = saveTopics(current, lead, claims, related ?? [], run, checkedInventory);
       run.topicId = lead.topicId;
       return { covered: coverageOf(lead), unavailable: wanted.filter(id => !added.includes(id)),
         discovery };
@@ -1150,8 +1152,16 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       correspondenceReview: run.review.id, savedCorrespondence: run.review.saved };
   }
 
+  function preparationEvidenceAllowed(graph: Topics, topicId: string,
+    covered: ReturnType<typeof coverageOf>, results: ReadonlyMap<string, SearchRow>) {
+    const allowed = topicEvidenceAllowed(graph.memberships, topicId);
+    const conversationIds = new Map(covered.flatMap(({ conversationId, emailIds }) =>
+      emailIds.map(id => [id, conversationId] as const)));
+    return (id: string) => allowed(id, conversationIds.get(id) ?? results.get(id)?.conversationId);
+  }
+
   function saveTopics(session: Session, lead: Conversation, claims: ReturnType<typeof withHeading>[],
-    related: NonNullable<z.output<typeof groupSelection>['related']>, originals: Map<string, Original>, issuedRevision: string | undefined, inventory: Inventory | undefined, review?: CorrespondenceReview) {
+    related: NonNullable<z.output<typeof groupSelection>['related']>, run: ReturnType<typeof searchRun>, inventory: Inventory | undefined) {
     const graph = session.topics ??= { topics: [], memberships: {}, related: [] };
     const groups = coverageOf(lead);
     const selected: Topic[] = [];
@@ -1160,14 +1170,17 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       if (conversations.some(id => !groups.some(member => member.conversationId === id)) ||
           index === 0 && !conversations.includes(providerId(lead)))
         throw new DeckError('Assign the Topic to whole Conversations already covered by this Plan.');
-      const evidence = claim.evidenceIds.flatMap(id => {
-        const original = originals.get(id);
+      const originals = claim.evidenceIds.flatMap(id => {
+        const original = run.evidence.get(id);
         return original ? [{ id, subject: original.subject, url: original.url, receivedAt: original.receivedAt }] : [];
       });
+      const allowedFor = (topicId: string) => preparationEvidenceAllowed(graph, topicId, groups, run.results);
+      const allowedCitations = claim.topicId ? allowedFor(claim.topicId) : undefined;
+      const cited = allowedCitations ? originals.filter(row => allowedCitations(row.id)) : originals;
       const linked = graph.topics.filter(topic => Object.entries(graph.memberships).some(([id, member]) =>
         member.topicIds.includes(topic.id) && (conversations.includes(id) ||
-          member.evidence.some(original => evidence.some(cited => cited.id === original.id)))));
-      const matched = claim.topicId ? matchingTopics(session, new Set(conversations), new Set(claim.evidenceIds))
+          member.evidence.some(original => cited.some(row => row.id === original.id)))));
+      const matched = claim.topicId ? matchingTopics(session, new Set(conversations), new Set(cited.map(row => row.id)))
         .find(topic => topic.id === claim.topicId) : undefined;
       const existing = claim.topicId ? linked.find(topic => topic.id === claim.topicId) ?? matched :
         linked.find(topic => conversations.some(id => graph.memberships[id]?.topicIds.includes(topic.id)) &&
@@ -1175,6 +1188,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       if (claim.topicId && !existing)
         throw new DeckError('Use an existing Topic only with verified evidence of that match.');
       const chosen = existing ?? newTopic(claim.title, claim);
+      const allowed = allowedCitations ?? allowedFor(chosen.id);
+      const evidence = allowedCitations ? cited : originals.filter(row => allowed(row.id));
       if (claims.length > 1 && index === 0 && lead.providerConversationId)
         throw new DeckError('An assigned independent Plan cannot add more Plans.');
       if (claims.length > 1 || lead.providerConversationId || conversations.some(id =>
@@ -1193,8 +1208,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         for (const message of sourceMessages) merged.set(message.id, message);
         membership.evidence = [...merged.values()];
       }
-      assessTopic(chosen, claim.topicMatch, issuedRevision, evidence, inventory, review);
-      resolveTopic(chosen, [...evidence, ...topicMetadata(session).originalsFor(chosen)], inventory);
+      withdrawExcludedTopicEvidence(chosen, allowed);
+      assessTopic(chosen, claim.topicMatch, run.inventoryRevision, evidence, inventory, run.review);
+      resolveTopic(chosen, [...evidence, ...topicMetadata(session).originalsFor(chosen).filter(row => allowed(row.id))], inventory);
       if (index === 0) {
         lead.planId ??= randomUUID();
         Object.assign(lead, { topicId: chosen.id, claim, evidence });
@@ -1230,6 +1246,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       inventoryComplete: Boolean(inventory?.complete && inventory.linksComplete) };
   }
 
+  function applyTopicCorrection(item: Conversation, topicIds: string[]) {
+    if (!topicIds.includes(item.topicId ?? '')) item.topicId = topicIds.length === 1 ? topicIds[0] : undefined;
+    item.revision = randomUUID();
+    item.notice = item.topicId ? 'The Conversation’s Topics changed. Check the Plan before approving.' :
+      'Choose a Topic for this Plan under Why? before approving.';
+  }
+
   function correctTopics({ sessionId, conversationId, revision, topicIds, newTitle }: z.output<typeof deckRpc.deckCorrectTopics.input>) {
     update(state => {
       const session = state.session?.id === sessionId ? state.session : undefined;
@@ -1253,10 +1276,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       membership.topicIds = [...new Set(topicIds)];
       for (const item of session.conversations) {
         if (item.status !== 'ready' || !coverageOf(item).some(member => member.conversationId === conversationId)) continue;
-        if (!membership.topicIds.includes(item.topicId ?? '')) item.topicId = membership.topicIds.length === 1 ? membership.topicIds[0] : undefined;
-        item.revision = randomUUID();
-        item.notice = item.topicId ? 'The Conversation’s Topics changed. Check the Plan before approving.' :
-          'Choose a Topic for this Plan under Why? before approving.';
+        applyTopicCorrection(item, membership.topicIds);
       }
     });
     return view();
@@ -1407,33 +1427,35 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       const assigned = refresh?.status === 'sent' ? { ...item, ...refresh.preparation, emailIds: refresh.emailIds } : item;
       if ((item.status === 'preparing' || refreshId) && (!run || run.id !== item.groupChecked || membersOf(assigned).some(member => member.emailIds.some(id => !run.read.has(id)))))
         throw new DeckError('Read every covered message before marking the plan ready.');
+      // The lead Conversation supplies the Plan's Topic. A correction to
+      // other mail can withdraw its evidence without reassigning the lead.
+      const membership = session.topics.memberships[providerId(item)];
+      const corrected = item.status === 'preparing' && membership?.corrected && !membership.topicIds.includes(item.topicId);
       // The result belongs to the Topic selected in this preparation. An owner correction can move
       // the Plan while an inventory read is pending. Approved work and old readiness calls have no matching authority.
-      if (topicMatch && run && run === discoveryRun && run.id === item.groupChecked && run.topicId === item.topicId &&
+      if (run && run === discoveryRun && run.id === item.groupChecked && run.topicId === item.topicId &&
           !item.approved && (item.status === 'preparing' || refreshId)) {
         const graph = session.topics;
         const topic = graph.topics.find(topic => topic.id === item.topicId)!;
         const covered = coverageOf(assigned);
-        const withdrawn = new Set((item.claim.conversationIds ?? covered.map(member => member.conversationId))
-          .flatMap(id => {
-            const membership = graph.memberships[id];
-            return membership?.corrected && !membership.topicIds.includes(topic.id) ? membership.evidence.map(row => row.id) : [];
-          }));
-        const originals = [...new Set([...covered.flatMap(member => member.emailIds), ...item.claim.evidenceIds])]
-          .flatMap(id => withdrawn.has(id) ? [] : run.evidence.get(id) ?? []);
-        if (!withdrawn.size || originals.length) {
-          assessTopic(topic, topicMatch, run.inventoryRevision, originals, checkedInventory, run.review);
-          resolveTopic(topic, [...originals, ...topicMetadata(session).originalsFor(topic)], checkedInventory);
+        const allowed = preparationEvidenceAllowed(graph, topic.id, covered, run.results);
+        withdrawExcludedTopicEvidence(topic, allowed);
+        if (topicMatch && !corrected) {
+          const evidence = [...new Set([...covered.flatMap(member => member.emailIds), ...item.claim.evidenceIds])]
+            .flatMap(id => allowed(id) ? run.evidence.get(id) ?? [] : []);
+          assessTopic(topic, topicMatch, run.inventoryRevision, evidence, checkedInventory, run.review);
+          resolveTopic(topic, [...evidence, ...topicMetadata(session).originalsFor(topic).filter(row => allowed(row.id))], checkedInventory);
         }
       }
+      if (corrected) applyTopicCorrection(item, membership.topicIds);
       if (refresh?.status === 'sent') {
         Object.assign(item, refresh.preparation);
         item.emailIds = refresh.emailIds;
         delete item.refresh;
       } else if (refresh?.status === 'failed') delete item.refresh;
       if (recheck) item.recheck = { key: recheck.key, status: 'recovered' };
-      if (refresh || !isDeepStrictEqual(item.brief, brief) || item.status !== 'ready' ||
-          !item.ownerPlan && !isDeepStrictEqual(item.todos && planSteps(item.todos), observed.todos && planSteps(observed.todos)))
+      if (!corrected && (refresh || !isDeepStrictEqual(item.brief, brief) || item.status !== 'ready' ||
+          !item.ownerPlan && !isDeepStrictEqual(item.todos && planSteps(item.todos), observed.todos && planSteps(observed.todos))))
         item.revision = randomUUID();
       if (run) {
         item.originalsRead = coverageOf(item).flatMap(member => member.emailIds).flatMap(id => {
@@ -1450,7 +1472,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       item.brief = brief;
       item.threadId = threadId;
       item.status = 'ready';
-      if (item.newMail) item.notice = newMailNotice(item.newMail, false);
+      if (item.newMail && !corrected) item.notice = newMailNotice(item.newMail, false);
       if (item.ownerPlan && (refresh || item.newMail))
         item.notice = [item.notice, 'Your edited steps were kept. Check them against the updated context before approving.'].filter(Boolean).join(' ');
       delete item.newMail;

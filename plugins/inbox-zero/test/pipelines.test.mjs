@@ -1388,15 +1388,69 @@ test('readiness cannot restore Topic evidence withdrawn while checking GTD', asy
       topicIds: [], newTitle: 'Induction schedule' });
   } finally { checked.resolve(); }
   await pending;
-  const stored = JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(sessionId).body).session.topics;
-  const previous = stored.topics.find(topic => topic.id === oldTopic);
-  const retained = stored.topics.find(topic => topic.title === 'Induction schedule');
-  assert.deepEqual(stored.memberships[mail.conversationId].topicIds, [retained.id]);
+  const stored = JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(sessionId).body).session;
+  const previous = stored.topics.topics.find(topic => topic.id === oldTopic);
+  const retained = stored.topics.topics.find(topic => topic.title === 'Induction schedule');
+  assert.deepEqual(stored.topics.memberships[mail.conversationId].topicIds, [retained.id]);
   assert.equal(previous.finding, undefined);
   assert.equal(previous.association, undefined);
   assert.ok(!previous.lookupEvidence?.some(original => original.id === mail.emailId));
+  const plan = stored.conversations.find(row => row.conversationId === mail.conversationId);
+  assert.equal(plan.topicId, retained.id);
+  assert.match(plan.notice, /Topics changed/);
+  assert.equal(retained.finding, undefined);
+  assert.equal(retained.lookupEvidence, undefined);
   assert.deepEqual(f.h.writes, []);
 });
+
+for (const scenario of [
+  { step: 'readiness', covered: true },
+  { step: 'readiness', covered: false },
+  { step: 'group selection', covered: true },
+  { step: 'group selection', covered: false },
+]) {
+  test(scenario.step + ' excludes withdrawn evidence from ' + (scenario.covered ? 'a non-claim group member' : 'cited-only mail'), async t => {
+    const project = { kind: 'project', id: 'p-layout', source: 'synthetic', title: layout };
+    const catalog = { revision: 'verified', complete: true, linksComplete: true, entries: [project], correspondence: [] };
+    const checking = Promise.withResolvers();
+    const checked = Promise.withResolvers();
+    const f = alignedVenue(t, { async inventory(hints) {
+      if (scenario.step === 'readiness' ? !hints.indexLinks : hints.titles.length > 0 && !hints.review) {
+        checking.resolve();
+        await checked.promise;
+      }
+      return catalog;
+    } });
+    const sessionId = (await f.manager.add(scope)).session.id;
+    const saved = f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
+    const state = JSON.parse(saved.get(sessionId).body);
+    const topic = newTopic(layout);
+    const revision = randomUUID();
+    const earlier = { id: 'Mearlier', subject: 'Earlier Annex details', receivedAt: date,
+      url: 'https://app.fastmail.com/mail/Archive/' + annexId + '.Mearlier' };
+    state.session.topics.topics.push(topic);
+    state.session.topics.memberships[venueId] = { revision: randomUUID(), topicIds: [topic.id], evidence: [] };
+    state.session.topics.memberships[annexId] = { revision, topicIds: [topic.id], evidence: [earlier] };
+    f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(state), sessionId);
+
+    const pending = f.ready(sessionId, venueId, { ...idea(layout, [sharedId, annexEmail], [venueId]), topicId: topic.id }, {
+      conversationIds: scenario.covered ? [annexId] : [],
+      atReady: scenario.step === 'readiness', finding: { state: 'matched', target: exactRef(project) },
+    });
+    try {
+      await Promise.race([checking.promise, pending]);
+      f.manager.get(sessionId).correctTopics({ sessionId, conversationId: annexId, revision, topicIds: [], newTitle: 'Annex scheduling' });
+    } finally { checked.resolve(); }
+    await pending;
+    const session = JSON.parse(saved.get(sessionId).body).session;
+    const existing = session.topics.topics.find(row => row.id === topic.id);
+    const plan = session.conversations.find(row => row.conversationId === venueId);
+    assert.equal(plan.topicId, topic.id);
+    assert.equal(existing.finding, undefined);
+    assert.equal(existing.association, undefined);
+    assert.deepEqual(existing.lookupEvidence.map(original => original.id), [sharedId]);
+  });
+}
 
 test('a stored Studio induction finding survives polling, Recheck match and restart with the same edited Plan in Later', async t => {
   const discoveryInterval = 60_000;
