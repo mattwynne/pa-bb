@@ -60,6 +60,13 @@ export function newTopic(title: string, claim?: Claim): Topic {
 
 export const ownerDecided = (topic: Topic) => topic.associationState === 'owner' || topic.associationState === 'removed';
 
+export function topicEvidence(topic: Topic, memberships: Topics['memberships'], peers: readonly Topics['memberships'][]) {
+  const members = Object.entries(memberships).filter(([, member]) => member.topicIds.includes(topic.id));
+  if (members.some(([id, member]) => member.topicIds.length > 1 ||
+      peers.some(peer => peer[id]?.topicIds.some(other => other !== topic.id)))) topic.independent = true;
+  return members.flatMap(([, member]) => member.evidence);
+}
+
 export function chooseAssociation(topic: Topic, selected: Association | undefined) {
   topic.revision = randomUUID();
   if (selected) topic.association = selected;

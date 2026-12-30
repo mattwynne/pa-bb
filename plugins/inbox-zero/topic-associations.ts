@@ -1,0 +1,101 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { z } from 'zod';
+import type { deckRpc } from './deck-contract.ts';
+import { DeckChanged, DeckError } from './deck-errors.ts';
+import { sameTarget } from './gtd-matching.ts';
+import type { Diagnose } from './review-diagnostics.ts';
+import { chooseAssociation, ownerDecided, resolveTopic, type Inventory, type Original, type Topic } from './topics.ts';
+
+export type InventoryReader = (hints: {
+  titles: string[]; indexLinks: boolean; review?: 'prepare' | 'verify';
+}) => Promise<Inventory | undefined>;
+
+export type TopicMetadata = {
+  topics: readonly Topic[];
+  originalsFor(topic: Topic): Original[];
+};
+
+export function topicAssociations(store: {
+  read(sessionId: string): TopicMetadata;
+  edit(sessionId: string, change: (metadata: TopicMetadata) => void): void;
+}, ports: { inventory?: InventoryReader; diagnose: Diagnose }) {
+  let inventory: Inventory | undefined;
+  let nextInventoryAt = 0;
+  let inventoryTask: Promise<void> | undefined;
+  let topicCursor = 0;
+
+  function currentTopic(metadata: TopicMetadata, id: string, revision: string) {
+    const topic = metadata.topics.find(topic => topic.id === id && topic.revision === revision);
+    if (!topic) throw new DeckChanged('The Topic changed. Open it again.');
+    return topic;
+  }
+
+  async function readInventory(titles: string[], indexLinks: boolean, review?: 'prepare' | 'verify') {
+    try { inventory = await ports.inventory?.({ titles, indexLinks, review }); }
+    catch { inventory = undefined; ports.diagnose('topic_gtd_lookup', 'unavailable'); }
+    return inventory;
+  }
+
+  function checkInventory(sessionId: string) {
+    if (!ports.inventory || Date.now() < nextInventoryAt) return;
+    if (inventoryTask) return inventoryTask;
+    const topics = store.read(sessionId).topics.filter(topic => !ownerDecided(topic));
+    if (!topics.length) return;
+    nextInventoryAt = Date.now() + 60_000;
+    const batch = Array.from({ length: Math.min(32, topics.length) }, () => topics[topicCursor++ % topics.length]!);
+    inventoryTask = readInventory(batch.map(topic => topic.title), true).then(next => {
+      // A cold index still filling in the background cannot overturn a saved decision.
+      if (next?.complete && !next.linksComplete && !next.linksUnavailable) return;
+      store.edit(sessionId, metadata => {
+        for (const prior of batch) {
+          const topic = metadata.topics.find(topic => topic.id === prior.id && topic.revision === prior.revision);
+          if (topic && isDeepStrictEqual(topic.finding, prior.finding)) resolveTopic(topic, metadata.originalsFor(topic), next);
+        }
+      });
+    }).catch(() => { inventory = undefined; ports.diagnose('topic_gtd_lookup', 'unavailable'); })
+      .finally(() => { inventoryTask = undefined; });
+    return inventoryTask;
+  }
+
+  // Also serve older ambiguous Topics immediately, without rewriting a Plan or
+  // waiting for the background rotation to reach this Topic.
+  async function associationOptions({ sessionId, topicId, revision }: z.output<typeof deckRpc.deckAssociationOptions.input>) {
+    const original = currentTopic(store.read(sessionId), topicId, revision);
+    const check = !ownerDecided(original) && !original.independent;
+    const current = await readInventory([], check, check ? 'verify' : undefined);
+    const metadata = store.read(sessionId);
+    const preview = structuredClone(currentTopic(metadata, topicId, revision));
+    resolveTopic(preview, metadata.originalsFor(preview), current);
+    return { choices: current?.complete ? current.entries : [], shortlist: preview.shortlist ?? [],
+      unavailable: !current?.complete || (check && !current.linksComplete) };
+  }
+
+  async function associations(sessionId: string) {
+    store.read(sessionId);
+    const current = await readInventory([], false);
+    if (!current?.complete) throw new DeckError('GTD’s Projects and Areas could not be verified. Try again when GTD is available.');
+    return current.entries;
+  }
+
+  async function changeAssociation({ sessionId, topicId, revision, target }: z.output<typeof deckRpc.deckChangeAssociation.input>) {
+    const selected = target ? (await associations(sessionId)).find(row =>
+      sameTarget(row, target)) : undefined;
+    if (target && !selected) throw new DeckChanged('That GTD Project or Area is no longer in the verified list.');
+    store.edit(sessionId, metadata => chooseAssociation(currentTopic(metadata, topicId, revision), selected));
+  }
+
+  async function recheckAssociation({ sessionId, topicId, revision }: z.output<typeof deckRpc.deckRecheckAssociation.input>) {
+    const previous = currentTopic(store.read(sessionId), topicId, revision);
+    if (ownerDecided(previous))
+      throw new DeckChanged('The Topic changed. Open it again.');
+    const current = await readInventory([previous.title], true, 'verify');
+    store.edit(sessionId, metadata => {
+      const topic = currentTopic(metadata, topicId, revision);
+      resolveTopic(topic, metadata.originalsFor(topic), current);
+    });
+  }
+
+  return { associations, associationOptions, changeAssociation, recheckAssociation, checkInventory, readInventory,
+    inventoryComplete: () => Boolean(inventory?.complete && inventory.linksComplete),
+    drain: async () => { await inventoryTask; } };
+}

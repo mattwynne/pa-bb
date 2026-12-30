@@ -1257,17 +1257,28 @@ test('Studio induction accepts a verified readiness finding and shares owner rem
   }
   seedCopy(peer, JSON.parse(persisted.get(first).body).session.topics);
   await f.restart();
+  let polling = false;
+  const pollResult = Promise.withResolvers();
+  f.ports.inventory = async hints => {
+    if (!hints.indexLinks || hints.review) return catalog;
+    polling = true;
+    return pollResult.promise;
+  };
   t.mock.timers.tick(61_000);
-  await f.tick();
-  assert.equal(original().topics[0].association.id, project.id);
-  assert.equal(original().card.plan.fingerprints.archive, fingerprint);
   const change = target => {
     const entry = f.board(peer).topicCatalog[0];
     return f.manager.get(peer).changeAssociation({ sessionId: peer, topicId: entry.id, revision: entry.revision, target });
   };
-  await change(ref(area));
-  assert.equal(original().topics[0].association.id, area.id);
-  await change(null);
+  try {
+    await f.tick();
+    assert.equal(polling, true);
+    assert.equal(original().topics[0].association.id, project.id);
+    assert.equal(original().card.plan.fingerprints.archive, fingerprint);
+    await change(ref(area));
+    assert.equal(original().topics[0].association.id, area.id);
+    await change(null);
+  } finally { pollResult.resolve({ ...catalog, entries: [] }); }
+  await f.tick();
   assert.equal(original().topics[0].associationState, 'removed');
   await f.restart();
   await f.tick();
