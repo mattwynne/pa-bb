@@ -49,6 +49,9 @@ def cli(*args):
     # Do not expose installed-plugin metadata or account details in Docker logs.
     result = subprocess.run(cli_argv() + list(args), capture_output=True, text=True, timeout=300)
     if result.returncode:
+        output = result.stdout + result.stderr
+        if 'No matching export' in output and 'experimental_useThread' in output:
+            print('Diagnostic: BB app SDK is missing experimental_useThread', flush=True)
         raise RuntimeError('BB plugin command failed; inspect BB before retrying startup.')
     return json.loads(result.stdout)
 

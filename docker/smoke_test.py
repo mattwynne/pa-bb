@@ -133,6 +133,17 @@ class SmokeTest:
             self.health = health.get('Status') if isinstance(health, dict) else None
             if self.health not in {'starting', 'healthy', 'unhealthy'}:
                 self.health = 'unknown'
+            if self.state != 'running' or self.health == 'unhealthy':
+                logs = self.docker('container', 'logs', '--tail', '200', self.container,
+                                   timeout=remaining(), check=False)
+                output = (logs.stdout + '\n' + logs.stderr).splitlines()
+                for line in (
+                    'Installing plugin: inbox-zero',
+                    'Diagnostic: BB app SDK is missing experimental_useThread',
+                    'PA startup failed: BB plugin command failed; inspect BB before retrying startup.',
+                ):
+                    if line in output:
+                        print(line, file=sys.stderr)
             if self.state != 'running':
                 raise SmokeError('Container exited or failed to run during startup.')
             if self.health == 'unhealthy':
