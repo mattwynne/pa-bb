@@ -13,6 +13,7 @@ import { archiveReviews, returnRemainingMail } from '../archive-review.ts';
 import { pipelineSummary } from '../deck.ts';
 import { deckRpc, groupSelection } from '../deck-contract.ts';
 import { mailboxPipelines, pipelineMigration } from '../pipelines.ts';
+import { newTopic } from '../topics.ts';
 import { harness, scope, inbox, date } from './folder-fixture.mjs';
 
 const oldPlugin = process.env.BB_REVIEW_OLD_INBOX_ZERO;
@@ -1330,6 +1331,33 @@ test('a readiness result arriving after the owner removes an Association preserv
   assert.equal(plan.status, 'ready');
   assert.equal(plan.topics[0].associationState, 'removed');
   assert.equal(plan.topics[0].association, undefined);
+  assert.deepEqual(f.h.writes, []);
+});
+
+test('group selection and readiness keep a verified filing while the GTD index refills', async t => {
+  const mail = { emailId: 'Mstudio', conversationId: 'Tstudio', subject: 'Studio induction' };
+  const project = { kind: 'project', id: 'lantern', source: 'synthetic', title: 'Onboard with Lantern Arts' };
+  const area = { kind: 'area', id: 'studio', source: 'synthetic', title: 'Studio operations' };
+  const earlier = { id: 'Mearlier', subject: mail.subject, receivedAt: date,
+    url: 'https://app.fastmail.com/mail/Archive/Tearlier.Mearlier' };
+  const full = { revision: 'full', complete: true, linksComplete: true, entries: [project, area],
+    correspondence: [{ project, urls: [earlier.url] }] };
+  const cold = { ...full, revision: 'cold', linksComplete: false, linksUnavailable: false, correspondence: [] };
+  const f = alignedVenue(t, { screenerRows: [mail], inventory: async hints => hints.review === 'prepare' ? full : cold });
+  const sessionId = (await f.manager.add(scope)).session.id;
+  const state = JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(sessionId).body);
+  const topic = { ...newTopic(mail.subject), associationState: 'automatic', association: project, lookupEvidence: [earlier],
+    finding: { state: 'matched', target: area, evidenceIds: [earlier.id] } };
+  state.session.topics.topics.push(topic);
+  state.session.topics.memberships[mail.conversationId] = { revision: randomUUID(), topicIds: [topic.id], evidence: [] };
+  f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(state), sessionId);
+  const assertAssociation = current => {
+    assert.deepEqual(current.association, project);
+    assert.equal(current.revision, topic.revision);
+  };
+  await f.ready(sessionId, mail.conversationId, { ...idea(mail.subject, [mail.emailId]), topicId: topic.id },
+    { finding: { state: 'matched', target: area }, atReady: true, beforeReady: assertAssociation });
+  assertAssociation(f.board(sessionId).topicCatalog[0]);
   assert.deepEqual(f.h.writes, []);
 });
 

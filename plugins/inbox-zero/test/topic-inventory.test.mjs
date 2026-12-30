@@ -69,6 +69,41 @@ test('a changed GTD revision cannot complete a warm index with an unread ninth P
   assert.deepEqual(savedMatches([original], complete), []);
 });
 
+test('cold correspondence preserves a valid filing until current evidence can change it', () => {
+  const project = { kind: 'project', source: source.id, id: 'venue', title: 'Venue renovation' };
+  const second = { ...project, id: 'annex', title: 'Annex renovation' };
+  const area = { kind: 'area', source: source.id, id: 'facilities', title: 'Facilities' };
+  const filing = { project, urls: [original.url] };
+  const full = { revision: 'full', complete: true, linksComplete: true, entries: [project, second, area],
+    correspondence: [filing] };
+  const cold = { ...full, revision: 'cold', linksComplete: false, linksUnavailable: false, correspondence: [] };
+  for (const finding of [undefined, { state: 'matched', target: area, evidenceIds: [original.id] }]) {
+    const topic = { ...newTopic('Venue'), finding };
+    resolveTopic(topic, [original], full);
+    assert.deepEqual(topic.association, project);
+    const previous = structuredClone(topic);
+    resolveTopic(topic, [], cold);
+    assert.deepEqual(topic, previous);
+
+    const removed = structuredClone(topic);
+    resolveTopic(removed, [], { ...cold, entries: [second, area] });
+    assert.deepEqual(removed.association, finding?.target);
+
+    const failed = structuredClone(topic);
+    resolveTopic(failed, [], { ...cold, linksUnavailable: true });
+    assert.equal(failed.associationState, 'unavailable');
+    assert.equal(failed.association, undefined);
+
+    const conflicted = structuredClone(topic);
+    resolveTopic(conflicted, [], { ...cold, correspondence: [filing, { ...filing, project: second }] });
+    assert.equal(conflicted.associationState, 'ambiguous');
+    assert.equal(conflicted.association, undefined);
+
+    resolveTopic(topic, [], { ...full, revision: 'verified', correspondence: [] });
+    assert.deepEqual(topic.association, finding?.target);
+  }
+});
+
 test('shared Conversation links do not select a Project for an independent renewal, and conflicting evidence stays unresolved', () => {
   const layout = { kind: 'project', id: 'p-layout', source: source.id, title: 'Conference layout' };
   const renewal = newTopic('Membership renewal');
