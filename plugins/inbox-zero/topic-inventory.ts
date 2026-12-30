@@ -24,7 +24,7 @@ const inventoryRevision = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable(
 
 export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose: Diagnose) {
   let current: Omit<Inventory, 'correspondence' | 'linksComplete'> & { projects: Association[] } | undefined;
-  const indexed = new Map<string, { revision: string; urls: string[]; readAt: number }>();
+  const indexed = new Map<string, { urls: string[]; readAt: number }>();
   let cursor = 0;
   let pending: Promise<Inventory | undefined> | undefined;
   let scanning: 'prepare' | 'verify' | undefined;
@@ -45,6 +45,8 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
       const areas: Association[] = snapshot.areas?.areas.map(area => ({
         ...area, source: snapshot.areas!.source.id, kind: 'area',
       })) ?? [];
+      // GTD advances this revision for correspondence edits as well as catalogue changes.
+      if (current?.revision !== revision) indexed.clear();
       current = { revision, entries: [...projects, ...areas], projects,
         // Mirror GTD's projectAreaIds, including the legacy single-Area representation.
         projectDetails: Object.fromEntries(snapshot.projects.projects.map(({ id, status, areaIds, areaId }) =>
@@ -57,7 +59,7 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
     const { projects, entries, complete, projectDetails } = current;
     const expired = (project: Association) => {
       const entry = indexed.get(key(project));
-      return !entry || entry.revision !== revision || Date.now() - entry.readAt >= 60_000;
+      return !entry || Date.now() - entry.readAt >= 60_000;
     };
     const targets: Association[] = [];
     if (review && complete && entries.length <= matchingCandidateLimit) {
@@ -79,7 +81,7 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
         const result = await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method: 'readCorrespondence',
           input: { source: project.source, id: project.id }, outputSchema: correspondence, signal });
         if ('waiting' in result) { indexed.delete(id); failed = true; return; }
-        indexed.set(id, { revision, readAt: Date.now(),
+        indexed.set(id, { readAt: Date.now(),
           urls: [result.active, result.archived, result.snoozed].flatMap(group => group.links.map(link => link.url)) });
       } catch {
         indexed.delete(id);

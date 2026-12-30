@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { topicInventory } from '../topic-inventory.ts';
-import { assessTopic, newTopic, resolveTopic } from '../topics.ts';
+import { assessTopic, newTopic, resolveTopic, savedMatches } from '../topics.ts';
 
 const source = { id: 'fictional' };
 const projects = Array.from({ length: 176 }, (_, i) => ({ id: `project-${i}`, title: `Fictional project ${i}` }));
@@ -34,6 +34,39 @@ test('a complete catalogue can resolve a confirmed title beyond the first 150 Pr
     await read({ titles: [title], indexLinks: true });
   assert.equal((await read({ titles: [title], indexLinks: false })).linksComplete, true);
   assert.equal(requests.filter(call => call.method === 'browseInventory').length, 1);
+});
+
+test('a changed GTD revision cannot complete a warm index with an unread ninth Project', async () => {
+  const listed = projects.slice(0, 9);
+  const ninth = listed.at(-1);
+  const calls = [];
+  let revision = 1;
+  const read = topicInventory({ sdk: { plugins: { async callRpc({ method, input, outputSchema }) {
+    if (method === 'inventoryRevision') return 'b588cf30-6bbe-4da1-b20e-3785b7191a67:' + revision;
+    if (method === 'browseInventory') return outputSchema.parse({
+      projects: { projects: listed, source, complete: true }, areas: { areas: [], source, complete: true } });
+    calls.push(input.id);
+    return input.id === ninth.id && revision === 1 ? { ...urls, active: { links: [{ url: original.url }] } } : urls;
+  } } } }, new AbortController().signal, assert.fail);
+  assert.equal(savedMatches([original], await read({ titles: [], indexLinks: true, review: 'prepare' }))[0].target.id, ninth.id);
+  assert.deepEqual(calls.splice(0), listed.map(project => project.id));
+
+  revision++;
+  const hints = { titles: ['Venue renovation'], indexLinks: true };
+  const partial = await read(hints);
+  assert.deepEqual(calls.splice(0), listed.slice(0, 8).map(project => project.id));
+  assert.equal(partial.linksComplete, false);
+  assert.equal(partial.linksUnavailable, false);
+  assert.deepEqual(savedMatches([original], partial), []);
+  assert.equal(partial.correspondence.some(row => row.project.id === ninth.id), false);
+
+  assert.equal((await read({ titles: [], indexLinks: false })).linksComplete, false);
+  assert.equal(calls.length, 0);
+  const complete = await read(hints);
+  assert.equal(calls.length, 8);
+  assert.equal(calls[0], ninth.id);
+  assert.equal(complete.linksComplete, true);
+  assert.deepEqual(savedMatches([original], complete), []);
 });
 
 test('shared Conversation links do not select a Project for an independent renewal, and conflicting evidence stays unresolved', () => {
