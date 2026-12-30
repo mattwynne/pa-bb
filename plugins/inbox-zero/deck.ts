@@ -23,7 +23,7 @@ import { applyMembership, approvalNeedsRevision, changedNotice, deferDiscoveredM
   includeDiscoveredMail, keepsChanging, newMailNotice, offerRemainingArchive, reprepare, reviseBeforeDispatch,
   reviseCompletedWork, reviseReadyPlan, type ApprovedPlan, type CheckOutcome } from './plan-revision.ts';
 import { matchingCandidateLimit, sameTarget } from './gtd-matching.ts';
-import { savedMatches, type CorrespondenceReview, assessTopic, newTopic, normalizedTitle, resolveTopic, withHeading, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
+import { savedMatches, type CorrespondenceReview, assessTopic, chooseAssociation, newTopic, normalizedTitle, ownerDecided, resolveTopic, withdrawTopicEvidence, withHeading, type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
 export { DeckChanged, DeckError } from './deck-errors.ts';
 export { cleanupResults } from './done-records.ts';
@@ -301,7 +301,6 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   let inventoryTask: Promise<void> | undefined;
 
   let topicCursor = 0;
-  const automaticallyChecked = (topic: Topic) => !['removed', 'owner'].includes(topic.associationState);
   function topicOriginals(session: Session, topic: Topic, peers = options.accountPeers?.(session) ?? []) {
     const memberships = Object.entries(session.topics.memberships).filter(([, member]) => member.topicIds.includes(topic.id));
     if (memberships.some(([id, member]) => member.topicIds.length > 1 ||
@@ -328,7 +327,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   function checkInventory(sessionId: string) {
     if (!ports.inventory || Date.now() < nextInventoryAt) return;
     if (inventoryTask) return inventoryTask;
-    const topics = read().session?.topics?.topics.filter(automaticallyChecked);
+    const topics = read().session?.topics?.topics.filter(topic => !ownerDecided(topic));
     if (!topics?.length) return;
     nextInventoryAt = Date.now() + 60_000;
     const batch = Array.from({ length: Math.min(32, topics.length) }, () => topics[topicCursor++ % topics.length]!);
@@ -1134,7 +1133,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         ids.has(id) || membership.evidence.some(original => originals.has(original.id)) ? membership.topicIds : []));
       for (const topic of peer.topics.topics) {
         const previous = matches.get(topic.id);
-        if (topicIds.has(topic.id) && (!previous || automaticallyChecked(previous) && !automaticallyChecked(topic)))
+        if (topicIds.has(topic.id) && (!previous || !ownerDecided(previous) && ownerDecided(topic)))
           matches.set(topic.id, topic);
       }
     }
@@ -1261,7 +1260,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   async function associationOptions({ sessionId, topicId, revision }: z.output<typeof deckRpc.deckAssociationOptions.input>) {
     const original = live(sessionId).topics.topics.find(row => row.id === topicId);
     if (!original || original.revision !== revision) throw new DeckChanged('The Topic changed. Open it again.');
-    const check = automaticallyChecked(original) && !original.independent;
+    const check = !ownerDecided(original) && !original.independent;
     const current = await readInventory([], check, check ? 'verify' : undefined);
     const session = live(sessionId);
     const topic = session.topics.topics.find(row => row.id === topicId);
@@ -1286,19 +1285,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     saveTopicMetadata(sessionId, graph => {
       const topic = graph.topics.find(row => row.id === topicId);
       if (!topic || topic.revision !== revision) throw new DeckChanged('The Topic changed. Open it again.');
-      topic.revision = randomUUID();
-      if (selected) topic.association = selected;
-      else delete topic.association;
-      topic.associationState = selected ? 'owner' : 'removed';
-      delete topic.finding;
-      delete topic.shortlist;
+      chooseAssociation(topic, selected);
     });
     return view();
   }
 
   async function recheckAssociation({ sessionId, topicId, revision }: z.output<typeof deckRpc.deckRecheckAssociation.input>) {
     const previous = live(sessionId).topics.topics.find(topic => topic.id === topicId);
-    if (!previous || previous.revision !== revision || !automaticallyChecked(previous))
+    if (!previous || previous.revision !== revision || ownerDecided(previous))
       throw new DeckChanged('The Topic changed. Open it again.');
     const current = await readInventory([previous.title], true, 'verify');
     saveTopicMetadata(sessionId, (graph, session) => {
@@ -1325,13 +1319,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       }
       const removed = new Set(membership.evidence.map(original => original.id));
       for (const topic of graph.topics.filter(topic => membership.topicIds.includes(topic.id) && !topicIds.includes(topic.id))) {
-        if (!automaticallyChecked(topic)) continue;
-        if (topic.finding?.evidenceIds.some(id => removed.has(id))) delete topic.finding;
-        topic.lookupEvidence = topic.lookupEvidence?.filter(original => !removed.has(original.id));
-        delete topic.association;
-        delete topic.shortlist;
-        topic.associationState = 'unresolved';
-        topic.revision = randomUUID();
+        withdrawTopicEvidence(topic, removed);
       }
       membership.revision = randomUUID();
       membership.corrected = true;

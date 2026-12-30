@@ -58,7 +58,46 @@ export function newTopic(title: string, claim?: Claim): Topic {
     ...(claim?.areaContext && { areaContext: claim.areaContext }) };
 }
 
-const ownerDecided = (topic: Topic) => topic.associationState === 'owner' || topic.associationState === 'removed';
+export const ownerDecided = (topic: Topic) => topic.associationState === 'owner' || topic.associationState === 'removed';
+
+export function chooseAssociation(topic: Topic, selected: Association | undefined) {
+  topic.revision = randomUUID();
+  if (selected) topic.association = selected;
+  else delete topic.association;
+  topic.associationState = selected ? 'owner' : 'removed';
+  delete topic.finding;
+  delete topic.shortlist;
+}
+
+export function withdrawTopicEvidence(topic: Topic, removed: ReadonlySet<string>) {
+  if (ownerDecided(topic)) return;
+  if (topic.finding?.evidenceIds.some(id => removed.has(id))) delete topic.finding;
+  topic.lookupEvidence = topic.lookupEvidence?.filter(original => !removed.has(original.id));
+  delete topic.association;
+  delete topic.shortlist;
+  topic.associationState = 'unresolved';
+  topic.revision = randomUUID();
+}
+
+export function topicAssociationChanged(before: Topic | undefined, after: Topic) {
+  return !before || before.revision !== after.revision || !isDeepStrictEqual(before.finding, after.finding) ||
+    before.independent !== after.independent;
+}
+
+export function adoptTopicAssociation(topic: Topic, next: Topic) {
+  if (ownerDecided(topic) && !ownerDecided(next)) return false;
+  if (next.independent) topic.independent = true;
+  topic.revision = next.revision;
+  topic.associationState = next.associationState;
+  if (next.association) topic.association = next.association;
+  else delete topic.association;
+  if (next.shortlist) topic.shortlist = next.shortlist;
+  else delete topic.shortlist;
+  topic.lookupEvidence = next.lookupEvidence;
+  if (next.finding) topic.finding = next.finding;
+  else delete topic.finding;
+  return true;
+}
 
 // Earlier findings have no Area scope. Keep the original checks for those
 // and for verified correspondence, which is independent of semantic matching.

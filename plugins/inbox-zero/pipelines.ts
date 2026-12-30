@@ -1,8 +1,8 @@
-import { isDeepStrictEqual } from 'node:util';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import type { z } from 'zod';
 import { DeckChanged, DeckError, absorbTopic, decisionDeck, coverageOf, outstanding, ownsTopic, pipelineSummary, type DeckPorts, type DeckState } from './deck.ts';
 import { archiveReviews } from './archive-review.ts';
+import { adoptTopicAssociation, topicAssociationChanged } from './topics.ts';
 import type { mailbox } from './deck-contract.ts';
 import { triageTransaction } from './triage-decisions.ts';
 
@@ -173,11 +173,8 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
   // transactionally, without passing peer Plans through the ownership or approval machinery.
   function saveTopicAssociations(before: Session | null, after: Session) {
     const previous = new Map(before?.topics.topics.map(topic => [topic.id, topic]));
-    const changed = new Map(after.topics.topics.filter(topic => {
-      const prior = previous.get(topic.id);
-      return !prior || prior.revision !== topic.revision || !isDeepStrictEqual(prior.finding, topic.finding) ||
-        prior.independent !== topic.independent;
-    }).map(topic => [topic.id, topic]));
+    const changed = new Map(after.topics.topics.filter(topic => topicAssociationChanged(previous.get(topic.id), topic))
+      .map(topic => [topic.id, topic]));
     if (!changed.size) return;
     for (const row of all.all()) {
       const state = fromRow(row);
@@ -186,20 +183,7 @@ export function mailboxPipelines(db: ReturnType<BbPluginApi['storage']['database
       let copied = false;
       for (const topic of peer.topics.topics) {
         const next = changed.get(topic.id);
-        if (!next) continue;
-        if ((topic.associationState === 'owner' || topic.associationState === 'removed') &&
-            next.associationState !== 'owner' && next.associationState !== 'removed') continue;
-        if (next.independent) topic.independent = true;
-        topic.revision = next.revision;
-        topic.associationState = next.associationState;
-        if (next.association) topic.association = next.association;
-        else delete topic.association;
-        if (next.shortlist) topic.shortlist = next.shortlist;
-        else delete topic.shortlist;
-        topic.lookupEvidence = next.lookupEvidence;
-        if (next.finding) topic.finding = next.finding;
-        else delete topic.finding;
-        copied = true;
+        if (next && adoptTopicAssociation(topic, next)) copied = true;
       }
       if (copied) {
         state.revision++;
