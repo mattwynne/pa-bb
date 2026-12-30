@@ -24,7 +24,7 @@ import { applyMembership, approvalNeedsRevision, changedNotice, deferDiscoveredM
   reviseCompletedWork, reviseReadyPlan, type ApprovedPlan, type CheckOutcome } from './plan-revision.ts';
 import { matchingCandidateLimit } from './gtd-matching.ts';
 import { originalsForLookup, topicAssociations, type trackTopicLookups, type InventoryReader, type TopicMetadata } from './topic-associations.ts';
-import { savedMatches, type CorrespondenceReview, assessTopic, coversCorrespondence, coversTopicCorrespondence, topicConversations, newTopic, normalizedTitle, ownerDecided, resolveTopic,
+import { savedMatches, type CorrespondenceReview, assessTopic, conversationKey, coversCorrespondence, coversTopicCorrespondence, topicConversations, newTopic, normalizedTitle, ownerDecided, resolveTopic,
   topicEvidence, topicEvidenceAllowed, withdrawExcludedTopicEvidence, withHeading,
   type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
@@ -306,7 +306,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   function topicMetadata(session: Session, topics: readonly Topic[] = session.topics?.topics ?? []) {
     let peers: Session[] | undefined;
     let memberships: Topics['memberships'][] | undefined;
-    const accountPeers = () => peers ??= options.accountPeers?.(session).filter(peer => peer.mailbox.accountId === session.mailbox.accountId) ?? [];
+    const accountPeers = () => peers ??= options.accountPeers?.(session).filter(peer => peer.mailbox?.accountId === session.mailbox.accountId) ?? [];
     const peerMemberships = () => memberships ??= accountPeers().map(peer => peer.topics.memberships);
     const evidenceAllowed = (topicId: string) => topicEvidenceAllowed(topicId, [session.topics.memberships, ...peerMemberships()]);
     return { accountId: session.mailbox.accountId, topics, evidenceAllowed, originalsFor(topic: Topic, allowed = evidenceAllowed(topic.id)) {
@@ -1200,17 +1200,24 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       const chosen = existing ?? newTopic(claim.title, claim);
       const allowed = allowedCitations ?? metadata.evidenceAllowed(chosen.id);
       const evidence = allowedCitations ? cited : originals.filter(allowed);
+      const current = !existing || isCurrent(chosen.id);
+      const previous = !current && !ownerDecided(chosen) ? structuredClone(chosen) : undefined;
+      const previousKeys = previous && topicConversations(previous, metadata.originalsFor(previous, allowed))
+        .map(row => conversationKey(row.url)).sort();
+      const wasIndependent = chosen.independent;
+      const wasIncomplete = chosen.lookupEvidenceIncomplete;
       if (claims.length > 1 && index === 0 && lead.providerConversationId)
         throw new DeckError('An assigned independent Plan cannot add more Plans.');
-      if (claims.length > 1 || lead.providerConversationId || conversations.some(id =>
-        graph.memberships[id]?.topicIds.some(other => other !== chosen.id))) chosen.independent = true;
+      if (claims.length > 1 || lead.providerConversationId) chosen.independent = true;
       if (!graph.topics.some(topic => topic.id === chosen.id)) graph.topics.push(chosen);
+      let addedMembership = false;
       for (const id of conversations) {
         const membership = graph.memberships[id] ??= { revision: randomUUID(), topicIds: [], evidence: [] };
         if (!membership.topicIds.includes(chosen.id)) {
           if (membership.corrected) throw new DeckError('The owner corrected this Conversation’s Topics. Use its saved membership.');
           membership.topicIds.push(chosen.id);
           membership.revision = randomUUID();
+          addedMembership = true;
         }
         const matchingSources = membersOf(lead).filter(member => providerId(member) === id);
         const sourceMessages = matchingSources.flatMap(member => member.source?.messages ?? []);
@@ -1219,14 +1226,20 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         membership.evidence = [...merged.values()];
       }
       const allEvidence = [...evidence, ...metadata.originalsFor(chosen, allowed)];
-      const current = !existing || isCurrent(chosen.id);
+      const matchingEvidence = topicConversations(chosen, allEvidence);
       const coveredEvidence = current && (chosen.independent ? coversCorrespondence(inventory, evidence) :
-        coversTopicCorrespondence(inventory, chosen, topicConversations(chosen, allEvidence)));
+        coversTopicCorrespondence(inventory, chosen, matchingEvidence));
       if (!ownerDecided(chosen) && !chosen.independent) evidenceComplete &&= coveredEvidence;
       if (current) {
         const accepted = assessTopic(chosen, claim.topicMatch, run.inventoryRevision, evidence, inventory, run.review, allEvidence);
         if (coveredEvidence && accepted) freshFindingTopicIds.push(chosen.id);
         resolveTopic(chosen, allEvidence, inventory);
+      } else if (previousKeys && (addedMembership || wasIndependent !== chosen.independent ||
+          wasIncomplete !== chosen.lookupEvidenceIncomplete ||
+          !isDeepStrictEqual(previousKeys, matchingEvidence.map(row => conversationKey(row.url)).sort()))) {
+        // The newer verification did not cover this selection's changes.
+        // Keep its evidence for recheck, and withhold the automatic Association.
+        resolveTopic(chosen, allEvidence, undefined);
       }
       if (index === 0) {
         lead.planId ??= randomUUID();

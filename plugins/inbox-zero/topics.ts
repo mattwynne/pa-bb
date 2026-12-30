@@ -70,10 +70,19 @@ export function automaticTargetChanged(topic: Topic, inventory: Inventory) {
 
 export function topicEvidence(topic: Topic, memberships: Topics['memberships'], peers: readonly Topics['memberships'][]) {
   const graphs = [memberships, ...peers];
-  const members = graphs.flatMap(graph => Object.entries(graph).filter(([, member]) => member.topicIds.includes(topic.id)));
-  if (members.some(([id, member]) => member.topicIds.length > 1 ||
-      graphs.some(peer => peer[id]?.topicIds.some(other => other !== topic.id)))) topic.independent = true;
-  return members.flatMap(([, member]) => member.evidence);
+  const ids = new Set(graphs.flatMap(graph => Object.keys(graph).filter(id => graph[id]!.topicIds.includes(topic.id))));
+  const evidence: Original[] = [];
+  for (const id of ids) {
+    const members = graphs.flatMap(graph => graph[id] ? [graph[id]!] : []);
+    const corrections = members.filter(member => member.corrected);
+    // A corrected assignment can supersede an older membership in another Mailbox.
+    if (corrections.some(member => !member.topicIds.includes(topic.id))) continue;
+    const assigned = members.filter(member => member.topicIds.includes(topic.id));
+    if (members.some(member => member.topicIds.some(id => id !== topic.id &&
+        corrections.every(correction => correction.topicIds.includes(id))))) topic.independent = true;
+    for (const member of assigned) for (const original of member.evidence) evidence.push(original);
+  }
+  return evidence;
 }
 
 export function chooseAssociation(topic: Topic, selected: Association | undefined) {
@@ -183,7 +192,15 @@ export const topicEvidenceLimit = 100;
 
 export function topicConversations(topic: Topic, originals: Original[]) {
   const byId = new Map([...(topic.lookupEvidence ?? []), ...originals].map(row => [row.id, row]));
-  return [...new Map([...byId.values()].map(row => [conversationKey(row.url), row])).values()];
+  const compare = (a: Original, b: Original) =>
+    (a.receivedAt ?? '').localeCompare(b.receivedAt ?? '') || a.id.localeCompare(b.id);
+  const byConversation = new Map<string, Original>();
+  for (const row of byId.values()) {
+    const key = conversationKey(row.url);
+    const current = byConversation.get(key);
+    if (!current || compare(current, row) < 0) byConversation.set(key, row);
+  }
+  return [...byConversation.values()].sort(compare);
 }
 
 export function coversCorrespondence(inventory: Inventory | undefined, originals: Original[]) {

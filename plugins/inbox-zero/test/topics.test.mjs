@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { absorbTopic } from '../plan-revision.ts';
-import { adoptTopicAssociation, assessTopic, chooseAssociation, newTopic, topicAssociationChanged, topicEvidenceAllowed,
+import { adoptTopicAssociation, assessTopic, chooseAssociation, newTopic, resolveTopic, topicAssociationChanged, topicEvidenceAllowed,
   topicEvidence, withdrawExcludedTopicEvidence, withdrawTopicEvidence } from '../topics.ts';
 
 test('either Mailbox can look up the same Topic evidence across its allowed peers', () => {
@@ -17,6 +17,41 @@ test('either Mailbox can look up the same Topic evidence across its allowed peer
     assert.deepEqual(new Set(topicEvidence(topic, own, [peer]).filter(allowed)), new Set([first]));
   }
   assert.equal(topic.independent, undefined);
+});
+
+test('a peer membership withdrawn by the owner cannot make the remaining evidence independent', () => {
+  const topic = newTopic('Venue');
+  const newTopicId = 'replacement';
+  const old = { id: 'M1', url: 'https://app.fastmail.com/mail/Archive/T1.M1?u=1234abcd' };
+  const remaining = { id: 'M2', url: 'https://app.fastmail.com/mail/Archive/T2.M2?u=1234abcd' };
+  const member = (evidence, topicIds = [topic.id]) => ({ revision: 'synthetic', topicIds, evidence: [evidence] });
+  const local = { T1: { ...member(old, [newTopicId]), corrected: true }, T2: member(remaining) };
+  const peer = { T1: member(old) };
+  for (const [own, other] of [[local, peer], [peer, local]]) {
+    const allowed = topicEvidenceAllowed(topic.id, [own, other]);
+    assert.deepEqual(topicEvidence(topic, own, [other]).filter(allowed), [remaining]);
+    assert.equal(topic.independent, undefined);
+  }
+  const replacement = { ...newTopic('Other work'), id: newTopicId };
+  assert.deepEqual(topicEvidence(replacement, local, [peer]), [old]);
+  assert.equal(replacement.independent, undefined);
+
+  const shared = { T2: { ...member(remaining, [topic.id, newTopicId]), corrected: true } };
+  topicEvidence(topic, local, [shared]);
+  assert.equal(topic.independent, true);
+});
+
+test('unchanged Topic evidence keeps the same persisted representative through repeated rechecks', () => {
+  const topic = newTopic('Venue');
+  const first = { id: 'M1', url: 'https://app.fastmail.com/mail/Archive/T1.M1', receivedAt: '2026-12-01T12:00:00Z' };
+  const last = { id: 'M2', url: 'https://app.fastmail.com/mail/Archive/T1.M2', receivedAt: '2026-12-02T12:00:00Z' };
+  const inventory = { revision: 'catalogue', complete: true, linksComplete: true, entries: [], correspondence: [] };
+  resolveTopic(topic, [first, last], inventory);
+  const before = structuredClone(topic);
+  for (const originals of [[first, last], [last, first], [first, last]]) {
+    resolveTopic(topic, originals, inventory);
+    assert.deepEqual(topic, before);
+  }
 });
 
 test('a finding-only change travels to peers with their own title and sticky independence', () => {

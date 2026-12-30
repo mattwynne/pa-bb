@@ -1731,6 +1731,68 @@ test('complete filing coverage cannot report a stale Screener finding as freshly
   assert.deepEqual(result.discovery.freshFindingTopicIds, []);
 });
 
+for (const addsMembership of [true, false]) {
+  test(`a superseded selection retains its added ${addsMembership ? 'Conversation' : 'supporting citation'} without a stale association`, async t => {
+    const supporting = { conversationId: 'Tannex', emailId: 'Mannex', subject: 'Annex lease' };
+    const original = { id: loan.emailId, url: 'https://app.fastmail.com/mail/Archive/Tloan.Mloan', subject: loan.subject, receivedAt: date };
+    const keys = [conversationKey(original.url), 'https://app.fastmail.com/mail/Archive/Tannex'];
+    let waiting;
+    const f = alignedVenue(t, { screenerRows: [loan, supporting], inboxRows: [], discoveryInterval: 60_000, async inventory(hints) {
+      const scope = new Set(hints.keys);
+      const answer = { ...loanInventory, linksComplete: false, correspondenceKeys: scope,
+        correspondence: [launch, financing].flatMap((project, i) => scope.has(keys[i]) ? [{ project, urls: [keys[i]] }] : []) };
+      if (waiting) {
+        const captured = waiting;
+        waiting = undefined;
+        captured.sampled.resolve([...scope]);
+        await captured.resume.promise;
+      }
+      return answer;
+    } });
+    const ids = [(await f.manager.add(scope)).session.id, (await f.manager.add(inbox)).session.id];
+    const topic = newTopic(loan.subject);
+    const readState = id => JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(id).body);
+    for (const id of ids) {
+      const state = readState(id);
+      state.session.topics.topics.push(topic);
+      state.session.topics.memberships[loan.conversationId] = { topicIds: [topic.id], evidence: [original], revision: randomUUID() };
+      f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(state), id);
+    }
+    const current = id => f.board(id).topicCatalog.find(candidate => candidate.id === topic.id);
+    const recheck = id => f.manager.get(id).recheckAssociation({ sessionId: id, topicId: topic.id, revision: current(id).revision });
+    await recheck(ids[0]);
+    for (const id of ids) { await f.manager.get(id).wake(); await setImmediate(); }
+    const suspension = { sampled: Promise.withResolvers(), resume: Promise.withResolvers() };
+    const prepared = f.ready(ids[0], loan.conversationId, { ...idea(loan.subject, [loan.emailId, supporting.emailId]), topicId: topic.id }, {
+      conversationIds: addsMembership ? [supporting.conversationId] : [],
+      finding(candidates) {
+        assert.equal(candidates.state, 'available');
+        waiting = suspension;
+        return { state: 'no_clear_match' };
+      },
+    });
+    const sampled = await Promise.race([suspension.sampled.promise, prepared.then(() => assert.fail('lookup was not held'))]);
+    const verified = ids.map(current);
+    try {
+      assert.deepEqual(new Set(sampled), new Set(keys));
+      await recheck(ids[1]);
+      assert.deepEqual(ids.map(current), verified);
+      assert.equal(current(ids[1]).association.id, launch.id);
+    } finally { suspension.resume.resolve(); }
+    const result = await prepared;
+    assert.equal(result.discovery.topics[0].associationState, 'unavailable');
+    assert.deepEqual(ids.map(id => current(id).associationState), ['unavailable', 'unavailable']);
+    assert.deepEqual(result.discovery.freshFindingTopicIds, []);
+    const graph = readState(ids[0]).session.topics;
+    assert.equal(Boolean(graph.memberships[supporting.conversationId]?.topicIds.includes(topic.id)), addsMembership);
+    assert.ok(graph.topics.find(candidate => candidate.id === topic.id).lookupEvidence.some(row => row.id === supporting.emailId));
+    await f.restart();
+    await recheck(ids[1]);
+    assert.deepEqual(ids.map(id => current(id).associationState), ['ambiguous', 'ambiguous']);
+    assert.deepEqual(f.h.writes, []);
+  });
+}
+
 for (const atReady of [false, true]) test('loan terms resolve competing scoped filings ' + (atReady ? 'at readiness' : 'at selection'), async t => {
   let unrelatedRevision = 0;
   let saved = loanInventory.correspondence;
