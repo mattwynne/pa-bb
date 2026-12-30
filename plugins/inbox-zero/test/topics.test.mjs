@@ -2,7 +2,22 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { absorbTopic } from '../plan-revision.ts';
 import { adoptTopicAssociation, assessTopic, chooseAssociation, newTopic, topicAssociationChanged, topicEvidenceAllowed,
-  withdrawExcludedTopicEvidence, withdrawTopicEvidence } from '../topics.ts';
+  topicEvidence, withdrawExcludedTopicEvidence, withdrawTopicEvidence } from '../topics.ts';
+
+test('either Mailbox can look up the same Topic evidence across its allowed peers', () => {
+  const topic = newTopic('Venue');
+  const first = { id: 'M1', url: 'https://app.fastmail.com/mail/Archive/T1.M1?u=1234abcd' };
+  const second = { id: 'M2', url: 'https://app.fastmail.com/mail/Archive/T2.M2?u=1234abcd' };
+  const member = evidence => ({ revision: 'synthetic', topicIds: [topic.id], evidence: [evidence] });
+  const a = { T1: member(first), T2: member(second) };
+  const b = { T1: member(first) };
+  for (const [own, peer] of [[a, b], [b, a]]) {
+    assert.deepEqual(new Set(topicEvidence(topic, own, [peer])), new Set([first, second]));
+    const allowed = topicEvidenceAllowed(topic.id, [own, peer, { T2: { ...member(second), topicIds: [], corrected: true } }]);
+    assert.deepEqual(new Set(topicEvidence(topic, own, [peer]).filter(allowed)), new Set([first]));
+  }
+  assert.equal(topic.independent, undefined);
+});
 
 test('a finding-only change travels to peers with their own title and sticky independence', () => {
   const before = newTopic('Venue Renovation');

@@ -1656,6 +1656,54 @@ const loanInventory = {
 const loanFinding = { state: 'matched', target: exactRef(financing), applicableAreaIds: [arts.id],
   reason: 'The loan repayment terms belong to financing.' };
 
+for (const atReady of [false, true]) test('a newer peer recheck wins over a delayed ' + (atReady ? 'readiness' : 'group selection') + ' lookup', async t => {
+  const url = 'https://app.fastmail.com/mail/Archive/Tloan.Mloan';
+  const key = conversationKey(url);
+  const both = loanInventory.entries.filter(row => row.kind === 'project').map(project => ({ project, urls: [key] }));
+  let waiting;
+  const f = alignedVenue(t, { screenerRows: [loan], inboxRows: [], discoveryInterval: 60_000, async inventory(hints) {
+    if (waiting) {
+      const captured = waiting;
+      waiting = undefined;
+      captured.sampled.resolve();
+      await captured.resume.promise;
+      return { ...loanInventory, linksComplete: false, correspondenceKeys: new Set(hints.keys), correspondence: both.slice(1) };
+    }
+    return { ...loanInventory, linksComplete: false, correspondenceKeys: new Set(hints.keys), correspondence: both };
+  } });
+  const ids = [(await f.manager.add(scope)).session.id, (await f.manager.add(inbox)).session.id];
+  const topic = newTopic(loan.subject);
+  const original = { id: loan.emailId, url, subject: loan.subject, receivedAt: date };
+  for (const id of ids) {
+    const state = JSON.parse(f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?').get(id).body);
+    state.session.topics.topics.push(topic);
+    state.session.topics.memberships[loan.conversationId] = { topicIds: [topic.id], evidence: [original], revision: randomUUID() };
+    f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?').run(JSON.stringify(state), id);
+  }
+  const current = id => f.board(id).topicCatalog[0];
+  const recheck = id => f.manager.get(id).recheckAssociation({ sessionId: id, topicId: topic.id, revision: current(id).revision });
+  await recheck(ids[0]);
+  for (const id of ids) { await f.manager.get(id).wake(); await setImmediate(); }
+  const suspension = { sampled: Promise.withResolvers(), resume: Promise.withResolvers() };
+  const prepared = f.ready(ids[0], loan.conversationId, { ...idea(loan.subject, [loan.emailId]), topicId: topic.id }, {
+    atReady, finding(candidates) {
+      assert.equal(candidates.state, 'available');
+      if (!atReady) waiting = suspension;
+      return { state: 'no_clear_match' };
+    },
+    beforeReady() { if (atReady) waiting = suspension; },
+  });
+  await Promise.race([suspension.sampled.promise, prepared.then(() => assert.fail('lookup was not held'))]);
+  const verified = ids.map(current);
+  try { await recheck(ids[1]); assert.deepEqual(ids.map(current), verified); }
+  finally { suspension.resume.resolve(); }
+  const result = await prepared;
+  assert.deepEqual(ids.map(current), verified);
+  assert.equal(current(ids[0]).associationState, 'ambiguous');
+  assert.deepEqual(result.discovery.freshFindingTopicIds, []);
+  assert.deepEqual(f.h.writes, []);
+});
+
 test('complete filing coverage cannot report a stale Screener finding as freshly accepted', async t => {
   const project = { id: launch.id, title: launch.title, status: 'active', areaIds: [] };
   const inventory = topicInventory({ sdk: { plugins: { async callRpc({ method, outputSchema }) {

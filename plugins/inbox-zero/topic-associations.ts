@@ -70,6 +70,13 @@ export function topicAssociations(store: {
     return inventory;
   }
 
+  async function readForTopicEdit<T>(accountId: string, ids: string[], request: Parameters<typeof readInventory>,
+    apply: (inventory: Inventory | undefined, isCurrent: (id: string) => boolean) => T) {
+    const lookup = track(accountId, ids);
+    try { return apply(await readInventory(...request), lookup.current); }
+    finally { lookup.finish(); }
+  }
+
   function checkInventory(sessionId: string) {
     if (stopped.aborted || !ports.inventory || Date.now() < nextInventoryAt) return;
     if (inventoryTask) return inventoryTask;
@@ -79,8 +86,8 @@ export function topicAssociations(store: {
     nextInventoryAt = Date.now() + 60_000;
     const batch = Array.from({ length: Math.min(32, topics.length) }, () => topics[topicCursor++ % topics.length]!);
     const originals = batch.flatMap(topic => originalsForLookup(metadata, topic));
-    const lookup = track(metadata.accountId, batch.map(topic => topic.id));
-    inventoryTask = readInventory(batch.map(topic => topic.title), true, undefined, originals).then(next => {
+    const titles = batch.map(topic => topic.title);
+    inventoryTask = readForTopicEdit(metadata.accountId, batch.map(topic => topic.id), [titles, true, undefined, originals], (next, isCurrent) => {
       if (stopped.aborted) return;
       // An incomplete refill cannot establish a filing change. The verified
       // catalogue can still show that a saved target was deleted or renamed.
@@ -89,7 +96,7 @@ export function topicAssociations(store: {
       if (!checking.length) return;
       store.edit(sessionId, metadata => {
         for (const prior of checking) {
-          if (!lookup.current(prior.id)) continue;
+          if (!isCurrent(prior.id)) continue;
           const topic = metadata.topics.find(topic => topic.id === prior.id && topic.revision === prior.revision);
           if (topic && isDeepStrictEqual(topic.finding, prior.finding)) resolveTopic(topic, metadata.originalsFor(topic), next);
         }
@@ -97,7 +104,7 @@ export function topicAssociations(store: {
     }).catch(error => {
       if (!stopped.aborted) ports.diagnose('topic_metadata_save', error instanceof DeckChanged ? 'conflict' : 'unavailable');
     })
-      .finally(() => { lookup.finish(); inventoryTask = undefined; });
+      .finally(() => { inventoryTask = undefined; });
     return inventoryTask;
   }
 
@@ -141,19 +148,17 @@ export function topicAssociations(store: {
     if (ownerDecided(previous))
       throw new DeckChanged('The Topic changed. Open it again.');
     const originals = originalsForLookup(before, previous);
-    const lookup = track(before.accountId, [topicId]);
-    try {
-      const current = await readInventory([previous.title], true, 'verify', originals);
+    await readForTopicEdit(before.accountId, [topicId], [[previous.title], true, 'verify', originals], (current, isCurrent) => {
       requireRunning();
-      if (!lookup.current(topicId)) throw new DeckChanged('The Topic was checked again. Open it again.');
+      if (!isCurrent(topicId)) throw new DeckChanged('The Topic was checked again. Open it again.');
       store.edit(sessionId, metadata => {
         const topic = currentTopic(metadata, topicId, revision);
         resolveTopic(topic, metadata.originalsFor(topic), current);
       });
-    } finally { lookup.finish(); }
+    });
   }
 
-  return { associations, associationOptions, changeAssociation, recheckAssociation, checkInventory, readInventory,
+  return { associations, associationOptions, changeAssociation, recheckAssociation, checkInventory, readInventory, readForTopicEdit,
     inventoryComplete: () => Boolean(inventory?.complete && inventory.linksComplete),
     drain: async () => { await inventoryTask; } };
 }

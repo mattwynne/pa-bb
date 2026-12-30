@@ -69,9 +69,10 @@ export function automaticTargetChanged(topic: Topic, inventory: Inventory) {
 }
 
 export function topicEvidence(topic: Topic, memberships: Topics['memberships'], peers: readonly Topics['memberships'][]) {
-  const members = Object.entries(memberships).filter(([, member]) => member.topicIds.includes(topic.id));
+  const graphs = [memberships, ...peers];
+  const members = graphs.flatMap(graph => Object.entries(graph).filter(([, member]) => member.topicIds.includes(topic.id)));
   if (members.some(([id, member]) => member.topicIds.length > 1 ||
-      peers.some(peer => peer[id]?.topicIds.some(other => other !== topic.id)))) topic.independent = true;
+      graphs.some(peer => peer[id]?.topicIds.some(other => other !== topic.id)))) topic.independent = true;
   return members.flatMap(([, member]) => member.evidence);
 }
 

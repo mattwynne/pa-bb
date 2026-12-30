@@ -304,12 +304,17 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     ports, stopped, options.topicLookups);
 
   function topicMetadata(session: Session, topics: readonly Topic[] = session.topics?.topics ?? []) {
-    let peers: Topics['memberships'][] | undefined;
-    const peerMemberships = () => peers ??= options.accountPeers?.(session).map(peer => peer.topics.memberships) ?? [];
+    let peers: Session[] | undefined;
+    let memberships: Topics['memberships'][] | undefined;
+    const accountPeers = () => peers ??= options.accountPeers?.(session).filter(peer => peer.mailbox.accountId === session.mailbox.accountId) ?? [];
+    const peerMemberships = () => memberships ??= accountPeers().map(peer => peer.topics.memberships);
     const evidenceAllowed = (topicId: string) => topicEvidenceAllowed(topicId, [session.topics.memberships, ...peerMemberships()]);
     return { accountId: session.mailbox.accountId, topics, evidenceAllowed, originalsFor(topic: Topic, allowed = evidenceAllowed(topic.id)) {
       withdrawExcludedTopicEvidence(topic, allowed);
-      return topicEvidence(topic, session.topics.memberships, peerMemberships()).filter(allowed);
+      const peerTopics = accountPeers().flatMap(peer => peer.topics.topics.filter(candidate => candidate.id === topic.id));
+      if (peerTopics.some(peer => peer.lookupEvidenceIncomplete)) topic.lookupEvidenceIncomplete = true;
+      return [...peerTopics.flatMap(peer => peer.lookupEvidence ?? []),
+        ...topicEvidence(topic, session.topics.memberships, peerMemberships())].filter(allowed);
     } };
   }
 
@@ -1078,9 +1083,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const metadata = topicMetadata(session);
     const originals = [...run.evidence.values(), ...members.flatMap(member => member.source?.messages ?? []),
       ...topicCandidates.flatMap(topic => originalsForLookup(metadata, topic))];
-    const checkedInventory = await topicUpkeep.readInventory(claims.map(claim => claim.title), true,
-      run.review?.saved.length ? 'verify' : undefined, originals);
-    const result = edit(sessionId, conversationId, (lead, current) => {
+    const apply = (checkedInventory: Inventory | undefined, isCurrent: (id: string) => boolean) => edit(sessionId, conversationId, (lead, current) => {
       const refreshId = lead.refresh?.status === 'sent' ? lead.refresh.id : undefined;
       if (stopped.aborted || lead.coveredBy || lead.archivePending ||
           lead.groupChecked === run.id || (refreshId ?? lead.preparationId) !== run.id || (lead.status !== 'preparing' && !refreshId))
@@ -1103,11 +1106,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       }
       lead.selected = true;
       lead.groupChecked = run.id;
-      const discovery = saveTopics(current, lead, claims, related ?? [], run, checkedInventory);
+      const discovery = saveTopics(current, lead, claims, related ?? [], run, checkedInventory, isCurrent);
       run.topicId = lead.topicId;
       return { covered: coverageOf(lead), unavailable: wanted.filter(id => !added.includes(id)),
         discovery };
     });
+    const result = await topicUpkeep.readForTopicEdit(session.mailbox.accountId, topicCandidates.map(topic => topic.id),
+      [claims.map(claim => claim.title), true, run.review?.saved.length ? 'verify' : undefined, originals], apply);
     wake();
     const owner = lookup(live(sessionId), conversationId)?.topicOwner;
     return owner ? { ...result, owner } : result;
@@ -1163,7 +1168,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
   }
 
   function saveTopics(session: Session, lead: Conversation, claims: ReturnType<typeof withHeading>[],
-    related: NonNullable<z.output<typeof groupSelection>['related']>, run: ReturnType<typeof searchRun>, inventory: Inventory | undefined) {
+    related: NonNullable<z.output<typeof groupSelection>['related']>, run: ReturnType<typeof searchRun>, inventory: Inventory | undefined,
+    isCurrent: (id: string) => boolean) {
     const graph = session.topics ??= { topics: [], memberships: {}, related: [] };
     const metadata = topicMetadata(session);
     const groups = coverageOf(lead);
@@ -1213,12 +1219,15 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         membership.evidence = [...merged.values()];
       }
       const allEvidence = [...evidence, ...metadata.originalsFor(chosen, allowed)];
-      const coveredEvidence = chosen.independent ? coversCorrespondence(inventory, evidence) :
-        coversTopicCorrespondence(inventory, chosen, topicConversations(chosen, allEvidence));
+      const current = !existing || isCurrent(chosen.id);
+      const coveredEvidence = current && (chosen.independent ? coversCorrespondence(inventory, evidence) :
+        coversTopicCorrespondence(inventory, chosen, topicConversations(chosen, allEvidence)));
       if (!ownerDecided(chosen) && !chosen.independent) evidenceComplete &&= coveredEvidence;
-      const accepted = assessTopic(chosen, claim.topicMatch, run.inventoryRevision, evidence, inventory, run.review, allEvidence);
-      if (coveredEvidence && accepted) freshFindingTopicIds.push(chosen.id);
-      resolveTopic(chosen, allEvidence, inventory);
+      if (current) {
+        const accepted = assessTopic(chosen, claim.topicMatch, run.inventoryRevision, evidence, inventory, run.review, allEvidence);
+        if (coveredEvidence && accepted) freshFindingTopicIds.push(chosen.id);
+        resolveTopic(chosen, allEvidence, inventory);
+      }
       if (index === 0) {
         lead.planId ??= randomUUID();
         Object.assign(lead, { topicId: chosen.id, claim, evidence });
@@ -1419,9 +1428,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const discoveryRun = searches.get(threadId);
     const selectedTopic = previous.topics.topics.find(topic => topic.id === before?.topicId);
     const savedOriginals = topicMatch && selectedTopic ? originalsForLookup(topicMetadata(previous), selectedTopic) : [];
-    const checkedInventory = topicMatch ? await topicUpkeep.readInventory([], false, discoveryRun?.review?.saved.length ? 'verify' : undefined,
-      [...(discoveryRun?.evidence.values() ?? []), ...savedOriginals]) : undefined;
-    edit(sessionId, conversationId, (item, session) => {
+    const saveReady = (checkedInventory?: Inventory, isCurrent?: (id: string) => boolean) => edit(sessionId, conversationId, (item, session) => {
       if (stopped.aborted || item.coveredBy || item.threadId && item.threadId !== threadId ||
           (item.status !== 'preparing' && item.status !== 'ready') || !membersOf(item).some(member => member.source) ||
           item.status === 'preparing' && item.prep !== 'sent' || item.revision !== before?.revision)
@@ -1455,7 +1462,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         const metadata = topicMetadata(session);
         const allowed = metadata.evidenceAllowed(topic.id);
         const relatedEvidence = metadata.originalsFor(topic, allowed);
-        if (topicMatch && !corrected) {
+        if (topicMatch && !corrected && isCurrent?.(topic.id)) {
           const evidence = [...new Set([...covered.flatMap(member => member.emailIds), ...item.claim.evidenceIds])]
             .flatMap(id => run.evidence.get(id) ?? []).filter(allowed);
           const allEvidence = [...evidence, ...relatedEvidence];
@@ -1497,6 +1504,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       if (observed.issue && item.checklistIssue !== observed.issue) ports.diagnose('plan_read', observed.issue);
       savePlan(item, observed.todos, observed.issue);
     });
+    if (topicMatch) await topicUpkeep.readForTopicEdit(previous.mailbox.accountId, selectedTopic ? [selectedTopic.id] : [],
+      [[], false, discoveryRun?.review?.saved.length ? 'verify' : undefined,
+        [...(discoveryRun?.evidence.values() ?? []), ...savedOriginals]], saveReady);
+    else saveReady();
     searches.delete(threadId);
     const row = view().session!.conversations.find(row => row.conversationId === conversationId);
     return { ready: true, available: !observed.issue, checklist: row && proposedChecklist(row), sessionId, conversationId };
