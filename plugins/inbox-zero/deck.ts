@@ -25,7 +25,7 @@ import { applyMembership, approvalNeedsRevision, changedNotice, deferDiscoveredM
 import { matchingCandidateLimit } from './gtd-matching.ts';
 import { topicAssociations, type InventoryReader, type TopicMetadata } from './topic-associations.ts';
 import { savedMatches, type CorrespondenceReview, assessTopic, newTopic, normalizedTitle, ownerDecided, resolveTopic,
-  topicEvidence, topicEvidenceAllowed, withdrawExcludedTopicEvidence, withdrawTopicEvidence, withHeading,
+  topicEvidence, topicEvidenceAllowed, withdrawExcludedTopicEvidence, withHeading,
   type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
 export { DeckChanged, DeckError } from './deck-errors.ts';
@@ -301,11 +301,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     evidence: Map<string, Original>; searched: boolean; inventoryRevision?: string; review?: CorrespondenceReview; topicId?: string }>();
   const topicUpkeep = topicAssociations({ read: sessionId => topicMetadata(live(sessionId)), edit: saveTopicMetadata }, ports, stopped);
 
-  function topicMetadata(session: Session, topics: readonly Topic[] = session.topics?.topics ?? []): TopicMetadata {
+  function topicMetadata(session: Session, topics: readonly Topic[] = session.topics?.topics ?? []) {
     let peers: Topics['memberships'][] | undefined;
-    return { topics, originalsFor(topic) {
-      peers ??= options.accountPeers?.(session).map(peer => peer.topics.memberships) ?? [];
-      return topicEvidence(topic, session.topics.memberships, peers);
+    const peerMemberships = () => peers ??= options.accountPeers?.(session).map(peer => peer.topics.memberships) ?? [];
+    const evidenceAllowed = (topicId: string) => topicEvidenceAllowed(topicId, [session.topics.memberships, ...peerMemberships()]);
+    return { topics, evidenceAllowed, originalsFor(topic: Topic, allowed = evidenceAllowed(topic.id)) {
+      withdrawExcludedTopicEvidence(topic, allowed);
+      return topicEvidence(topic, session.topics.memberships, peerMemberships()).filter(allowed);
     } };
   }
 
@@ -1152,17 +1154,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       correspondenceReview: run.review.id, savedCorrespondence: run.review.saved };
   }
 
-  function preparationEvidenceAllowed(graph: Topics, topicId: string,
-    covered: ReturnType<typeof coverageOf>, results: ReadonlyMap<string, SearchRow>) {
-    const allowed = topicEvidenceAllowed(graph.memberships, topicId);
-    const conversationIds = new Map(covered.flatMap(({ conversationId, emailIds }) =>
-      emailIds.map(id => [id, conversationId] as const)));
-    return (id: string) => allowed(id, conversationIds.get(id) ?? results.get(id)?.conversationId);
-  }
-
   function saveTopics(session: Session, lead: Conversation, claims: ReturnType<typeof withHeading>[],
     related: NonNullable<z.output<typeof groupSelection>['related']>, run: ReturnType<typeof searchRun>, inventory: Inventory | undefined) {
     const graph = session.topics ??= { topics: [], memberships: {}, related: [] };
+    const metadata = topicMetadata(session);
     const groups = coverageOf(lead);
     const selected: Topic[] = [];
     for (const [index, claim] of claims.entries()) {
@@ -1174,9 +1169,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         const original = run.evidence.get(id);
         return original ? [{ id, subject: original.subject, url: original.url, receivedAt: original.receivedAt }] : [];
       });
-      const allowedFor = (topicId: string) => preparationEvidenceAllowed(graph, topicId, groups, run.results);
-      const allowedCitations = claim.topicId ? allowedFor(claim.topicId) : undefined;
-      const cited = allowedCitations ? originals.filter(row => allowedCitations(row.id)) : originals;
+      const allowedCitations = claim.topicId ? metadata.evidenceAllowed(claim.topicId) : undefined;
+      const cited = allowedCitations ? originals.filter(allowedCitations) : originals;
       const linked = graph.topics.filter(topic => Object.entries(graph.memberships).some(([id, member]) =>
         member.topicIds.includes(topic.id) && (conversations.includes(id) ||
           member.evidence.some(original => cited.some(row => row.id === original.id)))));
@@ -1188,8 +1182,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
       if (claim.topicId && !existing)
         throw new DeckError('Use an existing Topic only with verified evidence of that match.');
       const chosen = existing ?? newTopic(claim.title, claim);
-      const allowed = allowedCitations ?? allowedFor(chosen.id);
-      const evidence = allowedCitations ? cited : originals.filter(row => allowed(row.id));
+      const allowed = allowedCitations ?? metadata.evidenceAllowed(chosen.id);
+      const evidence = allowedCitations ? cited : originals.filter(allowed);
       if (claims.length > 1 && index === 0 && lead.providerConversationId)
         throw new DeckError('An assigned independent Plan cannot add more Plans.');
       if (claims.length > 1 || lead.providerConversationId || conversations.some(id =>
@@ -1208,9 +1202,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         for (const message of sourceMessages) merged.set(message.id, message);
         membership.evidence = [...merged.values()];
       }
-      withdrawExcludedTopicEvidence(chosen, allowed);
+      const relatedEvidence = metadata.originalsFor(chosen, allowed);
       assessTopic(chosen, claim.topicMatch, run.inventoryRevision, evidence, inventory, run.review);
-      resolveTopic(chosen, [...evidence, ...topicMetadata(session).originalsFor(chosen).filter(row => allowed(row.id))], inventory);
+      resolveTopic(chosen, [...evidence, ...relatedEvidence], inventory);
       if (index === 0) {
         lead.planId ??= randomUUID();
         Object.assign(lead, { topicId: chosen.id, claim, evidence });
@@ -1267,13 +1261,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         graph.topics.push(topic);
         topicIds = [...topicIds, topic.id];
       }
-      const removed = new Set(membership.evidence.map(original => original.id));
-      for (const topic of graph.topics.filter(topic => membership.topicIds.includes(topic.id) && !topicIds.includes(topic.id))) {
-        withdrawTopicEvidence(topic, removed);
-      }
+      const previousTopicIds = membership.topicIds;
       membership.revision = randomUUID();
       membership.corrected = true;
       membership.topicIds = [...new Set(topicIds)];
+      for (const topic of graph.topics.filter(topic => !membership.topicIds.includes(topic.id))) {
+        const allowed = topicEvidenceAllowed(topic.id, [{ [conversationId]: membership }]);
+        withdrawExcludedTopicEvidence(topic, allowed, previousTopicIds.includes(topic.id));
+      }
       for (const item of session.conversations) {
         if (item.status !== 'ready' || !coverageOf(item).some(member => member.conversationId === conversationId)) continue;
         applyTopicCorrection(item, membership.topicIds);
@@ -1438,13 +1433,14 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         const graph = session.topics;
         const topic = graph.topics.find(topic => topic.id === item.topicId)!;
         const covered = coverageOf(assigned);
-        const allowed = preparationEvidenceAllowed(graph, topic.id, covered, run.results);
-        withdrawExcludedTopicEvidence(topic, allowed);
+        const metadata = topicMetadata(session);
+        const allowed = metadata.evidenceAllowed(topic.id);
+        const relatedEvidence = metadata.originalsFor(topic, allowed);
         if (topicMatch && !corrected) {
           const evidence = [...new Set([...covered.flatMap(member => member.emailIds), ...item.claim.evidenceIds])]
-            .flatMap(id => allowed(id) ? run.evidence.get(id) ?? [] : []);
+            .flatMap(id => run.evidence.get(id) ?? []).filter(allowed);
           assessTopic(topic, topicMatch, run.inventoryRevision, evidence, checkedInventory, run.review);
-          resolveTopic(topic, [...evidence, ...topicMetadata(session).originalsFor(topic).filter(row => allowed(row.id))], checkedInventory);
+          resolveTopic(topic, [...evidence, ...relatedEvidence], checkedInventory);
         }
       }
       if (corrected) applyTopicCorrection(item, membership.topicIds);

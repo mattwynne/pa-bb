@@ -1406,10 +1406,12 @@ test('readiness cannot restore Topic evidence withdrawn while checking GTD', asy
 for (const scenario of [
   { step: 'readiness', covered: true },
   { step: 'readiness', covered: false },
+  { step: 'readiness', covered: false, evict: true },
   { step: 'group selection', covered: true },
   { step: 'group selection', covered: false },
 ]) {
-  test(scenario.step + ' excludes withdrawn evidence from ' + (scenario.covered ? 'a non-claim group member' : 'cited-only mail'), async t => {
+  test(scenario.step + ' excludes withdrawn evidence from ' + (scenario.covered ? 'a non-claim group member' :
+    scenario.evict ? 'cited mail evicted from search' : 'cited-only mail'), async t => {
     const project = { kind: 'project', id: 'p-layout', source: 'synthetic', title: layout };
     const catalog = { revision: 'verified', complete: true, linksComplete: true, entries: [project], correspondence: [] };
     const checking = Promise.withResolvers();
@@ -1436,6 +1438,16 @@ for (const scenario of [
     const pending = f.ready(sessionId, venueId, { ...idea(layout, [sharedId, annexEmail], [venueId]), topicId: topic.id }, {
       conversationIds: scenario.covered ? [annexId] : [],
       atReady: scenario.step === 'readiness', finding: { state: 'matched', target: exactRef(project) },
+      ...(scenario.evict && { async beforeReady() {
+        const deck = f.manager.get(sessionId);
+        const { threadId } = f.board(sessionId).conversations.find(row => row.conversationId === venueId);
+        let page = 0;
+        f.ports.review.search = async () => ({ status: 'page', next: null,
+          rows: Array.from({ length: 25 }, (_, index) => ({ emailId: 'Msearch' + (page * 25 + index), conversationId: 'Tsearch' })) });
+        for (; page < 40; page++)
+          await deck.searchMail(threadId, sessionId, venueId, { filter: { text: 'fixture' } });
+        await deck.reviewOriginal(threadId, sessionId, venueId, sharedId);
+      } }),
     });
     try {
       await Promise.race([checking.promise, pending]);
@@ -1451,6 +1463,57 @@ for (const scenario of [
     assert.deepEqual(existing.lookupEvidence.map(original => original.id), [sharedId]);
   });
 }
+
+test('a post-readiness correction withdraws newer mail from its Conversation across rechecks and restart', async t => {
+  const project = { kind: 'project', id: 'p-layout', source: 'synthetic', title: layout };
+  const url = id => 'https://app.fastmail.com/mail/Archive/' + annexId + '.' + id;
+  const filing = { revision: 'filed', complete: true, linksComplete: true, entries: [project],
+    correspondence: [{ project, urls: [url(annexEmail)] }] };
+  const f = alignedVenue(t, { inboxRows: [], independentThreads: true });
+  f.changeInventory(filing);
+  const sessionId = (await f.manager.add(scope)).session.id;
+  const peerId = (await f.manager.add(inbox)).session.id;
+  const saved = f.db.prepare('SELECT body FROM iz_pipelines WHERE id=?');
+  const write = f.db.prepare('UPDATE iz_pipelines SET body=? WHERE id=?');
+  const topic = newTopic(layout);
+  const revision = randomUUID();
+  const earlier = { id: 'Mearlier', subject: 'Earlier Annex details', receivedAt: date, url: url('Mearlier') };
+  const persisted = id => JSON.parse(saved.get(id).body);
+  for (const id of [sessionId, peerId]) {
+    const state = persisted(id);
+    state.session.topics.topics.push(topic);
+    state.session.topics.memberships[annexId] = { revision, topicIds: [topic.id], evidence: [earlier] };
+    if (id === sessionId) state.session.topics.memberships[venueId] = { revision: randomUUID(), topicIds: [topic.id], evidence: [] };
+    write.run(JSON.stringify(state), id);
+  }
+  await f.ready(sessionId, venueId, { ...idea(layout, [sharedId, annexEmail], [venueId]), topicId: topic.id },
+    { finding: () => undefined });
+  const association = id => persisted(id).session.topics.topics.find(row => row.id === topic.id);
+  assert.equal(association(sessionId).association.id, project.id);
+  const peer = persisted(peerId);
+  Object.assign(peer.session.topics.topics[0], association(sessionId));
+  write.run(JSON.stringify(peer), peerId);
+  f.manager.get(sessionId).correctTopics({ sessionId, conversationId: annexId, revision,
+    topicIds: [], newTitle: 'Annex scheduling' });
+  const recheck = id => f.manager.get(id).recheckAssociation({ sessionId: id, topicId: topic.id, revision: association(id).revision });
+  function assertWithdrawn() {
+    for (const id of [sessionId, peerId]) {
+      const current = association(id);
+      assert.equal(current.association, undefined);
+      assert.equal(current.finding, undefined);
+      assert.deepEqual(current.lookupEvidence.map(row => row.id), [sharedId]);
+    }
+  }
+  assertWithdrawn();
+  await recheck(peerId);
+  await recheck(sessionId);
+  assertWithdrawn();
+  await f.restart();
+  await recheck(peerId);
+  await recheck(sessionId);
+  assertWithdrawn();
+  assert.deepEqual(f.h.writes, []);
+});
 
 test('a stored Studio induction finding survives polling, Recheck match and restart with the same edited Plan in Later', async t => {
   const discoveryInterval = 60_000;

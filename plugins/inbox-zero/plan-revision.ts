@@ -164,6 +164,7 @@ export function absorbTopic(ownerSession: Session, owner: Conversation, sourceSe
     const local = sourceSession.topics.memberships[id];
     const prior = ownerSession.topics.memberships[id];
     if (!local?.topicIds.includes(topicId)) continue;
+    if (prior?.corrected && !prior.topicIds.includes(topicId)) continue;
     ownerSession.topics.memberships[id] = {
       revision: randomUUID(), topicIds: [...new Set([...(prior?.topicIds ?? []).filter(id =>
         ownerSession.topics.topics.some(topic => topic.id === id)), topicId])],

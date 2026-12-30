@@ -38,7 +38,7 @@ type Alternative = { target: Association; reason: string };
 type Finding = ({ state: 'no_clear_match' | 'uncaptured' } |
   { state: 'ambiguous'; alternatives?: Alternative[]; applicableAreaIds?: string[] } |
   { state: 'matched'; target: Association; applicableAreaIds?: string[]; reviewed?: string; reason?: string }) &
-  { evidenceIds: string[] };
+  { evidenceIds: string[]; evidenceConversations?: Record<string, string> };
 
 export type Inventory = {
   revision: string;
@@ -86,18 +86,36 @@ export function withdrawTopicEvidence(topic: Topic, removed: ReadonlySet<string>
   topic.revision = randomUUID();
 }
 
-export function topicEvidenceAllowed(memberships: Topics['memberships'], topicId: string) {
-  const withdrawn = Object.entries(memberships).filter(([, member]) => member.corrected && !member.topicIds.includes(topicId));
-  const conversations = new Set(withdrawn.map(([id]) => id));
-  const originals = new Set(withdrawn.flatMap(([, member]) => member.evidence.map(row => row.id)));
-  return (id: string, conversationId: string | undefined) =>
-    !originals.has(id) && (conversationId === undefined || !conversations.has(conversationId));
+type EvidenceIdentity = { id: string; url?: string; conversationId?: string };
+
+// Fastmail's original read verifies this exact Conversation and message route.
+// Preserve the exact-ID fallback for legacy originals without a verified route.
+function originalConversation({ id, url }: EvidenceIdentity) {
+  if (!url) return;
+  try {
+    const parsed = new URL(url);
+    if (parsed.origin !== 'https://app.fastmail.com' || parsed.username || parsed.password || !parsed.pathname.startsWith('/mail/')) return;
+    const match = /^([A-Za-z0-9_-]{1,256})\.([A-Za-z0-9_-]{1,256})$/u.exec(parsed.pathname.split('/').at(-1) ?? '');
+    if (match?.[2] === id) return match[1];
+  } catch { /* No verified Conversation route. */ }
 }
 
-export function withdrawExcludedTopicEvidence(topic: Topic, allowed: (id: string) => boolean) {
-  const withdrawn = new Set([...(topic.finding?.evidenceIds ?? []), ...(topic.lookupEvidence?.map(row => row.id) ?? [])]
-    .filter(id => !allowed(id)));
-  if (withdrawn.size) withdrawTopicEvidence(topic, withdrawn);
+export function topicEvidenceAllowed(topicId: string, memberships: readonly Topics['memberships'][]) {
+  const withdrawn = memberships.flatMap(graph => Object.entries(graph)
+    .filter(([, member]) => member.corrected && !member.topicIds.includes(topicId)));
+  const conversations = new Set(withdrawn.map(([id]) => id));
+  const originals = new Set(withdrawn.flatMap(([, member]) => member.evidence.map(row => row.id)));
+  return (row: EvidenceIdentity) =>
+    !originals.has(row.id) && !conversations.has(row.conversationId ?? originalConversation(row) ?? '');
+}
+
+export function withdrawExcludedTopicEvidence(topic: Topic, allowed: (row: EvidenceIdentity) => boolean, membershipChanged = false) {
+  if (ownerDecided(topic)) return;
+  const withdrawn = new Set(topic.lookupEvidence?.filter(row => !allowed(row)).map(row => row.id));
+  for (const id of topic.finding?.evidenceIds ?? []) {
+    if (!allowed({ id, conversationId: topic.finding?.evidenceConversations?.[id] })) withdrawn.add(id);
+  }
+  if (membershipChanged || withdrawn.size) withdrawTopicEvidence(topic, withdrawn);
 }
 
 export function topicAssociationChanged(before: Topic | undefined, after: Topic) {
@@ -188,6 +206,14 @@ export function assessTopic(topic: Topic, match: Match | undefined, issuedRevisi
   originals: Original[], inventory: Inventory | undefined, review?: CorrespondenceReview) {
   if (ownerDecided(topic) || !match || !inventory?.complete || issuedRevision !== inventory.revision ||
       match.inventoryRevision !== issuedRevision || match.evidenceIds.some(id => !originals.some(original => original.id === id))) return;
+  function remember(finding: Finding) {
+    const evidenceConversations = Object.fromEntries(finding.evidenceIds.flatMap(id => {
+      const original = originals.find(row => row.id === id);
+      const conversationId = (original && originalConversation(original)) ?? topic.finding?.evidenceConversations?.[id];
+      return conversationId ? [[id, conversationId]] : [];
+    }));
+    topic.finding = { ...finding, ...(Object.keys(evidenceConversations).length && { evidenceConversations }) };
+  }
   if (match.state === 'matched') {
     // A new assigned Project needs a verified overlap. Never infer responsibility from its title.
     const applicableAreaIds = match.target.kind === 'project' ? match.applicableAreaIds ?? [] : undefined;
@@ -199,24 +225,24 @@ export function assessTopic(topic: Topic, match: Match | undefined, issuedRevisi
         inventory.entries.some(entry => sameTarget(entry, previous))) {
       if (previous.kind === 'project' && verified.target.kind === 'area') return;
       if (previous.kind === verified.target.kind && !reviewed) {
-        topic.finding = { state: 'ambiguous', alternatives: [
+        remember({ state: 'ambiguous', alternatives: [
           { target: previous, reason: 'An earlier review identified this work.' },
           { target: verified.target, reason: match.reason ?? semanticReason },
-        ], evidenceIds: [...new Set([...topic.finding!.evidenceIds, ...match.evidenceIds])].slice(-25) };
+        ], evidenceIds: [...new Set([...topic.finding!.evidenceIds, ...match.evidenceIds])].slice(-25) });
         return;
       }
     }
-    topic.finding = { ...verified, evidenceIds: match.evidenceIds,
-      ...(verified.state === 'matched' && { applicableAreaIds, reviewed, reason: match.reason }) };
+    remember({ ...verified, evidenceIds: match.evidenceIds,
+      ...(verified.state === 'matched' && { applicableAreaIds, reviewed, reason: match.reason }) });
   } else if (match.state === 'ambiguous') {
     const applicableAreaIds = match.applicableAreaIds ?? [];
     const alternatives = match.alternatives?.flatMap(({ target, reason }) => {
       const verified = validateFinding(inventory, { target, applicableAreaIds }, 'choice');
       return verified.state === 'matched' ? [{ target: verified.target, reason }] : [];
     });
-    topic.finding = { state: 'ambiguous', evidenceIds: match.evidenceIds, alternatives, applicableAreaIds };
+    remember({ state: 'ambiguous', evidenceIds: match.evidenceIds, alternatives, applicableAreaIds });
   } else if (topic.finding?.state !== 'matched') {
-    topic.finding = { state: match.state, evidenceIds: match.evidenceIds };
+    remember({ state: match.state, evidenceIds: match.evidenceIds });
   }
 }
 
