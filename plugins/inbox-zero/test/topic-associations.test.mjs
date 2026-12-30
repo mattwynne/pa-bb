@@ -4,6 +4,7 @@ import test from 'node:test';
 import { decisionDeck, deckVersion } from '../deck.ts';
 import { DeckChanged } from '../deck-errors.ts';
 import { reviewDiagnostics } from '../review-diagnostics.ts';
+import { topicInventory } from '../topic-inventory.ts';
 import { newTopic } from '../topics.ts';
 import { harness, scope } from './folder-fixture.mjs';
 
@@ -78,6 +79,39 @@ test('a poll keeps saved choices while an index fills and respects revisions and
   assert.deepEqual(actualChanged, { ...changed, finding });
   assert.notEqual(actualUntouched.revision, untouched.revision);
   assert.equal(actualUntouched.associationState, 'unavailable');
+  assert.equal(f.peerReads(), 1);
+});
+
+test('verified catalogue changes reach saved Topics even when GTD revisions keep the index cold', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const projects = Array.from({ length: 176 }, (_, index) => ({ id: 'P' + index, title: 'Project ' + index }));
+  const [kept, deleted, renamed] = projects.slice(-3);
+  const topics = [kept, deleted, renamed].map(entry =>
+    ({ ...newTopic('Supporting work'), associationState: 'automatic', association: { ...project, ...entry } }));
+  const f = mailbox(t, topics);
+  let revision = 1;
+  let reads = 0;
+  f.ports.inventory = topicInventory({ sdk: { plugins: { async callRpc({ method, outputSchema }) {
+    if (method === 'inventoryRevision') return 'b588cf30-6bbe-4da1-b20e-3785b7191a67:' + revision;
+    if (method === 'browseInventory') {
+      const rows = revision === 1 ? projects : projects.filter(row => row !== deleted)
+        .map(row => row === renamed ? { ...row, title: 'New Project name' } : row);
+      return outputSchema.parse({ projects: { projects: rows, source: { id: project.source }, complete: true },
+        areas: { areas: [], source: { id: project.source }, complete: true } });
+    }
+    reads++;
+    return { active: { links: [] }, archived: { links: [] }, snoozed: { links: [] } };
+  } } } }, new AbortController().signal, assert.fail);
+  for (; revision <= 4; revision++) {
+    await f.poll();
+    assert.equal(reads, revision * 8);
+    t.mock.timers.tick(60_000);
+  }
+  const [stillKept, nowDeleted, nowRenamed] = f.topics();
+  assert.deepEqual(stillKept, topics[0]);
+  assert.equal(nowDeleted.association, undefined);
+  assert.notEqual(nowDeleted.revision, topics[1].revision);
+  assert.deepEqual(nowRenamed.association, { ...topics[2].association, title: 'New Project name' });
   assert.equal(f.peerReads(), 1);
 });
 

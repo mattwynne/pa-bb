@@ -4,7 +4,7 @@ import type { deckRpc } from './deck-contract.ts';
 import { DeckChanged, DeckError } from './deck-errors.ts';
 import { sameTarget } from './gtd-matching.ts';
 import type { Diagnose } from './review-diagnostics.ts';
-import { chooseAssociation, ownerDecided, resolveTopic, type Inventory, type Original, type Topic } from './topics.ts';
+import { automaticTargetChanged, chooseAssociation, ownerDecided, resolveTopic, type Inventory, type Original, type Topic } from './topics.ts';
 
 export type InventoryReader = (hints: {
   titles: string[]; indexLinks: boolean; review?: 'prepare' | 'verify';
@@ -51,10 +51,14 @@ export function topicAssociations(store: {
     nextInventoryAt = Date.now() + 60_000;
     const batch = Array.from({ length: Math.min(32, topics.length) }, () => topics[topicCursor++ % topics.length]!);
     inventoryTask = readInventory(batch.map(topic => topic.title), true).then(next => {
-      // A cold index still filling in the background cannot overturn a saved decision.
-      if (stopped.aborted || next?.complete && !next.linksComplete && !next.linksUnavailable) return;
+      if (stopped.aborted) return;
+      // An incomplete refill cannot establish a filing change. The verified
+      // catalogue can still show that a saved target was deleted or renamed.
+      const checking = next?.complete && !next.linksComplete && !next.linksUnavailable ?
+        batch.filter(topic => automaticTargetChanged(topic, next)) : batch;
+      if (!checking.length) return;
       store.edit(sessionId, metadata => {
-        for (const prior of batch) {
+        for (const prior of checking) {
           const topic = metadata.topics.find(topic => topic.id === prior.id && topic.revision === prior.revision);
           if (topic && isDeepStrictEqual(topic.finding, prior.finding)) resolveTopic(topic, metadata.originalsFor(topic), next);
         }

@@ -60,6 +60,11 @@ export function newTopic(title: string, claim?: Claim): Topic {
 
 export const ownerDecided = (topic: Topic) => topic.associationState === 'owner' || topic.associationState === 'removed';
 
+export function automaticTargetChanged(topic: Topic, inventory: Inventory) {
+  const target = topic.associationState === 'automatic' ? topic.association : undefined;
+  return target !== undefined && !inventory.entries.some(entry => sameTarget(entry, target) && entry.title === target.title);
+}
+
 export function topicEvidence(topic: Topic, memberships: Topics['memberships'], peers: readonly Topics['memberships'][]) {
   const members = Object.entries(memberships).filter(([, member]) => member.topicIds.includes(topic.id));
   if (members.some(([id, member]) => member.topicIds.length > 1 ||
