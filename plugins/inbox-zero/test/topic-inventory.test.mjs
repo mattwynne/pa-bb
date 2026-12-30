@@ -2,13 +2,171 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { topicInventory } from '../topic-inventory.ts';
 import { topicAssociations } from '../topic-associations.ts';
-import { assessTopic, newTopic, resolveTopic, savedMatches } from '../topics.ts';
+import { assessTopic, conversationKey, coversCorrespondence, newTopic, resolveTopic, savedMatches } from '../topics.ts';
 
 const source = { id: 'fictional' };
 const projects = Array.from({ length: 176 }, (_, i) => ({ id: `project-${i}`, title: `Fictional project ${i}` }));
 const urls = { active: { links: [] }, archived: { links: [] }, snoozed: { links: [] } };
 const original = { id: 'M1', subject: 'Venue conference and renewal', receivedAt: '2026-01-01T17:00:00Z',
   url: 'https://app.fastmail.com/mail/Archive/T1.M1' };
+
+function scopedCatalogue(listed = projects) {
+  return { source: source.id, areas: [], projects: listed.map(row => ({ ...row, status: 'done', areaIds: [] })) };
+}
+
+test('176 Projects keep matching the last filing through edits and filing churn before and during every poll', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const catalogue = scopedCatalogue();
+  const last = projects.length - 1;
+  const other = last - 1;
+  const evidence = { ...original, url: original.url + '?u=1234abcd' };
+  const key = 'https://app.fastmail.com/mail/Archive/T1?u=1234abcd';
+  const filings = new Map([[last, key], [0, key.replace('1234abcd', '5678abcd')]]);
+  const requests = [];
+  let revision = 0;
+  function editUnrelated() {
+    revision++;
+    for (let id = 1; id <= 12; id++) filings.set(id, `https://app.fastmail.com/mail/Archive/T${id}-${revision}?u=1234abcd`);
+  }
+  const bb = { sdk: { plugins: { async callRpc({ method, input, outputSchema }) {
+    requests.push(method);
+    if (method === 'inventoryRevision') return 'b588cf30-6bbe-4da1-b20e-3785b7191a67:' + revision;
+    if (method === 'browseInventory') return outputSchema.parse({ projects: { projects, source, complete: true },
+      areas: { areas: [], source, complete: true } });
+    if (method === 'readCorrespondence') {
+      editUnrelated();
+      const url = filings.get(projects.findIndex(project => project.id === input.id));
+      return { ...urls, archived: { links: url ? [{ url }] : [] } };
+    }
+    assert.equal(method, 'readTopicEvidence');
+    assert.deepEqual(input.keys, [key]);
+    const matches = [...filings].flatMap(([project, link]) => link === key ? [[0, project]] : []);
+    editUnrelated();
+    return outputSchema.parse({ ...catalogue, filings: matches });
+  } } } };
+  const lifetime = new AbortController().signal;
+  const topic = newTopic('Venue');
+  const metadata = { topics: [topic], originalsFor: () => [evidence] };
+  const store = { read: () => metadata, edit: (_id, change) => change(metadata) };
+  const connect = () => topicAssociations(store, { inventory: topicInventory(bb, lifetime, () => {}), diagnose: assert.fail }, lifetime);
+  let associations = connect();
+  async function poll(expected, state = 'automatic') {
+    editUnrelated();
+    await associations.checkInventory('synthetic');
+    assert.equal(topic.association?.id, expected, 'find current filings despite continuous unrelated churn');
+    assert.equal(topic.associationState, state);
+    assert.deepEqual(requests.splice(0), ['readTopicEvidence']);
+    assert.equal(associations.inventoryComplete(), false);
+    t.mock.timers.tick(60_000);
+  }
+  for (let minute = 0; minute < 30; minute++) await poll(projects[last].id);
+  filings.set(other, key);
+  await poll(undefined, 'ambiguous');
+  assert.deepEqual(new Set(topic.shortlist.map(row => row.target.id)), new Set([projects[last].id, projects[other].id]));
+  filings.delete(last);
+  await poll(projects[other].id);
+  associations = connect();
+  await poll(projects[other].id);
+  filings.delete(other);
+  await poll(undefined, 'no_clear_match');
+});
+
+test('a scoped reply covers its keys only and a late verification samples fresh filings', async () => {
+  const sampled = Promise.withResolvers();
+  const held = Promise.withResolvers();
+  let index = 0;
+  const read = topicInventory({ sdk: { plugins: { async callRpc({ method, outputSchema }) {
+    assert.equal(method, 'readTopicEvidence');
+    const snapshot = { ...scopedCatalogue(), filings: [[0, index++]] };
+    if (index === 1) {
+      sampled.resolve();
+      await held.promise;
+    }
+    return outputSchema.parse(snapshot);
+  } } } }, new AbortController().signal, assert.fail);
+  const keys = [conversationKey(original.url)];
+  const hints = { titles: [], indexLinks: true, review: 'verify', keys };
+  const early = read(hints);
+  await sampled.promise;
+  const late = await read(hints);
+  held.resolve();
+  assert.equal(savedMatches([original], await early)[0].target.id, projects[0].id);
+  assert.equal(savedMatches([original], late)[0].target.id, projects[1].id);
+  const changed = { ...original, url: original.url.replace('T1', 'T2') };
+  assert.equal(coversCorrespondence(late, [changed]), false);
+  assert.deepEqual(savedMatches([original, changed], late), []);
+  const topic = newTopic('Venue');
+  resolveTopic(topic, [original, changed], late);
+  assert.equal(topic.associationState, 'unavailable');
+});
+
+test('scoped submission revisions follow the matching catalogue and reviewed filings have their own signature', async () => {
+  const catalogue = scopedCatalogue(projects.slice(0, 3));
+  let filings = [[0, 0]];
+  const read = topicInventory({ sdk: { plugins: { async callRpc({ method, outputSchema }) {
+    assert.equal(method, 'readTopicEvidence');
+    return outputSchema.parse({ ...catalogue, filings, unrelatedRevision: Math.random() });
+  } } } }, new AbortController().signal, assert.fail);
+  const hints = { titles: [], indexLinks: true, review: 'prepare', keys: [conversationKey(original.url)] };
+  const issued = await read(hints);
+  const target = issued.entries[1];
+  const review = { id: 'review', originals: [original], saved: savedMatches([original], issued) };
+  const match = { state: 'matched', inventoryRevision: issued.revision, target, evidenceIds: [original.id],
+    correspondenceReview: review.id, reason: 'The work concerns the second Project.' };
+  const topic = newTopic('Venue');
+  const unrelatedEdits = await read(hints);
+  assessTopic(topic, match, issued.revision, [original], unrelatedEdits, review);
+  resolveTopic(topic, [original], unrelatedEdits);
+  assert.deepEqual(topic.association, target);
+  const changedOriginal = newTopic('Venue');
+  assessTopic(changedOriginal, match, issued.revision, [{ ...original, url: original.url.replace('.M1', '.M2') }], unrelatedEdits, review);
+  assert.equal(changedOriginal.finding, undefined);
+  filings = [[0, 0], [0, 2]];
+  const changedFiling = await read(hints);
+  assert.equal(changedFiling.revision, issued.revision);
+  resolveTopic(topic, [original], changedFiling);
+  assert.equal(topic.associationState, 'ambiguous');
+  catalogue.projects[2].status = 'active';
+  const changedCandidates = await read(hints);
+  const freshTopic = newTopic('Venue');
+  assert.notEqual(changedCandidates.revision, issued.revision);
+  assessTopic(freshTopic, match, issued.revision, [original], changedCandidates, review);
+  assert.equal(freshTopic.finding, undefined);
+});
+
+test('only the old BB method refusal permits fallback, and scoped failures keep private details out of diagnostics', async () => {
+  const diagnostics = [];
+  const requests = [];
+  const waiting = { waiting: { reason: 'private import sentinel' } };
+  let result = waiting;
+  const read = topicInventory({ sdk: { plugins: { async callRpc({ method, outputSchema }) {
+    requests.push(method);
+    if (method === 'readTopicEvidence') {
+      if (result instanceof Error) throw result;
+      return outputSchema.parse(result);
+    }
+    if (method === 'inventoryRevision') return 'b588cf30-6bbe-4da1-b20e-3785b7191a67:1';
+    if (method === 'browseInventory') return outputSchema.parse({ projects: { projects: projects.slice(0, 1), source, complete: true },
+      areas: { areas: [], source, complete: true } });
+    return urls;
+  } } } }, new AbortController().signal, (...args) => diagnostics.push(args));
+  const hints = { titles: [], indexLinks: true, keys: [conversationKey(original.url)] };
+  assert.equal(await read(hints), undefined);
+  result = { ...scopedCatalogue(), filings: null };
+  const incomplete = await read(hints);
+  assert.equal(coversCorrespondence(incomplete, [original]), false);
+  result = { ...scopedCatalogue(), filings: [] };
+  assert.equal(coversCorrespondence(await read(hints), [original]), true);
+  result = Object.assign(new Error('private token sentinel'), { status: 404, body: { ok: false, error: { code: 'not_found' } } });
+  assert.equal(await read(hints), undefined);
+  result = { ...scopedCatalogue(), filings: [[1, 0]] };
+  assert.equal(await read(hints), undefined);
+  assert.deepEqual(requests.splice(0), Array(5).fill('readTopicEvidence'));
+  result = Object.assign(new Error('private transport sentinel'), { status: 404, body: { ok: false, error: { code: 'unknown_method' } } });
+  assert.equal((await read(hints)).linksComplete, true);
+  assert.deepEqual(requests, ['readTopicEvidence', 'inventoryRevision', 'browseInventory', 'readCorrespondence', 'inventoryRevision']);
+  assert.deepEqual(diagnostics, [['topic_gtd_lookup', 'incomplete'], ['topic_gtd_lookup', 'unavailable']]);
+});
 
 test('a complete catalogue can resolve a confirmed title beyond the first 150 Projects without sweeping correspondence', async () => {
   const requests = [];
@@ -199,6 +357,7 @@ test('a recheck after revision confirmation starts reads a fresh filing', async 
   const correspondenceReads = [];
   const lifetime = new AbortController().signal;
   const inventory = topicInventory({ sdk: { plugins: { async callRpc({ method, input, outputSchema }) {
+    if (method === 'readTopicEvidence') throw { status: 404, body: { ok: false, error: { code: 'unknown_method' } } };
     if (method === 'inventoryRevision') {
       const captured = 'b588cf30-6bbe-4da1-b20e-3785b7191a67:' + revision;
       if (++revisionReads === 2) {

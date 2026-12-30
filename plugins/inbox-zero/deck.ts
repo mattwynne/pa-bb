@@ -23,8 +23,8 @@ import { applyMembership, approvalNeedsRevision, changedNotice, deferDiscoveredM
   includeDiscoveredMail, keepsChanging, newMailNotice, offerRemainingArchive, reprepare, reviseBeforeDispatch,
   reviseCompletedWork, reviseReadyPlan, type ApprovedPlan, type CheckOutcome } from './plan-revision.ts';
 import { matchingCandidateLimit } from './gtd-matching.ts';
-import { topicAssociations, type InventoryReader, type TopicMetadata } from './topic-associations.ts';
-import { savedMatches, type CorrespondenceReview, assessTopic, newTopic, normalizedTitle, ownerDecided, resolveTopic,
+import { originalsForLookup, topicAssociations, type InventoryReader, type TopicMetadata } from './topic-associations.ts';
+import { savedMatches, type CorrespondenceReview, assessTopic, coversCorrespondence, matchingOriginals, newTopic, normalizedTitle, ownerDecided, resolveTopic,
   topicEvidence, topicEvidenceAllowed, withdrawExcludedTopicEvidence, withHeading,
   type Claim, type Inventory, type Original, type Topic, type Topics } from './topics.ts';
 
@@ -1071,7 +1071,13 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const claims = [assigned, ...(independent ?? [])].map(withHeading);
     if (claims.some(claim => !claim.evidenceIds.length || claim.evidenceIds.some(id => !run.evidence.has(id))))
       throw new DeckError('Read each cited original before selecting its Topic.');
-    const checkedInventory = await topicUpkeep.readInventory(claims.map(claim => claim.title), true, run.review?.saved.length ? 'verify' : undefined);
+    const members = [...membersOf(item), ...candidates.map(candidate => candidate.member)];
+    const topicCandidates = matchingTopics(session, new Set(members.map(providerId)), new Set(claims.flatMap(claim => claim.evidenceIds)));
+    const metadata = topicMetadata(session);
+    const originals = [...run.evidence.values(), ...members.flatMap(member => member.source?.messages ?? []),
+      ...topicCandidates.flatMap(topic => originalsForLookup(metadata, topic))];
+    const checkedInventory = await topicUpkeep.readInventory(claims.map(claim => claim.title), true,
+      run.review?.saved.length ? 'verify' : undefined, originals);
     const result = edit(sessionId, conversationId, (lead, current) => {
       const refreshId = lead.refresh?.status === 'sent' ? lead.refresh.id : undefined;
       if (stopped.aborted || lead.coveredBy || lead.archivePending ||
@@ -1137,9 +1143,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const { run } = await preparation(threadId, sessionId, conversationId);
     if (!run.evidence.size) throw new DeckError('Read a verified original before checking GTD matches.');
     const originals = [...run.evidence.values()];
-    const current = await topicUpkeep.readInventory([], true, 'prepare');
+    const current = await topicUpkeep.readInventory([], true, 'prepare', originals);
     delete run.review;
-    if (!current?.complete || !current.linksComplete || current.entries.length > matchingCandidateLimit) {
+    if (!current || !coversCorrespondence(current, originals) || current.entries.length > matchingCandidateLimit) {
       delete run.inventoryRevision;
       return { state: 'unavailable' };
     }
@@ -1160,6 +1166,7 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     const metadata = topicMetadata(session);
     const groups = coverageOf(lead);
     const selected: Topic[] = [];
+    let evidenceComplete = Boolean(inventory?.complete);
     for (const [index, claim] of claims.entries()) {
       const conversations = claim.conversationIds ?? groups.map(member => member.conversationId);
       if (conversations.some(id => !groups.some(member => member.conversationId === id)) ||
@@ -1202,9 +1209,10 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         for (const message of sourceMessages) merged.set(message.id, message);
         membership.evidence = [...merged.values()];
       }
-      const relatedEvidence = metadata.originalsFor(chosen, allowed);
-      assessTopic(chosen, claim.topicMatch, run.inventoryRevision, evidence, inventory, run.review);
-      resolveTopic(chosen, [...evidence, ...relatedEvidence], inventory);
+      const allEvidence = [...evidence, ...metadata.originalsFor(chosen, allowed)];
+      evidenceComplete &&= coversCorrespondence(inventory, matchingOriginals(chosen, allEvidence));
+      assessTopic(chosen, claim.topicMatch, run.inventoryRevision, evidence, inventory, run.review, allEvidence);
+      resolveTopic(chosen, allEvidence, inventory);
       if (index === 0) {
         lead.planId ??= randomUUID();
         Object.assign(lead, { topicId: chosen.id, claim, evidence });
@@ -1237,7 +1245,8 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
     return { topics: selected, earlier: [...(session.retiredPlans ?? []),
       ...session.conversations.flatMap(item => earlier(item) ?? [])]
       .filter(decision => selected.some(topic => topic.id === decision.topicId)).slice(-10),
-      inventoryComplete: Boolean(inventory?.complete && inventory.linksComplete) };
+      inventoryComplete: Boolean(inventory?.complete && inventory.linksComplete),
+      ...(inventory?.correspondenceKeys && { evidenceComplete }) };
   }
 
   function applyTopicCorrection(item: Conversation, topicIds: string[]) {
@@ -1397,11 +1406,15 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
 
   async function ready(threadId: string, sessionId: string, conversationId: string, input: PlanReady) {
     await bound(threadId, sessionId, conversationId);
-    const before = lookup(live(sessionId), conversationId);
+    const previous = live(sessionId);
+    const before = lookup(previous, conversationId);
     const observed = await readPlan(threadId);
     const { refreshId, recheckKey, lesson, topicMatch, ...brief } = input;
     const discoveryRun = searches.get(threadId);
-    const checkedInventory = topicMatch ? await topicUpkeep.readInventory([], false, discoveryRun?.review?.saved.length ? 'verify' : undefined) : undefined;
+    const selectedTopic = previous.topics.topics.find(topic => topic.id === before?.topicId);
+    const savedOriginals = topicMatch && selectedTopic ? originalsForLookup(topicMetadata(previous), selectedTopic) : [];
+    const checkedInventory = topicMatch ? await topicUpkeep.readInventory([], false, discoveryRun?.review?.saved.length ? 'verify' : undefined,
+      [...(discoveryRun?.evidence.values() ?? []), ...savedOriginals]) : undefined;
     edit(sessionId, conversationId, (item, session) => {
       if (stopped.aborted || item.coveredBy || item.threadId && item.threadId !== threadId ||
           (item.status !== 'preparing' && item.status !== 'ready') || !membersOf(item).some(member => member.source) ||
@@ -1439,8 +1452,9 @@ export function decisionDeck(store: { read(): DeckState; save(state: DeckState, 
         if (topicMatch && !corrected) {
           const evidence = [...new Set([...covered.flatMap(member => member.emailIds), ...item.claim.evidenceIds])]
             .flatMap(id => run.evidence.get(id) ?? []).filter(allowed);
-          assessTopic(topic, topicMatch, run.inventoryRevision, evidence, checkedInventory, run.review);
-          resolveTopic(topic, [...evidence, ...relatedEvidence], checkedInventory);
+          const allEvidence = [...evidence, ...relatedEvidence];
+          assessTopic(topic, topicMatch, run.inventoryRevision, evidence, checkedInventory, run.review, allEvidence);
+          resolveTopic(topic, allEvidence, checkedInventory);
         }
       }
       if (corrected) applyTopicCorrection(item, membership.topicIds);

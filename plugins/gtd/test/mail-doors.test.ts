@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
 import { aborted, doors, limitClock, source, type Doors } from './doors.ts';
+import { sqliteConversationStore } from '../adapters/conversation-sqlite.ts';
 
 type Schema = { safeParse(value: unknown): { success: boolean } };
 type Call = { pluginId: string; method: string; input: any; outputSchema: Schema; signal: AbortSignal };
@@ -80,6 +81,62 @@ async function mailDoors(t: TestContext, imported = true) {
   mail.calls.length = 0;
   return { d, mail, fence: byTitle('Fence'), gate: byTitle('Gate'), fullId: byTitle('Full'), shed: byTitle('Shed'), home };
 }
+
+test('Topic evidence uses an indexed local snapshot across every filing state', async t => {
+  const { d, mail, fence, gate, fullId } = await mailDoors(t);
+  const db = d.installation.host.bb.storage.database();
+  const prepare = db.prepare.bind(db);
+  const add = prepare(`INSERT INTO gtd_project_conversations (project_id, url, title, state, position) VALUES (?, ?, ?, ?, 0)`);
+  const keys = [quote, older, booking, fm('shared')];
+  const messageUrl = keys[3]!.replace('?', '.M_later?');
+  const alternateAccount = messageUrl.replace('1234abcd', '5678abcd');
+  // Old-format writes use the existing columns, including after an upgrade
+  // creates the expression index. Reopening the store also indexes existing rows.
+  db.exec('DROP INDEX IF EXISTS gtd_fastmail_conversation_key');
+  add.run(fullId, alternateAccount, 'Private title sentinel', 'active');
+  add.run(gate, messageUrl, 'Fictional original', 'archived');
+  sqliteConversationStore(db);
+  add.run(gate, messageUrl.replace('M_later', 'M_other'), 'Another copy of the Conversation', 'active');
+  add.run('unlisted-project', messageUrl, 'Orphaned filing', 'active');
+  let plan: string[] = [];
+  let fail = false;
+  t.mock.method(db, 'prepare', (sql: string) => {
+    if (sql.includes('SELECT DISTINCT') && sql.includes('json_each')) {
+      plan = prepare('EXPLAIN QUERY PLAN ' + sql).all(JSON.stringify(keys), 3201)
+        .map(row => (row as { detail: string }).detail);
+      if (fail) throw new Error('Private token sentinel');
+    }
+    return prepare(sql);
+  });
+
+  const response = await d.plugin('readTopicEvidence', { keys });
+  assert.equal(response.source, source);
+  assert.deepEqual(response.filings.map(([key, project]: number[]) => [key, response.projects[project!].id]).sort(),
+    [[0, fence], [1, fence], [2, fence], [3, gate]]);
+  assert.ok(plan.some(line => /SEARCH.*USING INDEX gtd_fastmail_conversation_key/.test(line)), plan.join('\n'));
+  assert.ok(!JSON.stringify(response).includes('sentinel'));
+  assert.deepEqual(mail.made(), []);
+  assert.match((await d.plugin('readTopicEvidence', { keys }, { pluginId: 'other-plugin' })).thrown, /Only Inbox Zero/);
+  assert.match((await d.plugin('readTopicEvidence', { keys: Array(3201).fill(quote) })).thrown, /input/i);
+
+  fail = true;
+  assert.deepEqual(await d.plugin('readTopicEvidence', { keys }), { thrown: 'GTD source unavailable.' });
+  assert.deepEqual(d.logs(), ['warn GTD read_topic_evidence outcome=failed reason=unknown']);
+});
+
+test('Topic evidence waits for import and older catalogue reads retain their contract', async t => {
+  const { d, mail } = await mailDoors(t, false);
+  assert.equal((await d.plugin('readTopicEvidence', { keys: [quote] })).waiting.stage, 'projects');
+  await d.installation.imported();
+  const db = d.installation.host.bb.storage.database();
+  db.prepare('DELETE FROM gtd_project_conversations_catalog').run();
+  const checking = await d.plugin('readTopicEvidence', { keys: [quote] });
+  assert.equal(checking.filings, null);
+  assert.ok(checking.projects.length);
+  const inventory = await d.rpc('browseInventory', { includeAreas: true });
+  assert.deepEqual(Object.keys(inventory).sort(), ['areas', 'projects']);
+  assert.deepEqual(mail.made(), []);
+});
 /** A log line with its generated correlation ID and its elapsed time named, after checking their form. */
 const line = (text: string) => text.replace(/correlation_id=(\S+)/, (_, value) => { assert.match(value, uuid); return 'correlation_id=ID'; })
   .replace(/elapsed_ms=\d+/, 'elapsed_ms=N');

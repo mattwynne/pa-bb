@@ -4,16 +4,24 @@ import type { deckRpc } from './deck-contract.ts';
 import { DeckChanged, DeckError } from './deck-errors.ts';
 import { sameTarget } from './gtd-matching.ts';
 import type { Diagnose } from './review-diagnostics.ts';
-import { automaticTargetChanged, chooseAssociation, ownerDecided, resolveTopic, type Inventory, type Original, type Topic } from './topics.ts';
+import { automaticTargetChanged, chooseAssociation, conversationKey, coversCorrespondence, matchingOriginals, ownerDecided, resolveTopic,
+  type Inventory, type Original, type Topic } from './topics.ts';
 
 export type InventoryReader = (hints: {
-  titles: string[]; indexLinks: boolean; review?: 'prepare' | 'verify';
+  titles: string[]; indexLinks: boolean; review?: 'prepare' | 'verify'; keys?: string[];
 }) => Promise<Inventory | undefined>;
 
 export type TopicMetadata = {
   topics: readonly Topic[];
   originalsFor(topic: Topic): Original[];
 };
+
+export function originalsForLookup(metadata: TopicMetadata, topic: Topic) {
+  if (ownerDecided(topic) || topic.independent) return [];
+  const preview = structuredClone(topic);
+  const originals = metadata.originalsFor(preview);
+  return preview.independent ? [] : matchingOriginals(preview, originals);
+}
 
 export function topicAssociations(store: {
   read(sessionId: string): TopicMetadata;
@@ -34,8 +42,9 @@ export function topicAssociations(store: {
     return topic;
   }
 
-  async function readInventory(titles: string[], indexLinks: boolean, review?: 'prepare' | 'verify') {
-    try { inventory = await ports.inventory?.({ titles, indexLinks, review }); }
+  async function readInventory(titles: string[], indexLinks: boolean, review?: 'prepare' | 'verify', originals?: Original[]) {
+    const keys = originals?.map(row => conversationKey(row.url));
+    try { inventory = await ports.inventory?.({ titles, indexLinks, review, ...(keys && { keys }) }); }
     catch {
       inventory = undefined;
       if (!stopped.aborted) ports.diagnose('topic_gtd_lookup', 'unavailable');
@@ -46,15 +55,17 @@ export function topicAssociations(store: {
   function checkInventory(sessionId: string) {
     if (stopped.aborted || !ports.inventory || Date.now() < nextInventoryAt) return;
     if (inventoryTask) return inventoryTask;
-    const topics = store.read(sessionId).topics.filter(topic => !ownerDecided(topic));
+    const metadata = store.read(sessionId);
+    const topics = metadata.topics.filter(topic => !ownerDecided(topic));
     if (!topics.length) return;
     nextInventoryAt = Date.now() + 60_000;
     const batch = Array.from({ length: Math.min(32, topics.length) }, () => topics[topicCursor++ % topics.length]!);
-    inventoryTask = readInventory(batch.map(topic => topic.title), true).then(next => {
+    inventoryTask = readInventory(batch.map(topic => topic.title), true, undefined,
+      batch.flatMap(topic => originalsForLookup(metadata, topic))).then(next => {
       if (stopped.aborted) return;
       // An incomplete refill cannot establish a filing change. The verified
       // catalogue can still show that a saved target was deleted or renamed.
-      const checking = next?.complete && !next.linksComplete && !next.linksUnavailable ?
+      const checking = next?.complete && !next.correspondenceKeys && !next.linksComplete && !next.linksUnavailable ?
         batch.filter(topic => automaticTargetChanged(topic, next)) : batch;
       if (!checking.length) return;
       store.edit(sessionId, metadata => {
@@ -73,14 +84,17 @@ export function topicAssociations(store: {
   // Also serve older ambiguous Topics immediately, without rewriting a Plan or
   // waiting for the background rotation to reach this Topic.
   async function associationOptions({ sessionId, topicId, revision }: z.output<typeof deckRpc.deckAssociationOptions.input>) {
-    const original = currentTopic(store.read(sessionId), topicId, revision);
+    const before = store.read(sessionId);
+    const original = currentTopic(before, topicId, revision);
     const check = !ownerDecided(original) && !original.independent;
-    const current = await readInventory([], check, check ? 'verify' : undefined);
+    const current = await readInventory([], check, check ? 'verify' : undefined, check ? originalsForLookup(before, original) : undefined);
     const metadata = store.read(sessionId);
     const preview = structuredClone(currentTopic(metadata, topicId, revision));
-    resolveTopic(preview, metadata.originalsFor(preview), current);
+    const originals = metadata.originalsFor(preview);
+    const covered = coversCorrespondence(current, matchingOriginals(preview, originals));
+    resolveTopic(preview, originals, current);
     return { choices: current?.complete ? current.entries : [], shortlist: preview.shortlist ?? [],
-      unavailable: !current?.complete || (check && !current.linksComplete) };
+      unavailable: !current?.complete || (check && !preview.independent && !covered) };
   }
 
   async function associations(sessionId: string) {
@@ -102,10 +116,11 @@ export function topicAssociations(store: {
 
   async function recheckAssociation({ sessionId, topicId, revision }: z.output<typeof deckRpc.deckRecheckAssociation.input>) {
     requireRunning();
-    const previous = currentTopic(store.read(sessionId), topicId, revision);
+    const before = store.read(sessionId);
+    const previous = currentTopic(before, topicId, revision);
     if (ownerDecided(previous))
       throw new DeckChanged('The Topic changed. Open it again.');
-    const current = await readInventory([previous.title], true, 'verify');
+    const current = await readInventory([previous.title], true, 'verify', originalsForLookup(before, previous));
     requireRunning();
     store.edit(sessionId, metadata => {
       const topic = currentTopic(metadata, topicId, revision);

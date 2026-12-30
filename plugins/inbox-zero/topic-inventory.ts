@@ -1,8 +1,10 @@
-import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { createHash } from 'node:crypto';
+import { experimental_PluginRpcCallError, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import type { Diagnose } from './review-diagnostics.ts';
 import { matchingCandidateLimit } from './gtd-matching.ts';
 import { normalizedTitle, type Association, type Inventory } from './topics.ts';
+import type { InventoryReader } from './topic-associations.ts';
 
 // Read projections of GTD's public browseInventory and readCorrespondence contracts.
 const entry = z.object({ id: z.string(), title: z.string() });
@@ -21,6 +23,18 @@ const links = z.object({ links: z.array(z.object({ url: z.string() })) });
 const correspondence = z.object({ active: links, archived: links, snoozed: links })
   .or(z.object({ waiting: z.unknown() }));
 const inventoryRevision = z.string().regex(/^[a-f0-9-]{36}:\d{1,16}$/).nullable();
+const filingLimit = 3200;
+const ordinal = z.number().int().nonnegative();
+const topicEvidence = z.object({
+  source: z.string().min(1).max(1024),
+  projects: z.array(project.required({ status: true, areaIds: true })).max(5000),
+  areas: z.array(entry).max(5000),
+  filings: z.array(z.tuple([ordinal, ordinal])).max(filingLimit).nullable(),
+}).or(z.object({ waiting: z.unknown() })).or(z.object({ incomplete: z.literal(true) }));
+const unknownMethod = z.object({ status: z.literal(404),
+  body: z.object({ ok: z.literal(false), error: z.object({ code: z.literal('unknown_method') }) }) });
+const topicKey = z.string().max(2048).regex(/^https:\/\/app\.fastmail\.com\/mail\/[^\s<>\\\x00-\x1f\x7f]+$/u);
+type Hints = Parameters<InventoryReader>[0];
 
 export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose: Diagnose) {
   let current: Omit<Inventory, 'correspondence' | 'linksComplete'> & { projects: Association[] } | undefined;
@@ -30,8 +44,7 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
   let scanning: 'prepare' | 'verify' | 'confirming' | undefined;
   let warned = false;
   const key = (project: Association) => JSON.stringify([project.source, project.id]);
-  async function read({ titles, indexLinks, review }: { titles: string[]; indexLinks: boolean; review?: 'prepare' | 'verify' }) {
-    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(8000)]);
+  async function readLegacy({ titles, indexLinks, review }: Hints, signal: AbortSignal) {
     const revision = await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method: 'inventoryRevision',
       input: null, outputSchema: inventoryRevision, signal });
     if (!revision) return;
@@ -110,7 +123,7 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
         return found ? [{ project, urls: found.urls }] : [];
       }) };
   }
-  return async (hints: Parameters<typeof read>[0]): Promise<Inventory | undefined> => {
+  async function legacy(hints: Hints, signal: AbortSignal): Promise<Inventory | undefined> {
     // Share compatible reads until confirmation begins, without letting a
     // catalogue-only read swallow a foreground correspondence check.
     while (pending) {
@@ -118,10 +131,59 @@ export function topicInventory(bb: BbPluginApi, lifetime: AbortSignal, diagnose:
       await pending;
     }
     scanning = hints.review;
-    return pending = read(hints).catch(() => {
+    return pending = readLegacy(hints, signal).catch(() => {
       if (!warned && !lifetime.aborted) diagnose('topic_gtd_lookup', 'unavailable');
       warned = true;
       return undefined;
     }).finally(() => { pending = undefined; });
+  }
+
+  return async (hints: Hints): Promise<Inventory | undefined> => {
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(8000)]);
+    if (!hints.keys) return legacy(hints, signal);
+    // Every scoped request samples its own evidence. A later verification
+    // must see filings made after an earlier request reached GTD.
+    const keys = [...new Set(hints.keys)].filter(key => topicKey.safeParse(key).success).slice(0, filingLimit);
+    try {
+      const snapshot = await bb.sdk.plugins.callRpc({ pluginId: 'gtd', method: 'readTopicEvidence',
+        input: { keys }, outputSchema: topicEvidence, signal });
+      signal.throwIfAborted();
+      if ('waiting' in snapshot || 'incomplete' in snapshot) {
+        if (!warned) diagnose('topic_gtd_lookup', 'incomplete');
+        warned = true;
+        return;
+      }
+      const projects: Association[] = snapshot.projects.map(({ id, title }) =>
+        ({ id, title, source: snapshot.source, kind: 'project' }));
+      const areas: Association[] = snapshot.areas.map(area => ({ ...area, source: snapshot.source, kind: 'area' }));
+      const entries = [...projects, ...areas];
+      const projectDetails = Object.fromEntries(snapshot.projects.map(({ id, status, areaIds }) => [id, { status, areaIds }]));
+      const filings = new Map<Association, string[]>();
+      for (const [keyIndex, projectIndex] of snapshot.filings ?? []) {
+        const key = keys[keyIndex];
+        const project = projects[projectIndex];
+        if (!key || !project) throw new Error('Invalid GTD Topic evidence');
+        const found = filings.get(project);
+        if (found) found.push(key);
+        else filings.set(project, [key]);
+      }
+      if (!snapshot.filings && !warned) diagnose('topic_gtd_lookup', 'incomplete');
+      warned = !snapshot.filings;
+      const revision = createHash('sha256').update(JSON.stringify([entries, projectDetails])).digest('hex');
+      return { revision, entries, projectDetails, complete: true, linksComplete: false,
+        linksUnavailable: !snapshot.filings, correspondenceKeys: new Set(snapshot.filings ? keys : []),
+        correspondence: projects.flatMap(project => {
+          const urls = filings.get(project);
+          return urls ? [{ project, urls }] : [];
+        }) };
+    } catch (error) {
+      // The host SDK reports an absent method as HTTP 404 with this exact
+      // error body. The plugin harness uses the typed RPC error instead.
+      if (!signal.aborted && (unknownMethod.safeParse(error).success ||
+          error instanceof experimental_PluginRpcCallError && error.code === 'unknown_method')) return legacy(hints, signal);
+      if (!warned && !lifetime.aborted) diagnose('topic_gtd_lookup', 'unavailable');
+      warned = true;
+      return undefined;
+    }
   };
 }

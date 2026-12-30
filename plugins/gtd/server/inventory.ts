@@ -6,12 +6,12 @@ import { randomUUID } from 'node:crypto';
 import { actionBrowseSurfaces } from '../core/action-tools.ts';
 import { listActions, openActions } from '../core/actions.ts';
 import { projectAreas } from '../core/area-presentation.ts';
-import { type BbPluginApi } from '@get-bb/plugin-sdk';
+import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { scopeFor } from '../adapters/settings.ts';
 import { contextsFolder } from '../core/contexts.ts';
 import { compareAreas } from '../core/areas.ts';
-import { rpcContract, reference } from '../contract.ts';
+import { rpcContract, reference, topicCatalogueLimit, topicFilingLimit } from '../contract.ts';
 import { panelHref, readRoute, recordDestination, type PanelPath } from '../app-routes.ts';
 import { compareProjects } from '../core/projects.ts';
 import { errorCodes, GtdError, safeError } from '../core/model.ts';
@@ -179,6 +179,32 @@ export function inventorySurface(guarded: BbPluginApi, gtd: Gtd) {
         } catch (error) {
           if (!(error instanceof GtdError && error.code === 'import_waiting')) throw error;
           return { waiting: imports.waitingState() };
+        }
+      },
+      readTopicEvidence({ keys }, { experimental_caller: caller, experimental_signal: signal }) {
+        if (caller.kind !== 'plugin' || caller.pluginId !== 'inbox-zero')
+          throw new experimental_PluginRpcRefusal({ code: 'forbidden', message: 'Only Inbox Zero can read Topic evidence.' });
+        if (writes.closing() || signal.aborted) throw new GtdError('cancelled');
+        try {
+          return conversationCatalog.topicSnapshot(() => {
+            const scope = catalog.scope();
+            if (!scope || !ready.areas()) return { waiting: imports.waitingState() };
+            const projects = catalog.matchingCandidates(topicCatalogueLimit + 1);
+            const areas = areaCatalog.matchingCandidates(topicCatalogueLimit + 1);
+            if (projects.length > topicCatalogueLimit || areas.length > topicCatalogueLimit)
+              return { incomplete: true as const };
+            projects.sort(compareProjects);
+            areas.sort(compareAreas);
+            const matches = ready.conversations() ? conversationCatalog.matchingFastmailFilings(keys, topicFilingLimit + 1) : undefined;
+            const keyIndex = new Map(keys.map((key, index) => [key, index]));
+            const projectIndex = new Map(projects.map(({ id }, index) => [id, index]));
+            const filings = matches && matches.length <= topicFilingLimit
+              ? matches.map(({ key, projectId }): [number, number] => [keyIndex.get(key)!, projectIndex.get(projectId)!]) : null;
+            return { source: scope.source, projects, areas, filings };
+          });
+        } catch {
+          guarded.log.warn('GTD read_topic_evidence outcome=failed reason=unknown');
+          throw new GtdError('source_unavailable');
         }
       },
       resolveProjectReference: input => localProject(input)?.project.id ?? null,

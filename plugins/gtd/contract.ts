@@ -8,7 +8,7 @@ import { projectionRpc } from './projection-contract.ts';
 import { relationshipChanges } from './core/relationships.ts';
 import { avatarLookup, avatarResults, avatarSave, avatarSaved, bioDraftResult, bioSave, bioSaved, peopleList, peopleListInput, peopleResolved, peopleResolveInput, personPage, personPortrait, personReference, personRelationships } from './person-contract.ts';
 import { actionContexts, contextColor, contextName } from './core/contexts.ts';
-import { areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema, areaIdsSchema } from './core/model.ts';
+import { areaListInput, areaPageSchema, snapshotSchema, areaSnapshotSchema, statusSchema, areaIdsSchema, projectSchema } from './core/model.ts';
 export const reference = z.object({
   source: z.string().min(1).max(1100),
   id: z.string().min(1).max(1024).describe('Exact ID returned by the GTD inventory.'),
@@ -194,6 +194,14 @@ export const inStepView = z.object({
   auditRotation: z.object({ owners: z.number().int().nonnegative(), perMinute: z.number().int().positive(), minutes: z.number().int().nonnegative() }).strict(),
 }).strict();
 
+// Inbox Zero rotates at most 32 Topics of 100 originals per scan.
+export const topicFilingLimit = 3200;
+export const topicCatalogueLimit = 5000;
+const topicEntry = projectSchema.pick({ id: true, title: true });
+const topicProject = topicEntry.extend({ status: statusSchema, areaIds: areaIdsSchema });
+const topicKey = z.string().max(2048).regex(/^https:\/\/app\.fastmail\.com\/mail\/[^\s<>\\\x00-\x1f\x7f]+$/u);
+const topicFilings = z.array(z.tuple([z.number().int().nonnegative(), z.number().int().nonnegative()])).max(topicFilingLimit);
+
 export const rpcContract = defineRpcContract({
   ...projectionRpc,
   // Until GTD has copied the People profiles, which part of the one-time import is waiting.
@@ -212,6 +220,17 @@ export const rpcContract = defineRpcContract({
     output: z.union([z.object({ projects: snapshotSchema, areas: areaSnapshotSchema.nullable() }).strict(),
       // Until the one-time import completes, which part is waiting and the categories of what holds it.
       z.object({ waiting: importWaiting }).strict()]),
+  },
+  readTopicEvidence: {
+    input: z.object({ keys: z.array(topicKey).max(topicFilingLimit) }).strict(),
+    output: z.union([
+      z.object({ source: reference.shape.source, projects: z.array(topicProject).max(topicCatalogueLimit),
+        areas: z.array(topicEntry).max(topicCatalogueLimit),
+        // Indexes into the request keys and the returned Projects. A null result has no filing coverage.
+        filings: topicFilings.nullable() }).strict(),
+      z.object({ waiting: importWaiting }).strict(),
+      z.object({ incomplete: z.literal(true) }).strict(),
+    ]),
   },
   resolveProjectReference: { input: reference, output: reference.shape.id.nullable() },
   resolveAreaReference: { input: reference, output: reference.shape.id.nullable() },

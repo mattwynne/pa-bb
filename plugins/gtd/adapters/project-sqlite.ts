@@ -191,6 +191,9 @@ export function sqliteProjectStore(db: Db, notes: Pick<UnreadableNotes, 'reason'
 
   return {
     store, scope, resolve, backend, areaBackend,
+    matchingCandidates: (limit: number) => db.prepare<[number], Pick<Row, 'id' | 'title' | 'status' | 'area_ids'>>(
+      'SELECT id, title, status, area_ids FROM gtd_projects LIMIT ?').all(limit)
+      .map(({ id, title, status, area_ids }) => ({ id, title, status, areaIds: JSON.parse(area_ids) as string[] })),
     generation: (id: string) => record(id)?.generation,
     imported: (generation: string) => !!db.prepare('SELECT 1 FROM gtd_projects WHERE generation = ?').get(generation),
     /** Bind an extra path reference, such as the note path Inbox Zero proposed for a new Project. */

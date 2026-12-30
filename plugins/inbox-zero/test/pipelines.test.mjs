@@ -13,7 +13,8 @@ import { archiveReviews, returnRemainingMail } from '../archive-review.ts';
 import { pipelineSummary } from '../deck.ts';
 import { deckRpc, groupSelection } from '../deck-contract.ts';
 import { mailboxPipelines, pipelineMigration } from '../pipelines.ts';
-import { newTopic } from '../topics.ts';
+import { conversationKey, newTopic } from '../topics.ts';
+import { topicInventory } from '../topic-inventory.ts';
 import { harness, scope, inbox, date } from './folder-fixture.mjs';
 
 const oldPlugin = process.env.BB_REVIEW_OLD_INBOX_ZERO;
@@ -1573,7 +1574,8 @@ test('a stored Studio induction finding survives polling, Recheck match and rest
     assert.deepEqual(f.h.writes, []);
   }
 
-  const verifiedLookup = { titles: [topic.title], indexLinks: true, review: 'verify' };
+  const verifiedLookup = { titles: [topic.title], indexLinks: true, review: 'verify',
+    keys: ['https://app.fastmail.com/mail/Archive/Tstudio', 'https://app.fastmail.com/mail/Archive/Tstudio'] };
   async function poll() {
     const from = lookups.length;
     t.mock.timers.tick(discoveryInterval + 1);
@@ -1654,13 +1656,29 @@ const loanInventory = {
 const loanFinding = { state: 'matched', target: exactRef(financing), applicableAreaIds: [arts.id],
   reason: 'The loan repayment terms belong to financing.' };
 
-for (const atReady of [false, true]) test('loan terms resolve competing filings ' + (atReady ? 'at readiness' : 'at selection'), async t => {
-  const f = alignedVenue(t, { screenerRows: [loan] });
-  f.changeInventory(loanInventory);
+for (const atReady of [false, true]) test('loan terms resolve competing scoped filings ' + (atReady ? 'at readiness' : 'at selection'), async t => {
+  let unrelatedRevision = 0;
+  let saved = loanInventory.correspondence;
+  const inventory = topicInventory({ sdk: { plugins: { async callRpc({ method, input, outputSchema }) {
+    if (method === 'inventoryRevision') return 'b588cf30-6bbe-4da1-b20e-3785b7191a67:' + unrelatedRevision;
+    if (method === 'browseInventory') return outputSchema.parse({
+      projects: { projects: [launch, financing], source: { id: launch.source }, complete: true },
+      areas: { areas: [arts], source: { id: arts.source }, complete: true },
+    });
+    assert.equal(method, 'readTopicEvidence');
+    return outputSchema.parse({ source: launch.source, areas: [{ id: arts.id, title: arts.title }],
+      projects: [launch, financing].map(({ id, title }) => ({ id, title, status: 'active', areaIds: [arts.id] })),
+      filings: saved.flatMap(({ project, urls }) => urls.flatMap(url => {
+        const key = input.keys.indexOf(conversationKey(url));
+        return key < 0 ? [] : [[key, project === launch ? 0 : 1]];
+      })), unrelatedRevision });
+  } } } }, new AbortController().signal, assert.fail);
+  const f = alignedVenue(t, { screenerRows: [loan], inventory });
   const sessionId = (await f.manager.add(scope)).session.id;
   await f.ready(sessionId, loan.conversationId, idea(loan.subject, [loan.emailId]), { atReady, finding: candidates => {
     assert.deepEqual(candidates.savedCorrespondence, [launch, financing].map(target => ({ target, evidenceIds: [loan.emailId] })));
     assert.equal(candidates.candidates[0].kind, 'area');
+    unrelatedRevision++;
     return { ...loanFinding, correspondenceReview: candidates.correspondenceReview };
   } });
   const row = () => f.board(sessionId).conversations[0];
@@ -1671,12 +1689,11 @@ for (const atReady of [false, true]) test('loan terms resolve competing filings 
   await f.manager.get(sessionId).recheckAssociation(input());
   assert.deepEqual(row().topics[0].association, financing);
   const before = input();
-  const unrelated = { ...loanInventory, revision: 'people-updated' };
-  f.changeInventory(unrelated);
+  unrelatedRevision++;
   await f.manager.get(sessionId).recheckAssociation(input());
   assert.deepEqual(row().topics[0].association, financing);
   assert.deepEqual(input(), before);
-  f.changeInventory({ ...unrelated, correspondence: loanInventory.correspondence.slice(0, 1) });
+  saved = loanInventory.correspondence.slice(0, 1);
   await f.manager.get(sessionId).recheckAssociation(input());
   assert.equal(row().topics[0].associationState, 'ambiguous');
   assert.equal(row().topics[0].association, undefined);

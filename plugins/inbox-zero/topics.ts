@@ -47,6 +47,8 @@ export type Inventory = {
   complete: boolean;
   linksComplete?: boolean;
   linksUnavailable?: boolean;
+  /** Conversation keys checked across every Project, for this request only. */
+  correspondenceKeys?: ReadonlySet<string>;
   projectDetails?: Record<string, { status?: string; areaIds: string[] }>;
 };
 
@@ -167,17 +169,28 @@ function validateFinding(inventory: Inventory, { target, applicableAreaIds }: { 
 }
 
 // Different message links can identify the same Conversation in the same account.
-const conversation = (url: string) => url.replace(/\.[A-Za-z0-9_-]+(?=$|[?#])/u, '');
+export const conversationKey = (url: string) => url.replace(/\.[A-Za-z0-9_-]+(?=$|[?#])/u, '');
+
+export function matchingOriginals(topic: Topic, originals: Original[]) {
+  return [...new Map([...(topic.lookupEvidence ?? []), ...originals].map(row => [row.id, row])).values()].slice(-100);
+}
+
+export function coversCorrespondence(inventory: Inventory | undefined, originals: Original[]) {
+  if (!inventory?.complete) return false;
+  if (inventory.linksComplete) return true;
+  const keys = inventory.correspondenceKeys;
+  return Boolean(keys && !inventory.linksUnavailable && originals.every(row => keys.has(conversationKey(row.url))));
+}
 
 export function savedMatches(originals: Original[], inventory: Inventory) {
-  if (!inventory.complete || !inventory.linksComplete) return [];
+  if (!coversCorrespondence(inventory, originals)) return [];
   return indexedMatches(originals, inventory);
 }
 
 function indexedMatches(originals: Original[], inventory: Inventory) {
   return inventory.correspondence.flatMap(({ project, urls }) => {
-    const links = new Set(urls.map(conversation));
-    const evidenceIds = originals.filter(row => links.has(conversation(row.url))).map(row => row.id);
+    const links = new Set(inventory.correspondenceKeys ? urls : urls.map(conversationKey));
+    const evidenceIds = originals.filter(row => links.has(conversationKey(row.url))).map(row => row.id);
     const target = evidenceIds.length && inventory.entries.find(entry => sameTarget(entry, project));
     return target ? [{ target, evidenceIds }] : [];
   });
@@ -185,10 +198,10 @@ function indexedMatches(originals: Original[], inventory: Inventory) {
 
 export type CorrespondenceReview = { id: string; saved: ReturnType<typeof savedMatches>; originals: Original[] };
 
-// Check the global revision at submission only. People and unrelated GTD
-// changes also advance it. Recheck the actual filings and decision instead.
+// Recheck the actual filings and decision after submission. The catalogue
+// revision checks what the reviewer saw when issuing a new finding.
 function signature(choice: Association, saved: CorrespondenceReview['saved'], originals: Original[]) {
-  const links = new Map(originals.map(row => [row.id, conversation(row.url)]));
+  const links = new Map(originals.map(row => [row.id, conversationKey(row.url)]));
   const pairs = saved.flatMap(({ target, evidenceIds }) => evidenceIds.filter(id => links.has(id))
     .map(id => JSON.stringify([target.source, target.id, target.title, links.get(id)])));
   return createHash('sha256').update(JSON.stringify([choice.kind, choice.source, choice.id, choice.title, [...new Set(pairs)].sort()])).digest('hex');
@@ -208,9 +221,18 @@ const savedReason = 'A supporting conversation is filed on this Project.';
 
 /** Accept a finding only against the inventory and original reads issued to this preparation. */
 export function assessTopic(topic: Topic, match: Match | undefined, issuedRevision: string | undefined,
-  originals: Original[], inventory: Inventory | undefined, review?: CorrespondenceReview) {
+  originals: Original[], inventory: Inventory | undefined, review?: CorrespondenceReview, resolutionOriginals = originals) {
   if (ownerDecided(topic) || !match || !inventory?.complete || issuedRevision !== inventory.revision ||
       match.inventoryRevision !== issuedRevision || match.evidenceIds.some(id => !originals.some(original => original.id === id))) return;
+  if (inventory.correspondenceKeys) {
+    if (!review || match.evidenceIds.some(id => {
+      const current = originals.find(row => row.id === id);
+      const issued = review.originals.find(row => row.id === id);
+      return !current || !issued || current.url !== issued.url || current.subject !== issued.subject ||
+        current.receivedAt !== issued.receivedAt;
+    })) return;
+    if (!topic.independent && !coversCorrespondence(inventory, matchingOriginals(topic, resolutionOriginals))) return;
+  }
   function remember(finding: Finding) {
     const evidenceConversations = Object.fromEntries(finding.evidenceIds.flatMap(id => {
       const original = originals.find(row => row.id === id);
@@ -258,34 +280,37 @@ export function resolveTopic(topic: Topic, originals: Original[], inventory: Inv
   const finding = topic.finding;
   const remembered = finding?.state === 'matched' ? finding : undefined;
   const verified = remembered && inventory?.complete ? validateFinding(inventory, remembered) : undefined;
-  const evidence = [...new Map([...(topic.lookupEvidence ?? []), ...originals].map(row => [row.id, row])).values()].slice(-100);
+  const evidence = matchingOriginals(topic, originals);
   if (evidence.length) topic.lookupEvidence = evidence;
   const reviewed = remembered?.reviewed && !topic.independent;
-  const cold = !topic.independent && inventory?.complete && inventory.linksComplete === false && !inventory.linksUnavailable;
+  const covered = coversCorrespondence(inventory, evidence);
+  const cold = !topic.independent && inventory?.complete && !inventory.correspondenceKeys &&
+    inventory.linksComplete === false && !inventory.linksUnavailable;
   const previous = cold && topic.associationState === 'automatic' ? topic.association : undefined;
   const retained = previous && inventory ? remembered && sameTarget(previous, remembered.target) ? verified :
     validateFinding(inventory, { target: previous }) : undefined;
   // A partial index can show competing filings. It cannot establish that a
   // filing disappeared or that a previously reviewed choice lost its basis.
-  const saved = !topic.independent && inventory?.complete && (inventory.linksComplete || retained?.state === 'matched' && !reviewed) ?
+  const saved = !topic.independent && inventory?.complete && (covered || retained?.state === 'matched' && !reviewed) ?
     indexedMatches(evidence, inventory) : [];
   const savedProject = saved.length === 1 && inventory ? validateTarget(inventory.entries, saved[0]!.target) : undefined;
   const matched = verified?.state === 'matched' ? verified.target : undefined;
   const stale = verified?.state === 'missing';
-  const informed = reviewed && inventory?.linksComplete && matched && remembered.reviewed === signature(matched, saved, evidence);
+  const informed = reviewed && covered && matched && remembered.reviewed === signature(matched, saved, evidence);
   const ambiguous = finding?.state === 'ambiguous' || verified?.state === 'ambiguous' || retained?.state === 'ambiguous' ||
     saved.length > 1 || savedProject?.state === 'ambiguous' || (reviewed && !cold && !informed) ||
     (matched?.kind === 'project' && savedProject?.state === 'matched' && !sameTarget(matched, savedProject.target));
-  const unavailable = !inventory?.complete || (!topic.independent && !inventory.linksComplete &&
-    (inventory.linksUnavailable || (reviewed && !retained) || topic.associationState === 'ambiguous' || topic.associationState === 'unavailable'));
+  const unavailable = !inventory?.complete || (!topic.independent && !covered &&
+    (inventory.correspondenceKeys || inventory.linksUnavailable || (reviewed && !retained) ||
+      topic.associationState === 'ambiguous' || topic.associationState === 'unavailable'));
   const previousChoice = retained?.state === 'matched' ? retained.target : undefined;
-  const verifiedFiling = inventory?.linksComplete && savedProject?.state === 'matched' ? savedProject.target : undefined;
+  const verifiedFiling = covered && savedProject?.state === 'matched' ? savedProject.target : undefined;
   const selected = unavailable || stale ? undefined : informed && matched ? matched :
     ambiguous ? undefined : previousChoice ?? verifiedFiling ?? (reviewed ? undefined : matched);
   if (selected) topic.association = selected;
   else delete topic.association;
   topic.associationState = selected ? 'automatic' : unavailable ? 'unavailable' :
-    ambiguous ? 'ambiguous' : !stale && finding?.state === 'uncaptured' && inventory.linksComplete ? 'uncaptured' : 'no_clear_match';
+    ambiguous ? 'ambiguous' : !stale && finding?.state === 'uncaptured' && covered ? 'uncaptured' : 'no_clear_match';
 
   delete topic.shortlist;
   if (topic.associationState === 'ambiguous' && inventory) {

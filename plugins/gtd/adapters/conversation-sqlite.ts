@@ -8,6 +8,15 @@ type SyncRow = { project_id: string; revision: number; baseline: string; version
 /** Holds that wait for the note to change, or for a new change: the projection does not try them again. */
 const waiting = ['section_refused', 'conversations_edited', 'conversations_invalid', 'section_unreadable', 'note_missing'];
 
+// Index the Fastmail route without its optional message suffix. Keep the
+// query and fragment verbatim, including the web account selector.
+const fastmailRoute = "url GLOB 'https://app.fastmail.com/mail/*'";
+const suffixAt = "instr(replace(url, '#', '?') || '?', '?')";
+const path = `substr(url, 1, ${suffixAt} - 1)`;
+const stem = `rtrim(${path}, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-')`;
+const conversationKey = `CASE WHEN substr(${stem}, -1) = '.' AND length(${stem}) < length(${path})
+  THEN substr(${stem}, 1, length(${stem}) - 1) || substr(url, ${suffixAt}) ELSE url END`;
+
 /** Each Project's saved conversations, with requests and journal entries in the Project store's tables. */
 /** `notes` gives the reason `catalog status` shows for a Project's note, from what GTD recorded. */
 export function sqliteConversationStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> = asRecorded) {
@@ -24,6 +33,8 @@ export function sqliteConversationStore(db: Db, notes: Pick<UnreadableNotes, 're
   `);
   if (!db.prepare<[], { name: string }>('PRAGMA table_info(gtd_project_conversations)').all().some(col => col.name === 'identity'))
     db.exec('ALTER TABLE gtd_project_conversations ADD COLUMN identity TEXT');
+  db.exec(`CREATE INDEX IF NOT EXISTS gtd_fastmail_conversation_key
+    ON gtd_project_conversations (${conversationKey}, project_id) WHERE ${fastmailRoute}`);
   db.exec(`CREATE TABLE IF NOT EXISTS gtd_correspondence_message_baselines (
     provider TEXT NOT NULL, account_id TEXT NOT NULL, thread_id TEXT NOT NULL, latest TEXT NOT NULL,
     PRIMARY KEY (provider, account_id, thread_id)
@@ -68,6 +79,16 @@ export function sqliteConversationStore(db: Db, notes: Pick<UnreadableNotes, 're
   };
   return {
     store, imported,
+    /** One local read of the catalogue and its filings, with no provider calls. */
+    topicSnapshot: <T>(read: () => T) => db.transaction(read)(),
+    matchingFastmailFilings(keys: string[], limit: number) {
+      return db.prepare<[string, number], { key: string; projectId: string }>(`
+        SELECT DISTINCT ${conversationKey} AS key, project_id AS projectId
+        FROM gtd_project_conversations
+        WHERE ${fastmailRoute} AND ${conversationKey} IN (SELECT value FROM json_each(?))
+          AND EXISTS (SELECT 1 FROM gtd_projects WHERE id = project_id)
+        LIMIT ?`).all(JSON.stringify(keys), limit);
+    },
     identify(projectId: string, url: string, identity: ThreadIdentity) {
       db.prepare('UPDATE gtd_project_conversations SET identity = ? WHERE project_id = ? AND url = ?')
         .run(JSON.stringify(identity), projectId, url);

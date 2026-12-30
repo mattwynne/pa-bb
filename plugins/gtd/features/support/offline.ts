@@ -50,6 +50,7 @@ export const classification: Record<string, Entry> = {
     attachmentOperationId: randomUUID(), selection: { kind: 'candidate', candidateId: randomUUID() } })),
   'rpc:inventoryRevision': shows(() => null),
   'rpc:browseInventory': shows(() => ({ includeAreas: true })),
+  'rpc:readTopicEvidence': shows(() => ({ keys: [mail('quote')] })),
   'rpc:resolveProjectReference': shows(project),
   'rpc:resolveAreaReference': shows(area),
   'rpc:readAreaMailStatus': needs('mail', 'asks the mail plugins for unread counts', fx => ({ source: fx.source, areaId: fx.area, status: 'all' })),

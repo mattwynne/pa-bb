@@ -117,6 +117,8 @@ export function sqliteAreaStore(db: Db, notes: Pick<UnreadableNotes, 'reason'> =
     owns: (generation: string) => !!db.prepare('SELECT 1 FROM gtd_areas WHERE generation = ?').get(generation),
     /** Every Area, as listed, with where Obsidian has it. */
     listed: () => rows().map(row => listedArea(row, shown(row.path, row.failure))),
+    matchingCandidates: (limit: number) => db.prepare<[number], Pick<Row, 'id' | 'title'>>(
+      'SELECT id, title FROM gtd_areas LIMIT ?').all(limit),
     /** The path Obsidian last had the Area at, for writing links to it. */
     pathOf: (id: string) => record(id)?.path,
     /** The Area a path refers to, if any. */

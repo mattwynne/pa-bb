@@ -27,7 +27,7 @@ function mailbox(t, topics) {
     topics: () => h.store.read().session.topics.topics, async poll() { await deck.wake(); await setImmediate(); } };
 }
 
-test('saved Topic polling rotates 32 per minute and shares one peer read per batch', async t => {
+test('saved Topic polling rotates 32 per minute and batches peer evidence before lookup and save', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const topics = Array.from({ length: 34 }, (_, index) => newTopic('Venue ' + index));
   const f = mailbox(t, topics);
@@ -38,8 +38,8 @@ test('saved Topic polling rotates 32 per minute and shares one peer read per bat
     return verified;
   };
   await f.poll();
-  assert.deepEqual(calls, [{ titles: topics.slice(0, 32).map(row => row.title), indexLinks: true, review: undefined }]);
-  assert.equal(f.peerReads(), 1);
+  assert.deepEqual(calls, [{ titles: topics.slice(0, 32).map(row => row.title), indexLinks: true, review: undefined, keys: [] }]);
+  assert.equal(f.peerReads(), 2);
   assert.equal(f.topics()[32].associationState, 'unresolved');
   t.mock.timers.tick(59_999);
   await f.poll();
@@ -47,7 +47,7 @@ test('saved Topic polling rotates 32 per minute and shares one peer read per bat
   t.mock.timers.tick(1);
   await f.poll();
   assert.deepEqual(calls[1].titles, [...topics.slice(32), ...topics.slice(0, 30)].map(row => row.title));
-  assert.equal(f.peerReads(), 2);
+  assert.equal(f.peerReads(), 4);
   assert.equal(f.topics()[33].associationState, 'no_clear_match');
 });
 
@@ -59,7 +59,7 @@ test('a poll keeps saved choices while an index fills and respects revisions and
   const initial = f.store.read();
   await f.poll();
   assert.deepEqual(f.store.read(), initial);
-  assert.equal(f.peerReads(), 0);
+  assert.equal(f.peerReads(), 1);
 
   t.mock.timers.tick(60_000);
   const lookup = Promise.withResolvers();
@@ -79,7 +79,7 @@ test('a poll keeps saved choices while an index fills and respects revisions and
   assert.deepEqual(actualChanged, { ...changed, finding });
   assert.notEqual(actualUntouched.revision, untouched.revision);
   assert.equal(actualUntouched.associationState, 'unavailable');
-  assert.equal(f.peerReads(), 1);
+  assert.equal(f.peerReads(), 3);
 });
 
 test('verified catalogue changes reach saved Topics even when GTD revisions keep the index cold', async t => {
@@ -92,6 +92,7 @@ test('verified catalogue changes reach saved Topics even when GTD revisions keep
   let revision = 1;
   let reads = 0;
   f.ports.inventory = topicInventory({ sdk: { plugins: { async callRpc({ method, outputSchema }) {
+    if (method === 'readTopicEvidence') throw { status: 404, body: { ok: false, error: { code: 'unknown_method' } } };
     if (method === 'inventoryRevision') return 'b588cf30-6bbe-4da1-b20e-3785b7191a67:' + revision;
     if (method === 'browseInventory') {
       const rows = revision === 1 ? projects : projects.filter(row => row !== deleted)
@@ -112,7 +113,7 @@ test('verified catalogue changes reach saved Topics even when GTD revisions keep
   assert.equal(nowDeleted.association, undefined);
   assert.notEqual(nowDeleted.revision, topics[1].revision);
   assert.deepEqual(nowRenamed.association, { ...topics[2].association, title: 'New Project name' });
-  assert.equal(f.peerReads(), 1);
+  assert.equal(f.peerReads(), 5);
 });
 
 for (const operation of ['changeAssociation', 'recheckAssociation']) {
